@@ -978,7 +978,7 @@ def _build_completion_envelope(
 
 
 def build_archived_completion(
-    spec_dir: Path, status: dict, *, event_id: str, job_succeeded: bool
+    spec_dir: Path, status: dict[str, Any], *, event_id: str, job_succeeded: bool
 ) -> CompletionEnvelope | None:
     payload = _build_completion_envelope(spec_dir, status, archived=True)
     if not payload.get("correlation_key"):

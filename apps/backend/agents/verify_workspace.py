@@ -410,6 +410,25 @@ def _restore_max_attempts() -> int:
         return _RESTORE_MAX_ATTEMPTS_DEFAULT
 
 
+def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | None:
+    status = _read_json(src / "status.json")
+    value = status.get("status")
+    when = status.get("updated_at") or pushed_at
+    if (
+        not isinstance(value, str)
+        or value not in TERMINAL_STATUSES
+        or not isinstance(when, str)
+    ):
+        return None
+    try:
+        if datetime.fromisoformat(when).tzinfo is None:
+            return None
+    except ValueError:
+        return None
+    status["updated_at"] = when
+    return status
+
+
 def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callback
     *,
     spec_dir: Path,
@@ -456,44 +475,27 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
             unpack_workspace(store, uri, tmp)
             src = Path(tmp) / rel
             marker = _read_json(src / PUSHED_BACK_MARKER)
+            status = None
+            reason = None
             if marker.get("job_id") != job_id:
+                reason = "no push-back: the object is still the dispatch-time pack"
+            elif enqueue_completion is not None:
+                status = _archived_terminal_status(src, marker.get("pushed_at"))
+                if status is None:
+                    reason = "missing or invalid terminal archive status"
+            if reason is not None:
                 _log.warning(
-                    "[verify-workspace] job_id=%s never pushed its workspace back "
-                    "(no marker for this job in %s); leaving %s as the reaper left it",
-                    job_id,
-                    uri,
-                    spec_dir,
+                    "[verify-workspace] cannot restore job_id=%s: %s", job_id, reason
                 )
                 _write_sentinel(
                     spec_dir,
                     restored=False,
                     job_id=job_id,
-                    reason="no push-back: the object is still the dispatch-time pack",
+                    reason=reason,
                 )
                 return False
-            if enqueue_completion is not None:
-                status = _read_json(src / "status.json")
-                value = status.get("status")
-                when = status.get("updated_at") or marker.get("pushed_at")
-                try:
-                    valid_time = datetime.fromisoformat(when).tzinfo is not None
-                except (TypeError, ValueError):
-                    valid_time = False
-                if (
-                    not isinstance(value, str)
-                    or value not in TERMINAL_STATUSES
-                    or not valid_time
-                ):
-                    _write_sentinel(
-                        spec_dir,
-                        restored=False,
-                        job_id=job_id,
-                        reason="missing or invalid terminal archive status",
-                    )
-                    return False
-                status["updated_at"] = when
             copied = _copy_spec_tree(src, spec_dir, skip)
-            if enqueue_completion is not None:
+            if enqueue_completion is not None and status is not None:
                 try:
                     enqueue_completion(src, status, copied)
                 except Exception:  # noqa: BLE001 - keep publication eligible for retry

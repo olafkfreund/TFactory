@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from agents import completion_outbox
 from agents.workspace_status import TERMINAL_STATUSES, read_status, write_status_patch
 from core.file_utils import write_json_atomic
 from tools.runners import job_dispatch
@@ -1314,7 +1315,7 @@ _PACKED_COMPLETIONS = ".packed-verify-completions"
 
 @contextmanager
 def _worker_ref_lock(spec_dir: Path) -> Iterator[None]:
-    import fcntl  # Linux control-plane path only
+    import fcntl  # noqa: PLC0415 - Linux control-plane path only
 
     with (spec_dir / ".worker_ref.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1726,8 +1727,9 @@ def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coor
     job_id: str,
     job_succeeded: bool,
 ) -> None:
-    from agents.completion_outbox import enqueue
-    from agents.triager import build_archived_completion
+    from agents.triager import (
+        build_archived_completion,  # noqa: PLC0415 - packed path only
+    )
 
     envelope = build_archived_completion(
         src, status, event_id=retry.stem, job_succeeded=job_succeeded
@@ -1735,7 +1737,7 @@ def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coor
     if envelope is None:
         return
     try:
-        enqueue(envelope, if_absent=True)
+        completion_outbox.enqueue(dict(envelope), if_absent=True)
     except OSError:
         # A new Job can replace worker_ref before the outbox is writable again.
         write_json_atomic(retry, {"job_id": job_id, "files": copied, "event": envelope})
@@ -1743,21 +1745,21 @@ def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coor
 
 
 def _retry_packed_completions(data_root: Path) -> int:
-    from agents import verify_workspace as vw
-    from agents.completion_outbox import enqueue
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
     retry_root = data_root / _PACKED_COMPLETIONS
     restored = 0
     for path in retry_root.glob("workspaces/*/specs/*/*.json"):
         spec_dir = data_root / path.relative_to(retry_root).parent
         try:
-            with _worker_ref_lock(spec_dir):
-                if not path.exists():  # another sweep already retried it
-                    continue
+            try:
                 pending = json.loads(path.read_text())
-                job_id = pending["job_id"]
+            except FileNotFoundError:
+                continue  # another sweep already queued it
+            job_id = pending["job_id"]
+            completion_outbox.enqueue(pending["event"], if_absent=True)
+            with suppress(FileNotFoundError), _worker_ref_lock(spec_dir):
                 ref = json.loads((spec_dir / SPEC_WORKER_REF_FILE).read_text())
-                enqueue(pending["event"], if_absent=True)
                 if (
                     ref.get("job_id") == job_id
                     and vw.restore_outcome(spec_dir, job_id) is None
@@ -1766,7 +1768,7 @@ def _retry_packed_completions(data_root: Path) -> int:
                         spec_dir, job_id=job_id, restored=True, files=pending["files"]
                     )
                     restored += 1
-                path.unlink()
+            path.unlink(missing_ok=True)
         except (OSError, ValueError, KeyError):
             _log.warning(
                 "[verify-dispatch] completion retry failed for %s",

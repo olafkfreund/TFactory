@@ -988,8 +988,9 @@ def test_sweep_does_not_restore_a_worker_ref_replaced_during_lookup(
     assert ob.pending(packed_completion) == []
 
 
-def test_sweep_retries_a_copied_receipt_after_redispatch(
-    fake_s3, data_root, tmp_path, packed_completion, monkeypatch
+@pytest.mark.parametrize("change", ["redispatch", "missing_ref", "missing_spec"])
+def test_sweep_retries_a_copied_receipt_after_workspace_changes(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch, change
 ):
     spec = data_root / _SPEC_REL
     uri = _pack(data_root)
@@ -1004,16 +1005,22 @@ def test_sweep_retries_a_copied_receipt_after_redispatch(
         assert _sweep(data_root, _DONE, publish=True) == 0
         assert _sentinel(data_root) is None
 
-    new_uri = "s3://b/new-job"
-    _worker_ref(data_root, new_uri, "job-2")
     newer_status = '{"status": "evaluating", "task_id": "newer"}'
-    _write(spec / "status.json", newer_status)
+    if change == "redispatch":
+        _worker_ref(data_root, "s3://b/new-job", "job-2")
+        _write(spec / "status.json", newer_status)
+    elif change == "missing_ref":
+        (spec / vd.SPEC_WORKER_REF_FILE).unlink()
+    else:
+        spec.rename(tmp_path / "removed-spec")
     rows = _Rows({"job-2": {"lifecycle_state": "running"}})
     assert _sweep(data_root, rows, publish=True) == 0
     (entry,) = ob.pending(packed_completion)
     assert entry.envelope["task_id"] == _TERMINAL["task_id"]
-    assert (spec / "status.json").read_text() == newer_status
+    if change == "redispatch":
+        assert (spec / "status.json").read_text() == newer_status
     assert _sentinel(data_root) is None
+    assert not list((data_root / vd._PACKED_COMPLETIONS).rglob("*.json"))
 
 
 @pytest.mark.parametrize(
