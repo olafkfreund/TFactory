@@ -1727,11 +1727,9 @@ def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coor
     job_id: str,
     job_succeeded: bool,
 ) -> None:
-    from agents.triager import (
-        build_archived_completion,  # noqa: PLC0415 - packed path only
-    )
+    from agents import triager  # noqa: PLC0415 - packed path only
 
-    envelope = build_archived_completion(
+    envelope = triager.build_archived_completion(
         src, status, event_id=retry.stem, job_succeeded=job_succeeded
     )
     if envelope is None:
