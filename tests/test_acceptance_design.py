@@ -336,3 +336,15 @@ def test_timeout_closes_client(monkeypatch, fake_provider):
     with pytest.raises(design.DesignError, match="provider session timed out"):
         design._design(_request())
     assert fake_provider.instances[0].closed
+
+
+def test_provider_error_reports_only_classification(fake_provider, monkeypatch, capsys):
+    fake_provider.messages = [
+        AssistantMessage([], "claude-test", error="authentication_failed")
+    ]
+    _stdin(monkeypatch, json.dumps(_request()).encode())
+
+    assert design.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "acceptance design: provider authentication_failed\n"

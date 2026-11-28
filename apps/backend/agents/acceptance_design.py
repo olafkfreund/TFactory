@@ -204,6 +204,14 @@ async def _session(client, prompt: str) -> tuple[str, str, dict]:
         await client.query(prompt)
         async for msg in client.receive_response():
             if isinstance(msg, AssistantMessage):
+                if msg.error in {
+                    "authentication_failed",
+                    "billing_error",
+                    "rate_limit",
+                    "invalid_request",
+                    "server_error",
+                }:
+                    raise DesignError(f"provider {msg.error}")
                 if any(isinstance(block, ToolUseBlock) for block in msg.content):
                     raise DesignError("unexpected provider tool call")
                 served = msg.model
@@ -213,6 +221,13 @@ async def _session(client, prompt: str) -> tuple[str, str, dict]:
                     or msg.subtype != "success"
                     or not isinstance(msg.result, str)
                 ):
+                    if (
+                        type(msg.api_error_status) is int
+                        and 400 <= msg.api_error_status <= 599
+                    ):
+                        raise DesignError(f"provider HTTP {msg.api_error_status}")
+                    if msg.subtype == "error_max_turns":
+                        raise DesignError("provider reached the turn limit")
                     raise DesignError("provider session failed")
                 served = served or model_from_model_usage(msg.model_usage)
                 if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", served):
