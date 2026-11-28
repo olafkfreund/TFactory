@@ -61,6 +61,12 @@ def test_enqueue_generates_id_when_absent(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_local_outbox_remains_usable_without_fcntl(tmp_path, monkeypatch):
+    monkeypatch.setattr(ob, "fcntl", None)
+    ob.enqueue({"id": "local-event"}, root=tmp_path)
+    assert ob.relay_once(lambda *_: True, root=tmp_path).delivered == 1
+
+
 def test_relay_delivers_and_removes_entry(tmp_path):
     ob.enqueue({"id": "evt-1", "status": "triaged"}, root=tmp_path)
     seen = []
@@ -123,6 +129,36 @@ def test_delivery_exception_is_caught_and_retried(tmp_path):
     data = json.loads((tmp_path / "evt-3.json").read_text())
     assert data["attempts"] == 1
     assert "connection refused" in data["last_error"]
+
+
+def test_enqueue_if_absent_preserves_concurrent_retry_and_dead_letter(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TFACTORY_COMPLETION_OUTBOX_MAX_ATTEMPTS", "2")
+    envelope = {"id": "verify-1", "status": "triaged"}
+    ob.enqueue(envelope, root=tmp_path, if_absent=True)
+    start = datetime.now(UTC)
+    snapshots = []
+
+    def overlapping_delivery(_envelope, _event_id):
+        ob.relay_once(lambda *_: False, root=tmp_path, now=start + timedelta(seconds=1))
+        retry = ob.pending(tmp_path)[0]
+        snapshots.append(retry)
+        ob.enqueue(envelope, root=tmp_path, if_absent=True)
+        assert ob.pending(tmp_path) == [retry]
+        return False
+
+    ob.relay_once(overlapping_delivery, root=tmp_path, now=start)
+    assert ob.pending(tmp_path) == snapshots
+    retry = ob.pending(tmp_path)[0]
+    assert retry.attempts == 1
+    due = datetime.fromisoformat(retry.next_attempt_at)
+    ob.relay_once(lambda *_: False, root=tmp_path, now=due)
+    dead = tmp_path / "dead" / "verify-1.json"
+    preserved = dead.read_bytes()
+    ob.enqueue(envelope, root=tmp_path, if_absent=True)
+    assert dead.read_bytes() == preserved
+    assert ob.pending(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------

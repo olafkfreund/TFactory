@@ -13,12 +13,18 @@ guards are all exercised for real; only the network is fake.
 
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import tarfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
+from agents import completion_outbox as ob
+from agents import verify_dispatch as vd
 from agents import verify_workspace as vw
 from tools.runners.artifact_store import ArtifactStore, StoreConfig
 
@@ -232,13 +238,13 @@ def test_packed_verify_job_takes_no_pvc_and_learns_where_to_unpack() -> None:
 # -- the entrypoint: the Job must actually round-trip its own workspace --------
 
 
-def _pack(data_root: Path) -> str:
+def _pack(data_root: Path, job_id: str = "job-1") -> str:
     spec = data_root / "workspaces" / "proj-1" / "specs" / "spec-7"
     uri = vw.pack_for_dispatch(
         spec_dir=spec,
         project_dir=spec / ".worktree",
         data_root=str(data_root),
-        job_id="job-1",
+        job_id=job_id,
         correlation_key=42,
     )
     assert uri is not None
@@ -487,21 +493,30 @@ _SPEC_REL = Path("workspaces/proj-1/specs/spec-7")
 
 
 def _job_runs(
-    tmp_path: Path, uri: str, *, push_back: bool = True, job_id: str = "job-1"
+    tmp_path: Path,
+    uri: str,
+    *,
+    push_back: bool = True,
+    job_id: str = "job-1",
+    marker_job_id: str | None = None,
+    status: str | None = '{"status": "triaged"}\n',
 ) -> None:
     """Simulate the verify Job: unpack, produce evidence, mark, push back."""
     workdir = tmp_path / "job-emptydir"
     vw.restore_workspace(uri=uri, root=str(workdir))
     spec = workdir / _SPEC_REL
-    _write(spec / "status.json", '{"status": "triaged"}\n')
+    if status is None:
+        (spec / "status.json").unlink()
+    else:
+        _write(spec / "status.json", status)
     _write(spec / "findings" / "verdicts.json", '[{"ac": 1, "pass": true}]')
     # The Job also touches the worktree and the base clone — neither may come back.
     _write(spec / ".worktree" / "test_thing.py", "JOB-EDITED\n")
     _write(spec / ".worktree" / ".git", "gitdir: /job/private/path\n")
     _write(workdir / "workspaces" / "demo-repo" / "src" / "app.py", "JOB-EDITED\n")
     if push_back:
-        vw.mark_pushed_back(spec, job_id)
-        vw.push_back_workspace(root=workdir, job_id="job-1", correlation_key=42)
+        vw.mark_pushed_back(spec, marker_job_id or job_id)
+        vw.push_back_workspace(root=workdir, job_id=job_id, correlation_key=42)
 
 
 def _restore(data_root: Path, uri: str, **kw: Any) -> bool | None:
@@ -588,7 +603,7 @@ def test_a_marker_from_another_job_is_not_trusted(
     """A stale marker (an earlier run's, packed along with the spec dir) must not
     vouch for this Job's archive."""
     uri = _pack(data_root)
-    _job_runs(tmp_path, uri, job_id="some-earlier-job")
+    _job_runs(tmp_path, uri, marker_job_id="some-earlier-job")
     spec = data_root / _SPEC_REL
     _write(spec / "status.json", '{"status": "stuck"}\n')
 
@@ -678,24 +693,20 @@ class _Rows:
         return self.rows.get(job_id)
 
 
-def _worker_ref(data_root: Path, uri: str | None) -> None:
-    import json  # noqa: PLC0415 - test-local
-
-    from agents.verify_dispatch import SPEC_WORKER_REF_FILE  # noqa: PLC0415
-
+def _worker_ref(data_root: Path, uri: str | None, job_id: str = "job-1") -> None:
     spec = data_root / _SPEC_REL
-    ref: dict[str, Any] = {"kind": "k8s-job", "job_id": "job-1", "spec_dir": str(spec)}
+    ref: dict[str, Any] = {"kind": "k8s-job", "job_id": job_id, "spec_dir": str(spec)}
     if uri is not None:
         ref |= {"workspace_uri": uri, "project_dir": str(spec / ".worktree")}
-    (spec / SPEC_WORKER_REF_FILE).write_text(json.dumps(ref))
+    vd._record_spec_worker_ref(spec, ref)
 
 
-def _sweep(data_root: Path, rows: _Rows) -> int:
-    import asyncio  # noqa: PLC0415 - test-local
-
-    from agents.verify_dispatch import restore_packed_workspaces_once  # noqa: PLC0415
-
-    return asyncio.run(restore_packed_workspaces_once(rows, str(data_root)))
+def _sweep(data_root: Path, rows: _Rows, *, publish: bool = False) -> int:
+    return asyncio.run(
+        vd.restore_packed_workspaces_once(
+            rows, str(data_root), publish_completion=publish
+        )
+    )
 
 
 def test_sweep_restores_a_terminal_packed_spec(
@@ -726,6 +737,312 @@ def test_sweep_leaves_a_running_job_alone(
 def test_sweep_never_raises(fake_s3: _FakeS3, data_root: Path) -> None:
     _worker_ref(data_root, f"s3://{_BUCKET}/x")
     assert _sweep(data_root, _Rows({}, fail=True)) == 0
+
+
+@pytest.fixture
+def packed_completion(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> Path:
+    monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
+    monkeypatch.setenv("APP_API_TOKEN", "shared-test-token")
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(data_root))
+    monkeypatch.delenv("TFACTORY_COMPLETION_OUTBOX", raising=False)
+    return data_root / "outbox"
+
+
+_DONE = _Rows({"job-1": {"lifecycle_state": "done"}})
+_EVENT_TIME = "2026-11-28T08:00:00+00:00"
+_TERMINAL = {
+    "status": "triaged",
+    "updated_at": _EVENT_TIME,
+    "task_id": "spec-task-7",
+    "verdicts_count": 1,
+    "accepted_count": 1,
+}
+
+
+def test_sweep_relays_the_archived_receipt_with_web_auth(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch
+):
+    spec = data_root / _SPEC_REL
+    _write(spec / "context" / "source.json", '{"correlation_key": "owner/repo#3939"}')
+    uri = _pack(data_root)
+    usage = {"input_tokens": 12, "output_tokens": 7, "cost_usd": 0.25}
+    _job_runs(tmp_path, uri, status=json.dumps({**_TERMINAL, "usage": usage}))
+    _worker_ref(data_root, uri)
+
+    copy = vw._copy_spec_tree
+
+    def copy_then_change_pvc(src, dst, skip):
+        copied = copy(src, dst, skip)
+        _write(dst / "context" / "source.json", '{"correlation_key": "a-newer-run"}')
+        _write(dst / "status.json", '{"status": "failed", "task_id": "other"}')
+        return copied
+
+    monkeypatch.setattr(vw, "_copy_spec_tree", copy_then_change_pvc)
+    assert _sweep(data_root, _DONE, publish=True) == 1
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["task_id"] == "spec-task-7"
+    assert entry.envelope["time"] == _EVENT_TIME
+    assert entry.envelope["correlation_key"] == "owner/repo#3939"
+    assert entry.envelope["outcome"] == "success"
+    assert entry.envelope["usage"]["total_tokens"] == 19
+    assert entry.envelope["usage"]["cost_usd"] == 0.25
+
+    class SinkResponse:
+        status = 202
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    requests = []
+
+    def accept(request, *, timeout):
+        requests.append(request)
+        assert timeout > 0
+        return SinkResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", accept)
+    assert ob.relay_once().delivered == 1
+    (request,) = requests
+    assert request.full_url == "https://sink.invalid/events"
+    assert request.get_header("Authorization") == "Bearer shared-test-token"
+    assert request.get_header("Idempotency-key") == entry.id
+    assert json.loads(request.data) == entry.envelope
+
+
+@pytest.mark.parametrize(
+    ("archive_status", "push_back", "marker_job_id"),
+    [
+        (None, True, None),
+        ("{broken", True, None),
+        ('{"status":"evaluating"}', True, None),
+        (json.dumps({**_TERMINAL, "updated_at": "invalid"}), True, None),
+        (json.dumps(_TERMINAL), False, None),
+        (json.dumps(_TERMINAL), True, "wrong-job"),
+    ],
+)
+def test_sweep_refuses_invalid_archive_evidence(
+    fake_s3,
+    data_root,
+    tmp_path,
+    packed_completion,
+    archive_status,
+    push_back,
+    marker_job_id,
+):
+    uri = _pack(data_root)
+    _job_runs(
+        tmp_path,
+        uri,
+        status=archive_status,
+        push_back=push_back,
+        marker_job_id=marker_job_id,
+    )
+    _worker_ref(data_root, uri)
+    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert _sentinel(data_root)["restored"] is False
+    assert ob.pending(packed_completion) == []
+    assert (
+        data_root / _SPEC_REL / "status.json"
+    ).read_text() == '{"status": "planned"}\n'
+
+
+def test_sweep_copies_before_enqueuing(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    _worker_ref(data_root, uri)
+
+    def copy_failed(*_):
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(vw, "_copy_spec_tree", copy_failed)
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
+    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert _sentinel(data_root)["restored"] is False
+    assert ob.pending(packed_completion) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "lifecycle", "usage"),
+    [
+        ("triaged", "done", None),
+        (
+            "triager_failed",
+            "failed",
+            {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0},
+        ),
+        ("triaged", "stuck", None),
+    ],
+)
+def test_sweep_respects_job_failure_and_measured_zero(
+    fake_s3,
+    data_root,
+    tmp_path,
+    packed_completion,
+    status,
+    lifecycle,
+    usage,
+):
+    uri = _pack(data_root)
+    archived = {**_TERMINAL, "status": status}
+    if usage is not None:
+        archived["usage"] = usage
+    _job_runs(tmp_path, uri, status=json.dumps(archived))
+    _worker_ref(data_root, uri)
+    rows = _Rows({"job-1": {"lifecycle_state": lifecycle}})
+    assert _sweep(data_root, rows, publish=True) == 1
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == (
+        "success" if lifecycle == "done" else "failure"
+    )
+    if usage is None:
+        assert "usage" not in entry.envelope
+    else:
+        assert entry.envelope["usage"]["total_tokens"] == 0
+        assert entry.envelope["usage"]["cost_usd"] == 0
+
+
+def test_sweep_retries_enqueue_and_marker_without_resetting_delivery(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    _worker_ref(data_root, uri)
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
+    enqueue = ob.enqueue
+    write_sentinel = vw._write_sentinel
+    ids = []
+
+    def queue_unavailable(envelope, **_):
+        ids.append(envelope["id"])
+        raise OSError("outbox volume unavailable")
+
+    monkeypatch.setattr(ob, "enqueue", queue_unavailable)
+    for _ in range(2):
+        assert _sweep(data_root, _DONE, publish=True) == 0
+        assert _sentinel(data_root) is None
+    assert not (data_root / _SPEC_REL / vw._RESTORE_ATTEMPTS).exists()
+
+    def marker_unavailable(*_, **__):
+        raise OSError("restore marker unavailable")
+
+    monkeypatch.setattr(ob, "enqueue", enqueue)
+    monkeypatch.setattr(vw, "_write_sentinel", marker_unavailable)
+    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert ob.relay_once(lambda *_: False).failed == 1
+    (retry,) = ob.pending(packed_completion)
+    assert ids == [retry.id, retry.id]
+    assert UUID(retry.id).version == 5
+    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert ob.pending(packed_completion) == [retry]
+
+    delivered = []
+
+    def accept(payload, event_id):
+        delivered.append((payload["time"], event_id))
+        return True
+
+    future = datetime.now(UTC) + timedelta(days=1)
+    assert ob.relay_once(accept, now=future).delivered == 1
+    monkeypatch.setattr(vw, "_write_sentinel", write_sentinel)
+    assert _sweep(data_root, _DONE, publish=True) == 1
+    assert ob.relay_once(accept).delivered == 1
+    assert delivered == [(_EVENT_TIME, retry.id)] * 2
+
+    next_uri = _pack(data_root, "job-2")
+    _job_runs(tmp_path, next_uri, job_id="job-2", status=json.dumps(_TERMINAL))
+    _worker_ref(data_root, next_uri, "job-2")
+    assert (
+        _sweep(data_root, _Rows({"job-2": {"lifecycle_state": "done"}}), publish=True)
+        == 1
+    )
+    (next_entry,) = ob.pending(packed_completion)
+    assert next_entry.id != retry.id
+    assert next_entry.envelope["task_id"] == retry.envelope["task_id"]
+
+
+def test_sweep_does_not_restore_a_worker_ref_replaced_during_lookup(
+    fake_s3,
+    data_root,
+    tmp_path,
+    packed_completion,
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    _worker_ref(data_root, uri)
+
+    class Redispatch(_Rows):
+        async def get(self, job_id):
+            _worker_ref(data_root, "s3://b/new-job", "job-2")
+            return await super().get(job_id)
+
+    assert _sweep(data_root, Redispatch(_DONE.rows), publish=True) == 0
+    assert (
+        data_root / _SPEC_REL / "status.json"
+    ).read_text() == '{"status": "planned"}\n'
+    assert _sentinel(data_root) is None
+    assert ob.pending(packed_completion) == []
+
+
+def test_sweep_retries_a_copied_receipt_after_redispatch(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch
+):
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    _worker_ref(data_root, uri)
+
+    def queue_unavailable(*_, **__):
+        raise OSError("outbox volume unavailable")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(ob, "enqueue", queue_unavailable)
+        assert _sweep(data_root, _DONE, publish=True) == 0
+        assert _sentinel(data_root) is None
+
+    new_uri = "s3://b/new-job"
+    _worker_ref(data_root, new_uri, "job-2")
+    newer_status = '{"status": "evaluating", "task_id": "newer"}'
+    _write(spec / "status.json", newer_status)
+    rows = _Rows({"job-2": {"lifecycle_state": "running"}})
+    assert _sweep(data_root, rows, publish=True) == 0
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["task_id"] == _TERMINAL["task_id"]
+    assert (spec / "status.json").read_text() == newer_status
+    assert _sentinel(data_root) is None
+
+
+@pytest.mark.parametrize(
+    ("publish", "webhook", "key_refused"),
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_sweep_finishes_without_publication_when_gated_or_keyless(
+    fake_s3,
+    data_root,
+    tmp_path,
+    packed_completion,
+    monkeypatch,
+    publish,
+    webhook,
+    key_refused,
+):
+    if not webhook:
+        monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK")
+    status = _TERMINAL | ({"project_id": "p" * 129} if key_refused else {})
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(status))
+    _worker_ref(data_root, uri)
+    assert _sweep(data_root, _DONE, publish=publish) == 1
+    assert _sentinel(data_root)["restored"] is True
+    assert ob.pending(packed_completion) == []
 
 
 def test_a_malformed_attempt_limit_does_not_stop_restores(

@@ -825,7 +825,9 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
     return {k: status[k] for k in keys if k in status}
 
 
-def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelope:
+def _build_completion_envelope(
+    spec_dir: Path, status: dict, *, archived: bool = False
+) -> CompletionEnvelope:
     """Build the v1 normalized completion-event envelope (#198).
 
     The flat #85 fields (``task_id``, ``project_id``, ``status``, ``phase``,
@@ -863,7 +865,7 @@ def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelo
     }
     outcome, halt_reason = _status_verdict(status_value, evidence, status)
     # Token ceiling (#1510): stopped for cost, whatever verdicts it wrote.
-    ceiling = ceiling_exceeded(spec_dir)
+    ceiling = None if archived else ceiling_exceeded(spec_dir)
     if ceiling:
         outcome, halt_reason = "failure", ceiling
 
@@ -894,9 +896,6 @@ def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelo
         "branch": source.get("branch"),
         "pr_number": source.get("pr_number") or None,
         "result": _completion_result_summary(status),
-        # RFC-0001 v1.1 §3.1 additive usage block (#224). Zeros when the run did
-        # no LLM work; summed across sessions + handback retries via status.json.
-        "usage": usage_block_from_status(spec_dir),
         # Factory#1960: who asked, and which agent identity built it (nullable).
         "originator": source.get("originator") or None,
         "agent_identity": source.get("agent_identity") or None,
@@ -908,6 +907,9 @@ def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelo
         # Idempotency-Key on `id`, so the id is stable across relay re-delivery.
         **cloudevents_fields(project_id=status.get("project_id"), time_iso=when),
     }
+    # Archived receipts distinguish unmeasured usage from measured zeros.
+    if not archived or (isinstance(status.get("usage"), dict) and status["usage"]):
+        envelope["usage"] = usage_block_from_status(spec_dir)
     # RFC-0001a additive evidence block + the no-evidence reason (when gated).
     envelope["evidence"] = evidence
     if halt_reason is not None:
@@ -961,9 +963,10 @@ def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelo
         # not_run, and any failure leaves the verification block unchanged.
         _attach_traceability(spec_dir, _block)
         envelope["verification"] = _block
-        _fdir = spec_dir / "findings"
-        _fdir.mkdir(parents=True, exist_ok=True)
-        (_fdir / "verification.json").write_text(json.dumps(_block, indent=2))
+        if not archived:
+            _fdir = spec_dir / "findings"
+            _fdir.mkdir(parents=True, exist_ok=True)
+            (_fdir / "verification.json").write_text(json.dumps(_block, indent=2))
     except Exception:  # noqa: BLE001 - verification block must never break emit
         _triage_log.debug(
             "triager: verification block emit failed (degraded)", exc_info=True
@@ -972,6 +975,21 @@ def _build_completion_envelope(spec_dir: Path, status: dict) -> CompletionEnvelo
     # annotations applied by one helper (see _apply_gate_annotations).
     _apply_gate_annotations(spec_dir, envelope)
     return envelope
+
+
+def build_archived_completion(
+    spec_dir: Path, status: dict, *, event_id: str, job_succeeded: bool
+) -> CompletionEnvelope | None:
+    payload = _build_completion_envelope(spec_dir, status, archived=True)
+    if not payload.get("correlation_key"):
+        _triage_log.warning("completion event has no correlation key; not sent")
+        return None
+    if not job_succeeded and payload["outcome"] != "failure":
+        # A terminal Job can fail after writing its spec verdict (e.g. token ceiling).
+        payload["outcome"] = "failure"
+        payload["halt_reason"] = "verify_job_failed: Job ended without a valid verdict"
+    payload["id"] = event_id
+    return payload
 
 
 def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> None:

@@ -315,7 +315,9 @@ async def lifespan(app: FastAPI):
         vr_stop = asyncio.Event()
         app.state.verify_reconcile_stop = vr_stop
         app.state.verify_reconcile_task = asyncio.create_task(
-            _vd.reconcile_and_reap_loop(stop=vr_stop)
+            _vd.reconcile_and_reap_loop(
+                stop=vr_stop, publish_completion=settings.COMPLETION_RELAY_ENABLED
+            )
         )
         logger.info(
             "RFC-0016 #466 kubejob verify backend enabled — reconcile loop started"
@@ -354,7 +356,7 @@ async def lifespan(app: FastAPI):
         app.state.verify_reconcile_stop.set()
         try:
             await asyncio.wait_for(vr_task, timeout=5.0)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError):
             vr_task.cancel()
 
     sweep_task = getattr(app.state, "liveness_sweep_task", None)

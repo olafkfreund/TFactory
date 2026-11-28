@@ -65,13 +65,16 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from agents.workspace_status import TERMINAL_STATUSES, read_status, write_status_patch
+from core.file_utils import write_json_atomic
 from tools.runners import job_dispatch
 
 _log = logging.getLogger(__name__)
@@ -1016,7 +1019,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         worker_ref=worker_ref,
         store=store,
     )
-    _record_spec_worker_ref(spec_dir, worker_ref)
+    await asyncio.to_thread(_record_spec_worker_ref, spec_dir, worker_ref)
 
     # Build the verify-orchestration manifest from the sandbox coordinates and
     # apply it. The manifest carries the dedicated SA + JOB_ID/CORRELATION_KEY/
@@ -1306,6 +1309,16 @@ async def _fail_unpacked_dispatch(
 # the source of truth (concurrency-conventions.md §3); this is a read-only echo
 # of it for callers that hold a spec dir and nothing else.
 SPEC_WORKER_REF_FILE = "worker_ref.json"
+_PACKED_COMPLETIONS = ".packed-verify-completions"
+
+
+@contextmanager
+def _worker_ref_lock(spec_dir: Path) -> Iterator[None]:
+    import fcntl  # Linux control-plane path only
+
+    with (spec_dir / ".worker_ref.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def _mark_spec_verifying(spec_dir: Path) -> None:
@@ -1355,9 +1368,8 @@ def _record_spec_worker_ref(spec_dir: Path, worker_ref: dict[str, Any]) -> None:
     its old timestamp-only verdict, and must never break the dispatch itself.
     """
     try:
-        (spec_dir / SPEC_WORKER_REF_FILE).write_text(
-            json.dumps(worker_ref, indent=2), encoding="utf-8"
-        )
+        with _worker_ref_lock(spec_dir):
+            write_json_atomic(spec_dir / SPEC_WORKER_REF_FILE, worker_ref)
     except OSError:
         _log.warning(
             "[verify-dispatch] could not record worker_ref in %s (continuing)",
@@ -1619,7 +1631,9 @@ async def _probe_job(
     return True, active, succeeded
 
 
-async def restore_packed_workspaces_once(store: Any, data_root: str) -> int:
+async def restore_packed_workspaces_once(
+    store: Any, data_root: str, *, publish_completion: bool = False
+) -> int:
     """Restore every finished packed verify's workspace onto the PVC (#1160).
 
     A second pass beside the reconcile loop rather than inside it: the loop walks
@@ -1630,28 +1644,132 @@ async def restore_packed_workspaces_once(store: Any, data_root: str) -> int:
     from the current toggle. Returns how many were restored. Never raises, and one
     bad spec never stops the rest.
     """
-    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
-
-    restored = 0
+    publish = publish_completion and bool(
+        (os.environ.get("TFACTORY_COMPLETION_WEBHOOK") or "").strip()
+    )
+    restored = (
+        await asyncio.to_thread(_retry_packed_completions, Path(data_root))
+        if publish
+        else 0
+    )
     # The walk is filesystem I/O; keep it off the event loop, like the restore.
     for spec_dir, ref in await asyncio.to_thread(_undecided_packed_specs, data_root):
-        uri, job_id = ref["workspace_uri"], ref["job_id"]
+        job_id = ref["job_id"]
         try:
-            if not is_terminal_record(await store.get(job_id)):
+            record = await store.get(job_id)
+            if record is None or not is_terminal_record(record):
                 continue  # still running: its push-back has not happened yet
-            project_dir = Path(ref.get("project_dir") or spec_dir / ".worktree")
             ok = await asyncio.to_thread(
-                vw.restore_spec_from_workspace,
-                spec_dir=spec_dir,
-                project_dir=project_dir,
-                job_id=job_id,
-                uri=uri,
-                data_root=data_root,
+                _restore_current_packed_spec,
+                spec_dir,
+                ref,
+                data_root,
+                publish=publish,
+                job_succeeded=record["lifecycle_state"] == "done",
             )
             restored += bool(ok)
         except Exception:  # noqa: BLE001 - a bad spec must not stop the sweep
             _log.warning(
                 "[verify-dispatch] workspace restore skipped for %s",
+                spec_dir,
+                exc_info=True,
+            )
+    return restored
+
+
+def _restore_current_packed_spec(
+    spec_dir: Path,
+    ref: dict[str, Any],
+    data_root: str,
+    *,
+    publish: bool,
+    job_succeeded: bool,
+) -> bool | None:
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+
+    with _worker_ref_lock(spec_dir):
+        # The filesystem walk and durable lookup may predate a redispatch.
+        current = json.loads((spec_dir / SPEC_WORKER_REF_FILE).read_text())
+        if current != ref:
+            return False
+        job_id = ref["job_id"]
+        event_id = str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))
+        root = Path(data_root)
+        retry = (
+            root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{event_id}.json"
+        )
+        if retry.exists():
+            return None  # evidence was copied; the publication sweep owns the retry
+        return vw.restore_spec_from_workspace(
+            spec_dir=spec_dir,
+            project_dir=Path(ref.get("project_dir") or spec_dir / ".worktree"),
+            job_id=job_id,
+            uri=ref["workspace_uri"],
+            data_root=data_root,
+            enqueue_completion=partial(
+                _enqueue_packed_completion,
+                retry=retry,
+                job_id=job_id,
+                job_succeeded=job_succeeded,
+            )
+            if publish
+            else None,
+        )
+
+
+def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordinates
+    src: Path,
+    status: dict[str, Any],
+    copied: int,
+    *,
+    retry: Path,
+    job_id: str,
+    job_succeeded: bool,
+) -> None:
+    from agents.completion_outbox import enqueue
+    from agents.triager import build_archived_completion
+
+    envelope = build_archived_completion(
+        src, status, event_id=retry.stem, job_succeeded=job_succeeded
+    )
+    if envelope is None:
+        return
+    try:
+        enqueue(envelope, if_absent=True)
+    except OSError:
+        # A new Job can replace worker_ref before the outbox is writable again.
+        write_json_atomic(retry, {"job_id": job_id, "files": copied, "event": envelope})
+        raise
+
+
+def _retry_packed_completions(data_root: Path) -> int:
+    from agents import verify_workspace as vw
+    from agents.completion_outbox import enqueue
+
+    retry_root = data_root / _PACKED_COMPLETIONS
+    restored = 0
+    for path in retry_root.glob("workspaces/*/specs/*/*.json"):
+        spec_dir = data_root / path.relative_to(retry_root).parent
+        try:
+            with _worker_ref_lock(spec_dir):
+                if not path.exists():  # another sweep already retried it
+                    continue
+                pending = json.loads(path.read_text())
+                job_id = pending["job_id"]
+                ref = json.loads((spec_dir / SPEC_WORKER_REF_FILE).read_text())
+                enqueue(pending["event"], if_absent=True)
+                if (
+                    ref.get("job_id") == job_id
+                    and vw.restore_outcome(spec_dir, job_id) is None
+                ):
+                    vw._write_sentinel(
+                        spec_dir, job_id=job_id, restored=True, files=pending["files"]
+                    )
+                    restored += 1
+                path.unlink()
+        except (OSError, ValueError, KeyError):
+            _log.warning(
+                "[verify-dispatch] completion retry failed for %s",
                 spec_dir,
                 exc_info=True,
             )
@@ -1693,7 +1811,11 @@ def _control_plane_data_root() -> str:
 
 
 async def reconcile_and_reap_once(
-    *, store: Any = None, probe_fn: Any = None, data_root: str | None = None
+    *,
+    store: Any = None,
+    probe_fn: Any = None,
+    data_root: str | None = None,
+    publish_completion: bool = False,
 ) -> int:
     """One reconcile + reap pass over active verify k8s-Job rows. Never raises.
 
@@ -1735,7 +1857,9 @@ async def reconcile_and_reap_once(
                     reaped += 1
             # After reconcile/reap, so a Job reaped `stuck` this tick is terminal.
             await restore_packed_workspaces_once(
-                s, data_root or _control_plane_data_root()
+                s,
+                data_root or _control_plane_data_root(),
+                publish_completion=publish_completion,
             )
     except Exception:  # noqa: BLE001 - a bad tick must not crash the loop
         _log.warning("[verify-dispatch] reconcile/reap tick failed", exc_info=True)
@@ -1743,7 +1867,11 @@ async def reconcile_and_reap_once(
 
 
 async def reconcile_and_reap_loop(
-    *, stop: asyncio.Event, interval_seconds: float = 15.0, probe_fn: Any = None
+    *,
+    stop: asyncio.Event,
+    interval_seconds: float = 15.0,
+    probe_fn: Any = None,
+    publish_completion: bool = False,
 ) -> None:
     """Periodic reconcile-by-poll + reaper for k8s-Job verifies (mirrors #671).
 
@@ -1756,7 +1884,9 @@ async def reconcile_and_reap_loop(
         "[verify-dispatch] reconcile loop started (interval=%.0fs)", interval_seconds
     )
     while not stop.is_set():
-        await reconcile_and_reap_once(probe_fn=probe_fn)
+        await reconcile_and_reap_once(
+            probe_fn=probe_fn, publish_completion=publish_completion
+        )
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
     _log.info("[verify-dispatch] reconcile loop stopped")
