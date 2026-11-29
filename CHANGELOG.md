@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.13 - 2026-11-29
+
+### Fixed
+
+- Direct-ingest verify Jobs use project-scoped IDs. Packed restore checks that the durable Job owns the workspace before publishing a completion receipt. (#1722)
+- Verification runs an explicitly required checked-in pytest suite from the pinned revision. A generated test with grounded evidence of a spec contradiction can get bounded regeneration, with fresh execution and independent acceptance required for replacement. (#1716)
+
 ## 0.14.12 - 2026-11-27
 
 Merged to `dev` since 0.14.11.
