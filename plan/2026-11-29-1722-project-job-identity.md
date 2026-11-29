@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1722
 spec: spec/2026-11-29-1722-project-job-identity.md
 coders:
