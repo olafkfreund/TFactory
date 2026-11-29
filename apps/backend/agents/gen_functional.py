@@ -516,8 +516,7 @@ def _verify_job_id(spec_dir: Path) -> str:
         case ("workspaces", project_id, "specs", spec_id):
             identity = json.dumps([project_id, spec_id]).encode()
             return f"spec-ingest:{hashlib.sha256(identity).hexdigest()}"
-        case _:
-            return spec_dir.name
+    return spec_dir.name
 
 
 def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> bool:
