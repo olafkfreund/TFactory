@@ -3213,19 +3213,20 @@ def _build_source_suite_bundle(
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
         reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+    verdict = {
+        "test_id": st["id"],
+        "test_file": rel,
+        "lane": "unit",
+        "verdict": "accept" if passed else "reject",
+        "source_suite": evidence,
+    }
+    add_system_reason(verdict, reason)
     return EvaluatorSignals(
         test_id=st["id"],
         test_file=file,
         target=rel,
         rationale=ref["criterion"],
-        source_verdict={
-            "test_id": st["id"],
-            "test_file": rel,
-            "lane": "unit",
-            "verdict": "accept" if passed else "reject",
-            "reasons": [reason],
-            "source_suite": evidence,
-        },
+        source_verdict=verdict,
     )
 
 

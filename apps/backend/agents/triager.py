@@ -1340,16 +1340,17 @@ def _source_suite_evidence(
         ):
             rows.append(row)
             continue
-        rows.append(
-            {
-                "test_id": tid,
-                "test_file": ref["path"],
-                "lane": "unit",
-                "verdict": "reject",
-                "reasons": ["required pytest suite evidence is missing or invalid"],
-                "source_suite": dict(ref, source_sha=sha),
-            }
+        missing = {
+            "test_id": tid,
+            "test_file": ref["path"],
+            "lane": "unit",
+            "verdict": "reject",
+            "source_suite": dict(ref, source_sha=sha),
+        }
+        add_system_reason(
+            missing, "required pytest suite evidence is missing or invalid"
         )
+        rows.append(missing)
     return rows
 
 

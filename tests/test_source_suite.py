@@ -292,6 +292,7 @@ async def test_evaluation_and_triage_keep_source_evidence_out_of_writeback(
     assert await evaluator.run_evaluator(spec, root)
     [row] = json.loads((spec / "findings/verdicts.json").read_text())["verdicts"]
     assert row["verdict"] == ("accept" if case == "pass" else "reject")
+    assert row["reasons_source"] == ["system"]
     if case in {"pass", "pairs"}:
         assert row["source_suite"]["executed"] == 1
         assert row["source_suite"]["source_sha"] == git("rev-parse", "HEAD")
