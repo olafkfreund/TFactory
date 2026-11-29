@@ -40,9 +40,17 @@ if TYPE_CHECKING:
 
 from phase_config import DEFAULT_PHASE_MODELS, get_phase_model, resolve_model_id
 
+from .ac_fidelity import _split_ac
 from .auth_tagging import apply_requires_auth_from_config
 from .followup_planner import run_followup_planner  # noqa: F401 — back-compat re-export
 from .nix_env import playwright_test_dir
+from .source_suite import (
+    generated_path_conflicts,
+    pinned_revision,
+    required_suites,
+    validate_source_file,
+    validate_suite_plan,
+)
 from .workspace_status import now_iso, read_status, write_status_patch
 
 _planner_log = _logging.getLogger(__name__ + ".tfactory")
@@ -78,18 +86,22 @@ def _truncate_subtasks(plan, cap: int) -> int:
     Returns the number of subtasks dropped.
     """
     dropped = 0
-    keep = cap
+    keep = cap - sum(
+        bool(getattr(st, "source_suite", None))
+        for phase in plan.phases
+        for st in phase.subtasks
+    )
     for phase in plan.phases:
-        if keep <= 0:
-            dropped += len(phase.subtasks)
-            phase.subtasks = []
-            continue
-        if len(phase.subtasks) > keep:
-            dropped += len(phase.subtasks) - keep
-            phase.subtasks = phase.subtasks[:keep]
-            keep = 0
-        else:
-            keep -= len(phase.subtasks)
+        kept = []
+        for st in phase.subtasks:
+            if getattr(st, "source_suite", None):
+                kept.append(st)
+            elif keep > 0:
+                kept.append(st)
+                keep -= 1
+            else:
+                dropped += 1
+        phase.subtasks = kept
     return dropped
 
 
@@ -169,7 +181,86 @@ async def _invoke_session(
         )
 
 
-def _validate_emitted_plan(
+def _bind_source_suites(
+    spec_dir: Path,
+    project_dir: Path,
+    plan: "ImplementationPlan",
+) -> bool:
+    """Attach deterministic suite subtasks to their approved criterion phases."""
+    from test_plan import (  # noqa: PLC0415 - lazy SDK imports
+        Lane,
+        Phase,
+        Subtask,
+        SubtaskStatus,
+    )
+
+    refs = required_suites(spec_dir)
+    sha = pinned_revision(spec_dir) if refs else ""
+    refs = {tid: dict(ref, source_sha=sha) for tid, ref in refs.items()}
+    reserved = {ref["path"] for ref in refs.values()}
+    for existing in plan.phases:
+        for st in existing.subtasks:
+            ref = getattr(st, "source_suite", None)
+            if ref is not None and (
+                st.id not in refs
+                or ref != refs[st.id]
+                or _split_ac(existing.name, existing.phase)
+                != (ref["ac_id"], ref["criterion"])
+            ):
+                raise ValueError(f"unapproved source suite on {st.id!r}")
+            if reserved and any(
+                generated_path_conflicts(path, reserved, spec_dir, project_dir)
+                for path in (*(st.files_to_create or ()), *(st.files_to_modify or ()))
+            ):
+                raise ValueError("generated output targets a required source suite")
+    if not refs:
+        return False
+    if len(refs) > _HARD_SUBTASK_CAP:
+        raise ValueError("required source suites exceed the plan's subtask budget")
+
+    next_phase = max((phase.phase for phase in plan.phases), default=0) + 1
+    for tid, ref in refs.items():
+        validate_source_file(project_dir, ref["path"], sha)
+        phase = next(
+            (
+                p
+                for p in plan.phases
+                if _split_ac(p.name, p.phase)[1] == ref["criterion"]
+            ),
+            None,
+        )
+        if phase is None:
+            phase = Phase(phase=next_phase, name="")
+            next_phase += 1
+            plan.phases.append(phase)
+        phase.name = f"{ref['ac_id']}: {ref['criterion']}"
+        phase.subtasks = [
+            st
+            for st in phase.subtasks
+            if st.id != tid
+            and (
+                getattr(st, "source_suite", None)
+                or getattr(st, "lane", None) != Lane.UNIT
+                or getattr(st, "framework", None) not in (None, "pytest")
+            )
+        ]
+        phase.subtasks.append(
+            Subtask(
+                id=tid,
+                description=f"Run checked-in {ref['path']}",
+                status=SubtaskStatus.COMPLETED,
+                lane=Lane.UNIT,
+                language="python",
+                framework="pytest",
+                rationale=ref["criterion"],
+                source_suite=ref,
+            )
+        )
+    validate_suite_plan(spec_dir, project_dir, plan.to_dict())
+    return True
+
+
+def _validate_emitted_plan(  # noqa: PLR0911 - distinct validation errors
     spec_dir: Path, project_dir: Path
 ) -> tuple[bool, str, object | None]:
     """Load + validate test_plan.json the agent just wrote.
@@ -205,6 +296,12 @@ def _validate_emitted_plan(
         return False, "json", str(exc)
     except (KeyError, TypeError, ValueError) as exc:
         return False, "schema", str(exc)
+
+    try:
+        if _bind_source_suites(spec_dir, project_dir, plan):
+            plan.save(plan_file)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return False, "invalid_test_path", str(exc)
 
     # v0.2: validate every subtask's (language, framework, lane) against
     # the framework registry.  v0.1-style subtasks (no language / framework
@@ -686,6 +783,14 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
     Returns ``(ok, plan)``. On failure it has already written the appropriate
     ``planner_failed`` status patch, so the caller just returns ``False``.
     """
+    refs = required_suites(spec_dir)
+    if refs:
+        prompt += (
+            "\n\nTFactory binds checked-in pytest suites for these approved criteria. "
+            "Keep their criterion phases but do not generate pytest subtasks or "
+            "declare source_suite fields for them (preserve existing bindings on replan). "
+            "Plan other criteria as usual.\n" + json.dumps(list(refs.values()))
+        )
     client = await _resolve_planner_client(spec_dir, project_dir)
     session_status, _response, error_info = await _invoke_session(
         client, prompt, spec_dir, verbose
@@ -830,7 +935,7 @@ def _apply_auth_and_truncate(
             f"{_HARD_SUBTASK_CAP} (dropped {dropped})"
         )
         plan.save(plan_file)
-        subtask_count = _HARD_SUBTASK_CAP
+        subtask_count = _count_subtasks(plan)
     elif subtask_count > _SOFT_SUBTASK_WARN:
         warnings.append(
             f"emitted {subtask_count} subtasks "
@@ -872,7 +977,7 @@ def _finalize_replan(
             f"plan grew to {subtask_count} subtasks post-replan; truncated "
             f"to {_HARD_SUBTASK_CAP} (dropped {dropped})"
         )
-        subtask_count = _HARD_SUBTASK_CAP
+        subtask_count = _count_subtasks(plan_after)
 
     plan_after.save(spec_dir / "test_plan.json")
 
@@ -921,7 +1026,9 @@ def _finalize_replan(
                 # anything gating on `tests_generated > 0` reads a successful
                 # verify as empty. The number is already known here; it is in
                 # the warning text directly above.
-                tests_generated=len(committed),
+                tests_generated=sum(
+                    not getattr(st, "source_suite", None) for st in committed
+                ),
                 subtask_count=subtask_count,
                 last_replan_for=original_subtask_id,
                 last_replan_count=new_count,

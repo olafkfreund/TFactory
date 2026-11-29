@@ -9,6 +9,7 @@ and output capabilities.
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from .enums import Lane, SubtaskStatus, _parse_lane_str
 from .verification import Verification
@@ -73,9 +74,11 @@ class Subtask:
     # Self-Critique
     critique_result: dict | None = None  # Results from self-critique before completion
 
+    source_suite: dict[str, str] | None = None  # approved AC and tracked pytest path
+
     def to_dict(self) -> dict:
         """Convert to dictionary representation."""
-        result = {
+        result: dict[str, Any] = {
             "id": self.id,
             "description": self.description,
             "status": self.status.value,
@@ -104,6 +107,8 @@ class Subtask:
             result["intent"] = self.intent
         if self.requires_auth:
             result["requires_auth"] = True
+        if self.source_suite is not None:
+            result["source_suite"] = self.source_suite
         if self.service:
             result["service"] = self.service
         if self.all_services:
@@ -153,6 +158,7 @@ class Subtask:
             target_name=data.get("target_name"),
             intent=data.get("intent", "create"),
             requires_auth=data.get("requires_auth", False),
+            source_suite=data.get("source_suite"),
             service=data.get("service"),
             all_services=data.get("all_services", False),
             files_to_modify=data.get("files_to_modify", []),

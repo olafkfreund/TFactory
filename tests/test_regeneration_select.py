@@ -176,8 +176,6 @@ def test_merge_invariant_rejects_double_consumption_and_cap() -> None:
 @pytest.mark.parametrize(
     "last_vote",
     [
-        _vote(verdict="accept", spec_contradiction={"criterion": QUOTE}),
-        _vote(),
         _vote(test_id="other-test"),
         _quoted_vote("This quote appears in neither acceptance criterion."),
         _quoted_vote(OTHER_AC),
@@ -187,7 +185,6 @@ def test_merge_invariant_rejects_double_consumption_and_cap() -> None:
         _quoted_vote(42),
         _vote(spec_contradiction=QUOTE),
         _vote(spec_contradiction={}),
-        _vote(spec_contradiction=None),
         {"verdicts": "invalid"},
         {"verdicts": [None]},
         None,
@@ -198,6 +195,32 @@ def test_nonunanimous_or_invalid_evidence_keeps_reject(
 ) -> None:
     docs = [_quoted_vote(), _quoted_vote(), last_vote]
     assert select_candidates([REJECT], [_bundle()], docs, [AC, OTHER_AC]) == []
+
+
+@pytest.mark.parametrize(
+    "dissent",
+    [
+        _quoted_vote(),
+        _vote(verdict="flag", spec_contradiction={"criterion": QUOTE}),
+    ],
+)
+def test_grounded_dissent_qualifies_without_unanimous_discard_evidence(dissent) -> None:
+    docs = [_vote(), _vote(), dissent]
+    assert select_candidates([REJECT], [_bundle()], docs, [AC, OTHER_AC]) == [
+        Candidate("test-a", REASON_SPEC_CONTRADICTION, QUOTE, AC, split_evidence=True)
+    ]
+    assert confirmed_contradiction("test-a", docs, [AC, OTHER_AC]) is None
+    assert (
+        select_candidates([REJECT], [_bundle()], docs, [AC, f"Also return [] {QUOTE}."])
+        == []
+    )
+
+
+def test_split_quote_cannot_select_a_conflicting_criterion() -> None:
+    first = "Return exactly 0 items for missing input."
+    duplicate = "Return exactly 1 items for missing input."
+    docs = [_vote(), _vote(), _quoted_vote(first)]
+    assert select_candidates([REJECT], [_bundle()], docs, [first, duplicate]) == []
 
 
 @pytest.mark.parametrize("calls", [0, 1])
@@ -323,3 +346,26 @@ def test_verdict_validator_rejects_invalid_contradiction(
     assert not ok
     assert "spec_contradiction" in error
     assert count == 0
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"verdict": "flag", "acceptance_criterion": AC},
+        {"verdict": "accept", "acceptance_criterion": OTHER_AC},
+        {"verdict": "accept"},
+        {"verdict": "accept", "acceptance_criterion": AC, "judged": False},
+    ],
+)
+def test_split_replacement_requires_current_accepts_on_the_same_criterion(replacement):
+    from agents.regeneration import split_replacement_quote
+
+    matched = _vote(verdict="accept", acceptance_criterion=AC)
+    docs = [matched, _vote(**replacement), _vote()]
+    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], AC) is None
+    assert (
+        split_replacement_quote(
+            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], AC
+        )
+        == AC
+    )

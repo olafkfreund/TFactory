@@ -48,6 +48,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents.liveness_sweep import default_workspace_root
+from agents.source_suite import (
+    generated_path_conflicts,
+    required_suites,
+    validate_suite_plan,
+)
 from agents.workspace_status import now_iso, read_status, write_status_patch
 
 if TYPE_CHECKING:
@@ -661,7 +666,9 @@ def _committed_test_subtasks(
             if st.status != SubtaskStatus.COMPLETED:
                 continue
             files = _files_to_create(st)
-            if files and (spec_dir / files[0]).exists():
+            if getattr(st, "source_suite", None) or (
+                files and (spec_dir / files[0]).exists()
+            ):
                 committed.append(st)
     return committed
 
@@ -1164,7 +1171,8 @@ async def regenerate_test(
         files = subtask.get("files_to_create")
         original_id = subtask.get("id")
         if (
-            not isinstance(files, list)
+            subtask.get("source_suite") is not None
+            or not isinstance(files, list)
             or not files
             or not isinstance(files[0], str)
             or not original_id
@@ -1172,6 +1180,11 @@ async def regenerate_test(
         ):
             return None
         replacement = _regenerated_test_path(Path(files[0]))
+        reserved = {ref["path"] for ref in required_suites(task_dir).values()}
+        if generated_path_conflicts(
+            replacement.as_posix(), reserved, task_dir, project_dir
+        ):
+            return None
         test_path = task_dir / replacement
         task_root = await asyncio.to_thread(task_dir.resolve)
         if (
@@ -1444,7 +1457,7 @@ async def run_gen_functional(
             phase=f"gen_functional_{mode}_started",
         )
 
-        from test_plan import ImplementationPlan
+        from test_plan import ImplementationPlan, SubtaskStatus
 
         plan_file = spec_dir / "test_plan.json"
         if not plan_file.exists():
@@ -1457,6 +1470,7 @@ async def run_gen_functional(
             return False
 
         plan = ImplementationPlan.load(plan_file)
+        suites = validate_suite_plan(spec_dir, project_dir, plan.to_dict())
         pending = _collect_pending_subtasks(plan)
         if not pending:
             # (B) #707: no pending subtasks left, but earlier runs may have
@@ -1466,16 +1480,28 @@ async def run_gen_functional(
             # subtasks zero out a spec whose other tests are ready to run.
             committed = _committed_test_subtasks(spec_dir, plan)
             if committed:
+                partial = len(committed) > len(suites) or any(
+                    not st.source_suite and st.status == SubtaskStatus.STUCK
+                    for phase in plan.phases
+                    for st in phase.subtasks
+                )
                 _write_status_patch(
                     spec_dir,
                     status="generated",
-                    phase="gen_functional_partial_verify",
-                    tests_generated=len(committed),
-                    gen_functional_warnings=[
-                        f"partial plan: verifying {len(committed)} committed "
-                        "test(s); remaining subtasks are stuck (see "
-                        "replan_reasons)"
-                    ],
+                    phase=(
+                        "gen_functional_partial_verify"
+                        if partial
+                        else "gen_functional_complete"
+                    ),
+                    tests_generated=len(committed) - len(suites),
+                    gen_functional_warnings=(
+                        [
+                            f"partial plan: verifying {len(committed)} committed "
+                            "test(s); remaining subtasks are stuck (see replan_reasons)"
+                        ]
+                        if partial
+                        else []
+                    ),
                 )
                 _advance_to_evaluator(spec_dir, project_dir)
                 _advance_to_review(spec_dir, project_dir)
