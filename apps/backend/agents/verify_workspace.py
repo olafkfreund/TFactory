@@ -41,8 +41,13 @@ import logging
 import os
 import shutil
 import tempfile
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from agents.workspace_status import TERMINAL_STATUSES
+from core.file_utils import write_json_atomic
 
 _log = logging.getLogger(__name__)
 
@@ -65,7 +70,13 @@ _RESTORE_MAX_ATTEMPTS_DEFAULT = 20  # ≈5 min at the reconcile loop's 15 s tick
 # the marker, which vouches for ONE archive — on the PVC the next dispatch
 # would pack it and it would vouch for a Job that never pushed back.
 _NEVER_RESTORED = frozenset(
-    {"worker_ref.json", PUSHED_BACK_MARKER, RESTORED_SENTINEL, _RESTORE_ATTEMPTS}
+    {
+        "worker_ref.json",
+        ".worker_ref.lock",
+        PUSHED_BACK_MARKER,
+        RESTORED_SENTINEL,
+        _RESTORE_ATTEMPTS,
+    }
 )
 
 
@@ -329,8 +340,6 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
     """
-    from datetime import UTC, datetime  # noqa: PLC0415 - lazy by design
-
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
         json.dumps({"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}),
         encoding="utf-8",
@@ -343,10 +352,6 @@ def _read_json(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _marker_names(path: Path, job_id: str) -> bool:
-    return _read_json(path).get("job_id") == job_id
 
 
 def restore_outcome(spec_dir: Path, job_id: str) -> bool | None:
@@ -362,10 +367,8 @@ def restore_outcome(spec_dir: Path, job_id: str) -> bool | None:
 
 
 def _write_sentinel(spec_dir: Path, **fields: Any) -> None:
-    from datetime import UTC, datetime  # noqa: PLC0415 - lazy by design
-
     fields["at"] = datetime.now(UTC).isoformat()
-    (spec_dir / RESTORED_SENTINEL).write_text(json.dumps(fields), encoding="utf-8")
+    write_json_atomic(spec_dir / RESTORED_SENTINEL, fields)
 
 
 def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
@@ -407,19 +410,40 @@ def _restore_max_attempts() -> int:
         return _RESTORE_MAX_ATTEMPTS_DEFAULT
 
 
-def restore_spec_from_workspace(
+def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | None:
+    status = _read_json(src / "status.json")
+    value = status.get("status")
+    when = status.get("updated_at") or pushed_at
+    if (
+        not isinstance(value, str)
+        or value not in TERMINAL_STATUSES
+        or not isinstance(when, str)
+    ):
+        return None
+    try:
+        if datetime.fromisoformat(when).tzinfo is None:
+            return None
+    except ValueError:
+        return None
+    status["updated_at"] = when
+    return status
+
+
+def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callback
     *,
     spec_dir: Path,
     project_dir: Path,
     job_id: str,
     uri: str,
     data_root: str,
+    enqueue_completion: Callable[[Path, dict[str, Any], int], None] | None = None,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
 
     Returns True when restored, False when there was nothing to restore (the
     Job never pushed back) or the retry budget is spent, and None when a
-    transient failure should be retried on the next tick. Idempotent: once the
+    transient failure should be retried on the next tick. Publication retries
+    do not count against the archive copy budget. Idempotent: once the
     sentinel exists, returns its outcome without touching anything.
 
     Only the spec dir comes back, minus the project worktree inside it: the
@@ -450,22 +474,36 @@ def restore_spec_from_workspace(
         with tempfile.TemporaryDirectory(prefix="tf-restore-") as tmp:
             unpack_workspace(store, uri, tmp)
             src = Path(tmp) / rel
-            if not _marker_names(src / PUSHED_BACK_MARKER, job_id):
+            marker = _read_json(src / PUSHED_BACK_MARKER)
+            status = None
+            reason = None
+            if marker.get("job_id") != job_id:
+                reason = "no push-back: the object is still the dispatch-time pack"
+            elif enqueue_completion is not None:
+                status = _archived_terminal_status(src, marker.get("pushed_at"))
+                if status is None:
+                    reason = "missing or invalid terminal archive status"
+            if reason is not None:
                 _log.warning(
-                    "[verify-workspace] job_id=%s never pushed its workspace back "
-                    "(no marker for this job in %s); leaving %s as the reaper left it",
-                    job_id,
-                    uri,
-                    spec_dir,
+                    "[verify-workspace] cannot restore job_id=%s: %s", job_id, reason
                 )
                 _write_sentinel(
                     spec_dir,
                     restored=False,
                     job_id=job_id,
-                    reason="no push-back: the object is still the dispatch-time pack",
+                    reason=reason,
                 )
                 return False
             copied = _copy_spec_tree(src, spec_dir, skip)
+            if enqueue_completion is not None and status is not None:
+                try:
+                    enqueue_completion(src, status, copied)
+                except Exception:  # noqa: BLE001 - keep publication eligible for retry
+                    _log.exception(
+                        "[verify-workspace] completion enqueue failed for job_id=%s",
+                        job_id,
+                    )
+                    return None
     except Exception as exc:  # noqa: BLE001 - retried; never swallowed
         attempts_file = spec_dir / _RESTORE_ATTEMPTS
         prior = _read_json(attempts_file)
