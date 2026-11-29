@@ -42,10 +42,16 @@ import logging
 import os
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 from urllib.parse import urlsplit
 
 from agents.workspace_status import truthy as _truthy
@@ -216,12 +222,26 @@ def _atomic_write(path: Path, data: dict) -> None:
         raise
 
 
-def enqueue(envelope: dict, *, root: Path | str | None = None) -> str:
+@contextmanager
+def _state_lock(root: Path) -> Iterator[None]:
+    if fcntl is None:
+        # Non-POSIX installs retain the existing local outbox behavior.
+        yield
+        return
+    with (root / ".state.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def enqueue(
+    envelope: dict, *, root: Path | str | None = None, if_absent: bool = False
+) -> str:
     """Durably append a completion event to the outbox; return its id.
 
     The id is the envelope ``id`` when present (forward-compatible with the
     additive-envelope work, #282), else a generated UUID. The write is atomic,
     so once this returns the event survives a crash and will be replayed.
+    With `if_absent`, a pending or dead-lettered event keeps its retry state.
     """
     root_dir = outbox_root(root)
     entry_id = str(envelope.get("id") or uuid.uuid4().hex)
@@ -234,7 +254,11 @@ def enqueue(envelope: dict, *, root: Path | str | None = None) -> str:
         next_attempt_at=_iso(now),  # due immediately
         last_error=None,
     )
-    _atomic_write(root_dir / entry.path_name, entry.to_dict())
+    path = root_dir / entry.path_name
+    with _state_lock(root_dir):
+        if if_absent and (path.exists() or (root_dir / "dead" / path.name).exists()):
+            return entry_id
+        _atomic_write(path, entry.to_dict())
     logger.debug("completion_outbox: enqueued %s", entry_id)
     return entry_id
 
@@ -279,7 +303,7 @@ def relay_once(
     On 2xx the entry file is deleted (delivered). On failure ``attempts`` is
     incremented and the entry rescheduled with exponential backoff; after
     ``max_attempts`` it is moved to ``dead/`` so the relay never spins forever.
-    Safe to call concurrently-ish and repeatedly (idempotent per entry id).
+    Concurrent passes may deliver duplicates, but only one updates a snapshot.
     """
     root_dir = outbox_root(root)
     deliver = deliver or _default_deliver
@@ -289,7 +313,8 @@ def relay_once(
 
     for path in sorted(root_dir.glob("*.json")):
         try:
-            entry = OutboxEntry.from_dict(json.loads(path.read_text()))
+            snapshot = path.read_text()
+            entry = OutboxEntry.from_dict(json.loads(snapshot))
         except (OSError, json.JSONDecodeError, KeyError):
             continue
 
@@ -304,29 +329,39 @@ def relay_once(
         except Exception as exc:  # noqa: BLE001 — delivery must never raise out
             err = f"{type(exc).__name__}: {str(exc)[:200]}"
 
-        if ok:
+        with _state_lock(root_dir):
+            # Delivery runs outside the lock. Another pass may have updated the entry.
             try:
-                path.unlink()
+                if path.read_text() != snapshot:
+                    continue
             except OSError:
-                pass
-            stats.delivered += 1
-            continue
+                continue
 
-        entry.attempts += 1
-        entry.last_error = err or "delivery returned falsy"
-        if entry.attempts >= max_attempts:
-            _dead_letter(root_dir, path, entry)
-            stats.dead_lettered += 1
-            continue
+            if ok:
+                try:
+                    path.unlink()
+                except OSError:
+                    logger.warning("completion_outbox: cleanup failed for %s", entry.id)
+                stats.delivered += 1
+                continue
 
-        entry.next_attempt_at = _iso(
-            now + timedelta(seconds=backoff_seconds(entry.attempts))
-        )
-        try:
-            _atomic_write(path, entry.to_dict())
-        except OSError:
-            pass
-        stats.failed += 1
+            entry.attempts += 1
+            entry.last_error = err or "delivery returned falsy"
+            if entry.attempts >= max_attempts:
+                _dead_letter(root_dir, path, entry)
+                stats.dead_lettered += 1
+                continue
+
+            entry.next_attempt_at = _iso(
+                now + timedelta(seconds=backoff_seconds(entry.attempts))
+            )
+            try:
+                _atomic_write(path, entry.to_dict())
+            except OSError:
+                logger.warning(
+                    "completion_outbox: retry state write failed for %s", entry.id
+                )
+            stats.failed += 1
 
     if stats.delivered or stats.failed or stats.dead_lettered:
         logger.info("completion_outbox relay: %s", stats.as_dict())

@@ -53,7 +53,10 @@ if str(_ROOT / "scripts") not in sys.path:
 
 import coverage_gate  # noqa: E402
 from agents import health_gate, quality_gate, verification_gate  # noqa: E402
-from agents.triager import _build_completion_envelope  # noqa: E402
+from agents.triager import (  # noqa: E402
+    _build_completion_envelope,
+    build_archived_completion,
+)
 
 _TRIAGER = _BACKEND_DIR / "agents" / "triager.py"
 
@@ -72,6 +75,7 @@ _COVERED: dict[str, str] = {
     "criterion_conflict": "test_criterion_conflict_rule_refuses_a_gating_conflict",
     "zero_tests": "test_zero_tests_rule_refuses_an_unexplained_empty_generation",
     "delivery_failed": "test_delivery_failed_rule_refuses_an_uncommitted_accept",
+    "verify_job_failed": "test_failed_job_refuses_an_archived_success",
 }
 
 # Members deliberately out of scope, each with the reason stated.
@@ -404,6 +408,27 @@ def test_delivery_failed_rule_refuses_an_uncommitted_accept(tmp_path: Path) -> N
     )
     assert ok["outcome"] == "success", "a delivered verify must still pass"
     assert ok["result"]["committed_count"] == 5
+
+
+def test_failed_job_refuses_an_archived_success(tmp_path: Path) -> None:
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "source.json").write_text(
+        json.dumps({"correlation_key": "owner/repo#3939"})
+    )
+    status = _status()
+    failed = build_archived_completion(
+        tmp_path, status, event_id="test", job_succeeded=False
+    )
+    assert failed is not None
+    assert failed["outcome"] == "failure"
+    assert failed["halt_reason"].startswith("verify_job_failed:")
+
+    passed = build_archived_completion(
+        tmp_path, status, event_id="test", job_succeeded=True
+    )
+    assert passed is not None
+    assert passed["outcome"] == "success"
 
 
 def test_criterion_conflict_rule_refuses_a_gating_conflict(tmp_path: Path) -> None:
