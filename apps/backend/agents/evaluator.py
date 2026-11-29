@@ -575,7 +575,8 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 source_revision=source_revision,
             )
             if nix_res is not None:
-                return _with_durable_artifacts(spec_dir, artifact_key, nix_res)
+                _with_durable_artifacts(spec_dir, artifact_key, nix_res)
+                return nix_res
         elif Path("tests", test_file.name).as_posix() in reserved:
             raise ValueError("generated pytest staging targets a required source suite")
         scratch = Path(_tmp.mkdtemp(prefix="tf-pytest-"))
