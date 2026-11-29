@@ -104,17 +104,37 @@ def test_relay_passes_stable_idempotency_id(tmp_path):
 def test_failed_delivery_persists_for_replay(tmp_path):
     """Simulates a crash/outage: first delivery fails, entry survives, a later
     relay pass delivers it. No event is lost."""
-    ob.enqueue({"id": "evt-2", "status": "triaged"}, root=tmp_path)
+    envelopes = {
+        f"evt-{project}": {
+            "id": f"evt-{project}",
+            "correlation_key": project,
+            "task_id": "same-slug",
+        }
+        for project in ("project-a", "project-b")
+    }
+    for envelope in envelopes.values():
+        ob.enqueue(envelope, root=tmp_path)
 
     # First pass: sink is down.
     stats1 = ob.relay_once(lambda e, i: False, root=tmp_path)
-    assert stats1.failed == 1
-    assert len(list(tmp_path.glob("*.json"))) == 1  # still durable
+    assert stats1.failed == 2
+    pending = ob.pending(tmp_path)
+    assert {entry.id: entry.envelope for entry in pending} == envelopes
+    for envelope in envelopes.values():
+        ob.enqueue(envelope, root=tmp_path, if_absent=True)
+    assert ob.pending(tmp_path) == pending
 
     # Later pass (entry now due): sink is back.
+    delivered = {}
+
+    def accept(envelope, event_id):
+        delivered[event_id] = envelope
+        return True
+
     future = datetime.now(UTC) + timedelta(hours=2)
-    stats2 = ob.relay_once(lambda e, i: True, root=tmp_path, now=future)
-    assert stats2.delivered == 1
+    stats2 = ob.relay_once(accept, root=tmp_path, now=future)
+    assert stats2.delivered == 2
+    assert delivered == envelopes
     assert list(tmp_path.glob("*.json")) == []
 
 

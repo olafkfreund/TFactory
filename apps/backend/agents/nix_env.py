@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents.preflight_static import package_root_rel_paths, requirements_files
+from agents.source_suite import required_suites, stage_pinned_checkout
 from agents.stability_runner import all_skipped
 from agents.task_contract import read_task_contract
 from tools.runners.docker_runner import DockerRunResult
@@ -685,7 +686,13 @@ def _nix_dispatch_gate() -> contextlib.AbstractContextManager[bool]:
     return _NIX_JOB_SEM if nix_in_image() else _NIX_JOB_LOCK
 
 
-def _build_pytest_cmd(mount: str, name: str, reruns: int) -> str:
+def _build_pytest_cmd(
+    mount: str,
+    name: str,
+    reruns: int,
+    *,
+    source_path: str | None = None,
+) -> str:
     """The in-shell pytest command for the Job script.
 
     ``reruns<=1`` is the byte-identical single run. ``reruns>1`` (#776) repeats the
@@ -693,8 +700,9 @@ def _build_pytest_cmd(mount: str, name: str, reruns: int) -> str:
     ``__PYTEST_EXIT=<code>`` pair so ``parse_pytest_exits`` recovers per-run codes —
     paying the per-Job setup (re-lock, pip, ``nix develop`` entry) once, not N times.
     """
+    path = _shquote(source_path) if source_path is not None else f"tests/{name}"
     one = (
-        f"python -m pytest tests/{name} -p no:cacheprovider -q "
+        f"python -m pytest {path} -p no:cacheprovider -q "
         f"--junitxml={mount}/{_PYTEST_STAGE}/junit.xml "
         f"--cov-report=xml:{mount}/{_PYTEST_STAGE}/coverage.xml --cov=. 2>&1; "
         "echo __PYTEST_EXIT=$?"
@@ -811,7 +819,7 @@ def _new_junit_artifacts_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="run-", dir=_JUNIT_ARTIFACTS_ROOT))
 
 
-def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve knobs + one linear staging flow
+def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest isolation and staging
     spec_dir: Path,
     project_dir: Path,
     test_file: Path,
@@ -823,6 +831,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve kno
     reruns: int = 1,
     mutant_files: list[Path] | None = None,
     lane: str = "unit",
+    source_revision: str | None = None,
 ) -> DockerRunResult | None:
     """Run ONE pytest file inside the per-task Nix dev shell as a k8s Job.
 
@@ -888,21 +897,33 @@ def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve kno
     src = Path(project_dir)
     scratch = src.parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
     name = Path(test_file).name
+    if source_revision is None:
+        reserved = {ref["path"] for ref in required_suites(spec_dir).values()}
+        if any(
+            Path("tests", path.name).as_posix() in reserved
+            for path in (test_file, *(mutant_files or ()))
+        ):
+            return None
     try:
-        # Copy the SUT into the scratch (skip .git + any prior lane artifacts).
-        shutil.copytree(
-            src,
-            scratch,
-            ignore=shutil.ignore_patterns(
-                ".git",
-                _PYTEST_STAGE,
-                _GOTEST_STAGE,
-                _E2E_STAGE,
-                _DEPLOY_STAGE,
-                _JOB_SCRIPT,
-            ),
-            dirs_exist_ok=True,
-        )
+        source_path = None
+        if source_revision is not None:
+            source_path = test_file.relative_to(src).as_posix()
+            stage_pinned_checkout(src, scratch, source_path, source_revision)
+        else:
+            # Copy the SUT into the scratch (skip .git + any prior lane artifacts).
+            shutil.copytree(
+                src,
+                scratch,
+                ignore=shutil.ignore_patterns(
+                    ".git",
+                    _PYTEST_STAGE,
+                    _GOTEST_STAGE,
+                    _E2E_STAGE,
+                    _DEPLOY_STAGE,
+                    _JOB_SCRIPT,
+                ),
+                dirs_exist_ok=True,
+            )
         plan = materialize_flake(
             spec_dir,
             scratch,
@@ -919,14 +940,16 @@ def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve kno
         staged_test = tests_dir / name
         # Stage the specific (generated or mutated) test into the scratch's tests/
         # dir so the co-mounted Job runs THAT file.
-        if Path(test_file).resolve() != staged_test.resolve():
+        if source_path is None and Path(test_file).resolve() != staged_test.resolve():
             shutil.copy2(test_file, staged_test)
         # #776 Stage 1b: also stage the subtask's mutation-candidate test variants
         # into tests/ so the SAME Job that runs the stability batch also runs each
         # mutant once — folding the ``M`` per-candidate mutation Jobs into this one.
         # The stability run below targets ``tests/<name>`` explicitly, so these
         # extra files are never collected by it.
-        mutant_names = _stage_mutants(mutant_files, tests_dir)
+        mutant_names = (
+            _stage_mutants(mutant_files, tests_dir) if source_path is None else []
+        )
         stage = pd / _PYTEST_STAGE
         stage.mkdir(parents=True, exist_ok=True)
         # The Job runs as a non-root uid against the co-mounted scratch; make the
@@ -983,7 +1006,11 @@ def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve kno
         # and the exit-marker protocol are all lane-agnostic. Only the one command
         # differs, so only the one command is branched.
         build_cmd = _build_browser_cmd if lane == "browser" else _build_pytest_cmd
-        pytest_cmd = build_cmd(mount, name, reruns)
+        pytest_cmd = (
+            _build_pytest_cmd(mount, name, reruns, source_path=source_path)
+            if source_path is not None
+            else build_cmd(mount, name, reruns)
+        )
         if mutant_names:
             pytest_cmd = pytest_cmd + "\n" + _build_mutants_cmd(mutant_names)
         pytest_cmd = _skip_when_unhealthy(
@@ -1069,7 +1096,14 @@ def run_pytest_lane_via_nix(  # noqa: PLR0913, PLR0915 - api-lane self-serve kno
         stderr="",
         junit_xml_path=junit if junit.is_file() else None,
         coverage_xml_path=cov if cov.is_file() else None,
-        argv=["nix", "develop", f"path:{mount}#default", "--", "pytest", name],
+        argv=[
+            "nix",
+            "develop",
+            f"path:{mount}#default",
+            "--",
+            "pytest",
+            source_path or name,
+        ],
     )
 
 
