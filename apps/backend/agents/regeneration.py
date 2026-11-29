@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agents.ac_fidelity import _AC_PREFIX
+from agents.criterion_conflict import conflicted_ac_ids, detect_criterion_conflicts
 
 MAX_REGENERATIONS_PER_RUN = 3
 MIN_DISCARD_VOTES = 3
@@ -30,6 +31,7 @@ class Candidate:
     reason_kind: str
     quoted_ac: str | None = None
     ac_text: str | None = None
+    split_evidence: bool = False
 
 
 def _vote_quote(doc: Mapping[str, Any] | None, test_id: str) -> str | None:
@@ -90,11 +92,96 @@ def confirmed_contradiction(
     return candidate.ac_text if candidate is not None else None
 
 
-def _candidate(
+def matching_criterion(quote: object, ac_texts: Sequence[str]) -> str | None:
+    """Resolve a verbatim excerpt only when it identifies a single criterion."""
+    excerpt = normalize_quote(quote)
+    if len(excerpt) < MIN_QUOTE_CHARS:
+        return None
+    matches = {
+        normalize_quote(text): text
+        for text in ac_texts
+        if excerpt in normalize_quote(text)
+    }
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def _split_contradiction(  # noqa: PLR0911 - reject each malformed or ambiguous vote
+    test_id: str,
+    vote_docs: Sequence[Mapping[str, Any] | None],
+    ac_texts: Sequence[str],
+) -> Candidate | None:
+    if len(vote_docs) <= 1:
+        return None
+    quotes = []
+    for doc in vote_docs:
+        rows = doc.get("verdicts") if isinstance(doc, Mapping) else None
+        if not isinstance(rows, list):
+            return None
+        matches = [
+            r for r in rows if isinstance(r, dict) and r.get("test_id") == test_id
+        ]
+        if (
+            len(matches) != 1
+            or matches[0].get("judged") is False
+            or matches[0].get("verdict") not in ("reject", "flag", "accept")
+        ):
+            return None
+        contradiction = matches[0].get("spec_contradiction")
+        if contradiction is None:
+            continue
+        quote = (
+            contradiction.get("criterion") if isinstance(contradiction, dict) else None
+        )
+        criterion = matching_criterion(quote, ac_texts)
+        if criterion is None:
+            return None
+        quotes.append((quote, criterion))
+    if not quotes or len({text for _, text in quotes}) != 1:
+        return None
+    quote, criterion = quotes[0]
+    criteria = [(text, text) for text in ac_texts]
+    if criterion in conflicted_ac_ids(detect_criterion_conflicts(criteria)):
+        return None
+    return Candidate(
+        test_id, REASON_SPEC_CONTRADICTION, quote, criterion, split_evidence=True
+    )
+
+
+def split_replacement_quote(
+    test_id: str,
+    vote_docs: Sequence[Mapping[str, Any] | None],
+    ac_texts: Sequence[str],
+    criterion: str,
+) -> str | None:
+    """Return a quote when a majority of fresh accepts identify the approved AC."""
+    quotes: list[str] = []
+    for doc in vote_docs:
+        rows = doc.get("verdicts") if isinstance(doc, Mapping) else None
+        if not isinstance(rows, list):
+            return None
+        matches = [
+            r for r in rows if isinstance(r, dict) and r.get("test_id") == test_id
+        ]
+        if len(matches) != 1 or matches[0].get("judged") is False:
+            return None
+        row = matches[0]
+        if row.get("verdict") == "accept":
+            quote = row.get("acceptance_criterion")
+            if (
+                not isinstance(quote, str)
+                or matching_criterion(quote, ac_texts) != criterion
+            ):
+                return None
+            quotes.append(quote)
+    return quotes[0] if len(quotes) > len(vote_docs) // 2 else None
+
+
+def _candidate(  # noqa: PLR0911 - distinct evidence required per reject class
     row: Mapping[str, Any],
     bundles: Sequence[Any],
     vote_docs: Sequence[Mapping[str, Any] | None],
     ac_texts: Sequence[str],
+    split_ac_texts: Sequence[str],
 ) -> Candidate | None:
     if not isinstance(row, dict) or row.get("verdict") != "reject":
         return None
@@ -106,7 +193,7 @@ def _candidate(
     verdict = getattr(stability, "verdict", None)
     if isinstance(verdict, Enum):
         verdict = verdict.value
-    if not isinstance(verdict, str):
+    if not isinstance(verdict, str) or getattr(bundle, "source_verdict", None):
         return None
     if verdict in ("stable", "flaky"):
         return Candidate(test_id, REASON_TEST_QUALITY)
@@ -114,7 +201,15 @@ def _candidate(
         verdict == "consistent_fail"
         and getattr(stability, "failure_kind", None) == "assertion"
     ):
-        return _contradiction_candidate(test_id, vote_docs, ac_texts)
+        unanimous = confirmed_contradiction(test_id, vote_docs, ac_texts)
+        if unanimous is not None:
+            return Candidate(
+                test_id,
+                REASON_SPEC_CONTRADICTION,
+                _vote_quote(vote_docs[0], test_id),
+                unanimous,
+            )
+        return _split_contradiction(test_id, vote_docs, split_ac_texts)
     return None
 
 
@@ -123,6 +218,8 @@ def eligible_candidates(
     bundles: Sequence[Any],
     vote_docs: Sequence[Mapping[str, Any] | None],
     ac_texts: Sequence[str],
+    *,
+    split_ac_texts: Sequence[str] | None = None,
 ) -> list[Candidate]:
     """Return all qualifying candidates in test ID order, once per test."""
     if not isinstance(final_verdicts, Sequence):
@@ -130,7 +227,13 @@ def eligible_candidates(
     candidates: dict[str, Candidate] = {}
     for row in final_verdicts:
         try:
-            candidate = _candidate(row, bundles, vote_docs, ac_texts)
+            candidate = _candidate(
+                row,
+                bundles,
+                vote_docs,
+                ac_texts,
+                ac_texts if split_ac_texts is None else split_ac_texts,
+            )
         except Exception:  # noqa: BLE001 - malformed evidence must keep the reject
             candidate = None
         if candidate is not None:
@@ -231,6 +334,7 @@ def _discard_violation(
     quote = entry.get("replacement_quote")
     if (
         entry.get("reason_kind") != REASON_SPEC_CONTRADICTION
+        or entry.get("split_evidence")
         or not isinstance(quote, str)
         or not quote.strip()
         or not isinstance(original.get("spec_contradiction"), dict)
@@ -275,7 +379,8 @@ def _consume(
             return violation
     else:
         matches = [row for row in remaining if row.get("test_id") == replacement_id]
-        if len(matches) != 1 or matches[0].get("verdict") not in ("accept", "flag"):
+        allowed = ("accept",) if entry.get("split_evidence") else ("accept", "flag")
+        if len(matches) != 1 or matches[0].get("verdict") not in allowed:
             return f"replacement {replacement_id} has no unique accept or flag verdict"
         remaining.remove(matches[0])
     originals.remove(original)

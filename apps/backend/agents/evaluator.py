@@ -45,17 +45,18 @@ import json
 import logging as _logging
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from agents import regeneration
+from agents import regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
@@ -97,6 +98,15 @@ from agents.nix_env import (
     parse_pytest_exits,
     run_jest_lane_via_nix,
     run_pytest_lane_via_nix,
+)
+from agents.source_suite import (
+    approved_criteria,
+    generated_path_conflicts,
+    pinned_revision,
+    required_suites,
+    stage_pinned_checkout,
+    validate_source_file,
+    validate_suite_plan,
 )
 from agents.stability_runner import (
     _SHELL_NOT_RUN_CODES,
@@ -324,6 +334,7 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
     serve_command: str | None = None,
     serve_port: int | None = None,
     lane: str = "unit",
+    source_revision: str | None = None,
 ) -> DockerRunResult | None:
     """Run the pytest lane via the Nix k8s Job when selected, else None.
 
@@ -347,6 +358,7 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
             serve_command=serve_command,
             serve_port=serve_port,
             lane=lane,
+            source_revision=source_revision,
         )
     except Exception as exc:  # noqa: BLE001 - never fail the lane on a config gap
         _eval_log.warning(
@@ -453,12 +465,14 @@ def _ensure_host_venv(project_dir: Path) -> Path:
     return vdir
 
 
-def _run_pytest_on_host(
+def _run_pytest_on_host(  # noqa: PLR0913 - shared generated and pinned pytest execution
     scratch: Path,
     test_file: Path,
     extra_env: dict,
     project_dir: Path,
     targets: list[str] | None = None,
+    *,
+    source_path: str | None = None,
 ):
     """Run one pytest file on the host (no container) — same result shape as the
     DockerRunner path. Used when no container runtime is available."""
@@ -466,14 +480,15 @@ def _run_pytest_on_host(
 
     from tools.runners.docker_runner import DockerRunResult
 
-    vdir = _ensure_host_venv(project_dir)
+    vdir = _ensure_host_venv(scratch if source_path is not None else project_dir)
     # Use the venv python as-is — do NOT resolve() the symlink, which would
     # jump past the venv to the base interpreter and lose the venv's
     # site-packages (pytest/pytest-cov would then be missing).
     py = str(vdir / "bin" / "python")
-    name = Path(test_file).name
+    path = shlex.quote(source_path or f"tests/{Path(test_file).name}")
     cmd = (
-        f"cd {scratch} && {py} -m pytest tests/{name} -p no:cacheprovider -q "
+        f"cd {shlex.quote(str(scratch))} && {shlex.quote(py)} -m pytest {path} "
+        "-p no:cacheprovider -q "
         "--junitxml=junit.xml --cov-report=xml:coverage.xml --cov=. 2>&1; "
         "echo __PYTEST_EXIT=$?"
     )
@@ -508,13 +523,15 @@ def _run_pytest_on_host(
     )
 
 
-def _resolve_runner_fn(
+def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox options and lifecycle
     spec_dir: Path,
     project_dir: Path,
     image: str = _PYTEST_IMAGE,
     network: str = "none",
     target_url: str | None = None,
     subtask: dict | None = None,
+    *,
+    source_revision: str | None = None,
 ) -> Callable[[Path, Path, int], _RunResultLike]:
     """Return a callable matching the runner_fn seam for the pytest-based lanes
     (unit + api).
@@ -538,15 +555,44 @@ def _resolve_runner_fn(
 
     from tools.runners.docker_runner import DockerRunner, DockerRunResult
 
-    def _run(test_file: Path, project_dir_arg: Path, seed: int) -> DockerRunResult:
+    reserved = {ref["path"] for ref in required_suites(spec_dir).values()}
+
+    def _run(  # noqa: PLR0912, PLR0915 - all pytest backends share scratch cleanup
+        test_file: Path,
+        project_dir_arg: Path,
+        seed: int,
+    ) -> DockerRunResult:
+        source_path = None
+        artifact_key = test_file
+        if source_revision is not None:
+            source_path = test_file.relative_to(project_dir_arg).as_posix()
+            artifact_key = Path((subtask or {})["id"])
+            nix_res = _maybe_nix_verify(
+                spec_dir,
+                project_dir_arg,
+                test_file,
+                {"PYTHONHASHSEED": str(seed)},
+                source_revision=source_revision,
+            )
+            if nix_res is not None:
+                _with_durable_artifacts(spec_dir, artifact_key, nix_res)
+                return nix_res
+        elif Path("tests", test_file.name).as_posix() in reserved:
+            raise ValueError("generated pytest staging targets a required source suite")
         scratch = Path(_tmp.mkdtemp(prefix="tf-pytest-"))
         try:
-            _stage_sut_into_scratch(scratch, test_file, project_dir_arg)
+            if source_path is not None:
+                stage_pinned_checkout(
+                    project_dir_arg, scratch, source_path, source_revision or ""
+                )
+                scratch.chmod(0o777)
+            else:
+                _stage_sut_into_scratch(scratch, test_file, project_dir_arg)
 
             runner = DockerRunner(image=image, network=network, read_only_rootfs=False)
             cmd = (
                 "cd /scratch && "
-                f"python -m pytest tests/{Path(test_file).name} "
+                f"python -m pytest {shlex.quote(source_path or f'tests/{test_file.name}')} "
                 "-p no:cacheprovider -q --junitxml=/scratch/junit.xml "
                 "--cov-report=xml:/scratch/coverage.xml --cov=. 2>&1; "
                 "echo __PYTEST_EXIT=$?"
@@ -616,14 +662,18 @@ def _resolve_runner_fn(
                     )
                 except Exception:  # noqa: BLE001 - detection is best-effort
                     serve_command = None
-            nix_res = _maybe_nix_verify(
-                spec_dir,
-                project_dir_arg,
-                test_file,
-                extra_env,
-                serve_command=serve_command,
-                serve_port=_API_SELF_SERVE_PORT,
-                lane=str((subtask or {}).get("lane") or "unit"),
+            nix_res = (
+                None
+                if source_path is not None
+                else _maybe_nix_verify(
+                    spec_dir,
+                    project_dir_arg,
+                    test_file,
+                    extra_env,
+                    serve_command=serve_command,
+                    serve_port=_API_SELF_SERVE_PORT,
+                    lane=str((subtask or {}).get("lane") or "unit"),
+                )
             )
             if nix_res is not None:
                 sandbox_creds.wipe()
@@ -639,15 +689,19 @@ def _resolve_runner_fn(
                     # below deletes before the caller sees them. Same dangling
                     # result as the DockerRunner branch, different construction
                     # site — persist here too.
+                    host_options: dict[str, Any] = (
+                        {"source_path": source_path} if source_path is not None else {}
+                    )
                     return _with_durable_artifacts(
                         spec_dir,
-                        test_file,
+                        artifact_key,
                         _run_pytest_on_host(
                             scratch,
                             test_file,
                             extra_env,
                             project_dir_arg,
                             _api_targets(spec_dir, Path(project_dir_arg)),
+                            **host_options,
                         ),
                     )
                 finally:
@@ -655,7 +709,9 @@ def _resolve_runner_fn(
                     test_creds.wipe()
             try:
                 res = runner.run(
-                    repo_path=Path(project_dir_arg).resolve(),
+                    repo_path=(
+                        scratch if source_path is not None else project_dir_arg
+                    ).resolve(),
                     scratch_path=scratch.resolve(),
                     command=["sh", "-c", cmd],
                     extra_env=extra_env,
@@ -673,8 +729,10 @@ def _resolve_runner_fn(
             # ever used coverage_xml_path and coverage reached the verdict as a
             # judge-authored guess. Copy them somewhere durable and point at
             # that instead.
-            junit = _persist_run_artifact(spec_dir, test_file, scratch / "junit.xml")
-            cov = _persist_run_artifact(spec_dir, test_file, scratch / "coverage.xml")
+            junit = _persist_run_artifact(spec_dir, artifact_key, scratch / "junit.xml")
+            cov = _persist_run_artifact(
+                spec_dir, artifact_key, scratch / "coverage.xml"
+            )
             return DockerRunResult(
                 returncode=code,
                 stdout=res.stdout,
@@ -684,6 +742,10 @@ def _resolve_runner_fn(
                 argv=res.argv,
             )
         finally:
+            if source_path is not None:
+                venv = _HOST_VENVS.pop(str(scratch.resolve()), None)
+                if venv is not None:
+                    _sh.rmtree(venv, ignore_errors=True)
             _sh.rmtree(scratch, ignore_errors=True)
 
     return _run
@@ -724,6 +786,7 @@ class EvaluatorSignals:
     ci_parity: Any = None  # CIParityResult | None  (env-parity + real-imports, #302)
     coverage_covered_lines: int | None = None  # measured, no baseline (#1258)
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
+    source_verdict: dict[str, Any] | None = None
 
 
 # ─── Signal-bundle assembly ─────────────────────────────────────────────
@@ -761,7 +824,12 @@ def _completed_functional_subtasks(plan: dict) -> list[dict]:
             st.get("lane") in ("unit", "functional")
             and st.get("language") in (None, "python")
         ),
-    )
+    ) + [
+        st
+        for phase in plan.get("phases", [])
+        for st in phase.get("subtasks", [])
+        if st.get("source_suite") is not None
+    ]
 
 
 def _norm_rel(path: object) -> str:
@@ -3102,6 +3170,66 @@ def _persist_run_output(spec_dir: Path, bundles: list[Any]) -> None:
     out.write_text(json.dumps({"tests": entries}, indent=2), encoding="utf-8")
 
 
+def _build_source_suite_bundle(
+    spec_dir: Path,
+    project_dir: Path,
+    st: dict[str, Any],
+) -> EvaluatorSignals:
+    ref = st["source_suite"]
+    rel = ref["path"]
+    file = project_dir / rel
+    evidence: dict[str, Any] = dict(ref)
+    reason = "required pytest suite did not produce passing test evidence"
+    passed = False
+    try:
+        sha = pinned_revision(spec_dir)
+        if ref["source_sha"] != sha:
+            raise ValueError(
+                "planned source suite revision differs from the ingested revision"
+            )
+        evidence["blob_sha256"] = hashlib.sha256(
+            validate_source_file(project_dir, rel, sha)
+        ).hexdigest()
+        runner = _resolve_runner_fn(
+            spec_dir, project_dir, subtask=st, source_revision=sha
+        )
+        result = runner(file, project_dir, DEFAULT_SEED)
+        evidence["returncode"] = result.returncode
+        junit = getattr(result, "junit_xml_path", None)
+        if junit is not None:
+            report = safe_xml.parse(junit)
+            executed = sum(
+                case.find("skipped") is None for case in report.iter("testcase")
+            )
+            failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
+            evidence.update(executed=executed, failed=failed)
+            evidence["junit"] = junit.relative_to(spec_dir).as_posix()
+            passed = result.returncode == 0 and executed > 0 and failed == 0
+        validate_source_file(project_dir, rel, sha)
+        if passed:
+            reason = "required pytest suite passed at the ingested revision"
+        elif result.returncode:
+            reason = f"required pytest suite exited {result.returncode}"
+    except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
+        passed = False
+        reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+    verdict = {
+        "test_id": st["id"],
+        "test_file": rel,
+        "lane": "unit",
+        "verdict": "accept" if passed else "reject",
+        "source_suite": evidence,
+    }
+    add_system_reason(verdict, reason)
+    return EvaluatorSignals(
+        test_id=st["id"],
+        test_file=file,
+        target=rel,
+        rationale=ref["criterion"],
+        source_verdict=verdict,
+    )
+
+
 def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     spec_dir,
     project_dir,
@@ -3124,11 +3252,18 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     Go runs the whole module in the per-task Nix dev shell (gotestsum ./...).
     """
     bundles = []
-    if unit:
+    generated_unit = [st for st in unit if "source_suite" not in st]
+    if generated_unit:
         unit_runner = _resolve_runner_fn(spec_dir, project_dir)
         bundles += [
-            _build_signal_bundle(spec_dir, project_dir, st, unit_runner) for st in unit
+            _build_signal_bundle(spec_dir, project_dir, st, unit_runner)
+            for st in generated_unit
         ]
+    bundles.extend(
+        _build_source_suite_bundle(spec_dir, project_dir, st)
+        for st in unit
+        if "source_suite" in st
+    )
     for st in browser:
         # Stage the generated spec into the checkout so the Playwright runner
         # (mounts project_dir at /repo) can see it.
@@ -3610,11 +3745,24 @@ def _prepare_replacement(
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
     files = subtask.get("files_to_create")
-    if not isinstance(files, list) or not files or not isinstance(files[0], str):
+    if (
+        subtask.get("source_suite") is not None
+        or not isinstance(files, list)
+        or not files
+        or not isinstance(files[0], str)
+    ):
         return None
     replacement = spec_dir / gen_functional._regenerated_test_path(Path(files[0]))
     root = spec_dir.resolve()
-    if not replacement.parent.resolve().is_relative_to(root):
+    reserved = {ref["path"] for ref in required_suites(spec_dir).values()}
+    if not replacement.parent.resolve().is_relative_to(
+        root
+    ) or generated_path_conflicts(
+        replacement.relative_to(spec_dir).as_posix(),
+        reserved,
+        spec_dir,
+        spec_dir,
+    ):
         return None
     replacement.unlink(missing_ok=True)
 
@@ -3684,6 +3832,8 @@ def _replacement_prompt(
             item["rejection_reasons"] = entry["original"].get("reasons")
             if "quoted_ac" in entry:
                 item["quoted_ac"] = entry["quoted_ac"]
+        if entry.get("split_evidence"):
+            item["requires_criterion_quote"] = True
         context.append(item)
     instruction = (
         "Each listed test replaces a previously rejected test. A replacement "
@@ -3705,6 +3855,12 @@ def _replacement_prompt(
                 for e in entries
             )
             else ""
+        )
+    if any(e.get("split_evidence") for e in entries):
+        instruction += (
+            "For replacements marked requires_criterion_quote, identify the acceptance "
+            'criterion independently. On accept, include "acceptance_criterion": '
+            '"<verbatim excerpt of the criterion actually asserted>" in the verdict.\n'
         )
     return (
         get_tfactory_evaluator_prompt(spec_dir, project_dir, bundles)
@@ -3772,6 +3928,9 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         }
         if candidate.quoted_ac is not None:
             entry["quoted_ac"] = candidate.quoted_ac
+        if candidate.split_evidence:
+            entry["split_evidence"] = True
+            entry["criterion"] = candidate.ac_text
         entries.append(entry)
         if head is None:
             entry["reason"] = "git HEAD unreadable"
@@ -3817,12 +3976,15 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     return entries, generated, head, checkout
 
 
-def _merge_replacement_rows(
+def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent evidence
     spec_dir: Path,
     final_rows: list[dict[str, Any]],
     generated: list[tuple[GeneratedTest, dict[str, Any], str | None]],
     bundles: list[EvaluatorSignals],
     second: dict[str, Any] | None,
+    *,
+    docs2: Sequence[dict[str, Any] | None] = (),
+    approved_ac: Sequence[str] = (),
 ) -> None:
     by_id = {bundle.test_id: bundle for bundle in bundles}
     for gen, entry, lane in generated:
@@ -3844,6 +4006,16 @@ def _merge_replacement_rows(
         entry["reason"] = reason
         if not counts:
             continue
+        if entry.get("split_evidence"):
+            quote = regeneration.split_replacement_quote(
+                gen.test_id, docs2, approved_ac, entry["criterion"]
+            )
+            if row.get("verdict") != "accept" or cap_at_flag or quote is None:
+                entry["reason"] = (
+                    "replacement lacked a fresh accept on the same approved criterion"
+                )
+                continue
+            entry["replacement_quote"] = quote
         replacement = dict(
             row,
             test_id=gen.test_id,
@@ -3884,6 +4056,7 @@ def _discard_confirmed_contradictions(  # noqa: PLR0913 - evidence from both pas
         replacement_id = entry.get("replacement_id")
         if (
             entry.get("reason_kind") != regeneration.REASON_SPEC_CONTRADICTION
+            or entry.get("split_evidence")
             or entry.get("outcome") != "kept_reject"
             or not isinstance(replacement_id, str)
             or not replacement_id
@@ -3956,8 +4129,15 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
     for i, raw_doc in enumerate(docs):
         if n > 1 and raw_doc is None:
             vote_docs[i] = None  # A crashed call may have a stale vote file.
-    ac_texts = regeneration.load_ac_texts(spec_dir)
-    eligible = regeneration.eligible_candidates(rows, bundles, vote_docs, ac_texts)
+    approved_ac = [text for _, text in approved_criteria(spec_dir)]
+    ac_texts = approved_ac or regeneration.load_ac_texts(spec_dir)
+    eligible = regeneration.eligible_candidates(
+        rows,
+        bundles,
+        vote_docs,
+        ac_texts,
+        split_ac_texts=approved_ac,
+    )
     if not eligible:
         return
 
@@ -4016,7 +4196,13 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                     n,
                 )
             _merge_replacement_rows(
-                spec_dir, final_rows, generated, replacements, second
+                spec_dir,
+                final_rows,
+                generated,
+                replacements,
+                second,
+                docs2=docs2,
+                approved_ac=approved_ac,
             )
             _discard_confirmed_contradictions(
                 spec_dir,
@@ -4044,6 +4230,48 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                     path.unlink(missing_ok=True)
 
 
+def _append_source_verdicts(
+    spec_dir: Path,
+    project_dir: Path,
+    verdicts_path: Path,
+    source_rows: list[dict[str, Any]],
+) -> int:
+    doc = json.loads(verdicts_path.read_text())
+    ids = {row["test_id"] for row in source_rows}
+    paths = {row["test_file"] for row in source_rows}
+    doc["verdicts"] = [
+        row
+        for row in doc["verdicts"]
+        if row.get("test_id") not in ids
+        and not generated_path_conflicts(
+            row.get("test_file") or "",
+            paths,
+            spec_dir,
+            project_dir,
+        )
+    ] + source_rows
+    verdicts_path.write_text(json.dumps(doc, indent=2))
+    return len(doc["verdicts"])
+
+
+def _write_deterministic_verdicts(
+    spec_dir: Path, mode: str, rows: list[dict[str, Any]]
+) -> None:
+    path = spec_dir / "findings" / "verdicts.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "evaluator_version": _VERDICTS_SCHEMA_VERSION,
+                "mode": mode,
+                "generated_at": _now_iso(),
+                "verdicts": rows,
+            },
+            indent=2,
+        )
+    )
+
+
 async def _run_evaluator_session(
     spec_dir: Path,
     project_dir: Path,
@@ -4063,6 +4291,10 @@ async def _run_evaluator_session(
     """
     from prompts_pkg.prompts import get_tfactory_evaluator_prompt
 
+    source_rows = [
+        row for b in bundles if (row := getattr(b, "source_verdict", None)) is not None
+    ]
+    bundles = [b for b in bundles if not getattr(b, "source_verdict", None)]
     prompt = get_tfactory_evaluator_prompt(spec_dir, project_dir, bundles)
     verdicts_path = spec_dir / "findings" / "verdicts.json"
     n = _vote_count()
@@ -4071,6 +4303,13 @@ async def _run_evaluator_session(
     )
 
     if all(d is None for d in docs):
+        if source_rows:
+            _write_deterministic_verdicts(
+                spec_dir,
+                "initial",
+                source_rows
+                + [_unjudged_entry(b.test_id, str(b.test_file)) for b in bundles],
+            )
         fail_phase, fail_err = first_failure or ("evaluator_session_error", "unknown")
         _write_status_patch(
             spec_dir,
@@ -4114,6 +4353,11 @@ async def _run_evaluator_session(
         verdicts_path.write_bytes(pass1)
         raise
 
+    if source_rows:
+        count = _append_source_verdicts(
+            spec_dir, project_dir, verdicts_path, source_rows
+        )
+
     # Vote splits ride on status.json so the Triager's completion envelope
     # surfaces them (calibration hook, #649 step 5).
     _extra_fields: dict[str, object] = (
@@ -4127,7 +4371,7 @@ async def _run_evaluator_session(
         status="evaluated",
         phase="evaluator_complete",
         verdicts_count=count,
-        tests_evaluated=len(bundles),
+        tests_evaluated=len(bundles) + len(source_rows),
         **_extra_fields,
     )
     # Forward-chain to the Triager (Task 8, #9). Gated by ``TFACTORY_AUTO_TRIAGE``
@@ -4240,7 +4484,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
     return True
 
 
-async def run_evaluator(
+async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -4293,6 +4537,12 @@ async def run_evaluator(
         plan = _load_plan_or_fail(spec_dir)
         if plan is None:
             return False
+
+        try:
+            validate_suite_plan(spec_dir, project_dir, plan)
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            (spec_dir / "findings" / "verdicts.json").unlink(missing_ok=True)
+            raise
 
         unsupported = _filter_completed_subtasks(
             plan,
@@ -4391,7 +4641,24 @@ async def run_evaluator(
             _eval_log.warning("persisting run output failed (non-blocking): %s", exc)
 
         # 4-5. Invoke the SDK session + validate the verdicts it wrote.
-        ok = await _run_evaluator_session(spec_dir, project_dir, bundles, verbose)
+        source_rows = [
+            row
+            for b in bundles
+            if (row := getattr(b, "source_verdict", None)) is not None
+        ]
+        if source_rows and len(source_rows) == len(bundles):
+            _write_deterministic_verdicts(spec_dir, mode, source_rows)
+            _write_status_patch(
+                spec_dir,
+                status="evaluated",
+                phase="evaluator_complete",
+                verdicts_count=len(source_rows),
+                tests_evaluated=len(source_rows),
+            )
+            _advance_to_triager(spec_dir, project_dir)
+            ok = True
+        else:
+            ok = await _run_evaluator_session(spec_dir, project_dir, bundles, verbose)
         # 6. RFC-0010 differential/equivalence lane (opt-in). Runs the legacy
         #    oracle vs the new impl over the golden corpus and merges its VAL-2
         #    verdicts. Guarded by env + the contract carrying an equivalence

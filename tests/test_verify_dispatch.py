@@ -32,12 +32,17 @@ from __future__ import annotations
 import json
 import re
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 import pytest_asyncio
+from agents import completion_outbox as ob
+from agents import gen_functional as gf
 from agents import verify_dispatch as vd
+from agents import verify_workspace as vw
 from agents.verify_dispatch import (
     VerifyJobConfig,
     build_verify_job_manifest,
@@ -51,6 +56,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 from tools.runners import job_dispatch
 from tools.runners.job_dispatch import assert_job_policy
+
+from tests.test_verify_workspace import (
+    fake_s3,  # noqa: F401 - reuse the in-memory S3 fixture
+)
 
 _WEB_SERVER = Path(__file__).parent.parent / "apps" / "web-server"
 if str(_WEB_SERVER) not in sys.path:
@@ -86,11 +95,13 @@ async def store():
 
 @pytest.fixture(autouse=True)
 def _fake_workspace_pack(monkeypatch):
+    pack = vd._pack_workspace_for
     monkeypatch.setattr(
         vd,
         "_pack_workspace_for",
         lambda **_kw: "s3://factory-artifacts/test/workspace.tar.gz",
     )
+    return pack
 
 
 class _FakeSandbox:
@@ -1738,6 +1749,116 @@ async def test_packed_dispatch_records_where_the_workspace_went(
         assert ref["workspace_uri"] == uri
         assert ref["project_dir"] == str(spec / ".worktree")
         assert ref["job_id"] == "proj:900"
+
+
+async def test_two_projects_with_the_same_slug_keep_both_packed_receipts(
+    tmp_path,
+    store,
+    monkeypatch,
+    fake_s3,
+    _fake_workspace_pack,  # noqa: F811 - fixture
+):
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
+    monkeypatch.delenv("JOB_ID", raising=False)
+    monkeypatch.setattr(vd, "_pack_workspace_for", _fake_workspace_pack)
+    sandbox = _FakeSandbox(data_root=str(tmp_path))
+    apply = _RecordingApply()
+    outbox = tmp_path / "outbox"
+    events = {}
+    jobs = []
+    archives = []
+    for project in ("project-a", "project-b"):
+        spec_rel = Path("workspaces") / project / "specs" / "same-slug"
+        spec = tmp_path / spec_rel
+        worktree = spec / ".worktree"
+        worktree.mkdir(parents=True)
+        key = f"{project}#42"
+        (spec / "context").mkdir()
+        (spec / "context" / "source.json").write_text(
+            json.dumps({"correlation_key": key})
+        )
+        (spec / "status.json").write_text('{"status": "planned"}')
+        job_id = gf._verify_job_id(spec)
+        result = await vd.dispatch_verify_job(
+            job_id=job_id,
+            spec_dir=spec,
+            project_dir=worktree,
+            correlation_key=key,
+            sandbox=sandbox,
+            store=store,
+            apply_fn=apply,
+        )
+        assert result is not None
+        jobs.append((job_id, result.worker_ref))
+        uri = result.worker_ref["workspace_uri"]
+        archives.append(uri)
+        manifest = apply.calls[-1][1]
+        env = {entry["name"]: entry.get("value") for entry in _env_of(manifest)}
+        assert env["JOB_ID"] == job_id
+        assert env["WORKSPACE_URI"] == uri
+
+        job_root = vw.restore_workspace(uri=uri, root=str(tmp_path / f"job-{project}"))
+        job_spec = job_root / spec_rel
+        (job_spec / "status.json").write_text(
+            json.dumps(
+                {
+                    "status": "triaged",
+                    "updated_at": "2026-11-28T08:00:00+00:00",
+                    "task_id": spec.name,
+                    "verdicts_count": 1,
+                    "accepted_count": 1,
+                }
+            )
+        )
+        vw.mark_pushed_back(job_spec, job_id)
+        assert (
+            vw.push_back_workspace(root=job_root, job_id=job_id, correlation_key=key)
+            == uri
+        )
+        await store.update_status(job_id, service_status="triaged", has_verdict=True)
+        events[str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))] = key
+
+    assert len({manifest["metadata"]["name"] for _, manifest in apply.calls}) == 2
+    assert len({job_id for job_id, _ in jobs}) == len(set(archives)) == len(events) == 2
+    for job_id, ref in jobs:
+        assert (await store.get(job_id))["worker_ref"] == ref
+
+    def marker_unavailable(*_, **__):
+        raise OSError("restore marker unavailable")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(vw, "_write_sentinel", marker_unavailable)
+        assert (
+            await vd.restore_packed_workspaces_once(
+                store, str(tmp_path), publish_completion=True
+            )
+            == 0
+        )
+
+    assert ob.relay_once(lambda *_: False, root=outbox).failed == 2
+    pending = ob.pending(outbox)
+    assert {entry.id: entry.envelope["correlation_key"] for entry in pending} == events
+    assert all(
+        entry.envelope["id"] == entry.id and entry.attempts == 1 for entry in pending
+    )
+    assert (
+        await vd.restore_packed_workspaces_once(
+            store, str(tmp_path), publish_completion=True
+        )
+        == 2
+    )
+    assert ob.pending(outbox) == pending
+
+    delivered = {}
+
+    def accept(envelope, event_id):
+        delivered[event_id] = envelope["correlation_key"]
+        return True
+
+    future = datetime.now(UTC) + timedelta(days=1)
+    assert ob.relay_once(accept, root=outbox, now=future).delivered == 2
+    assert delivered == events
 
 
 async def test_false_pack_toggle_still_packs(monkeypatch, store, tmp_path):

@@ -693,12 +693,21 @@ class _Rows:
         return self.rows.get(job_id)
 
 
-def _worker_ref(data_root: Path, uri: str | None, job_id: str = "job-1") -> None:
+def _worker_ref(
+    data_root: Path, uri: str | None, job_id: str = "job-1"
+) -> dict[str, Any]:
     spec = data_root / _SPEC_REL
     ref: dict[str, Any] = {"kind": "k8s-job", "job_id": job_id, "spec_dir": str(spec)}
     if uri is not None:
         ref |= {"workspace_uri": uri, "project_dir": str(spec / ".worktree")}
     vd._record_spec_worker_ref(spec, ref)
+    return ref
+
+
+def _packed_rows(ref: dict[str, Any], lifecycle: str = "done") -> _Rows:
+    # Older rows carry the spec and archive locations under their original ID.
+    owner = {key: ref[key] for key in ("spec_dir", "workspace_uri")}
+    return _Rows({ref["job_id"]: {"lifecycle_state": lifecycle, "worker_ref": owner}})
 
 
 def _sweep(data_root: Path, rows: _Rows, *, publish: bool = False) -> int:
@@ -714,9 +723,9 @@ def test_sweep_restores_a_terminal_packed_spec(
 ) -> None:
     uri = _pack(data_root)
     _job_runs(tmp_path, uri)
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
-    assert _sweep(data_root, _Rows({"job-1": {"lifecycle_state": "done"}})) == 1
+    assert _sweep(data_root, _packed_rows(ref)) == 1
     status = (data_root / _SPEC_REL / "status.json").read_text()
     assert status == '{"status": "triaged"}\n'
 
@@ -726,9 +735,9 @@ def test_sweep_leaves_a_running_job_alone(
 ) -> None:
     uri = _pack(data_root)
     _job_runs(tmp_path, uri)
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
-    assert _sweep(data_root, _Rows({"job-1": {"lifecycle_state": "running"}})) == 0
+    assert _sweep(data_root, _packed_rows(ref, "running")) == 0
     assert _sentinel(data_root) is None
     status = (data_root / _SPEC_REL / "status.json").read_text()
     assert status == '{"status": "planned"}\n'
@@ -748,7 +757,40 @@ def packed_completion(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> Path:
     return data_root / "outbox"
 
 
-_DONE = _Rows({"job-1": {"lifecycle_state": "done"}})
+@pytest.mark.parametrize(
+    "mismatch", ["missing", "local_spec_dir", "spec_dir", "workspace_uri"]
+)
+def test_sweep_leaves_a_mismatched_terminal_row_pending(
+    fake_s3, data_root, tmp_path, packed_completion, caplog, mismatch
+):
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    ref = _worker_ref(data_root, uri)
+    rows = _packed_rows(ref)
+    row = rows.rows[ref["job_id"]]
+    if mismatch == "missing":
+        del row["worker_ref"]
+    elif mismatch == "local_spec_dir":
+        del ref["spec_dir"]
+        del row["worker_ref"]["spec_dir"]
+        vd._record_spec_worker_ref(spec, ref)
+    elif mismatch == "spec_dir":
+        # Historical bare IDs could share the same archive URI across projects.
+        row["worker_ref"]["spec_dir"] = str(
+            data_root / "workspaces" / "foreign" / "specs" / spec.name
+        )
+    else:
+        row["worker_ref"]["workspace_uri"] = "s3://foreign/workspace.tar.gz"
+
+    assert _sweep(data_root, rows, publish=True) == 0
+    assert "durable worker ownership mismatch" in caplog.text
+    assert (spec / "status.json").read_text() == '{"status": "planned"}\n'
+    assert _sentinel(data_root) is None
+    assert not (spec / vw._RESTORE_ATTEMPTS).exists()
+    assert ob.pending(packed_completion) == []
+
+
 _EVENT_TIME = "2026-11-28T08:00:00+00:00"
 _TERMINAL = {
     "status": "triaged",
@@ -767,7 +809,7 @@ def test_sweep_relays_the_archived_receipt_with_web_auth(
     uri = _pack(data_root)
     usage = {"input_tokens": 12, "output_tokens": 7, "cost_usd": 0.25}
     _job_runs(tmp_path, uri, status=json.dumps({**_TERMINAL, "usage": usage}))
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
     copy = vw._copy_spec_tree
 
@@ -778,7 +820,7 @@ def test_sweep_relays_the_archived_receipt_with_web_auth(
         return copied
 
     monkeypatch.setattr(vw, "_copy_spec_tree", copy_then_change_pvc)
-    assert _sweep(data_root, _DONE, publish=True) == 1
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
     (entry,) = ob.pending(packed_completion)
     assert entry.envelope["task_id"] == "spec-task-7"
     assert entry.envelope["time"] == _EVENT_TIME
@@ -840,8 +882,8 @@ def test_sweep_refuses_invalid_archive_evidence(
         push_back=push_back,
         marker_job_id=marker_job_id,
     )
-    _worker_ref(data_root, uri)
-    assert _sweep(data_root, _DONE, publish=True) == 0
+    ref = _worker_ref(data_root, uri)
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
     assert _sentinel(data_root)["restored"] is False
     assert ob.pending(packed_completion) == []
     assert (
@@ -854,14 +896,14 @@ def test_sweep_copies_before_enqueuing(
 ):
     uri = _pack(data_root)
     _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
     def copy_failed(*_):
         raise OSError("copy failed")
 
     monkeypatch.setattr(vw, "_copy_spec_tree", copy_failed)
     monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
-    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
     assert _sentinel(data_root)["restored"] is False
     assert ob.pending(packed_completion) == []
 
@@ -892,8 +934,8 @@ def test_sweep_respects_job_failure_and_measured_zero(
     if usage is not None:
         archived["usage"] = usage
     _job_runs(tmp_path, uri, status=json.dumps(archived))
-    _worker_ref(data_root, uri)
-    rows = _Rows({"job-1": {"lifecycle_state": lifecycle}})
+    ref = _worker_ref(data_root, uri)
+    rows = _packed_rows(ref, lifecycle)
     assert _sweep(data_root, rows, publish=True) == 1
     (entry,) = ob.pending(packed_completion)
     assert entry.envelope["outcome"] == (
@@ -911,7 +953,7 @@ def test_sweep_retries_enqueue_and_marker_without_resetting_delivery(
 ):
     uri = _pack(data_root)
     _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
     monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
     enqueue = ob.enqueue
     write_sentinel = vw._write_sentinel
@@ -923,7 +965,7 @@ def test_sweep_retries_enqueue_and_marker_without_resetting_delivery(
 
     monkeypatch.setattr(ob, "enqueue", queue_unavailable)
     for _ in range(2):
-        assert _sweep(data_root, _DONE, publish=True) == 0
+        assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
         assert _sentinel(data_root) is None
     assert not (data_root / _SPEC_REL / vw._RESTORE_ATTEMPTS).exists()
 
@@ -932,12 +974,12 @@ def test_sweep_retries_enqueue_and_marker_without_resetting_delivery(
 
     monkeypatch.setattr(ob, "enqueue", enqueue)
     monkeypatch.setattr(vw, "_write_sentinel", marker_unavailable)
-    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
     assert ob.relay_once(lambda *_: False).failed == 1
     (retry,) = ob.pending(packed_completion)
     assert ids == [retry.id, retry.id]
     assert UUID(retry.id).version == 5
-    assert _sweep(data_root, _DONE, publish=True) == 0
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
     assert ob.pending(packed_completion) == [retry]
 
     delivered = []
@@ -949,17 +991,14 @@ def test_sweep_retries_enqueue_and_marker_without_resetting_delivery(
     future = datetime.now(UTC) + timedelta(days=1)
     assert ob.relay_once(accept, now=future).delivered == 1
     monkeypatch.setattr(vw, "_write_sentinel", write_sentinel)
-    assert _sweep(data_root, _DONE, publish=True) == 1
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
     assert ob.relay_once(accept).delivered == 1
     assert delivered == [(_EVENT_TIME, retry.id)] * 2
 
     next_uri = _pack(data_root, "job-2")
     _job_runs(tmp_path, next_uri, job_id="job-2", status=json.dumps(_TERMINAL))
-    _worker_ref(data_root, next_uri, "job-2")
-    assert (
-        _sweep(data_root, _Rows({"job-2": {"lifecycle_state": "done"}}), publish=True)
-        == 1
-    )
+    next_ref = _worker_ref(data_root, next_uri, "job-2")
+    assert _sweep(data_root, _packed_rows(next_ref), publish=True) == 1
     (next_entry,) = ob.pending(packed_completion)
     assert next_entry.id != retry.id
     assert next_entry.envelope["task_id"] == retry.envelope["task_id"]
@@ -973,14 +1012,14 @@ def test_sweep_does_not_restore_a_worker_ref_replaced_during_lookup(
 ):
     uri = _pack(data_root)
     _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
     class Redispatch(_Rows):
         async def get(self, job_id):
             _worker_ref(data_root, "s3://b/new-job", "job-2")
             return await super().get(job_id)
 
-    assert _sweep(data_root, Redispatch(_DONE.rows), publish=True) == 0
+    assert _sweep(data_root, Redispatch(_packed_rows(ref).rows), publish=True) == 0
     assert (
         data_root / _SPEC_REL / "status.json"
     ).read_text() == '{"status": "planned"}\n'
@@ -995,14 +1034,14 @@ def test_sweep_retries_a_copied_receipt_after_workspace_changes(
     spec = data_root / _SPEC_REL
     uri = _pack(data_root)
     _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
-    _worker_ref(data_root, uri)
+    ref = _worker_ref(data_root, uri)
 
     def queue_unavailable(*_, **__):
         raise OSError("outbox volume unavailable")
 
     with monkeypatch.context() as blocked:
         blocked.setattr(ob, "enqueue", queue_unavailable)
-        assert _sweep(data_root, _DONE, publish=True) == 0
+        assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
         assert _sentinel(data_root) is None
 
     newer_status = '{"status": "evaluating", "task_id": "newer"}'
@@ -1046,8 +1085,8 @@ def test_sweep_finishes_without_publication_when_gated_or_keyless(
     status = _TERMINAL | ({"project_id": "p" * 129} if key_refused else {})
     uri = _pack(data_root)
     _job_runs(tmp_path, uri, status=json.dumps(status))
-    _worker_ref(data_root, uri)
-    assert _sweep(data_root, _DONE, publish=publish) == 1
+    ref = _worker_ref(data_root, uri)
+    assert _sweep(data_root, _packed_rows(ref), publish=publish) == 1
     assert _sentinel(data_root)["restored"] is True
     assert ob.pending(packed_completion) == []
 

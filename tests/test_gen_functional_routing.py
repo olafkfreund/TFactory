@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 
 import pytest
+from agents import gen_functional as gf
 from agents.gen_functional import _apply_runtime_override, _resolve_client
 from phase_config import DEFAULT_PHASE_MODELS, resolve_model_id
 
@@ -30,6 +31,76 @@ def spec_dir(tmp_path: Path) -> Path:
 
 def _write_contract(spec_dir: Path, contract: dict) -> None:
     (spec_dir / "context" / "task_contract.json").write_text(json.dumps(contract))
+
+
+def test_verify_dispatch_uses_the_resolved_workspace_identity(tmp_path, monkeypatch):
+    root = tmp_path / "tfactory"
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(root))
+    monkeypatch.setenv("TFACTORY_VERIFY_EXEC", "kubejob")
+    monkeypatch.delenv("JOB_ID", raising=False)
+    calls = []
+
+    def dispatch(job_id, spec_dir, project_dir, correlation_key):
+        calls.append((job_id, correlation_key))
+        return True
+
+    monkeypatch.setattr(gf, "_run_dispatch_blocking", dispatch)
+    first = root / "workspaces" / "registered-one" / "specs" / "same-slug"
+    second = root / "workspaces" / "registered-two" / "specs" / "same-slug"
+    for spec in (first, second):
+        spec.mkdir(parents=True)
+        (spec / "status.json").write_text(
+            json.dumps(
+                {"project_id": "authored", "spec_id": "fake", "correlation_key": "one"}
+            )
+        )
+        assert gf._dispatch_verify_as_job_if_enabled(spec, tmp_path)
+    alias = tmp_path / "alias-slug"
+    alias.symlink_to(first, target_is_directory=True)
+    (first / "status.json").write_text('{"correlation_key": "two"}')
+    assert gf._dispatch_verify_as_job_if_enabled(alias, tmp_path)
+
+    (first_id, _), (second_id, _), (alias_id, correlation_key) = calls
+    assert first_id != second_id
+    assert alias_id == first_id
+    assert correlation_key == "two"
+
+    monkeypatch.setenv("JOB_ID", "agent-service:original")
+    assert gf._dispatch_verify_as_job_if_enabled(first, tmp_path)
+    assert calls[-1] == ("agent-service:original", "two")
+
+
+def test_verify_job_id_handles_delimiters_and_long_components(tmp_path, monkeypatch):
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("JOB_ID", raising=False)
+    base = tmp_path / "workspaces"
+    ids = {
+        gf._verify_job_id(base / project / "specs" / spec)
+        for project, spec in [("a:b", "c"), ("a", "b:c"), ("p" * 255, "s" * 255)]
+    }
+    assert len(ids) == 3
+    assert all(
+        job_id.startswith("spec-ingest:") and len(job_id) < 255 for job_id in ids
+    )
+
+
+def test_verify_job_id_keeps_legacy_ids_outside_the_exact_layout(tmp_path, monkeypatch):
+    root = tmp_path / "tfactory"
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(root))
+    monkeypatch.delenv("JOB_ID", raising=False)
+    outside = tmp_path / "tfactory-other" / "workspaces" / "p" / "specs" / "outside"
+    outside.mkdir(parents=True)
+    escape = root / "workspaces" / "p" / "specs" / "escape"
+    escape.parent.mkdir(parents=True)
+    escape.symlink_to(outside, target_is_directory=True)
+    for spec in (
+        outside,
+        escape,
+        root / "nested" / "workspaces" / "p" / "specs" / "nested-slug",
+        root / "workspaces" / "p" / "specs" / "parent" / "child",
+        tmp_path / "repo" / ".tfactory" / "specs" / "cli-slug",
+    ):
+        assert gf._verify_job_id(spec) == spec.name
 
 
 # ── _apply_runtime_override ────────────────────────────────────────────────

@@ -105,6 +105,8 @@ class TriageReport:
     delivery_error: str | None = None
     regenerated: tuple[dict[str, Any], ...] = ()
 
+    source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
     @property
     def accepted_count(self) -> int:
         """How many candidates the triage ACCEPTED (#1260). Independent of
@@ -183,6 +185,7 @@ def build_report(
     component_ref: str | None = None,
     delivery_error: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
+    source_suites: Sequence[dict[str, Any]] = (),
 ) -> TriageReport:
     """Construct a TriageReport from the Triager's commit-5 working set.
 
@@ -226,6 +229,7 @@ def build_report(
         component_ref=component_ref,
         delivery_error=delivery_error,
         regenerated=tuple(regenerated),
+        source_suites=tuple(source_suites),
     )
 
 
@@ -309,6 +313,11 @@ def _regenerated_to_json(entry: dict[str, Any]) -> dict[str, Any]:
         "replacement_quote": entry.get("replacement_quote"),
         "outcome": entry["outcome"],
         "reason": entry.get("reason"),
+        **(
+            {"split_evidence": True, "criterion": entry.get("criterion")}
+            if entry.get("split_evidence")
+            else {}
+        ),
     }
 
 
@@ -347,6 +356,8 @@ def render_json(report: TriageReport) -> str:
         "skipped": [_candidate_to_json(c, decisions) for c in report.skipped],
         "dedup_collisions": [_collision_to_json(c) for c in report.collisions],
     }
+    if report.source_suites:
+        doc["source_suites"] = list(report.source_suites)
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
@@ -582,6 +593,22 @@ def render_markdown(report: TriageReport) -> str:
         _section("Flagged", flagged_body),
         _section("Skipped", skipped_body),
         _section("Rejected", rejected_body),
+        *(
+            [
+                _section(
+                    "Checked-in pytest suites",
+                    "\n".join(
+                        f"- **{row['verdict']}** `{row['test_file']}` "
+                        f"({row['source_suite']['ac_id']}, "
+                        f"`{row['source_suite'].get('source_sha') or 'revision unavailable'}`) — "
+                        + "; ".join(row.get("reasons") or ())
+                        for row in report.source_suites
+                    ),
+                )
+            ]
+            if report.source_suites
+            else []
+        ),
         *(
             [_section("Discarded (test contradicts spec)", "\n".join(discarded_lines))]
             if discarded_lines

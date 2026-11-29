@@ -33,6 +33,7 @@ v0.1 Task 6 commits (all landed):
 
 import asyncio
 import functools
+import hashlib
 import json
 import logging as _logging
 import os
@@ -46,6 +47,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from agents.liveness_sweep import default_workspace_root
+from agents.source_suite import (
+    generated_path_conflicts,
+    required_suites,
+    validate_suite_plan,
+)
 from agents.workspace_status import now_iso, read_status, write_status_patch
 
 if TYPE_CHECKING:
@@ -496,6 +503,22 @@ def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
         )
 
 
+def _verify_job_id(spec_dir: Path) -> str:
+    explicit = os.environ.get("JOB_ID")
+    if explicit:
+        return explicit
+
+    try:
+        relative = spec_dir.resolve().relative_to(default_workspace_root().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return spec_dir.name
+    match relative.parts:
+        case ("workspaces", project_id, "specs", spec_id):
+            identity = json.dumps([project_id, spec_id]).encode()
+            return f"spec-ingest:{hashlib.sha256(identity).hexdigest()}"
+    return spec_dir.name
+
+
 def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> bool:
     """Dispatch the verify as a k8s Job when the kubejob split is enabled.
 
@@ -504,10 +527,8 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
     in-pod, or the kubejob dispatch fell back — fail-safe). Best-effort: any
     unexpected error falls back to in-pod rather than dropping the verify.
 
-    The durable job-state id is the canonical ``$JOB_ID`` the control plane keys
-    the row by (set by the web-server when it spawns this process); it falls back
-    to the spec id for CLI runs that don't set it. The Job writes its own terminal
-    row under this id, so the control plane reconciles by polling the same row.
+    The Job writes its terminal row under the same ID the control plane uses
+    for dispatch, whether supplied by AgentService or derived from the workspace.
     """
     try:
         from agents.verify_dispatch import (  # noqa: PLC0415 - lazy by design
@@ -518,7 +539,7 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
             return False
 
         status = _read_status(spec_dir)
-        job_id = os.environ.get("JOB_ID") or spec_dir.name
+        job_id = _verify_job_id(spec_dir)
         correlation_key = status.get("correlation_key") or status.get("issue_number")
         return _run_dispatch_blocking(job_id, spec_dir, project_dir, correlation_key)
     except Exception as exc:  # noqa: BLE001 — never drop the verify on a wiring error
@@ -644,7 +665,9 @@ def _committed_test_subtasks(
             if st.status != SubtaskStatus.COMPLETED:
                 continue
             files = _files_to_create(st)
-            if files and (spec_dir / files[0]).exists():
+            if getattr(st, "source_suite", None) or (
+                files and (spec_dir / files[0]).exists()
+            ):
                 committed.append(st)
     return committed
 
@@ -1147,7 +1170,8 @@ async def regenerate_test(
         files = subtask.get("files_to_create")
         original_id = subtask.get("id")
         if (
-            not isinstance(files, list)
+            subtask.get("source_suite") is not None
+            or not isinstance(files, list)
             or not files
             or not isinstance(files[0], str)
             or not original_id
@@ -1155,6 +1179,11 @@ async def regenerate_test(
         ):
             return None
         replacement = _regenerated_test_path(Path(files[0]))
+        reserved = {ref["path"] for ref in required_suites(task_dir).values()}
+        if generated_path_conflicts(
+            replacement.as_posix(), reserved, task_dir, project_dir
+        ):
+            return None
         test_path = task_dir / replacement
         task_root = await asyncio.to_thread(task_dir.resolve)
         if (
@@ -1427,7 +1456,7 @@ async def run_gen_functional(
             phase=f"gen_functional_{mode}_started",
         )
 
-        from test_plan import ImplementationPlan
+        from test_plan import ImplementationPlan, SubtaskStatus
 
         plan_file = spec_dir / "test_plan.json"
         if not plan_file.exists():
@@ -1440,6 +1469,7 @@ async def run_gen_functional(
             return False
 
         plan = ImplementationPlan.load(plan_file)
+        suites = validate_suite_plan(spec_dir, project_dir, plan.to_dict())
         pending = _collect_pending_subtasks(plan)
         if not pending:
             # (B) #707: no pending subtasks left, but earlier runs may have
@@ -1449,16 +1479,28 @@ async def run_gen_functional(
             # subtasks zero out a spec whose other tests are ready to run.
             committed = _committed_test_subtasks(spec_dir, plan)
             if committed:
+                partial = len(committed) > len(suites) or any(
+                    not st.source_suite and st.status == SubtaskStatus.STUCK
+                    for phase in plan.phases
+                    for st in phase.subtasks
+                )
                 _write_status_patch(
                     spec_dir,
                     status="generated",
-                    phase="gen_functional_partial_verify",
-                    tests_generated=len(committed),
-                    gen_functional_warnings=[
-                        f"partial plan: verifying {len(committed)} committed "
-                        "test(s); remaining subtasks are stuck (see "
-                        "replan_reasons)"
-                    ],
+                    phase=(
+                        "gen_functional_partial_verify"
+                        if partial
+                        else "gen_functional_complete"
+                    ),
+                    tests_generated=len(committed) - len(suites),
+                    gen_functional_warnings=(
+                        [
+                            f"partial plan: verifying {len(committed)} committed "
+                            "test(s); remaining subtasks are stuck (see replan_reasons)"
+                        ]
+                        if partial
+                        else []
+                    ),
                 )
                 _advance_to_evaluator(spec_dir, project_dir)
                 _advance_to_review(spec_dir, project_dir)
