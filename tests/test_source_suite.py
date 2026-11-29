@@ -1,0 +1,481 @@
+"""A required pytest suite uses the pinned checkout and stays outside writeback."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from agents import evaluator, gen_functional, nix_env, planner, triager
+from test_plan import ImplementationPlan, Lane, Phase, Subtask
+from tools.runners.kube_sandbox import JobRunResult
+
+REL = "checks/nested/test_wordfreq.py"
+CRITERION = f"`pytest -q` passes across `{REL}`."
+SUITE = """\
+from wordfreq import payload
+
+def test_json_words(expected):
+    assert payload() == expected
+"""
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+    git("init", "--quiet", "--template=")
+    (root / REL).parent.mkdir(parents=True)
+    (root / REL).write_text(SUITE)
+    (root / "checks/conftest.py").write_text(
+        'import pytest\n@pytest.fixture\ndef expected():\n    return [{"word": "cat", "count": 1}]\n'
+    )
+    (root / "wordfreq.py").write_text(
+        'def payload(): return [{"word": "cat", "count": 1}]\n'
+    )
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "fixture",
+    )
+    return root, git
+
+
+def _prepare(tmp_path, git, criterion=CRITERION, phases=()):
+    spec = tmp_path / "spec"
+    (spec / "context").mkdir(parents=True)
+    (spec / "context/source.json").write_text(
+        json.dumps(
+            {
+                "source_sha": git("rev-parse", "HEAD"),
+                "source_branch": "feature",
+            }
+        )
+    )
+    (spec / "context/aifactory_spec.md").write_text(
+        f"# Wordfreq\n\n## Verification\n\n- {criterion}\n"
+    )
+    ImplementationPlan(feature="Wordfreq", phases=list(phases)).save(
+        spec / "test_plan.json"
+    )
+    return spec
+
+
+def test_source_binding_preserves_other_criteria(tmp_path, project):
+    root, git = project
+    other = Subtask(
+        id="other",
+        description="Other criterion",
+        files_to_create=["tests/test_other.py"],
+    )
+    spec = _prepare(
+        tmp_path, git, phases=[Phase(1, "Other criterion", subtasks=[other])]
+    )
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    plan = ImplementationPlan.load(spec / "test_plan.json")
+    assert plan.phases[0].subtasks == [other]
+    assert "source_suite" not in other.to_dict()
+    suite = plan.phases[1].subtasks[0]
+    assert suite.source_suite == {
+        "ac_id": "AC#1",
+        "criterion": CRITERION,
+        "path": REL,
+        "source_sha": git("rev-parse", "HEAD"),
+    }
+    assert suite.files_to_create == []
+    assert suite.status.value == "completed"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/tests/test_wordfreq.py",
+        "../tests/test_wordfreq.py",
+        "-tests/test_wordfreq.py",
+        "missing/test_wordfreq.py",
+        r"C:\tests\test_wordfreq.py",
+    ],
+)
+def test_unsafe_or_missing_required_suite_is_refused(tmp_path, project, path):
+    root, git = project
+    spec = _prepare(tmp_path, git, f"Run pytest on `{path}`.")
+    assert planner._validate_emitted_plan(spec, root)[:2] == (
+        False,
+        "invalid_test_path",
+    )
+
+
+def test_links_and_untracked_suite_are_refused(tmp_path, project):
+    root, git = project
+    suite = root / REL
+    outside = tmp_path / "outside.py"
+    outside.write_text(SUITE)
+    suite.unlink()
+    suite.symlink_to(outside)
+    spec = _prepare(tmp_path, git)
+    assert planner._validate_emitted_plan(spec, root)[:2] == (
+        False,
+        "invalid_test_path",
+    )
+    untracked = suite.with_name("test_untracked.py")
+    untracked.write_text(SUITE)
+    (spec / "context/aifactory_spec.md").write_text(
+        f"## Acceptance Criteria\n- Run pytest on `{untracked.relative_to(root)}`.\n"
+    )
+    assert planner._validate_emitted_plan(spec, root)[:2] == (
+        False,
+        "invalid_test_path",
+    )
+
+
+def test_model_cannot_authorize_running_a_suite(tmp_path, project):
+    root, git = project
+    forged = Subtask(
+        id="forged",
+        description=CRITERION,
+        source_suite={
+            "ac_id": "AC#1",
+            "criterion": CRITERION,
+            "path": REL,
+        },
+    )
+    spec = _prepare(
+        tmp_path, git, "Emit JSON objects.", [Phase(1, CRITERION, subtasks=[forged])]
+    )
+    assert planner._validate_emitted_plan(spec, root)[:2] == (
+        False,
+        "invalid_test_path",
+    )
+
+
+@pytest.mark.asyncio
+async def test_shadow_output_is_refused_at_planning_and_generation(
+    tmp_path, project, monkeypatch
+):
+    root, git = project
+    spec = _prepare(tmp_path, git)
+    plan_path = spec / "test_plan.json"
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    plan = ImplementationPlan.load(plan_path)
+    plan.phases.append(
+        Phase(
+            2,
+            "Other criterion",
+            subtasks=[
+                Subtask(id="shadow", description="Generated", files_to_create=[REL]),
+            ],
+        )
+    )
+    plan.save(plan_path)
+    assert planner._validate_emitted_plan(spec, root)[:2] == (
+        False,
+        "invalid_test_path",
+    )
+    monkeypatch.setattr(
+        gen_functional, "_generate_one_subtask", lambda *_: pytest.fail("generated")
+    )
+    assert not await gen_functional.run_gen_functional(spec, root)
+    assert not (spec / REL).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["pass", "pairs", "empty", "skipped", "moved", "missing", "unavailable"]
+)
+async def test_evaluation_and_triage_keep_source_evidence_out_of_writeback(
+    tmp_path,
+    project,
+    monkeypatch,
+    case,
+):
+    root, git = project
+    if case in {"pairs", "empty", "skipped"}:
+        if case == "pairs":
+            (root / "wordfreq.py").write_text('def payload(): return [["cat", 1]]\n')
+        elif case == "empty":
+            (root / REL).write_text("# no tests\n")
+        else:
+            (root / REL).write_text(
+                "import pytest\n@pytest.mark.skip\ndef test_skipped(): pass\n"
+            )
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-qam",
+            case,
+        )
+    spec = _prepare(tmp_path, git)
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    if case == "moved":
+        source = spec / "context/source.json"
+        source.write_text(json.dumps({"source_sha": "a" * 40}))
+    elif case == "missing":
+        (root / REL).unlink()
+    elif case == "unavailable":
+        monkeypatch.setattr(evaluator, "_resolve_runner_fn", lambda *a, **kw: None)
+    shadow = spec / REL
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("raise AssertionError('generated namesake executed')\n")
+    status_before = git("status", "--porcelain")
+    blob_before = git("rev-parse", f"HEAD:{REL}")
+    dispatched = []
+    monkeypatch.setattr(
+        gen_functional, "_advance_to_evaluator", lambda *_: dispatched.append(True)
+    )
+    monkeypatch.setattr(gen_functional, "_advance_to_review", lambda *_: None)
+    monkeypatch.setattr(evaluator, "_advance_to_triager", lambda *_: None)
+    monkeypatch.setattr(evaluator, "_ensure_host_venv", lambda _: Path(sys.prefix))
+    monkeypatch.setattr(
+        evaluator, "_run_evaluator_session", lambda *_: pytest.fail("judge invoked")
+    )
+    monkeypatch.setenv("TFACTORY_VERIFY_BACKEND", "host")
+    monkeypatch.setenv("TFACTORY_RUNNER_MODE", "host")
+    monkeypatch.setenv("TFACTORY_TRIAGER_GIT_WRITE", "0")
+    monkeypatch.setattr(
+        "tools.git_writer.write_tests_to_branch",
+        lambda *_a, **_kw: pytest.fail("writeback"),
+    )
+    assert await gen_functional.run_gen_functional(spec, root)
+    assert dispatched == [True]
+    assert await evaluator.run_evaluator(spec, root)
+    [row] = json.loads((spec / "findings/verdicts.json").read_text())["verdicts"]
+    assert row["verdict"] == ("accept" if case == "pass" else "reject")
+    if case in {"pass", "pairs"}:
+        assert row["source_suite"]["executed"] == 1
+        assert row["source_suite"]["source_sha"] == git("rev-parse", "HEAD")
+        assert (spec / row["source_suite"]["junit"]).is_file()
+    assert await triager.run_triager(spec, root)
+    report = json.loads((spec / "findings/triage_report.json").read_text())
+    assert report["source_suites"] == [row]
+    assert report["committed"] == report["flagged"] == []
+    summary = json.loads((spec / "findings/ac_fidelity.json").read_text())
+    assert summary["acceptance"][0]["status"] == (
+        "verified" if case == "pass" else "unverified"
+    )
+    status = json.loads((spec / "status.json").read_text())
+    envelope = triager._build_completion_envelope(spec, status)
+    assert envelope["outcome"] == ("success" if case == "pass" else "failure")
+    assert git("status", "--porcelain") == status_before
+    assert git("rev-parse", f"HEAD:{REL}") == blob_before
+    assert "generated namesake" in shadow.read_text()
+
+
+def test_nix_runner_preserves_source_path_and_ignores_generated_namesake(
+    tmp_path, project, monkeypatch
+):
+    root, git = project
+    spec = _prepare(tmp_path, git)
+    monkeypatch.setattr(nix_env, "has_nix_env", lambda *_: True)
+    monkeypatch.setattr(nix_env, "materialize_flake", lambda *a, **kw: True)
+
+    class Sandbox:
+        def run(self, commands, *, workdir=None, timeout=300):
+            scratch = Path(workdir)
+            assert (scratch / REL).read_text() == SUITE
+            assert (scratch / "checks/conftest.py").is_file()
+            assert not (scratch / "tests/test_wordfreq.py").exists()
+            assert (
+                f"python -m pytest '{REL}' " in (scratch / "_tf_nix_job.sh").read_text()
+            )
+            return JobRunResult(ok=True, exit_code=0, output="__PYTEST_EXIT=0\n")
+
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", Sandbox)
+    (spec / "tests").mkdir()
+    (spec / "tests/test_wordfreq.py").write_text("assert False")
+    result = nix_env.run_pytest_lane_via_nix(
+        spec,
+        root,
+        root / REL,
+        source_revision=git("rev-parse", "HEAD"),
+    )
+    assert result is not None and result.returncode == 0
+    assert git("status", "--porcelain") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [False, True])
+async def test_split_top_zero_repair_executes_the_negative_boundary(
+    tmp_path,
+    project,
+    monkeypatch,
+    broken,
+):
+    approved = "`--top 0` succeeds with no rows; a negative `--top` exits 2."
+    project, _ = project
+    spec = tmp_path / "spec"
+    (spec / "findings").mkdir(parents=True)
+    (spec / "tests").mkdir()
+    verdicts = spec / "findings/verdicts.json"
+    (spec / "context").mkdir()
+    (spec / "context/aifactory_spec.md").write_text(
+        f"## Acceptance Criteria\n- {approved}\n"
+    )
+    product = project / "product.py"
+    product.write_text(
+        "def status(top):\n"
+        + ("    return 0\n" if broken else "    return 2 if top < 0 else 0\n")
+    )
+    st = {
+        "id": "original",
+        "lane": "unit",
+        "status": "completed",
+        "language": "python",
+        "rationale": approved,
+        "files_to_create": ["tests/test_original.py"],
+    }
+    (spec / "test_plan.json").write_text(
+        json.dumps(
+            {
+                "phases": [{"name": f"AC#1: {approved}", "subtasks": [st]}],
+            }
+        )
+    )
+    original = spec / st["files_to_create"][0]
+    original.write_text(
+        "from product import status\n"
+        "def test_top():\n"
+        "    assert status(0) == 2\n"
+        "    assert status(-1) == 2\n"
+    )
+    calls = []
+
+    async def judge(spec_dir, project_dir, prompt, verbose):
+        calls.append(prompt)
+        pass2 = len(calls) > 3
+        if pass2:
+            assert "requires_criterion_quote" in prompt
+            # Even a fresh majority accept cannot override failed execution.
+            row = {
+                "test_id": "original-regen1",
+                "verdict": "accept",
+                "acceptance_criterion": approved,
+            }
+        else:
+            row = {
+                "test_id": "original",
+                "test_file": "tests/test_original.py",
+                "verdict": "flag" if len(calls) == 2 else "reject",
+            }
+            if len(calls) == 3:
+                row["spec_contradiction"] = {"criterion": approved}
+        doc = {"verdicts": [row]}
+        verdicts.write_text(json.dumps(doc))
+        return doc, "", ""
+
+    async def generate(spec_dir, subtask, brief, *, project_dir, verbose):
+        assert f"Quoted AC: {approved}" in brief
+        relative = "tests/test_original_regen1.py"
+        (spec_dir / relative).write_text(
+            original.read_text().replace("status(0) == 2", "status(0) == 0")
+        )
+        return gen_functional.GeneratedTest(
+            "original-regen1",
+            relative,
+            dict(subtask, id="original-regen1", files_to_create=[relative]),
+        )
+
+    monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
+    monkeypatch.setenv("TFACTORY_VERDICT_VOTES", "3")
+    monkeypatch.setenv("TFACTORY_VERIFY_BACKEND", "host")
+    monkeypatch.setenv("TFACTORY_RUNNER_MODE", "host")
+    monkeypatch.setattr(evaluator, "_ensure_host_venv", lambda _: Path(sys.prefix))
+    monkeypatch.setattr(evaluator, "_judge_once", judge)
+    monkeypatch.setattr(gen_functional, "regenerate_test", generate)
+    assert await evaluator.run_evaluator(spec, project)
+    doc = json.loads(verdicts.read_text())
+    [row] = doc["verdicts"]
+    [audit] = doc["regenerated"]
+    assert len(calls) == 6
+    assert audit["split_evidence"]
+    assert audit["quoted_ac"] == approved
+    if broken:
+        assert row["test_id"] == "original"
+        assert row["verdict"] == "reject"
+        assert audit["outcome"] == "kept_reject"
+    else:
+        assert row["test_id"] == "original-regen1"
+        assert row["verdict"] == "accept"
+        assert audit["outcome"] == "replaced"
+        assert audit["replacement_quote"] == approved
+
+
+@pytest.mark.asyncio
+async def test_mixed_run_writes_generated_tests_and_required_red_still_blocks(
+    tmp_path,
+    project,
+    monkeypatch,
+):
+    root, git = project
+    generated = Subtask(
+        id="generated",
+        description="other criterion",
+        lane=Lane.UNIT,
+        language="python",
+        framework="pytest",
+        files_to_create=["tests/test_generated.py"],
+    )
+    generated.complete()
+    spec = _prepare(
+        tmp_path, git, phases=[Phase(1, "Other criterion", subtasks=[generated])]
+    )
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    (root / REL).unlink()
+    (spec / "tests").mkdir()
+    (spec / generated.files_to_create[0]).write_text("def test_other(): assert True\n")
+    monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
+    monkeypatch.setenv("TFACTORY_VERDICT_VOTES", "1")
+    monkeypatch.setenv("TFACTORY_VERIFY_BACKEND", "host")
+    monkeypatch.setenv("TFACTORY_TRIAGER_GIT_WRITE", "0")
+    monkeypatch.setattr(
+        evaluator,
+        "_build_signal_bundle",
+        lambda *_: evaluator.EvaluatorSignals(
+            "generated",
+            spec / generated.files_to_create[0],
+            "other",
+            "other",
+        ),
+    )
+
+    async def judge(spec_dir, project_dir, prompt, verbose):
+        doc = {
+            "verdicts": [
+                {
+                    "test_id": "generated",
+                    "test_file": generated.files_to_create[0],
+                    "verdict": "accept",
+                }
+            ]
+        }
+        path = spec_dir / "findings/verdicts.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(doc))
+        return doc, "", ""
+
+    monkeypatch.setattr(evaluator, "_judge_once", judge)
+    assert await evaluator.run_evaluator(spec, root)
+    assert await triager.run_triager(spec, root)
+    status = json.loads((spec / "status.json").read_text())
+    assert status["git_writer"]["committed_paths"] == generated.files_to_create
+    assert status["source_suites_failed"] == 1
+    assert triager._build_completion_envelope(spec, status)["outcome"] == "failure"

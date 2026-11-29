@@ -42,6 +42,11 @@ from agents.completion_envelope import (
 )
 from agents.confidence import add_system_reason
 from agents.run_guard import ceiling_exceeded
+from agents.source_suite import (
+    generated_path_conflicts,
+    pinned_revision,
+    required_suites,
+)
 from agents.workspace_status import (
     anchor_stage_task,
     now_iso,
@@ -571,7 +576,10 @@ def _zero_tests_verdict(status: dict[str, Any]) -> tuple[str, str] | None:
     absent is not the same measurement as zero, and ``no_evidence`` covers the
     verdict-free case on its own.
     """
-    if _int_or_none(status.get("tests_generated")) != 0:
+    if (
+        status.get("source_suites_passed")
+        or _int_or_none(status.get("tests_generated")) != 0
+    ):
         return None
     reason = status.get("verify_skip_reason")
     if isinstance(reason, str) and reason.strip():
@@ -660,8 +668,10 @@ def _status_verdict(
     the stage AFTER: a run that accepted tests and then failed to commit them has
     verdicts and non-zero counts, so neither rule above can see it.
     """
+    if status.get("source_suites_failed"):
+        return "failure", "source_suite_failed: required pytest suite did not pass"
     if status_value == "triaged":
-        accepted = evidence["accepted"]
+        accepted = evidence["accepted"] - int(status.get("source_suites_passed") or 0)
         flagged = evidence["flagged"]
         rejected = evidence["rejected"]
         if max(evidence["verdicts"], accepted, flagged, rejected) <= 0:
@@ -816,6 +826,8 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
         "committed_count",
         "flagged_count",
         "rejected_count",
+        "source_suites_passed",
+        "source_suites_failed",
         "verdicts_count",
         "dedup_collision_count",
         # Judge majority-vote split summary (#649 calibration hook); present
@@ -1290,6 +1302,57 @@ def _resolve_test_source(spec_dir: Path, test_file: str) -> tuple[str, str]:
     return "", test_file
 
 
+def _source_suite_evidence(
+    spec_dir: Path,
+    verdicts: list[dict[str, Any]],
+    refs: dict[str, dict[str, str]],
+) -> list[dict[str, Any]]:
+    if not refs:
+        return []
+    try:
+        sha = pinned_revision(spec_dir)
+    except ValueError:
+        sha = None
+    rows = []
+    for tid, ref in refs.items():
+        matches = [
+            row
+            for row in verdicts
+            if row.get("test_id") == tid and row.get("test_file") == ref["path"]
+        ]
+        row = matches[0] if len(matches) == 1 else {}
+        evidence = row.get("source_suite")
+        if (
+            isinstance(evidence, dict)
+            and all(evidence.get(key) == value for key, value in ref.items())
+            and (
+                row.get("verdict") == "reject"
+                or (
+                    row.get("verdict") == "accept"
+                    and sha is not None
+                    and evidence.get("source_sha") == sha
+                    and evidence.get("returncode") == 0
+                    and evidence.get("failed") == 0
+                    and type(evidence.get("executed")) is int
+                    and evidence["executed"] > 0
+                )
+            )
+        ):
+            rows.append(row)
+            continue
+        rows.append(
+            {
+                "test_id": tid,
+                "test_file": ref["path"],
+                "lane": "unit",
+                "verdict": "reject",
+                "reasons": ["required pytest suite evidence is missing or invalid"],
+                "source_suite": dict(ref, source_sha=sha),
+            }
+        )
+    return rows
+
+
 def _build_candidates(spec_dir: Path, verdicts: list) -> list:
     """Wrap each well-formed verdict as a TriageCandidate (with its source)."""
     from agents.triage_dedup import TriageCandidate
@@ -1385,6 +1448,7 @@ def _render_and_write_report(
     decisions,
     delivery_error: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
+    source_suites: Sequence[dict[str, Any]] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1418,6 +1482,7 @@ def _render_and_write_report(
         component_ref=component_ref,
         delivery_error=delivery_error,
         regenerated=regenerated,
+        source_suites=source_suites,
     )
     findings_dir = spec_dir / "findings"
     findings_dir.mkdir(parents=True, exist_ok=True)
@@ -1475,7 +1540,7 @@ def _detect_criterion_conflicts(
         return []
 
 
-def _write_ac_fidelity(spec_dir, committed, flagged, rejects) -> dict:
+def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) -> dict:
     """Build + write the per-AC fidelity ledger (findings/ac_fidelity.{json,md}).
 
     Maps the triager's own accept/flag/reject decisions back to the plan's
@@ -1510,6 +1575,7 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects) -> dict:
                 for c in rejects
             ]
         )
+        verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were
         # never acceptance criteria and so were never verified (#855).
         try:
@@ -1785,7 +1851,7 @@ def _maybe_harvest(spec_dir, project_dir, keepers) -> None:
         _triage_log.warning("triager: template harvest failed (non-fatal): %s", exc)
 
 
-async def run_triager(
+async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and report side effects
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -1836,9 +1902,25 @@ async def run_triager(
         # the verification block / completion envelope are read.
         _record_val3_side_effect(spec_dir)
         _run_dependency_review_side_effect(spec_dir, project_dir)
-        candidates = _build_candidates(spec_dir, verdicts)
+        refs = required_suites(spec_dir)
+        source_suites = _source_suite_evidence(spec_dir, verdicts, refs)
+        reserved = {ref["path"] for ref in refs.values()}
+        candidates = _build_candidates(
+            spec_dir,
+            [
+                row
+                for row in verdicts
+                if row.get("test_id") not in refs
+                and not generated_path_conflicts(
+                    row.get("test_file") or "",
+                    reserved,
+                    spec_dir,
+                    project_dir,
+                )
+            ],
+        )
 
-        if not candidates:
+        if not (candidates or source_suites):
             # No verdicts at all — empty pass.
             _write_empty_report(spec_dir, mode, regenerated)
             _write_status_patch(
@@ -1883,10 +1965,13 @@ async def run_triager(
             decisions,
             delivery_error=delivery_error,
             regenerated=regenerated,
+            source_suites=source_suites,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
-        ac_summary = _write_ac_fidelity(spec_dir, committed, flagged, rejects)
+        ac_summary = _write_ac_fidelity(
+            spec_dir, committed, flagged, rejects, source_suites
+        )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
         # policy).
@@ -1923,10 +2008,12 @@ async def run_triager(
         # #1260: two distinct concepts, two distinct names. `accepted_count` is
         # what triage decided; `committed_count` is what landed on the branch.
         # A failed write means nothing landed, whatever was accepted.
-        accepted_count = len(committed)
-        committed_count = 0 if delivery_error else accepted_count
+        source_passed = sum(row["verdict"] == "accept" for row in source_suites)
+        source_failed = len(source_suites) - source_passed
+        accepted_count = len(committed) + source_passed
+        committed_count = 0 if delivery_error else len(committed)
         flagged_count = len(flagged)
-        rejected_count = len(rejects)
+        rejected_count = len(rejects) + source_failed
         # A verdict is terminal even if no test landed. The completion
         # envelope carries product and delivery failures.
         final_status = (
@@ -1935,11 +2022,15 @@ async def run_triager(
             else "triaged_empty"
         )
         triager_warnings = _triaged_empty_warnings(
-            final_status, accepted_count, flagged_count, rejected_count, ac_summary
+            final_status,
+            len(committed),
+            flagged_count,
+            len(rejects),
+            ac_summary if not source_suites else {},
         )
         if delivery_error:
             triager_warnings.append(
-                f"delivery failed: {accepted_count} accepted test(s) were NOT "
+                f"delivery failed: {len(committed)} accepted test(s) were NOT "
                 f"committed and reached no branch — {delivery_error}"
             )
         for _w in triager_warnings:
@@ -1952,6 +2043,14 @@ async def run_triager(
             committed_count=committed_count,
             rejected_count=rejected_count,
             flagged_count=flagged_count,
+            **(
+                {
+                    "source_suites_passed": source_passed,
+                    "source_suites_failed": source_failed,
+                }
+                if source_suites
+                else {}
+            ),
             ac_fidelity=ac_summary,
             dedup_collision_count=len(dedup_result.collisions),
             git_writer=git_result_summary,
