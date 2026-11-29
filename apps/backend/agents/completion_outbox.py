@@ -341,7 +341,7 @@ def relay_once(
                 try:
                     path.unlink()
                 except OSError:
-                    pass
+                    logger.warning("completion_outbox: cleanup failed for %s", entry.id)
                 stats.delivered += 1
                 continue
 
@@ -358,7 +358,9 @@ def relay_once(
             try:
                 _atomic_write(path, entry.to_dict())
             except OSError:
-                pass
+                logger.warning(
+                    "completion_outbox: retry state write failed for %s", entry.id
+                )
             stats.failed += 1
 
     if stats.delivered or stats.failed or stats.dead_lettered:
