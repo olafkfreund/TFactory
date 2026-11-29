@@ -757,6 +757,22 @@ def test_manifest_omits_sdk_env_when_unset(monkeypatch):
     assert "ANTHROPIC_MODEL" not in env_names
 
 
+def test_manifest_keeps_completion_settings_in_the_web_process(monkeypatch):
+    settings = {
+        "APP_COMPLETION_RELAY_ENABLED": "true",
+        "APP_API_TOKEN": "web-only-test-token",
+        "TFACTORY_COMPLETION_OUTBOX": "true",
+        "TFACTORY_COMPLETION_WEBHOOK": "https://sink.invalid/events",
+        "TFACTORY_COMPLETION_WEBHOOK_TIMEOUT": "5",
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    manifest = build_verify_job_manifest(_cfg())
+    assert set(settings).isdisjoint(e["name"] for e in _env_of(manifest))
+    assert settings["APP_API_TOKEN"] not in repr(manifest)
+    assert settings["TFACTORY_COMPLETION_WEBHOOK"] not in repr(manifest)
+
+
 async def test_dispatch_propagates_oauth_env_to_applied_job(monkeypatch, store):
     # End-to-end: the applied verify Job manifest carries the OAuth credential the
     # evaluator needs — the round-4 fix for the 'No OAuth token found' Failed Job.
@@ -1752,17 +1768,20 @@ async def test_false_pack_toggle_still_packs(monkeypatch, store, tmp_path):
 async def test_reconcile_tick_runs_the_restore_sweep(store, monkeypatch):
     """The sweep is only useful if the 15 s tick actually calls it — with the
     same store and the data root the packs were made against."""
-    calls: list[tuple[object, str]] = []
+    calls: list[tuple[object, str, bool]] = []
 
-    async def _sweep(s, data_root):
-        calls.append((s, data_root))
+    async def _sweep(s, data_root, *, publish_completion):
+        calls.append((s, data_root, publish_completion))
         return 0
 
     monkeypatch.setattr(vd, "restore_packed_workspaces_once", _sweep)
     await vd.reconcile_and_reap_once(
-        store=store, probe_fn=await _probe({}), data_root="/data"
+        store=store,
+        probe_fn=await _probe({}),
+        data_root="/data",
+        publish_completion=True,
     )
-    assert calls == [(store, "/data")]
+    assert calls == [(store, "/data", True)]
 
 
 # Factory#1959 slice 1: the model-provider credentials a dispatched verify Job
