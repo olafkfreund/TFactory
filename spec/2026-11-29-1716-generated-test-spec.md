@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1716
 intent: intent/2026-11-29-1716-generated-test-spec.md
 ---
