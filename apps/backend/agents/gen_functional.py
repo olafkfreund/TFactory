@@ -1457,7 +1457,7 @@ async def run_gen_functional(
             phase=f"gen_functional_{mode}_started",
         )
 
-        from test_plan import ImplementationPlan
+        from test_plan import ImplementationPlan, SubtaskStatus
 
         plan_file = spec_dir / "test_plan.json"
         if not plan_file.exists():
@@ -1480,12 +1480,17 @@ async def run_gen_functional(
             # subtasks zero out a spec whose other tests are ready to run.
             committed = _committed_test_subtasks(spec_dir, plan)
             if committed:
+                partial = len(committed) > len(suites) or any(
+                    not st.source_suite and st.status == SubtaskStatus.STUCK
+                    for phase in plan.phases
+                    for st in phase.subtasks
+                )
                 _write_status_patch(
                     spec_dir,
                     status="generated",
                     phase=(
                         "gen_functional_partial_verify"
-                        if len(committed) > len(suites)
+                        if partial
                         else "gen_functional_complete"
                     ),
                     tests_generated=len(committed) - len(suites),
@@ -1494,7 +1499,7 @@ async def run_gen_functional(
                             f"partial plan: verifying {len(committed)} committed "
                             "test(s); remaining subtasks are stuck (see replan_reasons)"
                         ]
-                        if len(committed) > len(suites)
+                        if partial
                         else []
                     ),
                 )

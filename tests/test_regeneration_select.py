@@ -358,11 +358,14 @@ def test_verdict_validator_rejects_invalid_contradiction(
     ],
 )
 def test_split_replacement_requires_current_accepts_on_the_same_criterion(replacement):
-    from agents.regeneration import split_replacement_accepted
+    from agents.regeneration import split_replacement_quote
 
     matched = _vote(verdict="accept", acceptance_criterion=AC)
     docs = [matched, _vote(**replacement), _vote()]
-    assert not split_replacement_accepted("test-a", docs, [AC, OTHER_AC], AC)
-    assert split_replacement_accepted(
-        "test-a", [matched, matched, _vote()], [AC, OTHER_AC], AC
+    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], AC) is None
+    assert (
+        split_replacement_quote(
+            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], AC
+        )
+        == AC
     )

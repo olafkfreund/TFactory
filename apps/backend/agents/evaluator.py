@@ -575,8 +575,7 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 source_revision=source_revision,
             )
             if nix_res is not None:
-                _with_durable_artifacts(spec_dir, artifact_key, nix_res)
-                return nix_res
+                return _with_durable_artifacts(spec_dir, artifact_key, nix_res)
         elif Path("tests", test_file.name).as_posix() in reserved:
             raise ValueError("generated pytest staging targets a required source suite")
         scratch = Path(_tmp.mkdtemp(prefix="tf-pytest-"))
@@ -4005,22 +4004,16 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
         entry["reason"] = reason
         if not counts:
             continue
-        if entry.get("split_evidence") and (
-            row.get("verdict") != "accept"
-            or cap_at_flag
-            or not regeneration.split_replacement_accepted(
-                gen.test_id,
-                docs2,
-                approved_ac,
-                entry["criterion"],
-            )
-        ):
-            entry["reason"] = (
-                "replacement lacked a fresh accept on the same approved criterion"
-            )
-            continue
         if entry.get("split_evidence"):
-            entry["replacement_quote"] = row["acceptance_criterion"]
+            quote = regeneration.split_replacement_quote(
+                gen.test_id, docs2, approved_ac, entry["criterion"]
+            )
+            if row.get("verdict") != "accept" or cap_at_flag or quote is None:
+                entry["reason"] = (
+                    "replacement lacked a fresh accept on the same approved criterion"
+                )
+                continue
+            entry["replacement_quote"] = quote
         replacement = dict(
             row,
             test_id=gen.test_id,

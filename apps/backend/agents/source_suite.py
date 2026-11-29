@@ -18,10 +18,11 @@ from spec_sources import (
     SpecSourceError,
     _outside_fences,
     parse_markdown,
+    verbatim_body,
 )
 
 _REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
-_TEST_PATH = re.compile(r"(?<![\w.])[^\s`'\"<>|;(),]+\.py\b")
+_TEST_PATH = re.compile(r"(?<![\w.])[^\s`'\"<>|;(),\[\]]+\.py\b")
 _REQUIRE = re.compile(
     r"\b(?:pytest|pass(?:es|ing)?|run(?:s|ning)?|execute[sd]?)\b", re.I
 )
@@ -44,13 +45,19 @@ def approved_criteria(spec_dir: Path) -> list[tuple[str, str]]:
         )
 
     # Intent/spec/plan documents express approved acceptance checks under Verification.
-    verification = False
-    for line in _outside_fences(spec.splitlines()):
+    verification_level = 0
+    for line in _outside_fences((verbatim_body(spec) or spec).splitlines()):
         heading = _HEADING.match(line)
         if heading:
-            verification = heading.group(1).strip().lower() == "verification"
+            level = len(line.lstrip().split(maxsplit=1)[0])
+            if heading.group(1).strip().lower() == "verification":
+                verification_level = level
+            elif level <= verification_level:
+                verification_level = 0
         elif (
-            verification and (bullet := _BULLET.match(line)) and bullet[1] not in texts
+            verification_level
+            and (bullet := _BULLET.match(line))
+            and bullet[1] not in texts
         ):
             texts.append(bullet[1])
     return [(f"AC#{i}", text) for i, text in enumerate(texts, 1)]

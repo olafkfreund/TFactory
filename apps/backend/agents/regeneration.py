@@ -147,30 +147,33 @@ def _split_contradiction(  # noqa: PLR0911 - reject each malformed or ambiguous 
     )
 
 
-def split_replacement_accepted(
+def split_replacement_quote(
     test_id: str,
     vote_docs: Sequence[Mapping[str, Any] | None],
     ac_texts: Sequence[str],
     criterion: str,
-) -> bool:
-    """Require a majority of fresh accepts to identify the same approved AC."""
-    count = 0
+) -> str | None:
+    """Return a quote when a majority of fresh accepts identify the approved AC."""
+    quotes: list[str] = []
     for doc in vote_docs:
         rows = doc.get("verdicts") if isinstance(doc, Mapping) else None
         if not isinstance(rows, list):
-            return False
+            return None
         matches = [
             r for r in rows if isinstance(r, dict) and r.get("test_id") == test_id
         ]
         if len(matches) != 1 or matches[0].get("judged") is False:
-            return False
+            return None
         row = matches[0]
         if row.get("verdict") == "accept":
-            match = matching_criterion(row.get("acceptance_criterion"), ac_texts)
-            if match != criterion:
-                return False
-            count += 1
-    return count > len(vote_docs) // 2
+            quote = row.get("acceptance_criterion")
+            if (
+                not isinstance(quote, str)
+                or matching_criterion(quote, ac_texts) != criterion
+            ):
+                return None
+            quotes.append(quote)
+    return quotes[0] if len(quotes) > len(vote_docs) // 2 else None
 
 
 def _candidate(  # noqa: PLR0911 - distinct evidence required per reject class

@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 from agents import evaluator, gen_functional, nix_env, planner, triager
-from test_plan import ImplementationPlan, Lane, Phase, Subtask
+from spec_sources import ingest, write_spec_markdown
+from test_plan import ImplementationPlan, Lane, Phase, Subtask, SubtaskStatus
+from tools.runners.docker_runner import DockerRunResult
 from tools.runners.kube_sandbox import JobRunResult
 
 REL = "checks/nested/test_wordfreq.py"
@@ -98,6 +100,36 @@ def test_source_binding_preserves_other_criteria(tmp_path, project):
     }
     assert suite.files_to_create == []
     assert suite.status.value == "completed"
+
+
+def test_normalized_ingest_retains_nested_verification_suite(tmp_path, project):
+    root, git = project
+    spec = _prepare(tmp_path, git)
+    document = (
+        "# Wordfreq\n\n## Verification\n\n### Automated tests\n\n"
+        f"- Run pytest on [the suite]({REL}).\n\n"
+        "## Acceptance Criteria\n\n- Emit JSON objects.\n"
+    )
+    write_spec_markdown(ingest(document), spec / "context")
+    ok, _, plan = planner._validate_emitted_plan(spec, root)
+    assert ok
+    [suite] = [task.source_suite for phase in plan.phases for task in phase.subtasks]
+    assert suite["path"] == REL
+
+
+async def test_stuck_generation_is_reported_with_a_source_suite(
+    tmp_path, project, monkeypatch
+):
+    root, git = project
+    stuck = Subtask(id="other", description="Other", status=SubtaskStatus.STUCK)
+    spec = _prepare(tmp_path, git, phases=[Phase(1, "Other", subtasks=[stuck])])
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    monkeypatch.setattr(gen_functional, "_advance_to_evaluator", lambda *_: None)
+    monkeypatch.setattr(gen_functional, "_advance_to_review", lambda *_: None)
+    assert await gen_functional.run_gen_functional(spec, root)
+    status = json.loads((spec / "status.json").read_text())
+    assert status["phase"] == "gen_functional_partial_verify"
+    assert "remaining subtasks are stuck" in status["gen_functional_warnings"][0]
 
 
 @pytest.mark.parametrize(
@@ -312,6 +344,28 @@ def test_nix_runner_preserves_source_path_and_ignores_generated_namesake(
     assert git("status", "--porcelain") == ""
 
 
+def test_nix_suite_verdict_uses_durably_copied_junit(tmp_path, project, monkeypatch):
+    root, git = project
+    spec = _prepare(tmp_path, git)
+    ok, _, plan = planner._validate_emitted_plan(spec, root)
+    assert ok
+    [task] = evaluator._completed_functional_subtasks(plan.to_dict())
+    junit = tmp_path / "nix-junit.xml"
+    junit.write_text(
+        '<testsuite tests="1" failures="0" errors="0">'
+        '<testcase name="test_json_words" />'
+        "</testsuite>"
+    )
+    monkeypatch.setattr(
+        evaluator,
+        "_maybe_nix_verify",
+        lambda *a, **kw: DockerRunResult(0, junit_xml_path=junit),
+    )
+    verdict = evaluator._build_source_suite_bundle(spec, root, task).source_verdict
+    assert verdict["verdict"] == "accept"
+    assert (spec / verdict["source_suite"]["junit"]).read_text() == junit.read_text()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("broken", [False, True])
 async def test_split_top_zero_repair_executes_the_negative_boundary(
@@ -364,6 +418,7 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
         pass2 = len(calls) > 3
         if pass2:
             assert "requires_criterion_quote" in prompt
+            assert '"quoted_ac"' not in prompt
             # Even a fresh majority accept cannot override failed execution.
             row = {
                 "test_id": "original-regen1",
@@ -400,6 +455,15 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
     monkeypatch.setenv("TFACTORY_RUNNER_MODE", "host")
     monkeypatch.setattr(evaluator, "_ensure_host_venv", lambda _: Path(sys.prefix))
     monkeypatch.setattr(evaluator, "_judge_once", judge)
+    judge_replacements = evaluator._judge_replacements
+
+    async def remove_merged_quotes(*args, **kwargs):
+        merged, votes = await judge_replacements(*args, **kwargs)
+        for row in merged["verdicts"]:
+            row.pop("acceptance_criterion", None)
+        return merged, votes
+
+    monkeypatch.setattr(evaluator, "_judge_replacements", remove_merged_quotes)
     monkeypatch.setattr(gen_functional, "regenerate_test", generate)
     assert await evaluator.run_evaluator(spec, project)
     doc = json.loads(verdicts.read_text())
