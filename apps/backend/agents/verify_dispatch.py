@@ -1660,6 +1660,20 @@ async def restore_packed_workspaces_once(
             record = await store.get(job_id)
             if record is None or not is_terminal_record(record):
                 continue  # still running: its push-back has not happened yet
+            durable_ref = record.get("worker_ref")
+            if (
+                not isinstance(durable_ref, dict)
+                or not ref.get("spec_dir")
+                or durable_ref.get("spec_dir") != ref["spec_dir"]
+                or durable_ref.get("workspace_uri") != ref["workspace_uri"]
+            ):
+                _log.warning(
+                    "[verify-dispatch] durable worker ownership mismatch for "
+                    "job_id=%s spec_dir=%s; workspace restore remains pending",
+                    job_id,
+                    spec_dir,
+                )
+                continue
             ok = await asyncio.to_thread(
                 _restore_current_packed_spec,
                 spec_dir,
