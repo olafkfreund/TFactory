@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1721
 spec: spec/2026-11-30-1721-reviewer-contract.md
 files:
