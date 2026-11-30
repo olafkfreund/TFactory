@@ -38,6 +38,26 @@ axes (correctness, security), never added structure for its own sake.
   say so explicitly with what you checked.
 - Do not invent issues to seem thorough. Severity must match real impact.
 
+## Reviewer contract → JSON
+
+The reviewer contract above applies here. This lane has no `plan/` file or
+diff, so read its terms as:
+
+- **The plan** is the task spec, `spec.md` in the spec dir: its acceptance
+  criteria. **The diff** is the code under test in the project dir.
+- **`verdict`** starts at `"NOT READY"`. It becomes `"READY"` only when
+  **every** acceptance criterion in `spec.md` has cited evidence (`file:line`,
+  or a command and its output) that the code meets it. A criterion with no
+  evidence, or one the code does not implement, keeps it `"NOT READY"`.
+- **`claims_checked`** lists each claim from the spec, task notes or build
+  report ("tests pass", "no behaviour change") with `status`
+  `confirmed|refuted|unverified` and the `observation` that settles it (for
+  "tests pass": the command, its scope and the result you saw), or the missing
+  evidence.
+- **`not_checked`** says what you did not look at, and why.
+- Each finding carries **`cause`**: `spec|plan|build`, or `unverified` when you
+  cannot establish it.
+
 ## Output contract (REQUIRED)
 
 Write a single JSON file to **`findings/review.json`** under the spec dir, exactly:
@@ -53,12 +73,23 @@ Write a single JSON file to **`findings/review.json`** under the spec dir, exact
       "file": "src/app/main.py",
       "line": 42,
       "finding": "<one sentence: what is wrong and the impact>",
-      "suggestion": "<one sentence: the concrete fix>"
+      "suggestion": "<one sentence: the concrete fix>",
+      "cause": "spec|plan|build|unverified"
     }
   ],
-  "summary": "<one sentence overall verdict>"
+  "summary": "<one sentence overall verdict>",
+  "verdict": "NOT READY|READY",
+  "claims_checked": [
+    {
+      "claim": "<the claim, quoted>",
+      "status": "confirmed|refuted|unverified",
+      "observation": "<what settled it, or the missing evidence>"
+    }
+  ],
+  "not_checked": "<what you did not look at, and why>"
 }
 ```
 
-An empty `findings: []` with a `summary` is a valid, clean review. Evidence ends
+An empty `findings: []` with a `summary` is a valid, clean review; readiness
+is carried by `verdict`. Evidence ends
 the review: every finding must carry a real `file` (+ `line` when locatable).

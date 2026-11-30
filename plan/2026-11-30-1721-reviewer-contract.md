@@ -77,3 +77,11 @@ observation naming the test command and failure.
 
 Revert the squash commit; the review lane returns to the old prompt and the
 extra JSON fields stop appearing.
+
+## Deviations
+
+- Step 1: per-finding `cause` is **required** in the prompt text, not
+  optional as the spec said. The contract (rule 4) asks for a cause on every
+  finding, `unverified` when unknown; "may carry" contradicted it (Codex diff
+  review, round 1). Parsing is unchanged: `_findings_count` does not read
+  `cause`, so files without it still count.
