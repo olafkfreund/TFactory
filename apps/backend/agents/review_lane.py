@@ -58,16 +58,21 @@ def _write_status_patch(spec_dir: Path, **fields: object) -> None:
 
 
 def _build_prompt(spec_dir: Path, project_dir: Path) -> str:
-    """Context header + the review persona body."""
+    """Reviewer contract + context header + the review persona body."""
+    # Byte-exact copy of Factory standards/reviewer-contract.md at Factory
+    # e3364f948c961fe0d1c090ff26c31e4f5481fd4f (TFactory#1721). It must come
+    # first: the contract says to paste it at the top of every review prompt.
+    contract = (_PROMPTS_DIR / "reviewer_contract.md").read_text()
     body = (_PROMPTS_DIR / "review_lane.md").read_text()
     header = (
         "## REVIEW CONTEXT\n\n"
         f"- Spec/workspace dir (write `findings/review.json` here): `{spec_dir}`\n"
+        f"- The review's plan: the acceptance criteria in `{spec_dir}/spec.md`\n"
         f"- Project under test (read-only, review the source here): `{project_dir}`\n"
         "- Review only what the change touches. Write the JSON contract below.\n\n"
         "---\n\n"
     )
-    return header + body
+    return contract + "\n---\n\n" + header + body
 
 
 # ─── SDK seams (mockable in tests) ──────────────────────────────────────────
