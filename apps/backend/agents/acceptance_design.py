@@ -1,5 +1,7 @@
 """Design a pilot acceptance suite from one approved spec and base snapshot."""
 
+from __future__ import annotations
+
 import ast
 import asyncio
 import json
@@ -12,13 +14,20 @@ import tempfile
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import ClaudeSDKClient, ResultMessage
 
 _MAX_INPUT = 512 * 1024
 _MAX_OUTPUT = 128 * 1024
 _MAX_FILE_BYTES = 64 * 1024
 _MAX_FILES = 32
 _MAX_TESTS = 128
+_MAX_REASON_LENGTH = 1000
+_MIN_CONTRADICTION_IDS = 2
 _TIMEOUT_SECONDS = 180
+_HTTP_ERROR_STATUSES = range(400, 600)
 _TEST_FILE = re.compile(r"test_[a-zA-Z0-9_]{1,120}\.py")
 _TEST_NAME = re.compile(r"test_[a-zA-Z0-9_]+")
 _BASE_PART = re.compile(r"[a-zA-Z0-9_.-]+")
@@ -43,18 +52,18 @@ class DesignError(Exception):
     """A fixed diagnostic safe to report across the subprocess boundary."""
 
 
-def _unique_object(pairs):
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj = dict(pairs)
     if len(obj) != len(pairs):
         raise DesignError("duplicate JSON key")
     return obj
 
 
-def _read_json(text):
+def _read_json(text: str) -> object:
     return json.loads(text, object_pairs_hook=_unique_object)
 
 
-def _input(raw: bytes) -> dict:
+def _input(raw: bytes) -> dict[str, Any]:
     try:
         request = _read_json(raw.decode("utf-8"))
         if not isinstance(request, dict) or request.keys() != {
@@ -86,7 +95,8 @@ def _input(raw: bytes) -> dict:
 
 
 def _criteria(spec: str) -> dict[str, str]:
-    from spec_sources import SpecSourceError, parse_markdown
+    # Keep imports inside the CLI's diagnostic boundary.
+    from spec_sources import SpecSourceError, parse_markdown  # noqa: PLC0415
 
     try:
         parsed = parse_markdown(spec)
@@ -102,11 +112,35 @@ def _criteria(spec: str) -> dict[str, str]:
     return {f"AC-{i}": ac.text for i, ac in enumerate(parsed.criteria, start=1)}
 
 
-def _reason(value) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= 1000 and bool(value.strip())
+def _reason(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= _MAX_REASON_LENGTH
+        and bool(value.strip())
+    )
 
 
-def _validate_bundle(text: str, expected: dict[str, str]) -> dict:
+def _declared_tests(files: dict[str, Any]) -> set[str]:
+    declared = set()
+    for name, source in files.items():
+        if (
+            not _TEST_FILE.fullmatch(name)
+            or not isinstance(source, str)
+            or len(source.encode("utf-8")) > _MAX_FILE_BYTES
+        ):
+            raise ValueError
+        tests = [
+            f"{name}::{node.name}"
+            for node in ast.parse(source).body
+            if isinstance(node, ast.FunctionDef) and _TEST_NAME.fullmatch(node.name)
+        ]
+        if not tests or len(set(tests)) != len(tests):
+            raise ValueError
+        declared.update(tests)
+    return declared
+
+
+def _validate_bundle(text: str, expected: dict[str, str]) -> dict[str, Any]:
     if len(text.encode("utf-8")) > _MAX_OUTPUT:
         raise DesignError("provider output exceeds size limit")
     try:
@@ -126,22 +160,7 @@ def _validate_bundle(text: str, expected: dict[str, str]) -> dict:
             or not all(isinstance(rows, list) for rows in (criteria, contradictions))
         ):
             raise ValueError
-        declared = set()
-        for name, source in files.items():
-            if (
-                not _TEST_FILE.fullmatch(name)
-                or not isinstance(source, str)
-                or len(source.encode("utf-8")) > _MAX_FILE_BYTES
-            ):
-                raise ValueError
-            tests = [
-                f"{name}::{node.name}"
-                for node in ast.parse(source).body
-                if isinstance(node, ast.FunctionDef) and _TEST_NAME.fullmatch(node.name)
-            ]
-            if not tests or len(set(tests)) != len(tests):
-                raise ValueError
-            declared.update(tests)
+        declared = _declared_tests(files)
 
         conflicted = set()
         for conflict in contradictions:
@@ -153,7 +172,7 @@ def _validate_bundle(text: str, expected: dict[str, str]) -> dict:
             ids = conflict["ac_ids"]
             if (
                 not isinstance(ids, list)
-                or len(ids) < 2
+                or len(ids) < _MIN_CONTRADICTION_IDS
                 or len(set(ids)) != len(ids)
                 or not set(ids) <= expected.keys()
                 or not _reason(conflict["reason"])
@@ -194,10 +213,26 @@ def _validate_bundle(text: str, expected: dict[str, str]) -> dict:
     return {**bundle, "criteria": [rows[ac_id] for ac_id in expected]}
 
 
-async def _session(client, prompt: str) -> tuple[str, str, dict]:
-    from claude_agent_sdk import AssistantMessage, ResultMessage, ToolUseBlock
-    from phase_config import infer_provider_from_model
-    from usage import model_from_model_usage, usage_from_obj
+def _provider_error(msg: ResultMessage) -> DesignError:
+    status = msg.api_error_status
+    if type(status) is int and status in _HTTP_ERROR_STATUSES:
+        return DesignError(f"provider HTTP {status}")
+    if msg.subtype == "error_max_turns":
+        return DesignError("provider reached the turn limit")
+    return DesignError("provider session failed")
+
+
+async def _session(
+    client: ClaudeSDKClient, prompt: str
+) -> tuple[str, str, dict[str, Any]]:
+    # Keep SDK and provider imports under diagnostic suppression.
+    from claude_agent_sdk import (  # noqa: PLC0415
+        AssistantMessage,
+        ResultMessage,
+        ToolUseBlock,
+    )
+    from phase_config import infer_provider_from_model  # noqa: PLC0415
+    from usage import model_from_model_usage, usage_from_obj  # noqa: PLC0415
 
     served = ""
     async with client:
@@ -221,14 +256,7 @@ async def _session(client, prompt: str) -> tuple[str, str, dict]:
                     or msg.subtype != "success"
                     or not isinstance(msg.result, str)
                 ):
-                    if (
-                        type(msg.api_error_status) is int
-                        and 400 <= msg.api_error_status <= 599
-                    ):
-                        raise DesignError(f"provider HTTP {msg.api_error_status}")
-                    if msg.subtype == "error_max_turns":
-                        raise DesignError("provider reached the turn limit")
-                    raise DesignError("provider session failed")
+                    raise _provider_error(msg)
                 served = served or model_from_model_usage(msg.model_usage)
                 if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", served):
                     raise DesignError("provider model receipt missing or invalid")
@@ -251,10 +279,11 @@ async def _session(client, prompt: str) -> tuple[str, str, dict]:
     raise DesignError("provider result missing")
 
 
-def _design(request: dict) -> dict:
-    from agents.gen_functional import _run_bounded
-    from core.client import create_client
-    from phase_config import (
+def _design(request: dict[str, Any]) -> dict[str, Any]:
+    # Keep setup imports under diagnostic suppression.
+    from agents.gen_functional import _run_bounded  # noqa: PLC0415
+    from core.client import create_client  # noqa: PLC0415
+    from phase_config import (  # noqa: PLC0415
         DEFAULT_PHASE_MODELS,
         infer_provider_from_model,
         resolve_model_id,
@@ -331,7 +360,7 @@ def main() -> int:
         try:
             logging.disable(logging.CRITICAL)
             with (
-                open(os.devnull, "w") as sink,
+                Path(os.devnull).open("w") as sink,
                 redirect_stdout(sink),
                 redirect_stderr(sink),
             ):
@@ -341,12 +370,12 @@ def main() -> int:
         if len(output) > _MAX_OUTPUT:
             raise DesignError("designer result exceeds size limit")
     except DesignError as exc:
-        print(f"acceptance design: {exc}", file=sys.stderr)
+        sys.stderr.write(f"acceptance design: {exc}\n")
         return 1
-    except Exception:
-        print("acceptance design: provider or protocol failure", file=sys.stderr)
+    except Exception:  # noqa: BLE001 - provider exceptions can contain credentials
+        sys.stderr.write("acceptance design: provider or protocol failure\n")
         return 1
-    print(output)
+    sys.stdout.write(f"{output}\n")
     return 0
 
 

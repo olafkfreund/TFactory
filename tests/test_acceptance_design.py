@@ -1,10 +1,12 @@
 """Offline tests of the campaign designer and its Claude Agent SDK profile."""
 
+from __future__ import annotations
+
 import asyncio
 import io
 import json
 import os
-from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from agents import acceptance_design as design
@@ -13,6 +15,7 @@ from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITra
 from core import client as client_factory
 
 _SHA = "a" * 40
+_FAKE_AUTH = "fake-provider-auth"
 _SPEC = """# Approved example
 
 ## Design
@@ -73,8 +76,11 @@ def _result(**overrides):
 @pytest.fixture
 def fake_provider(monkeypatch):
     class FakeProvider:
-        instances = []
-        messages = [AssistantMessage([], "claude-actual-model"), _result()]
+        instances: ClassVar[list[FakeProvider]] = []
+        messages: ClassVar[list[AssistantMessage | ResultMessage]] = [
+            AssistantMessage([], "claude-actual-model"),
+            _result(),
+        ]
 
         def __init__(self, options):
             self.options = options
@@ -98,14 +104,14 @@ def fake_provider(monkeypatch):
             for message in self.messages:
                 yield message
 
-    def unexpected_discovery(*args, **kwargs):
+    def unexpected_discovery(*_args, **_kwargs):
         pytest.fail("design entered normal project configuration")
 
     monkeypatch.setattr(client_factory, "ClaudeSDKClient", FakeProvider)
     monkeypatch.setattr(
         client_factory, "_get_cached_project_data", unexpected_discovery
     )
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake-provider-auth")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", _FAKE_AUTH)
     return FakeProvider
 
 
@@ -190,7 +196,7 @@ def test_protocol_and_isolated_sdk_profile(
         }
         & provider.environment.keys()
     )
-    assert opts.env["CLAUDE_CODE_OAUTH_TOKEN"] == "fake-provider-auth"
+    assert opts.env["CLAUDE_CODE_OAUTH_TOKEN"] == _FAKE_AUTH
     for disabled in ("AUTO_MEMORY", "CLAUDE_MDS", "FAST_MODE"):
         assert opts.env[f"CLAUDE_CODE_DISABLE_{disabled}"] == "1"
     assert opts.tools == opts.allowed_tools == opts.setting_sources == []
@@ -328,7 +334,7 @@ def test_rejects_oversized_input_and_output(monkeypatch, capsys, fake_provider):
 
 
 def test_timeout_closes_client(monkeypatch, fake_provider):
-    async def stall(self, prompt):
+    async def stall(_self, _prompt):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(fake_provider, "query", stall)
