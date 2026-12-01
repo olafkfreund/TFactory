@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1733
 spec: spec/2026-12-01-1733-react-router-security-bump.md
 coders:
