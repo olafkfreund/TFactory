@@ -531,6 +531,7 @@ def create_client(
     thinking_level: str | None = None,
     remote_control_session: str | None = None,
     acceptance_design_system_prompt: str | None = None,
+    acceptance_design_max_budget_usd: float | None = None,
 ) -> ClaudeSDKClient:
     """
     Create a Claude Agent SDK client with multi-layered security.
@@ -574,6 +575,7 @@ def create_client(
                        to {"type": "enabled", "budget_tokens": N}.
                        Falls back to max_thinking_tokens path when None.
         acceptance_design_system_prompt: Prompt for the isolated campaign profile.
+        acceptance_design_max_budget_usd: Optional SDK budget for that profile.
 
     Returns:
         Configured ClaudeSDKClient
@@ -591,18 +593,6 @@ def create_client(
     if agent_type == "acceptance_design":
         # This campaign subprocess runs with an isolated environment and cwd.
         # Skip project discovery, credential brokering and normal agent hooks.
-        sdk_env = {
-            key: value
-            for key, value in get_sdk_env_vars().items()
-            if key in {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NO_PROXY"}
-        }
-        oauth_token = require_auth_token()
-        if (
-            os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-            or "ANTHROPIC_AUTH_TOKEN" not in sdk_env
-        ):
-            sdk_env.pop("ANTHROPIC_AUTH_TOKEN", None)
-            sdk_env["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
         return ClaudeSDKClient(
             options=ClaudeAgentOptions(
                 cwd=project_dir,
@@ -614,10 +604,11 @@ def create_client(
                 mcp_servers={},
                 strict_mcp_config=True,
                 max_turns=1,
+                max_budget_usd=acceptance_design_max_budget_usd,
                 max_buffer_size=256 * 1024,
                 extra_args={"no-session-persistence": None},
                 env={
-                    **sdk_env,
+                    "CLAUDE_CODE_OAUTH_TOKEN": os.environ["CLAUDE_CODE_OAUTH_TOKEN"],
                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
                     "CLAUDE_CODE_DISABLE_FAST_MODE": "1",

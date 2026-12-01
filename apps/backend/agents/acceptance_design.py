@@ -12,7 +12,7 @@ import re
 import sys
 import tempfile
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +28,30 @@ _MAX_REASON_LENGTH = 1000
 _MIN_CONTRADICTION_IDS = 2
 _TIMEOUT_SECONDS = 180
 _HTTP_ERROR_STATUSES = range(400, 600)
+_LAUNCH_ENV = (
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
 _TEST_FILE = re.compile(r"test_[a-zA-Z0-9_]{1,120}\.py")
 _TEST_NAME = re.compile(r"test_[a-zA-Z0-9_]+")
 _BASE_PART = re.compile(r"[a-zA-Z0-9_.-]+")
@@ -66,12 +90,16 @@ def _read_json(text: str) -> object:
 def _input(raw: bytes) -> dict[str, Any]:
     try:
         request = _read_json(raw.decode("utf-8"))
-        if not isinstance(request, dict) or request.keys() != {
+        if not isinstance(request, dict) or request.keys() - {"max_budget_usd"} != {
             "spec_text",
             "base_sha",
             "files",
         }:
             raise ValueError
+        if "max_budget_usd" in request:
+            budget = request["max_budget_usd"]
+            if type(budget) not in (int, float) or not 0 < budget <= 1:
+                raise ValueError
         spec, sha, files = (request[key] for key in ("spec_text", "base_sha", "files"))
         if (
             not isinstance(spec, str)
@@ -280,60 +308,63 @@ async def _session(
 
 
 def _design(request: dict[str, Any]) -> dict[str, Any]:
-    # Keep setup imports under diagnostic suppression.
-    from agents.gen_functional import _run_bounded  # noqa: PLC0415
-    from core.client import create_client  # noqa: PLC0415
-    from phase_config import (  # noqa: PLC0415
-        DEFAULT_PHASE_MODELS,
-        infer_provider_from_model,
-        resolve_model_id,
-    )
-
-    expected = _criteria(request["spec_text"])
-    prompt = json.dumps({**request, "criteria": expected}, ensure_ascii=False)
     # The SDK merges options.env with its parent's environment. This is a
     # dedicated, single-session subprocess, so replace that environment while it runs.
     original_env = dict(os.environ)
+    token = original_env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+    if not token:
+        raise DesignError("explicit CLAUDE_CODE_OAUTH_TOKEN required")
     with tempfile.TemporaryDirectory(prefix="tfactory-design-", dir="/tmp") as temp:
         cwd = Path(temp) / "cwd"
         cwd.mkdir()
-        model = resolve_model_id(DEFAULT_PHASE_MODELS["coding"])
-        if infer_provider_from_model(model) != "claude":
-            raise DesignError("acceptance design requires a Claude provider")
-        client = create_client(
-            cwd,
-            cwd,
-            model,
-            agent_type="acceptance_design",
-            acceptance_design_system_prompt=_SYSTEM,
-        )
-        start = time.monotonic()
         try:
             os.environ.clear()
             os.environ.update(
-                {
-                    key: original_env[key]
-                    for key in (
-                        "PATH",
-                        "LANG",
-                        "SSL_CERT_FILE",
-                        "SSL_CERT_DIR",
-                        "NODE_EXTRA_CA_CERTS",
-                    )
-                    if key in original_env
-                }
+                {key: original_env[key] for key in _LAUNCH_ENV if key in original_env}
             )
             os.environ.update(
                 {
+                    "CLAUDE_CODE_OAUTH_TOKEN": token,
                     "HOME": temp,
                     "TMPDIR": temp,
                     "GIT_CEILING_DIRECTORIES": temp,
                     "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
                 }
             )
-            result = asyncio.run(
-                _run_bounded(_session(client, prompt), timeout_s=_TIMEOUT_SECONDS)
-            )
+            with chdir(cwd):
+                from agents.gen_functional import _run_bounded  # noqa: PLC0415
+                from core.client import create_client  # noqa: PLC0415
+                from phase_config import (  # noqa: PLC0415
+                    DEFAULT_PHASE_MODELS,
+                    infer_provider_from_model,
+                    resolve_model_id,
+                )
+
+                expected = _criteria(request["spec_text"])
+                prompt = json.dumps(
+                    {
+                        "spec_text": request["spec_text"],
+                        "base_sha": request["base_sha"],
+                        "files": request["files"],
+                        "criteria": expected,
+                    },
+                    ensure_ascii=False,
+                )
+                model = resolve_model_id(DEFAULT_PHASE_MODELS["coding"])
+                if infer_provider_from_model(model) != "claude":
+                    raise DesignError("acceptance design requires a Claude provider")
+                client = create_client(
+                    cwd,
+                    cwd,
+                    model,
+                    agent_type="acceptance_design",
+                    acceptance_design_system_prompt=_SYSTEM,
+                    acceptance_design_max_budget_usd=request.get("max_budget_usd"),
+                )
+                start = time.monotonic()
+                result = asyncio.run(
+                    _run_bounded(_session(client, prompt), timeout_s=_TIMEOUT_SECONDS)
+                )
         finally:
             os.environ.clear()
             os.environ.update(original_env)
