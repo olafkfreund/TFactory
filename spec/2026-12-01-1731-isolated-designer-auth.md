@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1731
 intent: intent/2026-12-01-1731-isolated-designer-auth.md
 ---
