@@ -44,4 +44,4 @@ Claude Opus found that the fake SDK could hide unsupported budget options and re
 
 ## Deviations
 
-None yet.
+- TFactory's pinned ratchet runs Ruff and mypy in one invocation. The manager used the combined command from the plan without a separate `--tool mypy` invocation, which this script does not support.

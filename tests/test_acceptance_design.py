@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import hashlib
 import io
 import json
+import logging
 import os
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -13,9 +17,58 @@ from agents import acceptance_design as design
 from claude_agent_sdk import AssistantMessage, ResultMessage, ToolUseBlock
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from core import client as client_factory
+from phase_config import DEFAULT_PHASE_MODELS, MODEL_ID_MAP
 
 _SHA = "a" * 40
 _FAKE_AUTH = "fake-provider-auth"
+_PROVIDER_DIAGNOSTIC = "raw-provider-diagnostic"
+_DECOY_PROFILES = "fake-saved-tfactory-auth"
+_DECOY_CLAUDE = "sk-ant-oat01-fake-saved-claude-auth"
+_AMBIENT_ENV = {
+    "ANTHROPIC_API_KEY": "fake-ambient-api-key",
+    "ANTHROPIC_AUTH_TOKEN": "fake-ambient-auth-token",
+    "ANTHROPIC_BASE_URL": "https://fake-ambient-provider.invalid",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-ambient-model",
+    "HTTP_PROXY": "http://fake-http-proxy.invalid",
+    "HTTPS_PROXY": "http://fake-https-proxy.invalid",
+    "NO_PROXY": "fake-no-proxy.invalid",
+    "LC_FAKE": "fake-locale-variable",
+}
+_LAUNCH_ENV = {
+    **dict.fromkeys(
+        (
+            "LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_ADDRESS",
+            "LC_COLLATE",
+            "LC_CTYPE",
+            "LC_IDENTIFICATION",
+            "LC_MEASUREMENT",
+            "LC_MESSAGES",
+            "LC_MONETARY",
+            "LC_NAME",
+            "LC_NUMERIC",
+            "LC_PAPER",
+            "LC_TELEPHONE",
+            "LC_TIME",
+        ),
+        "C",
+    ),
+    **dict.fromkeys(
+        (
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NIX_SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+        ),
+        "/fake-ca",
+    ),
+    "PATH": "/bin",
+    "CLAUDE_CODE_OAUTH_TOKEN": _FAKE_AUTH,
+}
 _SPEC = """# Approved example
 
 ## Design
@@ -73,8 +126,51 @@ def _result(**overrides):
     )
 
 
+def _assert_failure_output(capsys, caplog, diagnostic):
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"acceptance design: {diagnostic}\n"
+    output = captured.out + captured.err + caplog.text
+    for sentinel in (
+        _FAKE_AUTH,
+        _DECOY_PROFILES,
+        _DECOY_CLAUDE,
+        _PROVIDER_DIAGNOSTIC,
+        *_AMBIENT_ENV.values(),
+    ):
+        assert sentinel not in output
+
+
+def _emit_provider_diagnostic():
+    print(_PROVIDER_DIAGNOSTIC)
+    print(_FAKE_AUTH, file=design.sys.stderr)
+    logging.getLogger(__name__).error(_PROVIDER_DIAGNOSTIC)
+
+
 @pytest.fixture
-def fake_provider(monkeypatch):
+def fake_provider(monkeypatch, tmp_path):
+    parent_home = tmp_path / "home"
+    profiles = parent_home / ".tfactory" / "claude-profiles.json"
+    credentials = parent_home / ".claude" / ".credentials.json"
+    profiles.parent.mkdir(parents=True)
+    credentials.parent.mkdir()
+    profiles.write_text(json.dumps({"profiles": [{"oauthToken": _DECOY_PROFILES}]}))
+    credentials.write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": _DECOY_CLAUDE}})
+    )
+    monkeypatch.setenv("HOME", str(parent_home))
+    for key, value in {**_LAUNCH_ENV, **_AMBIENT_ENV}.items():
+        monkeypatch.setenv(key, value)
+
+    original_open = io.open
+
+    def guarded_open(path, *args, **kwargs):
+        if isinstance(path, (str, bytes, os.PathLike)) and Path(
+            os.fsdecode(path)
+        ).absolute() in (profiles, credentials):
+            pytest.fail("designer opened a parent credential file")
+        return original_open(path, *args, **kwargs)
+
     class FakeProvider:
         instances: ClassVar[list[FakeProvider]] = []
         messages: ClassVar[list[AssistantMessage | ResultMessage]] = [
@@ -84,10 +180,27 @@ def fake_provider(monkeypatch):
 
         def __init__(self, options):
             self.options = options
+            self.environment = dict(os.environ)
+            assert Path.cwd() == options.cwd
+            assert self.environment == {
+                **_LAUNCH_ENV,
+                "HOME": str(options.cwd.parent),
+                "TMPDIR": str(options.cwd.parent),
+                "GIT_CEILING_DIRECTORIES": str(options.cwd.parent),
+                "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
+            }
+            assert options.env == {
+                "CLAUDE_CODE_OAUTH_TOKEN": _FAKE_AUTH,
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+                "CLAUDE_CODE_DISABLE_FAST_MODE": "1",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            }
             self.instances.append(self)
 
         async def __aenter__(self):
-            self.environment = dict(os.environ)
+            assert self.environment == os.environ
+            assert Path.cwd() == self.options.cwd
             self.cwd_entries = list(self.options.cwd.iterdir())
             self.sdk_command = SubprocessCLITransport("", self.options)
             self.sdk_command._cli_path = "fake-claude"
@@ -104,14 +217,17 @@ def fake_provider(monkeypatch):
             for message in self.messages:
                 yield message
 
-    def unexpected_discovery(*_args, **_kwargs):
-        pytest.fail("design entered normal project configuration")
+    def unexpected_configuration(*_args, **_kwargs):
+        pytest.fail("designer entered ordinary client configuration")
 
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
     monkeypatch.setattr(client_factory, "ClaudeSDKClient", FakeProvider)
     monkeypatch.setattr(
-        client_factory, "_get_cached_project_data", unexpected_discovery
+        client_factory, "_get_cached_project_data", unexpected_configuration
     )
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", _FAKE_AUTH)
+    monkeypatch.setattr(client_factory, "require_auth_token", unexpected_configuration)
+    monkeypatch.setattr(client_factory, "get_sdk_env_vars", unexpected_configuration)
     return FakeProvider
 
 
@@ -129,13 +245,15 @@ def test_protocol_and_isolated_sdk_profile(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
     monkeypatch.setenv("GITHUB_TOKEN", "SECRET_GITHUB_TOKEN")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "AMBIENT_API_KEY")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("GRAPHITI_MCP_URL", "https://internal.invalid")
-    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-requested-model")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", f" {_FAKE_AUTH}\n")
     _stdin(monkeypatch, json.dumps(_request()).encode())
+    original_env = dict(os.environ)
 
     assert design.main() == 0
+    assert os.environ == original_env
+    assert Path.cwd() == tmp_path
 
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -183,22 +301,6 @@ def test_protocol_and_isolated_sdk_profile(
     assert not opts.cwd.is_relative_to(tmp_path)
     assert provider.cwd_entries == []
     assert not opts.cwd.exists()
-    assert provider.environment["HOME"] == str(opts.cwd.parent)
-    assert provider.environment["GIT_CEILING_DIRECTORIES"] == str(opts.cwd.parent)
-    assert (
-        not {
-            "GIT_DIR",
-            "GITHUB_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_CONFIG_DIR",
-            "GRAPHITI_MCP_URL",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        }
-        & provider.environment.keys()
-    )
-    assert opts.env["CLAUDE_CODE_OAUTH_TOKEN"] == _FAKE_AUTH
-    for disabled in ("AUTO_MEMORY", "CLAUDE_MDS", "FAST_MODE"):
-        assert opts.env[f"CLAUDE_CODE_DISABLE_{disabled}"] == "1"
     assert opts.tools == opts.allowed_tools == opts.setting_sources == []
     assert provider.command[provider.command.index("--tools") + 1] == ""
     assert "--setting-sources=" in provider.command
@@ -207,9 +309,97 @@ def test_protocol_and_isolated_sdk_profile(
     assert opts.mcp_servers == {}
     assert opts.hooks is opts.agents is opts.resume is opts.settings is None
     assert not opts.continue_conversation
-    assert opts.model == "claude-requested-model"
+    assert opts.max_turns == 1
+    assert opts.model == MODEL_ID_MAP[DEFAULT_PHASE_MODELS["coding"]]
     assert opts.system_prompt == design._SYSTEM
     assert provider.closed
+
+
+@pytest.mark.parametrize("budget", [None, 0.001, 1])
+def test_factory_preflight_protocol(monkeypatch, capsys, fake_provider, budget):
+    # Factory f3cd193, scripts/e2e/acceptance.py::preflight_inputs
+    fixture = {
+        "spec_text": "# Addition\n\n## Acceptance Criteria\n\n- add(2, 3) returns 5.\n",
+        "files": {"addition.py": "def add(a, b):\n    raise NotImplementedError\n"},
+    }
+    base_sha = hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest()[
+        :40
+    ]
+    base_request = {**fixture, "base_sha": base_sha}
+    request = dict(base_request)
+    if budget is not None:
+        request["max_budget_usd"] = budget
+    bundle = {
+        "criteria": [{"ac_id": "AC-1", "test_ids": ["test_addition.py::test_add"]}],
+        "files": {
+            "test_addition.py": "from addition import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+        },
+        "contradictions": [],
+    }
+    monkeypatch.setattr(
+        fake_provider,
+        "messages",
+        [
+            AssistantMessage([], "claude-actual-model"),
+            _result(result=json.dumps(bundle)),
+        ],
+    )
+    _stdin(monkeypatch, json.dumps(request).encode())
+
+    assert design.main() == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    result = json.loads(captured.out)
+    assert result["base_sha"] == base_sha
+    assert result["criteria"] == [
+        {**bundle["criteria"][0], "text": "add(2, 3) returns 5."}
+    ]
+    assert result["files"] == bundle["files"]
+    assert result["contradictions"] == []
+    assert result["model"] == "claude-actual-model"
+    assert result["usage"]["cost_usd"] == 0.002
+
+    (provider,) = fake_provider.instances
+    assert provider.prompt == {
+        **base_request,
+        "criteria": {"AC-1": "add(2, 3) returns 5."},
+    }
+    assert provider.options.max_budget_usd == budget
+    if budget is None:
+        assert "--max-budget-usd" not in provider.command
+    else:
+        assert provider.command[provider.command.index("--max-budget-usd") + 1] == str(
+            budget
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"max_budget_usd": value}
+        for value in (
+            0,
+            -0.01,
+            1.000001,
+            float("nan"),
+            float("inf"),
+            -float("inf"),
+            True,
+            False,
+            "0.01",
+            None,
+        )
+    ]
+    + [{"max_budget_usd": 0.01, "unknown": 1}],
+)
+def test_rejects_invalid_budget_before_sdk(
+    monkeypatch, capsys, caplog, fake_provider, overrides
+):
+    _stdin(monkeypatch, json.dumps(_request(**overrides)).encode())
+
+    assert design.main() == 1
+    assert not fake_provider.instances
+    _assert_failure_output(capsys, caplog, "invalid designer input")
 
 
 @pytest.mark.parametrize(
@@ -300,7 +490,7 @@ def test_usage_without_reported_cost(monkeypatch, fake_provider):
     ("message", "diagnostic"),
     [
         (
-            _result(is_error=True, result="fake-provider-auth"),
+            _result(is_error=True, result=_PROVIDER_DIAGNOSTIC),
             "provider session failed",
         ),
         (_result(), "provider model receipt missing or invalid"),
@@ -314,14 +504,50 @@ def test_usage_without_reported_cost(monkeypatch, fake_provider):
     ],
 )
 def test_provider_failure_is_bounded_and_nonsecret(
-    monkeypatch, capsys, fake_provider, message, diagnostic
+    monkeypatch, capsys, caplog, fake_provider, message, diagnostic
 ):
     monkeypatch.setattr(fake_provider, "messages", [message])
     _stdin(monkeypatch, json.dumps(_request()).encode())
     assert design.main() == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == f"acceptance design: {diagnostic}\n"
+    _assert_failure_output(capsys, caplog, diagnostic)
+
+
+@pytest.mark.parametrize("credential", [None, "", " \t"])
+def test_missing_explicit_auth_is_rejected(
+    monkeypatch, capsys, caplog, fake_provider, credential
+):
+    if credential is None:
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", credential)
+    _stdin(monkeypatch, json.dumps(_request()).encode())
+    original_env = dict(os.environ)
+
+    assert design.main() == 1
+    assert not fake_provider.instances
+    assert os.environ == original_env
+    _assert_failure_output(capsys, caplog, "explicit CLAUDE_CODE_OAUTH_TOKEN required")
+
+
+def test_construction_failure_restores_environment(
+    monkeypatch, tmp_path, capsys, caplog, fake_provider
+):
+    def fail_construction(options):
+        fake_provider(options)
+        _emit_provider_diagnostic()
+        raise RuntimeError(_PROVIDER_DIAGNOSTIC)
+
+    monkeypatch.setattr(client_factory, "ClaudeSDKClient", fail_construction)
+    monkeypatch.chdir(tmp_path)
+    _stdin(monkeypatch, json.dumps(_request()).encode())
+    original_env = dict(os.environ)
+
+    assert design.main() == 1
+    (provider,) = fake_provider.instances
+    assert not provider.options.cwd.exists()
+    assert os.environ == original_env
+    assert Path.cwd() == tmp_path
+    _assert_failure_output(capsys, caplog, "provider or protocol failure")
 
 
 def test_rejects_oversized_input_and_output(monkeypatch, capsys, fake_provider):
@@ -344,13 +570,19 @@ def test_timeout_closes_client(monkeypatch, fake_provider):
     assert fake_provider.instances[0].closed
 
 
-def test_provider_error_reports_only_classification(fake_provider, monkeypatch, capsys):
+def test_provider_error_reports_only_classification(
+    fake_provider, monkeypatch, capsys, caplog
+):
+    async def rejected_query(self, _prompt):
+        _emit_provider_diagnostic()
+        self.options.stderr(_PROVIDER_DIAGNOSTIC)
+
+    monkeypatch.setattr(fake_provider, "query", rejected_query)
     fake_provider.messages = [
         AssistantMessage([], "claude-test", error="authentication_failed")
     ]
     _stdin(monkeypatch, json.dumps(_request()).encode())
 
     assert design.main() == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == "acceptance design: provider authentication_failed\n"
+    assert fake_provider.instances[0].closed
+    _assert_failure_output(capsys, caplog, "provider authentication_failed")
