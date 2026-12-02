@@ -222,6 +222,16 @@ assert.equal(existsSync(`streamed-headers/${version}/index.js`), false)
 checksum = '0'.repeat(64)
 await assert.rejects(installHeaders('bad-headers'), /local checksum .* not match remote/)
 assert.equal(existsSync('bad-headers/' + header), false)
+
+// Model a file disappearing between packlist enumeration and archive creation.
+const packlist = npm.resolve('npm-packlist')
+npm(packlist)
+npm.cache[packlist].exports = async () => ['package.json', 'missing.js']
+await assert.rejects(npm('pacote').tarball('file:' + process.cwd() + '/package', {
+  Arborist: npm('@npmcli/arborist'),
+  cache: process.env.npm_config_cache,
+  ignoreScripts: true,
+}), { code: 'ENOENT' })
 JS
 
 mkdir failed-pack

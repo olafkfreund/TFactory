@@ -20,6 +20,16 @@ function patch (file, sha256, transform) {
   patches.set(file, result)
 }
 
+// Tar 7 propagated lstat ENOENT. Tar 8 warns and skips the selected file.
+const packOptions = manifest => `{
+        ...tarCreateOptions(${manifest}),
+        onwarn (_code, _message, error) {
+          if (error.code === 'ENOENT') {
+            throw error
+          }
+        },
+      }`
+
 patch('lib/utils/tar.js', '6d53ea7bf72553d9b96ab41eb2cbe7f2012ad786798f9f850dde9a1618e74fff', s => s
   .replace('const stream = tar.t({', 'await tar.list({\n    input: tarball,')
   .replace('onentry (entry)', 'onEntry (entry)')
@@ -37,7 +47,7 @@ patch('lib/commands/stage/download.js', '2db24308b3221cb1a0260c654961727c648c449
 
 patch('node_modules/pacote/lib/dir.js', '185f5bc3ec548b1a6adfe963e4ed2275159e3654b6ca0d136a45671bf642c0df', s => s
   .replace("const tar = require('tar')", "const tar = require('tar')\nconst { Readable } = require('node:stream')")
-  .replace('tar.c(tarCreateOptions(this.package), files)', 'Readable.fromWeb(tar.create({ ...tarCreateOptions(this.package), strict: true }, files))'))
+  .replace('tar.c(tarCreateOptions(this.package), files)', `Readable.fromWeb(tar.create(${packOptions('this.package')}, files))`))
 
 patch('node_modules/pacote/lib/fetcher.js', '97dbf9a402ad3329c517aa35928da4c115a2e3a77b51f513729a8e253ee1144a', s => s
   .replace("const tar = require('tar')", "const tar = require('tar')\nconst { finished } = require('node:stream/promises')\nconst { PassThrough } = require('node:stream')")
@@ -72,7 +82,7 @@ patch('node_modules/pacote/lib/fetcher.js', '97dbf9a402ad3329c517aa35928da4c115a
 
 patch('node_modules/libnpmdiff/lib/tarball.js', 'ff15dbdd5bacdeff5500c6ef220808958e59a04af45e39d584c21743a53b9ea0', s => s
   .replace("const tar = require('tar')", "const tar = require('tar')\nconst { buffer } = require('node:stream/consumers')")
-  .replace('tar.c(tarCreateOptions(manifest), files).concat()', 'buffer(tar.create({ ...tarCreateOptions(manifest), strict: true }, files))'))
+  .replace('tar.c(tarCreateOptions(manifest), files).concat()', `buffer(tar.create(${packOptions('manifest')}, files))`))
 
 patch('node_modules/libnpmdiff/lib/untar.js', '945beeab5e36f3f0097570fb52767e51b1dd0fb5b214c32ac3028f71ea37a9f2', s => s
   .replace('const untar = (', 'const untar = async (')
