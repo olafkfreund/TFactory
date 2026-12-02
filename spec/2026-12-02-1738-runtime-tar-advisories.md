@@ -14,6 +14,8 @@ Keep the existing Node engine and normal image scan. Prefer an exact package ver
 
 The upstream tar release uses Web Streams for archive creation. A disposable local probe using npm 11.19.1 and Node 26 confirmed that replacing the package alone leaves `npm --version` working but breaks `npm pack` with `tar.c(...).on is not a function`. The first five logged advisories are fixed in 8.0.0. The additional high-severity CVE-2026-140240 requires 8.0.2. [Additional advisory](https://github.com/advisories/GHSA-7c32-79xj-j3jp) [Representative advisory](https://github.com/advisories/GHSA-qv2w-fc3h-pm27)
 
+The exact dev baseline also reports four OpenSSL findings across `openssl-4.0-libcrypto` and `openssl-4.0-libssl` 4.0.3-r2. Upgrade only those two packages in the root runtime Dockerfile to at least 4.0.4-r0. The approved base digest stays pinned. The existing base refresh currently fails on a Python package conflict. A disposable baseline container completed the targeted upgrade, and curl and Python both reported OpenSSL 4.0.4 afterward.
+
 ## Alternatives rejected
 
 - Add a scanner exception. The advisories have a published fix and the runtime image gate is a prerequisite for merging #1737.
@@ -27,4 +29,4 @@ An archive compatibility change can break npm packing, installation, streaming e
 
 ## Verification
 
-Build and inspect the exact runtime image. Verify every flagged package path resolves to a patched version and the normal P0 runtime scan passes. Exercise `npm pack`, locked install, local package extraction and rejection of invalid archives with isolated fixtures. Require compatible Node/npm versions, the existing Claude/Codex/Gemini CLI checks, the frontend-lockfile scan and normal PR CI. After the fix merges to `dev`, refresh auth PR #1737 and verify its P0 scan again. No deployment or provider smoke is part of this task.
+Build and inspect the exact runtime image. Verify the two OpenSSL packages reach at least 4.0.4-r0, that curl and Python still load OpenSSL, and that every flagged package path resolves to a patched version and the normal P0 runtime scan passes. Exercise `npm pack`, locked install, local package extraction and rejection of invalid archives with isolated fixtures. Require compatible Node/npm versions, the existing Claude/Codex/Gemini CLI checks, the frontend-lockfile scan and normal PR CI. After the fix merges to `dev`, refresh auth PR #1737 and verify its P0 scan again. No deployment or provider smoke is part of this task.
