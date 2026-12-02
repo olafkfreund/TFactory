@@ -72,7 +72,19 @@ USER root
 # official binary needs GLIBC_2.28 and only libc/libm/libdl/libpthread/
 # libstdc++/libgcc_s/libatomic (all in the base); libuv/OpenSSL/ICU are bundled.
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+# Patch in the copying layer so the original tar is absent from runtime layers.
+COPY docker/npm-tar-compat.cjs /tmp/npm-tar-compat.cjs
+RUN --mount=type=bind,from=node-runtime,source=/usr/local/lib/node_modules/npm,target=/tmp/npm-original \
+    M=/usr/local/lib/node_modules/npm \
+ && mkdir -p "$M" && cp -a /tmp/npm-original/. "$M/" \
+ && node "$M/bin/npm-cli.js" pack tar@8.0.2 --ignore-scripts --pack-destination /tmp --cache /tmp/npm-tar-cache >/dev/null \
+ && node -e "const fs=require('node:fs'), crypto=require('node:crypto'); require('node:assert/strict').equal(crypto.createHash('sha512').update(fs.readFileSync('/tmp/tar-8.0.2.tgz')).digest('base64'),'1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==')" \
+ && node /tmp/npm-tar-compat.cjs "$M" \
+ && rm -rf "$M/node_modules/tar" && mkdir "$M/node_modules/tar" \
+ && tar xzf /tmp/tar-8.0.2.tgz -C "$M/node_modules/tar" --strip-components=1 \
+ && node -e "require('node:assert/strict').equal(require(process.argv[1]).version,'8.0.2')" "$M/node_modules/tar/package.json" \
+ && rm -rf /tmp/npm-tar-cache /tmp/tar-8.0.2.tgz /tmp/npm-tar-compat.cjs
+RUN apk add --no-cache 'openssl-4.0-libcrypto>=4.0.4-r0' 'openssl-4.0-libssl>=4.0.4-r0'
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 # .nvmrc is the one declaration of the Node major: fail the build on drift.
