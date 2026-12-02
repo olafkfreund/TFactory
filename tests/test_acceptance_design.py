@@ -20,12 +20,12 @@ from core import client as client_factory
 from phase_config import DEFAULT_PHASE_MODELS, MODEL_ID_MAP
 
 _SHA = "a" * 40
-_FAKE_AUTH = "fake-provider-auth"
+_CONSOLE_KEY = "fake-console-key"
+_FORWARDED_OAUTH = "fake-forwarded-oauth"
 _PROVIDER_DIAGNOSTIC = "raw-provider-diagnostic"
 _DECOY_PROFILES = "fake-saved-tfactory-auth"
 _DECOY_CLAUDE = "sk-ant-oat01-fake-saved-claude-auth"
 _AMBIENT_ENV = {
-    "ANTHROPIC_API_KEY": "fake-ambient-api-key",
     "ANTHROPIC_AUTH_TOKEN": "fake-ambient-auth-token",
     "ANTHROPIC_BASE_URL": "https://fake-ambient-provider.invalid",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-ambient-model",
@@ -67,7 +67,7 @@ _LAUNCH_ENV = {
         "/fake-ca",
     ),
     "PATH": "/bin",
-    "CLAUDE_CODE_OAUTH_TOKEN": _FAKE_AUTH,
+    "ANTHROPIC_API_KEY": _CONSOLE_KEY,
 }
 _SPEC = """# Approved example
 
@@ -103,6 +103,7 @@ def _stdin(monkeypatch, payload):
 def _request(**overrides):
     return {
         "base_sha": _SHA,
+        "max_budget_usd": 0.01,
         "spec_text": _SPEC,
         "files": {"src/starter.py": "BASE_EXCERPT", ".gitignore": ".cache"},
         **overrides,
@@ -132,7 +133,8 @@ def _assert_failure_output(capsys, caplog, diagnostic):
     assert captured.err == f"acceptance design: {diagnostic}\n"
     output = captured.out + captured.err + caplog.text
     for sentinel in (
-        _FAKE_AUTH,
+        _CONSOLE_KEY,
+        _FORWARDED_OAUTH,
         _DECOY_PROFILES,
         _DECOY_CLAUDE,
         _PROVIDER_DIAGNOSTIC,
@@ -143,7 +145,7 @@ def _assert_failure_output(capsys, caplog, diagnostic):
 
 def _emit_provider_diagnostic():
     print(_PROVIDER_DIAGNOSTIC)
-    print(_FAKE_AUTH, file=design.sys.stderr)
+    print(_CONSOLE_KEY, file=design.sys.stderr)
     logging.getLogger(__name__).error(_PROVIDER_DIAGNOSTIC)
 
 
@@ -159,6 +161,7 @@ def fake_provider(monkeypatch, tmp_path):
         json.dumps({"claudeAiOauth": {"accessToken": _DECOY_CLAUDE}})
     )
     monkeypatch.setenv("HOME", str(parent_home))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     for key, value in {**_LAUNCH_ENV, **_AMBIENT_ENV}.items():
         monkeypatch.setenv(key, value)
 
@@ -190,7 +193,7 @@ def fake_provider(monkeypatch, tmp_path):
                 "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
             }
             assert options.env == {
-                "CLAUDE_CODE_OAUTH_TOKEN": _FAKE_AUTH,
+                "ANTHROPIC_API_KEY": _CONSOLE_KEY,
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                 "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
                 "CLAUDE_CODE_DISABLE_FAST_MODE": "1",
@@ -231,6 +234,12 @@ def fake_provider(monkeypatch, tmp_path):
     return FakeProvider
 
 
+def test_designer_auth_contract_marker():
+    assert design.DESIGNER_AUTH_CONTRACT == "console_api_key_v1"
+    lines = Path(design.__file__).read_text().splitlines()
+    assert lines.count('DESIGNER_AUTH_CONTRACT = "console_api_key_v1"') == 1
+
+
 def test_protocol_and_isolated_sdk_profile(
     monkeypatch, tmp_path, capsys, fake_provider
 ):
@@ -247,7 +256,7 @@ def test_protocol_and_isolated_sdk_profile(
     monkeypatch.setenv("GITHUB_TOKEN", "SECRET_GITHUB_TOKEN")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("GRAPHITI_MCP_URL", "https://internal.invalid")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", f" {_FAKE_AUTH}\n")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", f" {_CONSOLE_KEY}\n")
     _stdin(monkeypatch, json.dumps(_request()).encode())
     original_env = dict(os.environ)
 
@@ -292,7 +301,9 @@ def test_protocol_and_isolated_sdk_profile(
     (provider,) = fake_provider.instances
     opts = provider.options
     assert provider.prompt == {
-        **_request(),
+        "files": _request()["files"],
+        "base_sha": _SHA,
+        "spec_text": _SPEC,
         "criteria": {
             "AC-1": "First approved criterion.",
             "AC-2": "Second approved criterion.",
@@ -315,7 +326,7 @@ def test_protocol_and_isolated_sdk_profile(
     assert provider.closed
 
 
-@pytest.mark.parametrize("budget", [None, 0.001, 1])
+@pytest.mark.parametrize("budget", [0.001, 1])
 def test_factory_preflight_protocol(monkeypatch, capsys, fake_provider, budget):
     # Factory f3cd193, scripts/e2e/acceptance.py::preflight_inputs
     fixture = {
@@ -326,9 +337,7 @@ def test_factory_preflight_protocol(monkeypatch, capsys, fake_provider, budget):
         :40
     ]
     base_request = {**fixture, "base_sha": base_sha}
-    request = dict(base_request)
-    if budget is not None:
-        request["max_budget_usd"] = budget
+    request = {**base_request, "max_budget_usd": budget}
     bundle = {
         "criteria": [{"ac_id": "AC-1", "test_ids": ["test_addition.py::test_add"]}],
         "files": {
@@ -365,12 +374,27 @@ def test_factory_preflight_protocol(monkeypatch, capsys, fake_provider, budget):
         "criteria": {"AC-1": "add(2, 3) returns 5."},
     }
     assert provider.options.max_budget_usd == budget
-    if budget is None:
-        assert "--max-budget-usd" not in provider.command
-    else:
-        assert provider.command[provider.command.index("--max-budget-usd") + 1] == str(
-            budget
+    assert provider.command[provider.command.index("--max-budget-usd") + 1] == str(
+        budget
+    )
+
+
+def test_rejects_missing_budget_before_sdk(monkeypatch, capsys, caplog, fake_provider):
+    request = _request()
+    del request["max_budget_usd"]
+    _stdin(monkeypatch, json.dumps(request).encode())
+
+    assert design.main() == 1
+    assert not fake_provider.instances
+    _assert_failure_output(capsys, caplog, "invalid designer input")
+
+
+def test_client_requires_designer_budget(tmp_path, fake_provider):
+    with pytest.raises(ValueError, match="acceptance design requires max_budget_usd"):
+        client_factory.create_client(
+            tmp_path, tmp_path, "claude-test", agent_type="acceptance_design"
         )
+    assert not fake_provider.instances
 
 
 @pytest.mark.parametrize(
@@ -512,21 +536,32 @@ def test_provider_failure_is_bounded_and_nonsecret(
     _assert_failure_output(capsys, caplog, diagnostic)
 
 
-@pytest.mark.parametrize("credential", [None, "", " \t"])
-def test_missing_explicit_auth_is_rejected(
-    monkeypatch, capsys, caplog, fake_provider, credential
+@pytest.mark.parametrize(
+    ("api_key", "oauth", "diagnostic"),
+    [
+        (None, None, "explicit ANTHROPIC_API_KEY required"),
+        ("", None, "explicit ANTHROPIC_API_KEY required"),
+        (" \t", None, "explicit ANTHROPIC_API_KEY required"),
+        (None, _FORWARDED_OAUTH, "forwarded CLAUDE_CODE_OAUTH_TOKEN refused"),
+        (_CONSOLE_KEY, _FORWARDED_OAUTH, "forwarded CLAUDE_CODE_OAUTH_TOKEN refused"),
+    ],
+)
+def test_rejects_invalid_credentials(
+    monkeypatch, capsys, caplog, fake_provider, api_key, oauth, diagnostic
 ):
-    if credential is None:
-        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    if api_key is None:
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
     else:
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", credential)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", api_key)
+    if oauth is not None:
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", oauth)
     _stdin(monkeypatch, json.dumps(_request()).encode())
     original_env = dict(os.environ)
 
     assert design.main() == 1
     assert not fake_provider.instances
     assert os.environ == original_env
-    _assert_failure_output(capsys, caplog, "explicit CLAUDE_CODE_OAUTH_TOKEN required")
+    _assert_failure_output(capsys, caplog, diagnostic)
 
 
 def test_construction_failure_restores_environment(
