@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1738
 intent: intent/2026-12-02-1738-runtime-tar-advisories.md
 ---
