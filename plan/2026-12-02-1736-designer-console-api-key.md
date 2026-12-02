@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1736
 spec: spec/2026-12-02-1736-designer-console-api-key.md
 coders:
