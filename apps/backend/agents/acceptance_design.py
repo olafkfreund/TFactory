@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeSDKClient, ResultMessage
 
+DESIGNER_AUTH_CONTRACT = "console_api_key_v1"
+
 _MAX_INPUT = 512 * 1024
 _MAX_OUTPUT = 128 * 1024
 _MAX_FILE_BYTES = 64 * 1024
@@ -90,16 +92,16 @@ def _read_json(text: str) -> object:
 def _input(raw: bytes) -> dict[str, Any]:
     try:
         request = _read_json(raw.decode("utf-8"))
-        if not isinstance(request, dict) or request.keys() - {"max_budget_usd"} != {
+        if not isinstance(request, dict) or request.keys() != {
+            "max_budget_usd",
             "spec_text",
             "base_sha",
             "files",
         }:
             raise ValueError
-        if "max_budget_usd" in request:
-            budget = request["max_budget_usd"]
-            if type(budget) not in (int, float) or not 0 < budget <= 1:
-                raise ValueError
+        budget = request["max_budget_usd"]
+        if type(budget) not in (int, float) or not 0 < budget <= 1:
+            raise ValueError
         spec, sha, files = (request[key] for key in ("spec_text", "base_sha", "files"))
         if (
             not isinstance(spec, str)
@@ -311,9 +313,11 @@ def _design(request: dict[str, Any]) -> dict[str, Any]:
     # The SDK merges options.env with its parent's environment. This is a
     # dedicated, single-session subprocess, so replace that environment while it runs.
     original_env = dict(os.environ)
-    token = original_env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if not token:
-        raise DesignError("explicit CLAUDE_CODE_OAUTH_TOKEN required")
+    if original_env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
+        raise DesignError("forwarded CLAUDE_CODE_OAUTH_TOKEN refused")
+    api_key = original_env.get("ANTHROPIC_API_KEY", "").strip()
+    if not api_key:
+        raise DesignError("explicit ANTHROPIC_API_KEY required")
     with tempfile.TemporaryDirectory(prefix="tfactory-design-", dir="/tmp") as temp:
         cwd = Path(temp) / "cwd"
         cwd.mkdir()
@@ -324,7 +328,7 @@ def _design(request: dict[str, Any]) -> dict[str, Any]:
             )
             os.environ.update(
                 {
-                    "CLAUDE_CODE_OAUTH_TOKEN": token,
+                    "ANTHROPIC_API_KEY": api_key,
                     "HOME": temp,
                     "TMPDIR": temp,
                     "GIT_CEILING_DIRECTORIES": temp,
@@ -359,7 +363,7 @@ def _design(request: dict[str, Any]) -> dict[str, Any]:
                     model,
                     agent_type="acceptance_design",
                     acceptance_design_system_prompt=_SYSTEM,
-                    acceptance_design_max_budget_usd=request.get("max_budget_usd"),
+                    acceptance_design_max_budget_usd=request["max_budget_usd"],
                 )
                 start = time.monotonic()
                 result = asyncio.run(

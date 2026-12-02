@@ -575,7 +575,7 @@ def create_client(
                        to {"type": "enabled", "budget_tokens": N}.
                        Falls back to max_thinking_tokens path when None.
         acceptance_design_system_prompt: Prompt for the isolated campaign profile.
-        acceptance_design_max_budget_usd: Optional SDK budget for that profile.
+        acceptance_design_max_budget_usd: Required SDK budget for acceptance design.
 
     Returns:
         Configured ClaudeSDKClient
@@ -593,6 +593,8 @@ def create_client(
     if agent_type == "acceptance_design":
         # This campaign subprocess runs with an isolated environment and cwd.
         # Skip project discovery, credential brokering and normal agent hooks.
+        if acceptance_design_max_budget_usd is None:
+            raise ValueError("acceptance design requires max_budget_usd")
         return ClaudeSDKClient(
             options=ClaudeAgentOptions(
                 cwd=project_dir,
@@ -608,7 +610,7 @@ def create_client(
                 max_buffer_size=256 * 1024,
                 extra_args={"no-session-persistence": None},
                 env={
-                    "CLAUDE_CODE_OAUTH_TOKEN": os.environ["CLAUDE_CODE_OAUTH_TOKEN"],
+                    "ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"],
                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
                     "CLAUDE_CODE_DISABLE_FAST_MODE": "1",
