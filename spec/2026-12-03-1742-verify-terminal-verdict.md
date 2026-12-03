@@ -1,5 +1,7 @@
 ---
-status: draft
+status: approved
+approved_digest: 48aa980e5896fc8c
+intent_digest: 3bc3f2e793f32fd8
 issue: 1742
 intent: intent/2026-12-03-1742-verify-terminal-verdict.md
 ---
