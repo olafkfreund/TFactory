@@ -105,13 +105,16 @@ def read_status(spec_dir: Path, *, strict_io: bool = False) -> dict[str, Any]:
     return parsed
 
 
+_WORKSPACE_LOCK_MODE = 0o660
+
+
 @contextmanager
 def worker_ref_lock(spec_dir: Path) -> Iterator[None]:
     """Serialize local writers on a stable inode shared by the workspace group."""
-    import fcntl
+    import fcntl  # noqa: PLC0415 - POSIX lock needed only when writing
 
     path = spec_dir / ".worker_ref.lock"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, _WORKSPACE_LOCK_MODE)
     with os.fdopen(fd, "wb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -122,8 +125,8 @@ def worker_ref_lock(spec_dir: Path) -> Iterator[None]:
             gid = spec_dir.stat().st_gid
             if st.st_gid != gid:
                 os.fchown(lock.fileno(), -1, gid)
-            if st.st_mode & 0o777 != 0o660:
-                os.fchmod(lock.fileno(), 0o660)
+            if st.st_mode & 0o777 != _WORKSPACE_LOCK_MODE:
+                os.fchmod(lock.fileno(), _WORKSPACE_LOCK_MODE)
         yield
 
 
@@ -231,6 +234,7 @@ def anchor_stage_task(
                 spec_dir,
                 stage,
                 status=failed_status,
+                condition=None,
                 **{f"{stage}_error": f"{stage} task crashed: {exc!r}"[:500]},
             )
             if failed_status not in TERMINAL_STATUSES:

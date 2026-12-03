@@ -78,10 +78,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from agents import completion_outbox
 from agents.workspace_status import (
     TERMINAL_STATUSES,
+    worker_ref_lock,
     write_status_patch,
-)
-from agents.workspace_status import (
-    worker_ref_lock as _worker_ref_lock,
 )
 from core.file_utils import write_json_atomic
 from tools.runners import job_dispatch
@@ -1017,9 +1015,10 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
 
     namespace = getattr(sandbox, "namespace", "factory")
     name = verify_job_name(job_id)
+    create_pending_until = _wall_time() + _CREATE_GRACE_SECONDS
     worker_ref = {
         "dispatch_id": uuid4().hex,
-        "create_pending_until": _wall_time() + _CREATE_GRACE_SECONDS,
+        "create_pending_until": create_pending_until,
         "kind": "k8s-job",
         "namespace": namespace,
         "job_name": name,
@@ -1083,7 +1082,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         raise VerifyWorkspacePackError(
             "verify ownership registration failed (failure_kind=environment)"
         ) from exc
-    if _wall_time() + _CREATE_REQUEST_SECONDS >= worker_ref["create_pending_until"]:
+    if _wall_time() + _CREATE_REQUEST_SECONDS >= create_pending_until:
         raise VerifyWorkspacePackError(
             "verify ownership registration exhausted the Job create window"
         )
@@ -1336,7 +1335,7 @@ async def _record_dispatch(
             raise
 
 
-async def _fail_unpacked_dispatch(
+async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and ownership snapshot
     job_id: str,
     spec_dir: Path,
     correlation_key: str | int | None,
@@ -1426,7 +1425,7 @@ def _record_spec_worker_ref(
     expected: dict[str, Any] | None | EllipsisType = ...,
 ) -> None:
     path = spec_dir / SPEC_WORKER_REF_FILE
-    with _worker_ref_lock(spec_dir):
+    with worker_ref_lock(spec_dir):
         if expected is not ... and _read_spec_worker_ref(path) != expected:
             raise ValueError("workspace ownership changed during registration")
         write_json_atomic(path, worker_ref)
@@ -1471,7 +1470,7 @@ def is_terminal_record(record: dict[str, Any] | None) -> bool:
     return record.get("lifecycle_state") in TERMINAL_STATES
 
 
-async def reap_if_orphaned(
+async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
     job_id: str,
     *,
     expected_worker_ref: dict[str, Any],
@@ -1536,13 +1535,13 @@ async def reap_if_orphaned(
             )
             await asyncio.to_thread(_stage_orphan_retry, pending, receipt)
         async with _store_for(store) as (s, _owned):
-            rec = await s.mark_stuck(
+            rec: dict[str, Any] | None = await s.mark_stuck(
                 job_id, reason, expected_worker_ref=expected_worker_ref
             )
             if pending is not None:
                 await _finish_orphan_retry(s, pending)
             return rec
-    except Exception:
+    except Exception:  # noqa: BLE001 - keep the reconcile loop running
         _log.warning(
             "[verify-dispatch] reap failed for job_id=%s", job_id, exc_info=True
         )
@@ -1574,7 +1573,7 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
             if state == "stuck" and rec["error"] == pending["reason"]:
                 await asyncio.to_thread(_mark_spec_reaped, rec, pending["reason"])
         await asyncio.to_thread(path.unlink, missing_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - retain the receipt on store failures
         _log.warning(
             "[verify-dispatch] orphan publication pending at %s", path, exc_info=True
         )
@@ -1588,11 +1587,11 @@ def _mark_spec_reaped(
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
-    from agents.workspace_status import notify_terminal
+    from agents.workspace_status import notify_terminal  # noqa: PLC0415 - event seam
 
     ref = record["worker_ref"]
     spec_dir = Path(ref["spec_dir"])
-    with _worker_ref_lock(spec_dir):
+    with worker_ref_lock(spec_dir):
         current = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
         if pack_baseline is not ...:
             if current != pack_baseline:
@@ -1867,13 +1866,13 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
 def _deliver_packed_completion(
     path: Path, spec_dir: Path, pending: dict[str, Any]
 ) -> bool:
-    from agents import verify_workspace as vw
+    from agents import verify_workspace as vw  # noqa: PLC0415 - packed only
 
     completion_outbox.enqueue(pending["event"], if_absent=True)
     job_id = pending["job_id"]
     restored = False
     try:
-        with _worker_ref_lock(spec_dir):
+        with worker_ref_lock(spec_dir):
             if json.loads(path.read_text()) != pending:
                 return False
             ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)

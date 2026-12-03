@@ -429,7 +429,7 @@ def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | 
     return status
 
 
-def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callback
+def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
     project_dir: Path,
@@ -491,10 +491,12 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
             reason = None
             if marker.get("job_id") != job_id:
                 reason = "no push-back: the object is still the dispatch-time pack"
-            elif stage_completion is not None:
-                status = _archived_terminal_status(src, marker.get("pushed_at"))
-                if status is None:
-                    reason = "missing or invalid terminal archive status"
+            elif (
+                stage_completion is not None
+                and (status := _archived_terminal_status(src, marker.get("pushed_at")))
+                is None
+            ):
+                reason = "missing or invalid terminal archive status"
             with worker_ref_lock(spec_dir):
                 if not current():
                     return None
@@ -516,7 +518,7 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
                 if stage_completion is not None and status is not None:
                     try:
                         finish = stage_completion(src, status, copied)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - publication has its own retry
                         _log.exception(
                             "[verify-workspace] could not stage packed completion"
                         )
@@ -530,31 +532,36 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
             return finish()
     except Exception as exc:  # noqa: BLE001 - retried; never swallowed
         with worker_ref_lock(spec_dir):
-            if not current():
-                return None
-            attempts_file = spec_dir / _RESTORE_ATTEMPTS
-            prior = _read_json(attempts_file)
-            attempts = (
-                int(prior.get("attempts") or 0) + 1
-                if prior.get("job_id") == job_id
-                else 1
-            )
-            write_json_atomic(attempts_file, {"job_id": job_id, "attempts": attempts})
-            _log.error(
-                "[verify-workspace] restoring job_id=%s into %s failed (attempt %d/%d)",
-                job_id,
-                spec_dir,
-                attempts,
-                limit,
-                exc_info=True,
-            )
-            if attempts >= limit:
-                _write_sentinel(
-                    spec_dir,
-                    restored=False,
-                    job_id=job_id,
-                    error=str(exc),
-                    attempts=attempts,
-                )
-                return False
-            return None
+            if current():
+                return _record_restore_failure(spec_dir, job_id, limit, exc)
+    return None
+
+
+def _record_restore_failure(
+    spec_dir: Path, job_id: str, limit: int, exc: Exception
+) -> bool | None:
+    """Record a failed restore while the caller still holds the workspace lock."""
+    attempts_file = spec_dir / _RESTORE_ATTEMPTS
+    prior = _read_json(attempts_file)
+    attempts = (
+        int(prior.get("attempts") or 0) + 1 if prior.get("job_id") == job_id else 1
+    )
+    write_json_atomic(attempts_file, {"job_id": job_id, "attempts": attempts})
+    _log.error(
+        "[verify-workspace] restoring job_id=%s into %s failed (attempt %d/%d)",
+        job_id,
+        spec_dir,
+        attempts,
+        limit,
+        exc_info=True,
+    )
+    if attempts >= limit:
+        _write_sentinel(
+            spec_dir,
+            restored=False,
+            job_id=job_id,
+            error=str(exc),
+            attempts=attempts,
+        )
+        return False
+    return None
