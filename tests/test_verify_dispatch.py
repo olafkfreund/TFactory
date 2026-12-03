@@ -1224,10 +1224,14 @@ async def _dispatch(store, job_id, spec_dir, correlation_key=None):
     )
 
 
-async def test_reconcile_tick_reaps_vanished_dispatched_job(store, spec_dir, monkeypatch):
+async def test_reconcile_tick_reaps_vanished_dispatched_job(
+    store, spec_dir, monkeypatch
+):
     d = await _dispatch(store, "proj:100", spec_dir)
     assert d is not None
-    monkeypatch.setattr(vd, "_wall_time", lambda: d.worker_ref["create_pending_until"] + 1)
+    monkeypatch.setattr(
+        vd, "_wall_time", lambda: d.worker_ref["create_pending_until"] + 1
+    )
     job_name = d.job_name
     probe_fn = await _probe({job_name: (False, False)})  # Job gone, row still active
 
@@ -1261,7 +1265,9 @@ async def test_reconcile_keeps_same_job_id_redispatched_during_probe(
 
     original = await dispatch()
     probed_ref = (await store.get(job_id))["worker_ref"]
-    monkeypatch.setattr(vd, "_wall_time", lambda: probed_ref["create_pending_until"] + 1)
+    monkeypatch.setattr(
+        vd, "_wall_time", lambda: probed_ref["create_pending_until"] + 1
+    )
     replacement = None
 
     async def redispatch_before_probe_returns(namespace, name):
@@ -1284,18 +1290,26 @@ async def test_reconcile_keeps_same_job_id_redispatched_during_probe(
     assert completions == []
 
 
-async def test_reconcile_404_defers_while_kubernetes_create_is_in_flight(store, tmp_path):
+async def test_reconcile_404_defers_while_kubernetes_create_is_in_flight(
+    store, tmp_path
+):
     job_id = "proj:creating"
     spec = _dispatch_spec(tmp_path, status="generated")
 
     async def create(namespace, manifest):
         async def not_visible_yet(probe_namespace, job_name):
-            assert (probe_namespace, job_name) == (namespace, manifest["metadata"]["name"])
+            assert (probe_namespace, job_name) == (
+                namespace,
+                manifest["metadata"]["name"],
+            )
             return False, False
 
-        assert await vd.reconcile_and_reap_once(
-            store=store, probe_fn=not_visible_yet, data_root=str(tmp_path)
-        ) == 0
+        assert (
+            await vd.reconcile_and_reap_once(
+                store=store, probe_fn=not_visible_yet, data_root=str(tmp_path)
+            )
+            == 0
+        )
         assert (await store.get(job_id))["lifecycle_state"] == "queued"
 
     dispatch = await vd.dispatch_verify_job(
