@@ -1122,6 +1122,51 @@ async def test_reconcile_tick_reaps_vanished_dispatched_job(store):
     assert "vanished" in (rec["error"] or "")
 
 
+async def test_reconcile_keeps_same_job_id_redispatched_during_probe(
+    store, tmp_path, monkeypatch
+):
+    job_id = "proj:redispatch"
+    spec = _dispatch_spec(tmp_path, status="generated")
+    completions = []
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _, snapshot: completions.append(snapshot["status"]),
+    )
+
+    async def dispatch():
+        return await vd.dispatch_verify_job(
+            job_id=job_id,
+            spec_dir=spec,
+            project_dir=tmp_path,
+            sandbox=_FakeSandbox(data_root=str(tmp_path)),
+            store=store,
+            apply_fn=_RecordingApply(),
+        )
+
+    original = await dispatch()
+    probed_ref = (await store.get(job_id))["worker_ref"]
+    replacement = None
+
+    async def redispatch_before_probe_returns(namespace, name):
+        nonlocal replacement
+        assert (namespace, name) == (probed_ref["namespace"], original.job_name)
+        await dispatch()
+        replacement = await store.get(job_id)
+        return False, False
+
+    count = await vd.reconcile_and_reap_once(
+        store=store, probe_fn=redispatch_before_probe_returns, data_root=str(tmp_path)
+    )
+    assert replacement is not None and replacement["lifecycle_state"] == "queued"
+    assert await store.get(job_id) == replacement
+    assert replacement["worker_ref"] != probed_ref
+    workspace_ref = json.loads((spec / vd.SPEC_WORKER_REF_FILE).read_text())
+    assert workspace_ref == replacement["worker_ref"]
+    assert json.loads((spec / "status.json").read_text())["status"] == "evaluating"
+    assert count == 0
+    assert completions == []
+
+
 @pytest.mark.parametrize(
     ("owner", "error_status", "expected_state"),
     [

@@ -201,6 +201,39 @@ async def test_mark_stuck(session):
     assert rec["ended_at"] is not None
 
 
+@pytest.mark.asyncio
+async def test_mark_stuck_preserves_worker_done_before_row_lock(session, monkeypatch):
+    store = get_job_state_store(session)
+    job_id = "verify-finished"
+    ref = {"kind": "k8s-job", "job_name": "v", "namespace": "factory"}
+    await store.enqueue(job_id)
+    await store.grant_slot(job_id)
+    active = await store.update_status(job_id, service_status="running", worker_ref=ref)
+    assert active["lifecycle_state"] == st.RUNNING
+
+    locked_row = store._locked_row
+    worker_done = None
+
+    async def finish_before_lock(job_id):
+        nonlocal worker_done
+        async with async_sessionmaker(session.bind)() as worker_session:
+            worker_done = await get_job_state_store(worker_session).update_status(
+                job_id,
+                service_status="triaged",
+                has_verdict=True,
+                result={"verdict": "pass"},
+            )
+        return await locked_row(job_id)
+
+    monkeypatch.setattr(store, "_locked_row", finish_before_lock)
+    transition = await store.mark_stuck(
+        job_id, "vanished", expected_worker_ref=active["worker_ref"]
+    )
+    assert worker_done is not None and worker_done["lifecycle_state"] == st.DONE
+    assert await store.get(job_id) == worker_done
+    assert transition is None
+
+
 # ─── durable admission count / recovery ─────────────────────────────────────
 
 

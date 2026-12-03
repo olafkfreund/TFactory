@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,79 @@ def test_reaper_notifies_failed(tmp_path: Path, calls: list[str]) -> None:
     spec_dir = _spec(tmp_path, "evaluating")
     _mark_spec_reaped({"worker_ref": {"spec_dir": str(spec_dir)}}, "gone")
     assert calls == ["failed"]
+
+
+@pytest.mark.parametrize("verdict", ["triaged", "triager_failed"])
+def test_worker_publishes_before_reaper_workspace_write(
+    tmp_path: Path, calls: list[str], monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    from agents import verify_dispatch as vd
+
+    fcntl = pytest.importorskip("fcntl")
+    spec = _spec(tmp_path, "evaluating")
+    ref = {
+        "kind": "k8s-job",
+        "job_id": "j1742",
+        "job_name": "verify-j1742",
+        "namespace": "factory",
+        "spec_dir": str(spec),
+        "workspace_uri": "s3://offline/j1742/workspace.tar.gz",
+    }
+    vd._record_spec_worker_ref(spec, ref)
+    path = spec / "status.json"
+    monkeypatch.setattr("agents.stage_events.emit_stage_event", lambda *a, **kw: None)
+
+    async def publish_crash():
+        async def crash():
+            raise RuntimeError("triager crashed")
+
+        task = anchor_stage_task(
+            asyncio.create_task(crash()),
+            set(),
+            spec_dir=spec,
+            stage="triager",
+            failed_status="triager_failed",
+        )
+        with pytest.raises(RuntimeError, match="triager crashed"):
+            await task
+
+    def worker():
+        if verdict == "triaged":
+            write_status_patch(spec, "triager", status=verdict, val_level=2)
+        else:
+            asyncio.run(publish_crash())
+        return json.loads(path.read_text())
+
+    # Give the worker the last write before the reaper's decision. On the old
+    # path the reaper already holds a stale snapshot. With locking, the worker
+    # wins just before the reaper takes the workspace lock and rereads.
+    worker_snapshot = None
+    read_text = Path.read_text
+    flock = fcntl.flock
+    with monkeypatch.context() as hooks, ThreadPoolExecutor(max_workers=1) as pool:
+
+        def publish():
+            nonlocal worker_snapshot
+            hooks.undo()
+            worker_snapshot = pool.submit(worker).result(timeout=5)
+
+        def after_read(self, *args, **kwargs):
+            snapshot = read_text(self, *args, **kwargs)
+            if self == path:
+                publish()
+            return snapshot
+
+        def before_lock(fd, operation):
+            if operation & fcntl.LOCK_EX:
+                publish()
+            return flock(fd, operation)
+
+        hooks.setattr(Path, "read_text", after_read)
+        hooks.setattr(fcntl, "flock", before_lock)
+        vd._mark_spec_reaped({"job_id": "j1742", "worker_ref": ref}, "vanished")
+
+    assert worker_snapshot is not None and worker_snapshot["status"] == verdict
+    assert (json.loads(path.read_text()), calls) == (worker_snapshot, [verdict])
 
 
 @pytest.mark.parametrize(
