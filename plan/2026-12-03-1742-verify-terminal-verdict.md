@@ -58,8 +58,6 @@ None.
 - 1 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.
 - 1 red: `isolated execution of the original mark_stuck with a row that reached done before lock acquisition` → row overwritten to stuck. Record the exact new regression test commands and output before production edits.
 
-- 1: `GRAPHITI_ENABLED=false APP_DISABLE_AUTH=true PYTHONPATH=apps/backend:apps/web-server python -m pytest tests/test_{job_state_store,verify_dispatch,terminal_completion_wiring}.py -k 'before_row_lock or redispatched_during_probe or before_reaper_workspace_write' --tb=line` → four expected baseline failures. The durable regression now names the new guarded keyword. Direct baseline execution with the old signature reproduced the durable overwrite.
-
 ## Review triage
 
 - claude-plan r1: 7 findings
