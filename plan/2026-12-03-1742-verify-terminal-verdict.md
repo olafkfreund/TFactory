@@ -56,6 +56,9 @@ Revert this change on the normal product branch and repeat the targeted tests. T
 - Step 3: Pack failure reuses the active-row check with explicit null for a previously unclaimed row. When durable ownership cannot be established, it leaves the workspace verdict untouched. Registration checks ownership under the workspace lock and evaluates the create deadline after the lock wait.
 - Step 3: Packed completion receipts are staged during guarded copy-back before enqueueing outside the lock. The packed event ID and archive identity are unchanged.
 
+- Steps 2 and 3: A failed pack on a same-ID rerun may close a previously terminal row only when its full pre-pack snapshot and explicit expected worker ref still match under the SQL lock. Workspace ref and status are compared before transition and again before publication. This distinguishes an older attempt from one that finished while the pack was in progress.
+- Steps 2 and 3: A first-attempt registration failure without a previous owner stages a receipt before closing the durable row. Reconciliation checks the exact attempted ref and publishes only with that workspace ref or continued absence from a proven no-owner baseline.
+
 ## Evidence
 
 - 1 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.

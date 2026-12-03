@@ -987,10 +987,10 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         return None
 
     try:
-        baseline = await asyncio.to_thread(
-            _read_spec_worker_ref, spec_dir / SPEC_WORKER_REF_FILE
-        )
-    except (OSError, ValueError) as exc:
+        async with _store_for(store) as (s, _owned):
+            previous = await s.get(job_id)
+        baseline = await asyncio.to_thread(_pack_baseline, spec_dir)
+    except Exception as exc:
         raise VerifyWorkspacePackError(
             "verify ownership unreadable (failure_kind=environment)"
         ) from exc
@@ -1006,7 +1006,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         reason = "verify workspace pack failed (failure_kind=environment)"
         try:
             await _fail_unpacked_dispatch(
-                job_id, spec_dir, correlation_key, store, reason, baseline
+                job_id, spec_dir, correlation_key, store, reason, baseline, previous
             )
         except Exception as exc:
             # An uncertain ownership check cannot authorize an in-pod fallback.
@@ -1075,6 +1075,8 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
             spec_dir=spec_dir,
             correlation_key=correlation_key,
             worker_ref=worker_ref,
+            previous=previous,
+            previous_workspace=baseline[0],
             store=store,
         )
         await asyncio.to_thread(_mark_spec_verifying, spec_dir, worker_ref)
@@ -1288,19 +1290,19 @@ def _import_sqlalchemy_async() -> Any:
     return importlib.import_module("sqlalchemy.ext.asyncio")
 
 
-async def _record_dispatch(
+async def _record_dispatch(  # noqa: PLR0913 - dispatch coordinates and pre-pack ownership
     job_id: str,
     *,
     spec_dir: Path,
     correlation_key: str | int | None,
     worker_ref: dict[str, Any],
+    previous: dict[str, Any] | None,
+    previous_workspace: dict[str, Any] | None,
     store: Any = None,
 ) -> None:
     """Register each owner conditionally and verify both receipts before apply."""
     ref_path = spec_dir / SPEC_WORKER_REF_FILE
     async with _store_for(store) as (s, _owned):
-        previous = await s.get(job_id)
-        previous_workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
         await s.enqueue(job_id, correlation_key=correlation_key)
         await s.update_status(
             job_id,
@@ -1326,12 +1328,16 @@ async def _record_dispatch(
             ):
                 raise ValueError("verify ownership superseded")
         except Exception:
-            # Close our partial registration only while it is still ours.
-            await s.mark_stuck(
-                job_id,
-                "verify ownership registration failed (failure_kind=environment)",
-                expected_worker_ref=worker_ref,
-            )
+            reason = "verify ownership registration failed (failure_kind=environment)"
+            if previous_workspace is None and (
+                previous is None or previous["worker_ref"] is None
+            ):
+                pending = await _stage_publication(
+                    job_id, worker_ref, reason, registration_failure=True
+                )
+                await _finish_orphan_retry(s, pending)
+            else:
+                await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
             raise
 
 
@@ -1341,12 +1347,20 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
     correlation_key: str | int | None,
     store: Any,
     reason: str,
-    baseline: dict[str, Any] | None,
+    baseline: tuple[dict[str, Any] | None, dict[str, Any] | None],
+    previous: dict[str, Any] | None,
 ) -> None:
-    """Record an unstaged verify as an environment failure without applying a Job."""
+    """Record a pack failure only for the original workspace and durable owner."""
+    ref, status = baseline
+    expected_ref = ref if ref and ref.get("job_id") == job_id else None
     if (
-        await asyncio.to_thread(_read_spec_worker_ref, spec_dir / SPEC_WORKER_REF_FILE)
-        != baseline
+        not isinstance(status, dict)
+        or not isinstance(status.get("status"), str)
+        or not status["status"]
+        or status["status"] in _SPEC_TERMINAL_STATUSES
+        or (ref is not None and not _valid_workspace_ref(ref))
+        or (previous["worker_ref"] if previous else None) != expected_ref
+        or await asyncio.to_thread(_pack_baseline, spec_dir) != baseline
     ):
         return
     record = {"worker_ref": {"spec_dir": str(spec_dir)}}
@@ -1355,9 +1369,8 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
         rec = await s.mark_stuck(
             job_id,
             reason,
-            expected_worker_ref=baseline
-            if baseline and baseline.get("job_id") == job_id
-            else None,
+            expected_worker_ref=expected_ref,
+            prior_terminal=previous if is_terminal_record(previous) else None,
         )
         if rec is None:
             return  # The original row became terminal or changed owner.
@@ -1416,6 +1429,18 @@ def _read_spec_worker_ref(path: Path) -> dict[str, Any] | None:
     if not isinstance(ref, dict):
         raise ValueError("invalid workspace worker reference")
     return ref
+
+
+def _pack_baseline(
+    spec_dir: Path,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    with worker_ref_lock(spec_dir):
+        ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
+        try:
+            status = json.loads((spec_dir / "status.json").read_text())
+        except FileNotFoundError:
+            status = None
+        return ref, status
 
 
 def _record_spec_worker_ref(
@@ -1522,18 +1547,9 @@ async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
     try:
         pending = None
         if not job_succeeded and expected_worker_ref.get("spec_dir"):
-            receipt = {
-                "job_id": job_id,
-                "worker_ref": expected_worker_ref,
-                "reason": reason,
-            }
-            key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
-            pending = (
-                Path(data_root or _control_plane_data_root())
-                / _ORPHAN_RETRIES
-                / f"{key}.json"
+            pending = await _stage_publication(
+                job_id, expected_worker_ref, reason, data_root=data_root
             )
-            await asyncio.to_thread(_stage_orphan_retry, pending, receipt)
         async with _store_for(store) as (s, _owned):
             rec: dict[str, Any] | None = await s.mark_stuck(
                 job_id, reason, expected_worker_ref=expected_worker_ref
@@ -1549,6 +1565,25 @@ async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
 
 
 _ORPHAN_RETRIES = ".orphan-verify-publications"
+
+
+async def _stage_publication(
+    job_id: str,
+    ref: dict[str, Any],
+    reason: str,
+    *,
+    data_root: str | None = None,
+    registration_failure: bool = False,
+) -> Path:
+    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason}
+    if registration_failure:
+        receipt["registration_failure"] = True
+    key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
+    path = (
+        Path(data_root or _control_plane_data_root()) / _ORPHAN_RETRIES / f"{key}.json"
+    )
+    await asyncio.to_thread(_stage_orphan_retry, path, receipt)
+    return path
 
 
 def _stage_orphan_retry(path: Path, receipt: dict[str, Any]) -> None:
@@ -1568,10 +1603,25 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
         rec = await store.get(pending["job_id"])
         if rec and rec["worker_ref"] == pending["worker_ref"]:
             state = rec["lifecycle_state"]
+            registration = pending.get("registration_failure") is True
             if state not in TERMINAL_STATES:
-                return  # The staging replica may still be awaiting its SQL CAS.
+                if not registration:
+                    return  # The staging replica may still be awaiting its SQL CAS.
+                rec = await store.mark_stuck(
+                    pending["job_id"],
+                    pending["reason"],
+                    expected_worker_ref=pending["worker_ref"],
+                )
+                if rec is None:
+                    return  # Re-read the winning transition on the next sweep.
+                state = rec["lifecycle_state"]
             if state == "stuck" and rec["error"] == pending["reason"]:
-                await asyncio.to_thread(_mark_spec_reaped, rec, pending["reason"])
+                await asyncio.to_thread(
+                    _mark_spec_reaped,
+                    rec,
+                    pending["reason"],
+                    allow_absent=registration,
+                )
         await asyncio.to_thread(path.unlink, missing_ok=True)
     except Exception:  # noqa: BLE001 - retain the receipt on store failures
         _log.warning(
@@ -1579,11 +1629,21 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
         )
 
 
+def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
+    fields = ["job_name", "namespace", "job_id", "spec_dir"]
+    if "dispatch_id" in ref:
+        fields.append("dispatch_id")
+    return ref.get("kind") == "k8s-job" and all(
+        isinstance(ref.get(key), str) and ref[key].strip() for key in fields
+    )
+
+
 def _mark_spec_reaped(
     record: dict[str, Any],
     reason: str,
     *,
-    pack_baseline: dict[str, Any] | None | EllipsisType = ...,
+    pack_baseline: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
+    allow_absent: bool = False,
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
@@ -1593,25 +1653,11 @@ def _mark_spec_reaped(
     spec_dir = Path(ref["spec_dir"])
     with worker_ref_lock(spec_dir):
         current = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
-        if pack_baseline is not ...:
-            if current != pack_baseline:
+        if pack_baseline is not None:
+            if current != pack_baseline[0]:
                 return
-        else:
-            if (
-                not current
-                or current.get("kind") != "k8s-job"
-                or not all(
-                    isinstance(current.get(k), str) and current[k].strip()
-                    for k in ("job_name", "namespace", "job_id", "spec_dir")
-                )
-                or (
-                    "dispatch_id" in current
-                    and not (
-                        isinstance(current["dispatch_id"], str)
-                        and current["dispatch_id"].strip()
-                    )
-                )
-            ):
+        elif not (allow_absent and current is None):
+            if current is None or not _valid_workspace_ref(current):
                 raise ValueError(
                     "missing or ambiguous workspace ownership for orphan publication"
                 )
@@ -1625,6 +1671,8 @@ def _mark_spec_reaped(
             or not data["status"]
         ):
             raise ValueError("invalid workspace status for orphan publication")
+        if pack_baseline is not None and data != pack_baseline[1]:
+            return
         if data["status"] in _SPEC_TERMINAL_STATUSES:
             return
         data.update(status="failed", phase=phase, reaped_reason=reason, **extra)

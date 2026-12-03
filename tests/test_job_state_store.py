@@ -235,6 +235,32 @@ async def test_mark_stuck_preserves_worker_done_before_row_lock(session, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_pack_failure_requires_exact_terminal_snapshot_and_ref(session):
+    store = get_job_state_store(session)
+    job_id = "rerun"
+    active = await store.enqueue(job_id)
+    assert (
+        await store.mark_stuck(
+            job_id, "pack failed", expected_worker_ref=None, prior_terminal=active
+        )
+        is None
+    )
+    done = await store.update_status(job_id, service_status="triaged")
+    assert await store.mark_stuck(job_id, "pack failed", prior_terminal=done) is None
+    async with async_sessionmaker(session.bind)() as worker_session:
+        revised = await get_job_state_store(worker_session).update_status(
+            job_id, result={"verdict": "revised"}
+        )
+    assert (
+        await store.mark_stuck(
+            job_id, "pack failed", expected_worker_ref=None, prior_terminal=done
+        )
+        is None
+    )
+    assert await store.get(job_id) == revised
+
+
+@pytest.mark.asyncio
 async def test_registration_and_reap_refuse_superseded_ref(session):
     store = get_job_state_store(session)
     job_id = "verify-replaced"

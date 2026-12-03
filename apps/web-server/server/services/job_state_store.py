@@ -472,19 +472,35 @@ class DbJobStateStore:
         error: str,
         *,
         expected_worker_ref: dict[str, Any] | None | EllipsisType = ...,
+        prior_terminal: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Close the exact active attempt (None means unclaimed), or force if omitted."""
+        """Close an owned active row, or an exact pre-pack terminal rerun snapshot."""
         row = await self._locked_row(job_id)
-        if expected_worker_ref is not ... and (
-            row is None
-            or st.is_terminal(row.lifecycle_state)
-            or row.lifecycle_state not in _ACTIVE_STATES
-            or _loads(row.worker_ref_json) != expected_worker_ref
-        ):
+        if prior_terminal is not None:
+            matches = (
+                row is not None
+                and (
+                    st.is_terminal(row.lifecycle_state)
+                    or row.lifecycle_state == st.STUCK
+                )
+                and row_to_record(row) == prior_terminal
+                and _loads(row.worker_ref_json) == expected_worker_ref
+            )
+        else:
+            matches = expected_worker_ref is ... or (
+                row is not None
+                and row.lifecycle_state in _ACTIVE_STATES
+                and _loads(row.worker_ref_json) == expected_worker_ref
+            )
+        if not matches:
             await self._session.commit()  # Release the row lock on refusal too.
             return None
         if row is None:
             raise KeyError(f"job_id {job_id!r} not found")
+        if prior_terminal is not None:
+            row.result_json = None
+            row.service_status = "queued"
+            row.ended_at = None
         row.lifecycle_state = st.STUCK
         row.error = error
         if row.ended_at is None:

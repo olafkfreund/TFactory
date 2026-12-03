@@ -2420,3 +2420,86 @@ async def test_last_workspace_check_precedes_create(store, tmp_path, monkeypatch
         )
     assert not apply.calls
     assert json.loads((spec / "status.json").read_text())["status"] == "evaluated"
+
+
+@pytest.mark.parametrize("workspace_status", ["generated", "triaged"])
+async def test_pack_failure_after_completed_attempt(
+    store, tmp_path, monkeypatch, workspace_status
+):
+    spec = _dispatch_spec(tmp_path)
+    await _dispatch(store, "rerun", spec)
+    previous = await store.update_status(
+        "rerun", service_status="triaged", has_verdict=True
+    )
+    path = spec / "status.json"
+    path.write_text(json.dumps({"status": workspace_status}))
+    sends = []
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _, status: sends.append(status),
+    )
+    monkeypatch.setattr(vd, "_pack_workspace_for", lambda **_: None)
+    with pytest.raises(vd.VerifyWorkspacePackError):
+        await _dispatch(store, "rerun", spec)
+    row = await store.get("rerun")
+    status = json.loads(path.read_text())
+    if workspace_status == "generated":
+        assert row["lifecycle_state"] == "stuck" and row["result"] is None
+        assert status["phase"] == "verify_workspace_pack_failed"
+        assert sends == [status]
+    else:
+        assert row == previous and status == {"status": "triaged"} and not sends
+
+
+@pytest.mark.parametrize("owner", ["absent", "attempted", "replacement"])
+async def test_first_registration_failure_publishes_on_retry(
+    store, tmp_path, monkeypatch, owner
+):
+    spec = _dispatch_spec(tmp_path)
+    sends = []
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _, status: sends.append(status),
+    )
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("workspace unavailable")
+
+    record = vd._record_spec_worker_ref
+
+    def fail_registration(path, ref, *, expected):
+        if owner == "attempted":
+            record(path, ref, expected=expected)
+        raise OSError("workspace registration unavailable")
+
+    monkeypatch.setattr(vd, "_record_spec_worker_ref", fail_registration)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(vd, "_mark_spec_reaped", unavailable)
+        with pytest.raises(vd.VerifyWorkspacePackError):
+            await _dispatch(store, "first", spec)
+    row = await store.get("first")
+    assert row["lifecycle_state"] == "stuck"
+    if owner == "replacement":
+        record(spec, dict(row["worker_ref"], dispatch_id="replacement"))
+    await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+    status = json.loads((spec / "status.json").read_text())
+    if owner == "replacement":
+        assert status["status"] == "generated" and not sends
+    else:
+        assert status["status"] == "failed" and status["reaped_reason"] == row["error"]
+        assert sends == [status]
+
+
+async def test_pack_failure_with_unchanged_workspace_from_other_job(
+    store, tmp_path, monkeypatch
+):
+    spec = _dispatch_spec(tmp_path)
+    await _dispatch(store, "old", spec)
+    previous = await store.update_status("old", service_status="triaged")
+    (spec / "status.json").write_text(json.dumps({"status": "generated"}))
+    monkeypatch.setattr(vd, "_pack_workspace_for", lambda **_: None)
+    with pytest.raises(vd.VerifyWorkspacePackError):
+        await _dispatch(store, "new", spec)
+    assert (await store.get("new"))["lifecycle_state"] == "stuck"
+    assert await store.get("old") == previous
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
