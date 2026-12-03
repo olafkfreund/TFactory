@@ -3,42 +3,45 @@ status: draft
 issue: 1742
 spec: spec/2026-12-03-1742-verify-terminal-verdict.md
 coders:
-  1: codex # Durable lifecycle and ownership changes need close review.
-  2: codex # Coordinate the worker, reaper and packed restore across processes.
-  3: codex # Add deterministic regressions and preserve existing lifecycle tests.
+  1: codex # Establish deterministic failures before production edits.
+  2: codex # Guard durable transitions and the exact attempt probed.
+  3: codex # Coordinate workspace writes and recover incomplete reaps.
 tiers:
-  1: "heavy — transaction-level protection of a terminal result"
-  2: "heavy — workspace coordination and completion publication"
-  3: "heavy — regression coverage for concurrent writes and stale attempts"
+  1: "heavy — deterministic proof of concurrency failures"
+  2: "heavy — transaction-level protection of a terminal result"
+  3: "heavy — workspace coordination, retry and completion publication"
+  4: "heavy — manager verifies exact-head behavior and release safety"
 reviewers:
   - claude (plan) # Check that the proposed ownership and notification order close both races.
   - claude (diff) # Independently verify the implementation and regressions.
 files:
   - apps/backend/agents/verify_dispatch.py
   - apps/backend/agents/workspace_status.py
+  - apps/backend/agents/verify_workspace.py
   - apps/web-server/server/services/job_state_store.py
   - tests/test_job_state_store.py
   - tests/test_verify_dispatch.py
   - tests/test_workspace_status_anchor.py
   - tests/test_terminal_completion_wiring.py
+  - tests/test_verify_workspace.py
   - plan/2026-12-03-1742-verify-terminal-verdict.md
 dependencies: []
 ---
 
 # Plan: Preserve the worker's terminal verify verdict
 
-The reaper may publish only for the currently owned, still non-terminal verify attempt. Keep the durable row, workspace verdict and completion message from disagreeing because a stale observer ran late. Preserve existing pack-failure behavior, successful stage handoffs, notification formats and the separation of #1718.
+The reaper may publish only for the currently owned, still non-terminal verify attempt. Keep the durable row, workspace verdict and completion message from disagreeing because a stale observer ran late. Preserve existing pack-failure behavior, successful stage handoffs, notification formats and the separation of #1718. Codex manages the work. Claude performs the independent reviews because Antigravity is unavailable in this session.
 
 ## Steps
 
-1. In `verify_dispatch.py` at `dispatch_verify_job` and `_record_dispatch` (around lines 932 and 1254), put one fresh per-dispatch discriminator in the existing worker reference recorded in the durable row and workspace. Make sure a new owner has claimed the workspace before the replacement worker can start. At `job_state_store.py:456` add a conditional reaper path to the existing locked-row update. Verify the current row is active and still has the expected worker reference while holding the row lock, commit the stuck transition exactly once, and return an explicit refusal when a terminal write or new dispatch won. Keep the unconditional pack-failure store operation separate. At `verify_dispatch.py:1421` consume this result and stop before a workspace write when refused. Preserve the rule that successful stage handoffs may close their job row without failing the spec. Check with the job-store and dispatch tests in step 3. Traps: Postgres row lock and SQLite test semantics already live in `_locked_row`. Do not hold a filesystem lock across awaited DB work or introduce a migration.
-2. In `workspace_status.py:90` and `verify_dispatch.py:1317,1495,1695`, centralize use of the existing per-spec `.worker_ref.lock` so the shared worker status writer, worker-ref changes, reaper, and packed restore coordinate on the same inode. Use the existing `core.file_utils.write_json_atomic` for status writes. Recheck status and ownership inside the lock, including safe handling of an unreadable document, a missing or mismatched worker reference, and legacy references that cannot distinguish attempts. Compare all relevant existing coordinates for legacy records and fail closed when they cannot establish ownership. For pack failure before dispatch, protect the pre-pack ownership baseline so a newer claim cannot be failed by an old pack error. Keep the current worker progress events and timestamps. Do not emit progress from the reaper. Send completion once for a committed reaper transition using its status snapshot after releasing the lock. Ensure packed restore never reacquires the lock it already holds. Check with the workspace and dispatch regressions in step 3. Traps: do not hold the lock through notification; keep it scoped to one spec; the packed worker runs in a scratch workspace and the control-plane restore uses the durable ref.
-3. In `tests/test_job_state_store.py`, `tests/test_verify_dispatch.py`, `tests/test_workspace_status_anchor.py` and `tests/test_terminal_completion_wiring.py`, add deterministic tests at the normal entry points. Reproduce the old red behavior before changing production files, with a worker publishing after a stale reaper observation using explicit synchronization and with a DB verdict landing before the locked-row check. Test stale same-ID redispatch, a second reap, the pack failure racing a new owner, legitimate orphan failure, a valid legacy reference, successful stage handoff, and preservation of the terminal status used in the completion. Use the existing packed restore tests and add a focused distinct-process lock test to the workspace-status tests if their current thread-based coverage does not exercise advisory exclusion. Check the spec's acceptance against tests and the existing completion envelope tests. Traps: a sleep is not a concurrency proof; the simulation must fail before the fix; no cluster mutations or agent calls in focused tests.
-4. The manager runs the targeted suite, verifies exact scope, and obtains the independent diff review. Confirm advisory-lock semantics on the supported shared workspace type before owner-authorized live acceptance. If that check is unavailable, record the limitation and keep the result offline. A dedicated later live attempt for #1599 is separate from the completion of this exact regression.
+1. Start in `tests/{test_job_state_store,test_verify_dispatch,test_workspace_status_anchor,test_terminal_completion_wiring,test_verify_workspace}.py` with regression tests. Before editing production files, force a concurrent worker to publish after a stale reaper observation and before the reaper's guarded workspace write. Force a durable row to become done before `mark_stuck` gets the lock. Interleave same-job-ID redispatch after the probe starts and before the reaper reads the row. Assert the precise verdict, absence of a stale completion, and unchanged current owner. Use explicit synchronization rather than sleeps. Add the directed retry, restore-lock and legacy cases alongside the related implementation steps. Check that the first two tests fail for the expected assertions on the old code.
+2. In `verify_dispatch.py:932,1254,1421,1549,1827` mint one fresh dispatch discriminator and record it in durable and workspace worker references and as a private Kubernetes Job annotation. Require the new ownership record in both locations before applying the Job. If ownership cannot be established, stop before apply and surface an infrastructure failure through the existing pre-apply failure handling, without writing a terminal result over an older or new owner. A failed partial registration must remain safe to reconcile. The probe accepts only a Job whose owner and discriminator match the exact original row snapshot; an identity mismatch or uncertain API result cannot cause a reap. Pass that exact probed reference from `reconcile_and_reap_once` through `reap_if_orphaned` to a guarded transition in `job_state_store.py:456`. Never substitute the fresh row's ref for the probed one. Under the existing row lock, transition only when the ref still matches and the row is active, return an explicit refusal otherwise, and keep the existing separate pack-failure store path. Successful stage handoffs can close their job row without failing the spec. Check with Step 1 and exercise ownership-write failure, an old Kubernetes Job with a reused name, and a successful stage handoff. Traps: no migration or DB lock held across a filesystem wait; new annotations never change the public event envelope; legacy refs may proceed only when their existing coordinates establish ownership.
+3. In `workspace_status.py:90`, `verify_dispatch.py:1317,1495,1695,1827`, and `verify_workspace.py:432`, use the existing per-spec `.worker_ref.lock` for worker status mutation, ownership changes, the reaper's conditional status change and guarded packed copy-back. Use `write_json_atomic`; keep the lock inode excluded from restored contents. Download and validate a packed archive before taking the lock. Revalidate the exact current ref and retry marker under the lock before copying or writing the sentinel. Release it before enqueueing a completion. Keep worker read/modify/write short, preserve its progress behavior, and never fall back to an unlocked status write if the lock is inaccessible. Make the lock usable by legitimate writers using the existing workspace permission and group contract; verify the declared worker/control-plane permissions and test denied lock access with a clear error and an unchanged verdict. Keep blocking reaper work off the event loop. For an orphan that needs workspace publication, durably stage a small, per-attempt retry record outside the packed workspace under the existing data root before making the durable row terminal. Reuse the packed retry pattern, processing these records on every reconcile tick even for terminal rows. On retry, check the durable transition outcome and exact current workspace ref, then guard the workspace write. Remove superseded records without emitting, retain records on transient failures, and defer the durable transition when staging itself fails. Never treat an ambiguous ref as an owner. Pack failure may publish only if the pre-pack ownership baseline has not changed. After a successful reaper write, pass the committed snapshot through `notify_terminal` using an optional snapshot parameter and the existing `_send_completion` path, outside the lock. An already terminal worker result or replay never generates a conflicting reaper event. Exercise a transient workspace failure followed by recovery after the row became stuck, old ref refusal during archive download, denied-lock behavior, genuine orphan publication, replay, pack failure with a new owner, and normal packed restore. Leave packed event ID and archive identity changes to #1718.
+4. The manager runs the targeted suite, verifies exact scope, and obtains the independent diff review. Confirm advisory-lock semantics and writer access on the supported shared workspace type before owner-authorized live acceptance. If that check is unavailable, record the limitation and keep the result offline. Live reproduction of #1599 is separate.
 
 ## Tests
 
-Run the project's Python test environment on `tests/test_job_state_store.py tests/test_verify_dispatch.py tests/test_workspace_status_anchor.py tests/test_terminal_completion_wiring.py tests/test_verify_workspace.py tests/test_completion_envelope.py`. Use its existing backend and web-server import paths and test dependencies. Run `git diff --check` and the artifact approval check for this slug. Record both the deterministic pre-fix failure and the post-fix pass. Assess locking on the actual workspace type before any live acceptance.
+Run `apps/backend/.venv/bin/pytest -q` from the repository root, with CI-equivalent dependencies and import paths, on `tests/test_job_state_store.py tests/test_verify_dispatch.py tests/test_workspace_status_anchor.py tests/test_terminal_completion_wiring.py tests/test_verify_workspace.py tests/test_completion_envelope.py`. Use its existing backend and web-server import paths and test dependencies. Run `git diff --check` and the artifact approval check for this slug. Record both the deterministic pre-fix failure and the post-fix pass. Assess locking on the actual workspace type before any live acceptance.
 
 ## Rollback
 
@@ -50,8 +53,16 @@ None.
 
 ## Evidence
 
-- 3 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.
+- 1 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.
+- 1 red: `isolated execution of the original mark_stuck with a row that reached done before lock acquisition` → row overwritten to stuck. Record the exact new regression test commands and output before production edits.
 
 ## Review triage
 
-Pending.
+- claude-plan r1: 7 findings
+- claude-plan r1 F1 [blocker] Reaper could compare against a newer ref than the one it probed => fixed (Step 2)
+- claude-plan r1 F2 [blocker] Terminal DB row removed incomplete workspace publication from ordinary retries => fixed (Step 3)
+- claude-plan r1 F3 Shared status mutex would block inline writes during S3 unpack => fixed (Step 3)
+- claude-plan r1 F4 Best-effort registration could apply a worker without current ownership => fixed (Step 2)
+- claude-plan r1 F5 Writer access to the lock was unspecified => fixed (Step 3)
+- claude-plan r1 F6 Red checks were ordered after production edits => fixed (Step 1)
+- claude-plan r1 F7 Committed notification snapshot had no named call path => fixed (Step 3)
