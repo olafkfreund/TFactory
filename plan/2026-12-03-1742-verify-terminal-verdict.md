@@ -51,7 +51,7 @@ Revert this change on the normal product branch and repeat the targeted tests. T
 
 ## Deviations
 
-None.
+- Step 2: A live creation can return a transient 404 after ownership is registered. The manager added a bounded 60-second creation window to the dispatch reference and a 30-second create limit. During the window the reconciler leaves a 404 active. A timed-out create remains eligible for reconciliation rather than starting another worker immediately. The covered attempt is still identified by the exact probed reference, and a vanished Job remains reapable after the window.
 
 ## Evidence
 

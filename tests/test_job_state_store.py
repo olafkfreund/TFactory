@@ -234,6 +234,25 @@ async def test_mark_stuck_preserves_worker_done_before_row_lock(session, monkeyp
     assert transition is None
 
 
+@pytest.mark.asyncio
+async def test_registration_and_reap_refuse_superseded_ref(session):
+    store = get_job_state_store(session)
+    job_id = "verify-replaced"
+    await store.enqueue(job_id)
+    previous = {"dispatch_id": "previous"}
+    current = {"dispatch_id": "current"}
+    await store.update_status(job_id, worker_ref=previous)
+    replacement = await store.update_status(
+        job_id, worker_ref=current, expected_worker_ref=previous
+    )
+    with pytest.raises(ValueError, match="ownership changed"):
+        await store.update_status(
+            job_id, worker_ref=previous, expected_worker_ref=previous
+        )
+    assert await store.mark_stuck(job_id, "gone", expected_worker_ref=previous) is None
+    assert await store.get(job_id) == replacement
+
+
 # ─── durable admission count / recovery ─────────────────────────────────────
 
 
