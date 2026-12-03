@@ -1,5 +1,7 @@
 ---
-status: draft
+status: approved
+approved_digest: 2e7ba31e41b1b4fd
+spec_digest: 48aa980e5896fc8c
 issue: 1742
 spec: spec/2026-12-03-1742-verify-terminal-verdict.md
 coders:
