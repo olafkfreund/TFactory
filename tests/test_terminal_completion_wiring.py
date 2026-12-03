@@ -106,11 +106,31 @@ async def test_schedule_evaluator_notifies_on_failure(
     assert await _settled(calls) == ["evaluator_failed"]
 
 
-def test_reaper_notifies_failed(tmp_path: Path, calls: list[str]) -> None:
-    from agents.verify_dispatch import _mark_spec_reaped
+def test_reaper_notifies_failed(tmp_path: Path, calls: list[str], monkeypatch) -> None:
+    import fcntl
+
+    from agents import workspace_status
+    from agents.verify_dispatch import _mark_spec_reaped, _record_spec_worker_ref
 
     spec_dir = _spec(tmp_path, "evaluating")
-    _mark_spec_reaped({"worker_ref": {"spec_dir": str(spec_dir)}}, "gone")
+    ref = {
+        "kind": "k8s-job",
+        "job_id": "j",
+        "namespace": "factory",
+        "job_name": "v",
+        "spec_dir": str(spec_dir),
+    }
+    _record_spec_worker_ref(spec_dir, ref)
+    notify = workspace_status.notify_terminal
+
+    def after_commit(spec, status):
+        with (spec / ".worker_ref.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (spec / "status.json").write_text('{"status":"evaluating"}')
+        notify(spec, status)
+
+    monkeypatch.setattr(workspace_status, "notify_terminal", after_commit)
+    _mark_spec_reaped({"job_id": "j", "worker_ref": ref}, "gone")
     assert calls == ["failed"]
 
 
@@ -193,10 +213,18 @@ def test_worker_publishes_before_reaper_workspace_write(
 def test_reaper_leaves_a_notified_verdict_alone(
     tmp_path: Path, calls: list[str], status: str
 ) -> None:
-    from agents.verify_dispatch import _mark_spec_reaped
+    from agents.verify_dispatch import _mark_spec_reaped, _record_spec_worker_ref
 
     spec_dir = _spec(tmp_path, status)
-    _mark_spec_reaped({"worker_ref": {"spec_dir": str(spec_dir)}}, "gone")
+    ref = {
+        "kind": "k8s-job",
+        "job_id": "j",
+        "namespace": "factory",
+        "job_name": "v",
+        "spec_dir": str(spec_dir),
+    }
+    _record_spec_worker_ref(spec_dir, ref)
+    _mark_spec_reaped({"job_id": "j", "worker_ref": ref}, "gone")
     assert calls == []
     assert json.loads((spec_dir / "status.json").read_text())["status"] == status
 

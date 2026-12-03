@@ -471,11 +471,11 @@ class DbJobStateStore:
         job_id: str,
         error: str,
         *,
-        expected_worker_ref: dict[str, Any] | None = None,
+        expected_worker_ref: dict[str, Any] | None | EllipsisType = ...,
     ) -> dict[str, Any] | None:
-        """Close an observed active attempt, or record an unconditional pack failure."""
+        """Close the exact active attempt (None means unclaimed), or force if omitted."""
         row = await self._locked_row(job_id)
-        if expected_worker_ref is not None and (
+        if expected_worker_ref is not ... and (
             row is None
             or st.is_terminal(row.lifecycle_state)
             or row.lifecycle_state not in _ACTIVE_STATES

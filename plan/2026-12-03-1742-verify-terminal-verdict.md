@@ -53,6 +53,9 @@ Revert this change on the normal product branch and repeat the targeted tests. T
 
 - Step 2: A live creation can return a transient 404 after ownership is registered. The manager added a bounded 60-second creation window to the dispatch reference and a 30-second create limit. During the window the reconciler leaves a 404 active. A timed-out create remains eligible for reconciliation rather than starting another worker immediately. The covered attempt is still identified by the exact probed reference, and a vanished Job remains reapable after the window.
 
+- Step 3: Pack failure reuses the active-row check with explicit null for a previously unclaimed row. When durable ownership cannot be established, it leaves the workspace verdict untouched. Registration checks ownership under the workspace lock and evaluates the create deadline after the lock wait.
+- Step 3: Packed completion receipts are staged during guarded copy-back before enqueueing outside the lock. The packed event ID and archive identity are unchanged.
+
 ## Evidence
 
 - 1 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.

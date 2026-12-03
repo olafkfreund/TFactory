@@ -24,8 +24,12 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from core.file_utils import write_json_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -87,20 +91,50 @@ def truthy(env_val: str | None) -> bool:
     return env_val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def read_status(spec_dir: Path) -> dict[str, Any]:
+def read_status(spec_dir: Path, *, strict_io: bool = False) -> dict[str, Any]:
     """Read ``status.json`` or return an empty dict if missing/corrupt."""
     status_path = spec_dir / "status.json"
-    if not status_path.exists():
-        return {}
     try:
         parsed: dict[str, Any] = json.loads(status_path.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, FileNotFoundError):
+        return {}
+    except OSError:
+        if strict_io:
+            raise
         return {}
     return parsed
 
 
-def write_status_patch(spec_dir: Path, stage: str, **fields: object) -> None:
-    """Merge ``fields`` into ``status.json`` (atomic-ish single-file write).
+@contextmanager
+def worker_ref_lock(spec_dir: Path) -> Iterator[None]:
+    """Serialize local writers on a stable inode shared by the workspace group."""
+    import fcntl
+
+    path = spec_dir / ".worker_ref.lock"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+    with os.fdopen(fd, "wb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise OSError(f"cannot lock {path}: {exc}") from exc
+        st = os.fstat(lock.fileno())
+        if st.st_uid == os.geteuid():
+            gid = spec_dir.stat().st_gid
+            if st.st_gid != gid:
+                os.fchown(lock.fileno(), -1, gid)
+            if st.st_mode & 0o777 != 0o660:
+                os.fchmod(lock.fileno(), 0o660)
+        yield
+
+
+def write_status_patch(
+    spec_dir: Path,
+    stage: str,
+    *,
+    condition: Callable[[dict[str, Any]], bool] | None = None,
+    **fields: object,
+) -> None:
+    """Atomically merge ``fields`` if the locked snapshot satisfies ``condition``.
 
     ``stage`` is the discriminator forwarded to the best-effort push-based
     progress event (#95); the event is a no-op unless opted in via env var.
@@ -109,10 +143,13 @@ def write_status_patch(spec_dir: Path, stage: str, **fields: object) -> None:
         # Unregistered process: clear any inherited owner (a rerun of a spec a dead
         # web pod owned) so the stage falls under the legacy rule, not that owner.
         fields = {**fields, "owner_instance": INSTANCE_ID if _registered else None}
-    status = read_status(spec_dir)
-    status.update(fields)
-    status["updated_at"] = now_iso()
-    (spec_dir / "status.json").write_text(json.dumps(status, indent=2))
+    with worker_ref_lock(spec_dir):
+        status = read_status(spec_dir, strict_io=True)
+        if condition is not None and not condition(status):
+            return
+        status.update(fields)
+        status["updated_at"] = now_iso()
+        write_json_atomic(spec_dir / "status.json", status)
     # Lazy import: stage_events imports this module at top-level, so importing
     # it here at top-level would be circular.
     from agents.stage_events import (  # noqa: PLC0415
@@ -121,19 +158,20 @@ def write_status_patch(spec_dir: Path, stage: str, **fields: object) -> None:
 
     emit_stage_event(spec_dir, status, stage=stage)
     if fields.get("status") in TERMINAL_STATUSES:
-        notify_terminal(spec_dir)
+        notify_terminal(spec_dir, status)
 
 
-def notify_terminal(spec_dir: Path) -> None:
+def notify_terminal(spec_dir: Path, status: dict[str, Any] | None = None) -> None:
     """Send the CFactory completion event for ``spec_dir``'s status; never raises.
 
     The send is a blocking POST (and an outbox relay pass), so on a thread with a
     running event loop it goes to the default executor: an unreachable CFactory
-    must not freeze the API and its background loops (#1366). The status is read
-    here, so the event carries the status that was just written.
+    must not freeze the API and its background loops (#1366). Writers pass their committed
+    snapshot so the event survives a subsequent status update.
     """
     try:
-        status = read_status(spec_dir)
+        if status is None:
+            status = read_status(spec_dir)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:

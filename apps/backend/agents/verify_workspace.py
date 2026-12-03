@@ -46,7 +46,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents.workspace_status import TERMINAL_STATUSES
+from agents.workspace_status import TERMINAL_STATUSES, worker_ref_lock
 from core.file_utils import write_json_atomic
 
 _log = logging.getLogger(__name__)
@@ -436,7 +436,10 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
     job_id: str,
     uri: str,
     data_root: str,
-    enqueue_completion: Callable[[Path, dict[str, Any], int], None] | None = None,
+    expected_ref: dict[str, Any],
+    retry: Path | None = None,
+    stage_completion: Callable[[Path, dict[str, Any], int], Callable[[], bool] | None]
+    | None = None,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
 
@@ -451,6 +454,15 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
     copy of either would corrupt them for every other spec.
     """
     spec_dir = Path(spec_dir)
+
+    def current() -> bool:
+        # Called under the stable inode lock after staging, including on errors.
+        if json.loads((spec_dir / "worker_ref.json").read_text()) != expected_ref:
+            return False
+        return (retry is None or not retry.exists()) and restore_outcome(
+            spec_dir, job_id
+        ) is None
+
     done = restore_outcome(spec_dir, job_id)
     if done is not None:
         return done
@@ -479,63 +491,70 @@ def restore_spec_from_workspace(  # noqa: PLR0913 - restore coordinates + callba
             reason = None
             if marker.get("job_id") != job_id:
                 reason = "no push-back: the object is still the dispatch-time pack"
-            elif enqueue_completion is not None:
+            elif stage_completion is not None:
                 status = _archived_terminal_status(src, marker.get("pushed_at"))
                 if status is None:
                     reason = "missing or invalid terminal archive status"
-            if reason is not None:
-                _log.warning(
-                    "[verify-workspace] cannot restore job_id=%s: %s", job_id, reason
-                )
+            with worker_ref_lock(spec_dir):
+                if not current():
+                    return None
+                if reason is not None:
+                    _log.warning(
+                        "[verify-workspace] cannot restore job_id=%s: %s",
+                        job_id,
+                        reason,
+                    )
+                    _write_sentinel(
+                        spec_dir,
+                        restored=False,
+                        job_id=job_id,
+                        reason=reason,
+                    )
+                    return False
+                copied = _copy_spec_tree(src, spec_dir, skip)
+                finish = None
+                if stage_completion is not None and status is not None:
+                    try:
+                        finish = stage_completion(src, status, copied)
+                    except Exception:
+                        _log.exception(
+                            "[verify-workspace] could not stage packed completion"
+                        )
+                        return None
+                if finish is None:
+                    _write_sentinel(
+                        spec_dir, restored=True, job_id=job_id, files=copied
+                    )
+                    return True
+            # The receipt preserves the copied evidence across enqueue failures.
+            return finish()
+    except Exception as exc:  # noqa: BLE001 - retried; never swallowed
+        with worker_ref_lock(spec_dir):
+            if not current():
+                return None
+            attempts_file = spec_dir / _RESTORE_ATTEMPTS
+            prior = _read_json(attempts_file)
+            attempts = (
+                int(prior.get("attempts") or 0) + 1
+                if prior.get("job_id") == job_id
+                else 1
+            )
+            write_json_atomic(attempts_file, {"job_id": job_id, "attempts": attempts})
+            _log.error(
+                "[verify-workspace] restoring job_id=%s into %s failed (attempt %d/%d)",
+                job_id,
+                spec_dir,
+                attempts,
+                limit,
+                exc_info=True,
+            )
+            if attempts >= limit:
                 _write_sentinel(
                     spec_dir,
                     restored=False,
                     job_id=job_id,
-                    reason=reason,
+                    error=str(exc),
+                    attempts=attempts,
                 )
                 return False
-            copied = _copy_spec_tree(src, spec_dir, skip)
-            if enqueue_completion is not None and status is not None:
-                try:
-                    enqueue_completion(src, status, copied)
-                except Exception:  # noqa: BLE001 - keep publication eligible for retry
-                    _log.exception(
-                        "[verify-workspace] completion enqueue failed for job_id=%s",
-                        job_id,
-                    )
-                    return None
-    except Exception as exc:  # noqa: BLE001 - retried; never swallowed
-        attempts_file = spec_dir / _RESTORE_ATTEMPTS
-        prior = _read_json(attempts_file)
-        attempts = (
-            int(prior.get("attempts") or 0) + 1 if prior.get("job_id") == job_id else 1
-        )
-        attempts_file.write_text(
-            json.dumps({"job_id": job_id, "attempts": attempts}), encoding="utf-8"
-        )
-        _log.error(
-            "[verify-workspace] restoring job_id=%s into %s failed (attempt %d/%d)",
-            job_id,
-            spec_dir,
-            attempts,
-            limit,
-            exc_info=True,
-        )
-        if attempts >= limit:
-            _write_sentinel(
-                spec_dir,
-                restored=False,
-                job_id=job_id,
-                error=str(exc),
-                attempts=attempts,
-            )
-            return False
-        return None
-    _write_sentinel(spec_dir, restored=True, job_id=job_id, files=copied)
-    _log.info(
-        "[verify-workspace] restored %d file(s) for job_id=%s into %s",
-        copied,
-        job_id,
-        spec_dir,
-    )
-    return True
+            return None

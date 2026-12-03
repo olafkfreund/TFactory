@@ -29,6 +29,7 @@ Postgres / no cluster), injected via the ``store=`` seam.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -94,7 +95,8 @@ async def store():
 
 
 @pytest.fixture(autouse=True)
-def _fake_workspace_pack(monkeypatch):
+def _fake_workspace_pack(monkeypatch, tmp_path):
+    monkeypatch.setattr(vd, "_control_plane_data_root", lambda: str(tmp_path))
     pack = vd._pack_workspace_for
     monkeypatch.setattr(
         vd,
@@ -1081,7 +1083,7 @@ def test_apply_failure_restore_leaves_reaped_status_untouched(tmp_path):
     status_path.write_text(
         json.dumps({"status": "failed", "phase": "verify_job_reaped"})
     )
-    vd._unmark_spec_verifying(spec)
+    vd._unmark_spec_verifying(spec, {})
     assert json.loads(status_path.read_text()) == {
         "status": "failed",
         "phase": "verify_job_reaped",
@@ -1582,18 +1584,26 @@ async def test_reap_marks_the_spec_failed_not_just_the_row(store, tmp_path):
     whether the spec is done — which is all of them.
     """
     spec = _spec_ws(tmp_path)
+    ref = {
+        "kind": "k8s-job",
+        "job_name": "v",
+        "namespace": "factory",
+        "job_id": "j767",
+        "spec_dir": str(spec),
+    }
+    vd._record_spec_worker_ref(spec, ref)
     await store.enqueue("j767")
     await store.grant_slot("j767")
     await store.update_status(
         "j767",
         service_status="running",
         has_verdict=False,
-        worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        worker_ref=ref,
     )
 
     rec = await vd.reap_if_orphaned(
         "j767",
-        expected_worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        expected_worker_ref=ref,
         job_exists=False,
         job_active=False,
         store=store,
@@ -1609,18 +1619,26 @@ async def test_reap_marks_the_spec_failed_not_just_the_row(store, tmp_path):
 async def test_reap_never_overwrites_a_real_verdict(store, tmp_path):
     """The Job's own verdict always wins — a late reap must not clobber it."""
     spec = _spec_ws(tmp_path, status="triaged")
+    ref = {
+        "kind": "k8s-job",
+        "job_name": "v",
+        "namespace": "factory",
+        "job_id": "j767b",
+        "spec_dir": str(spec),
+    }
+    vd._record_spec_worker_ref(spec, ref)
     await store.enqueue("j767b")
     await store.grant_slot("j767b")
     await store.update_status(
         "j767b",
         service_status="running",
         has_verdict=False,
-        worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        worker_ref=ref,
     )
 
     await vd.reap_if_orphaned(
         "j767b",
-        expected_worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        expected_worker_ref=ref,
         job_exists=False,
         job_active=False,
         store=store,
@@ -1771,18 +1789,26 @@ async def test_a_deadline_killed_job_still_fails_the_spec(store, tmp_path):
     narrow — otherwise a genuinely stranded spec sits busy forever again.
     """
     spec = _spec_ws(tmp_path, status="evaluating")
+    ref = {
+        "kind": "k8s-job",
+        "job_name": "v",
+        "namespace": "factory",
+        "job_id": "j1014b",
+        "spec_dir": str(spec),
+    }
+    vd._record_spec_worker_ref(spec, ref)
     await store.enqueue("j1014b")
     await store.grant_slot("j1014b")
     await store.update_status(
         "j1014b",
         service_status="running",
         has_verdict=False,
-        worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        worker_ref=ref,
     )
 
     rec = await vd.reap_if_orphaned(
         "j1014b",
-        expected_worker_ref={"kind": "k8s-job", "job_name": "v", "spec_dir": str(spec)},
+        expected_worker_ref=ref,
         job_exists=True,
         job_active=False,
         job_succeeded=False,
@@ -2242,3 +2268,141 @@ def test_run_limits_reach_the_dispatched_job(monkeypatch):
     assert env["TFACTORY_RUN_TOKEN_CEILING"] == "0"
     assert env["TFACTORY_MAX_TURNS"] == "50"
     assert env["TFACTORY_GUARDRAIL_REPEAT_FAIL"] == "9"
+
+
+@pytest.mark.parametrize("drift", ["none", "durable", "workspace", "missing"])
+async def test_orphan_retry_after_stuck(store, tmp_path, monkeypatch, drift):
+    spec = _dispatch_spec(tmp_path)
+    job_id = "orphan"
+    ref = (await _dispatch(store, job_id, spec)).worker_ref
+    path = spec / "status.json"
+    original = path.read_bytes()
+    sends = []
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _, status: sends.append(status),
+    )
+    write = vd.write_json_atomic
+
+    def unavailable(target, data):
+        if target == path:
+            raise OSError("workspace unavailable")
+        write(target, data)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(vd, "write_json_atomic", unavailable)
+        rec = await vd.reap_if_orphaned(
+            job_id,
+            expected_worker_ref=ref,
+            job_exists=False,
+            job_active=False,
+            store=store,
+            data_root=str(tmp_path),
+        )
+    assert rec["lifecycle_state"] == "stuck"
+    (receipt,) = (tmp_path / vd._ORPHAN_RETRIES).glob("*.json")
+    assert json.loads(receipt.read_text())["worker_ref"] == ref
+    assert sends == [] and path.read_bytes() == original
+
+    newer = dict(ref, dispatch_id="new")
+    if drift == "durable":
+        await store.update_status(job_id, worker_ref=newer, service_status="triaged")
+    elif drift == "workspace":
+        vd._record_spec_worker_ref(spec, newer)
+    elif drift == "missing":
+        (spec / vd.SPEC_WORKER_REF_FILE).unlink()
+    for _ in range(2):
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+    assert receipt.exists() == (drift == "missing")
+    if drift == "none":
+        assert sends == [json.loads(path.read_text())]
+        assert sends[0]["status"] == "failed"
+    else:
+        assert sends == [] and path.read_bytes() == original
+
+
+async def test_staging_failure_leaves_orphan_active(store, tmp_path, monkeypatch):
+    spec = _dispatch_spec(tmp_path)
+    ref = (await _dispatch(store, "orphan", spec)).worker_ref
+    (tmp_path / vd._ORPHAN_RETRIES).write_text("read-only mount")
+    assert (
+        await vd.reap_if_orphaned(
+            "orphan",
+            expected_worker_ref=ref,
+            job_exists=False,
+            job_active=False,
+            store=store,
+            data_root=str(tmp_path),
+        )
+        is None
+    )
+    assert (await store.get("orphan"))["lifecycle_state"] == "queued"
+    assert json.loads((spec / "status.json").read_text())["status"] == "evaluating"
+
+
+@pytest.mark.parametrize("drift", ["workspace", "done", "unclaimed_done"])
+async def test_pack_failure_refuses_changed_owner_or_finished_row(
+    store, tmp_path, monkeypatch, drift
+):
+    import threading
+
+    spec = _dispatch_spec(tmp_path)
+    job_id = "repack"
+    if drift == "unclaimed_done":
+        await store.enqueue(job_id)
+    else:
+        ref = (await _dispatch(store, job_id, spec)).worker_ref
+    started, release = threading.Event(), threading.Event()
+
+    def failing_pack(**_):
+        started.set()
+        assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(vd, "_pack_workspace_for", failing_pack)
+    task = asyncio.create_task(_dispatch(store, job_id, spec))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        if drift == "workspace":
+            vd._record_spec_worker_ref(spec, dict(ref, dispatch_id="new"))
+        else:
+            await store.update_status(
+                job_id, service_status="triaged", has_verdict=True
+            )
+        row = await store.get(job_id)
+        original = (spec / "status.json").read_bytes()
+    finally:
+        release.set()
+    with pytest.raises(vd.VerifyWorkspacePackError):
+        await task
+    assert (await store.get(job_id)) == row
+    assert (spec / "status.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("race", ["owner", "deadline"])
+async def test_last_workspace_check_precedes_create(store, tmp_path, monkeypatch, race):
+    spec = _dispatch_spec(tmp_path, status="evaluated")
+    mark = vd._mark_spec_verifying
+    clock = [1000.0]
+    monkeypatch.setattr(vd, "_wall_time", lambda: clock[0])
+
+    def slow_lock(spec, ref):
+        if race == "owner":
+            vd._record_spec_worker_ref(spec, dict(ref, dispatch_id="replacement"))
+        else:
+            clock[0] = ref["create_pending_until"]
+        mark(spec, ref)
+
+    monkeypatch.setattr(vd, "_mark_spec_verifying", slow_lock)
+    apply = _RecordingApply()
+    with pytest.raises(vd.VerifyWorkspacePackError):
+        await vd.dispatch_verify_job(
+            job_id="late",
+            spec_dir=spec,
+            project_dir=tmp_path,
+            sandbox=_FakeSandbox(),
+            store=store,
+            apply_fn=apply,
+        )
+    assert not apply.calls
+    assert json.loads((spec / "status.json").read_text())["status"] == "evaluated"
