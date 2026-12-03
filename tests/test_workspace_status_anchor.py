@@ -109,8 +109,10 @@ def test_workspace_lock_permissions_and_denied_write(tmp_path, monkeypatch):
     lock = tmp_path / ".worker_ref.lock"
     st = lock.stat()
     assert st.st_uid == os.geteuid()
-    assert st.st_gid == tmp_path.stat().st_gid
-    assert st.st_mode & 0o777 == 0o660
+    assert st.st_mode & 0o777 == 0o600
+    lock.chmod(0o660)
+    write_status_patch(tmp_path, "test", second=True)
+    assert lock.stat().st_mode & 0o777 == 0o600
     original = (tmp_path / "status.json").read_bytes()
 
     def denied(*_):

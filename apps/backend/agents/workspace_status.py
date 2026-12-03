@@ -105,12 +105,12 @@ def read_status(spec_dir: Path, *, strict_io: bool = False) -> dict[str, Any]:
     return parsed
 
 
-_WORKSPACE_LOCK_MODE = 0o660
+_WORKSPACE_LOCK_MODE = 0o600
 
 
 @contextmanager
 def worker_ref_lock(spec_dir: Path) -> Iterator[None]:
-    """Serialize local writers on a stable inode shared by the workspace group."""
+    """Serialize writers running as the workspace owner on a stable inode."""
     import fcntl  # noqa: PLC0415 - POSIX lock needed only when writing
 
     path = spec_dir / ".worker_ref.lock"
@@ -120,13 +120,8 @@ def worker_ref_lock(spec_dir: Path) -> Iterator[None]:
             fcntl.flock(lock, fcntl.LOCK_EX)
         except OSError as exc:
             raise OSError(f"cannot lock {path}: {exc}") from exc
-        st = os.fstat(lock.fileno())
-        if st.st_uid == os.geteuid():
-            gid = spec_dir.stat().st_gid
-            if st.st_gid != gid:
-                os.fchown(lock.fileno(), -1, gid)
-            if st.st_mode & 0o777 != _WORKSPACE_LOCK_MODE:
-                os.fchmod(lock.fileno(), _WORKSPACE_LOCK_MODE)
+        if os.fstat(lock.fileno()).st_mode & 0o777 != _WORKSPACE_LOCK_MODE:
+            os.fchmod(lock.fileno(), _WORKSPACE_LOCK_MODE)
         yield
 
 

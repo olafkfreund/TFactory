@@ -1242,6 +1242,28 @@ async def test_reconcile_tick_reaps_vanished_dispatched_job(
     assert "vanished" in (rec["error"] or "")
 
 
+async def test_reconcile_defers_legacy_404_without_a_stored_namespace(store, tmp_path):
+    job_id = "legacy-no-namespace"
+    await store.enqueue(job_id)
+    await store.update_status(
+        job_id,
+        service_status="running",
+        worker_ref={"kind": "k8s-job", "job_name": job_id},
+    )
+
+    calls = []
+
+    async def probe(namespace, job_name):
+        calls.append((namespace, job_name))
+        return False, False
+
+    assert not await vd.reconcile_and_reap_once(
+        store=store, probe_fn=probe, data_root=str(tmp_path)
+    )
+    assert calls == [("factory", job_id)]
+    assert (await store.get(job_id))["lifecycle_state"] == "running"
+
+
 async def test_reconcile_keeps_same_job_id_redispatched_during_probe(
     store, tmp_path, monkeypatch
 ):
@@ -1507,8 +1529,6 @@ def test_record_dispatch_succeeds_on_a_foreign_loop(tmp_path, monkeypatch, spec_
     fix guarantees — the store write + reconcile succeed across loop boundaries —
     which is what stranded the verify before the fix.)
     """
-    import asyncio
-
     db_path = tmp_path / "loop.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
 

@@ -59,6 +59,8 @@ Revert this change on the normal product branch and repeat the targeted tests. T
 - Steps 2 and 3: A failed pack on a same-ID rerun may close a previously terminal row only when its full pre-pack snapshot and explicit expected worker ref still match under the SQL lock. Workspace ref and status are compared before transition and again before publication. This distinguishes an older attempt from one that finished while the pack was in progress.
 - Steps 2 and 3: A first-attempt registration failure without a previous owner stages a receipt before closing the durable row. Reconciliation checks the exact attempted ref and publishes only with that workspace ref or continued absence from a proven no-owner baseline.
 
+- Steps 2 and 3 (PR #1743 CI): A legacy reference with a stored Job name but no namespace may probe the historical default namespace. A matching Job can settle the row, while a 404 without stored coordinates leaves it active. Lock files use owner-only mode 0600 under the declared shared runtime UID, and existing group-writable lock files are narrowed in place without replacing their inode.
+
 ## Evidence
 
 - 1 red: `offline deterministic read/write interleaving against 9f52a75f` → reaper overwrote worker triaged and published failed.

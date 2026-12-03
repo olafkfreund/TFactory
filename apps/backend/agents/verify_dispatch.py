@@ -2030,18 +2030,22 @@ async def reconcile_and_reap_once(
                 ref = rec.get("worker_ref") or {}
                 namespace = ref.get("namespace")
                 job_name = ref.get("job_name")
-                if not namespace or not job_name or ref.get("job_id", job_id) != job_id:
+                if not job_name or ref.get("job_id", job_id) != job_id:
+                    continue
+                if not namespace and "dispatch_id" in ref:
                     continue
                 # Reconcile first: a terminal row the Job already wrote wins.
                 if is_terminal_record(await reconcile_verify_job(job_id, store=s)):
                     continue
                 exists, active, succeeded = await _probe_job(
-                    namespace,
+                    namespace or "factory",
                     job_name,
                     probe_fn=probe_fn,
                     expected_job_id=job_id,
                     expected_dispatch_id=ref.get("dispatch_id"),
                 )
+                if not exists and not namespace:
+                    continue  # A default-namespace 404 cannot locate a legacy Job.
                 pending_until = ref.get("create_pending_until")
                 if (
                     not exists
