@@ -3193,8 +3193,11 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     # without the key name the scrubber needs. Capture already did cut the
     # middle (_clip), so the two lines beside its marker are dropped first;
     # scrubbing first could eat the marker as the value of a cut "KEY=".
-    text = scrub_log_text(
-        _CLIP_CUT.sub("", run.stdout_tail) + "\n" + _CLIP_CUT.sub("", run.stderr_tail)
+    # Each stream on its own: a "KEY=" ending stdout must not take the first
+    # stderr line as its value.
+    text = "\n".join(
+        scrub_log_text(_CLIP_CUT.sub("", tail))
+        for tail in (run.stdout_tail, run.stderr_tail)
     )
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:

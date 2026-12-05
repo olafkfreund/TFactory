@@ -300,3 +300,15 @@ def test_a_secret_cut_by_the_capture_clip_is_not_quoted(tmp_path):
         dumped = json.dumps(doc)
         assert secret[-10:] not in dumped
         assert "ghp_" not in dumped
+
+
+def test_a_key_ending_stdout_does_not_redact_the_stderr_failure(tmp_path):
+    run = StabilityRun(
+        returncode=1,
+        stdout_tail="Error: API_TOKEN=",
+        stderr_tail="AssertionError: expected 4, got 3",
+    )
+    doc = _doc("m")
+    bundle = _Bundle("t1", _result(StabilityVerdict.FLAKY, [run]))
+    _enrich_evaluator_verdicts(tmp_path, doc, [bundle])
+    assert "AssertionError: expected 4, got 3" in _excerpts(doc["verdicts"][0])[0]

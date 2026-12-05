@@ -103,6 +103,7 @@ Round 2: NOT READY, 5 findings. This was the last round allowed for this wave; t
 - No existing test needed a changed assertion; no file outside `files:` was touched.
 - Step 2, after diff review round 1 (F1): the helper scrubs each tail whole instead of first cutting it to its last `_RUN_TAIL_CHARS`, then removes the truncation marker that capture inserts (`stability_runner._clip` keeps both ends) together with the line before it and the line after it. Both the slice and the capture cut could leave a secret's value without the key name the scrubber needs. New test `test_a_secret_cut_by_the_capture_clip_is_not_quoted` (14 tests in the file, 311 in the step 3 command). Not covered: the Nix lane hands over a `tail` that may already start mid-line with no marker, so its first line cannot be told apart from a whole one.
 - Step 2, follow-up to F1: the capture marker and the two lines beside it are now removed before scrubbing, not after. When the kept head ended on `KEY=`, the scrubber took the marker as the value, the marker no longer matched, and the rest of the secret after it was quoted. The same test gained that case (`key_then_cut`); it failed before the change.
+- Step 2, after diff review round 2: stdout and stderr are scrubbed separately again (the follow-up above had joined them first), so a `KEY=` at the end of stdout cannot redact the first stderr line. New test `test_a_key_ending_stdout_does_not_redact_the_stderr_failure` (15 tests in the file).
 
 ## Evidence
 
@@ -124,3 +125,8 @@ Codex diff review (`codex exec --sandbox read-only`, 2026-12-05), round 1: NOT R
 - F3 UNVERIFIED: the PR description must state the wider publication and the owner must accept it before merge. Open until the PR exists.
 - REFUTED by the reviewer: intent and spec in the diff are workflow files, not a `files:` violation.
 - Reviewer confirmed: hook order after the classifier in both judge passes, provenance alignment, the nine tests, the red run against step 1, and the scrub mutation. Its sandbox could not run the 310-test suite.
+
+Round 2 (after commit `abf7aa91`): NOT READY, 1 finding.
+
+- F1 [blocker] CONFIRMED, fixed: scrubbing the joined streams let `Error: API_TOKEN=` on stdout redact the assertion on stderr. See Deviations, step 2, round 2.
+- Reviewer confirmed `git diff --check`, ruff check and ruff format. Pytest stayed UNVERIFIED (read-only sandbox).
