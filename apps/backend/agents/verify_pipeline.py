@@ -167,6 +167,11 @@ async def _record_terminal(
         trace = _read_traceability(spec_dir)
         if trace:
             result["traceability"] = trace
+        from agents.ci_native_lane import read_ci_run  # noqa: PLC0415
+
+        ci_run = read_ci_run(spec_dir, memory_only=True)
+        if ci_run is not None:
+            result["ci_run"] = ci_run
 
     artifacts: list[dict[str, object]] | None = None
     if spec_dir is not None:

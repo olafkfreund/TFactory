@@ -472,3 +472,89 @@ async def test_report_section(spec_dir, gate_calls):
     # With no in-memory record the file is the fallback.
     lane._CI_RUNS.clear()
     assert lane.report_section(spec_dir) == section
+
+
+# --- round trip against the real Jobs lane gate (step 3) --------------------
+
+
+@pytest.fixture
+def real_gate(spec_dir, monkeypatch):
+    import tfactory_secrets.broker as broker_mod
+    import tfactory_secrets.egress as egress_mod
+
+    built: list[object] = []
+
+    class _Broker:
+        def __init__(self, *a, **k) -> None:
+            built.append(self)
+
+        def resolve_cloud(self, provider):
+            return type("S", (), {"available": True, "env_vars": {"K": "v"}})()
+
+        def resolve_ref(self, ref):
+            return type("R", (), {"value": "v"})()
+
+    monkeypatch.setattr(egress_mod, "egress_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(broker_mod, "CredentialBroker", _Broker)
+    yield built
+    sandbox_credentials.set_jobs_lane_policy(spec_dir, None)
+
+
+def _denied(spec_dir, built) -> bool:
+    spec = sandbox_credentials.TargetCredentialSpec(
+        name="login", ref="env:A", as_secret="P"
+    )
+    a = sandbox_credentials.resolve_sandbox_credentials(spec_dir, spec_dir, "host")
+    b = sandbox_credentials.resolve_test_target_credentials(
+        [spec], spec_dir, spec_dir, "host"
+    )
+    return a.env == {} and b.env == {} and not built
+
+
+@pytest.mark.parametrize("failure", ["ci_only", "no_token", "transport"])
+async def test_lane_denies_jobs_credentials_end_to_end(
+    spec_dir, real_gate, monkeypatch, failure
+):
+    gh = FakeGitHub(policy=CI_ONLY)
+    if failure == "no_token":
+        monkeypatch.delenv("GITHUB_TOKEN")
+    if failure == "transport":
+        gh = FakeGitHub(
+            **{f"/repos/{REPO}/contents/.factory.yml": httpx.ConnectError("x")}
+        )
+    await _go(spec_dir, gh)
+    _file(spec_dir).unlink(missing_ok=True)  # the grant is not in the workspace
+    assert _denied(spec_dir, real_gate)
+
+
+async def test_second_evaluation_without_policy_is_unrestricted(spec_dir, real_gate):
+    await _go(spec_dir, FakeGitHub(policy=CI_ONLY))
+    assert _denied(spec_dir, real_gate)
+    await _go(spec_dir, FakeGitHub(policy=None))  # repo no longer opted in
+    spec = sandbox_credentials.TargetCredentialSpec(
+        name="login", ref="env:A", as_secret="P"
+    )
+    creds = sandbox_credentials.resolve_test_target_credentials(
+        [spec], spec_dir, spec_dir, "host"
+    )
+    assert creds.env == {"P": "v"}
+
+
+async def test_triage_report_leads_with_ci_section(spec_dir):
+    from agents.triager import _render_and_write_report
+
+    def write(dedup=None):
+        return _render_and_write_report(
+            spec_dir, "initial", [], [], [], [], dedup, [], []
+        )
+
+    class _Dedup:
+        collisions = ()
+
+    dedup = _Dedup()
+    _, md = write(dedup)
+    assert "## CI-native lane" not in md
+    await _go(spec_dir, FakeGitHub())
+    _, md = write(dedup)
+    assert md.lstrip().startswith("## CI-native lane")
+    assert "## CI-native lane" in (spec_dir / "findings/triage_report.md").read_text()

@@ -1504,6 +1504,15 @@ def _render_and_write_report(
             report_md = f"**Verification:** {_claim}\n\n{report_md}"
     except Exception:  # noqa: BLE001 - the claim header must never break the report
         pass
+    # #1649: the CI-native lane's evidence leads the report. Best-effort.
+    try:
+        from agents.ci_native_lane import report_section
+
+        _ci = report_section(spec_dir)
+        if _ci:
+            report_md = f"{_ci}\n\n{report_md}"
+    except Exception:  # noqa: BLE001 - the lane section must never break the report
+        pass
     (findings_dir / "triage_report.md").write_text(report_md)
     return report, report_md
 

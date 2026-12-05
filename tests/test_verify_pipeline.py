@@ -86,7 +86,7 @@ class _RecordingStore:
         self.calls.append({"job_id": job_id, **kw})
 
 
-async def _record_with_store(monkeypatch, *, job_id, final_status):
+async def _record_with_store(monkeypatch, *, job_id, final_status, spec_dir=None):
     store = _RecordingStore()
     import sys
     import types
@@ -104,7 +104,7 @@ async def _record_with_store(monkeypatch, *, job_id, final_status):
     monkeypatch.setitem(sys.modules, "server.services", services)
     monkeypatch.setitem(sys.modules, "server.services.job_state_store", jss)
 
-    await vp._record_terminal(job_id, final_status=final_status)
+    await vp._record_terminal(job_id, final_status=final_status, spec_dir=spec_dir)
     return store
 
 
@@ -201,3 +201,26 @@ def test_main_exits_zero_on_success(monkeypatch, tmp_path):
         "final_status": "triaged",
         "error_override": None,
     }
+
+
+async def test_record_terminal_carries_in_memory_ci_run(monkeypatch, tmp_path):
+    # #1649: the row gets the in-process record; the workspace file alone never counts.
+    import json
+
+    from agents import ci_native_lane as lane
+
+    monkeypatch.setattr(lane, "_CI_RUNS", {})
+    findings = tmp_path / "findings"
+    findings.mkdir()
+    (findings / "ci_lane.json").write_text(json.dumps({"ci_run": {"status": "passed"}}))
+    store = await _record_with_store(
+        monkeypatch, job_id="j1", final_status="completed", spec_dir=tmp_path
+    )
+    assert "ci_run" not in store.calls[-1]["result"]
+
+    lane._CI_RUNS[lane._key(tmp_path)] = {"status": "failed"}
+    (findings / "ci_lane.json").write_text(json.dumps({"ci_run": {"status": "passed"}}))
+    store = await _record_with_store(
+        monkeypatch, job_id="j2", final_status="completed", spec_dir=tmp_path
+    )
+    assert store.calls[-1]["result"]["ci_run"] == {"status": "failed"}

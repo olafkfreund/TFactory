@@ -4582,6 +4582,12 @@ async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluato
     if halt_if_services_declared(spec_dir, project_dir):
         return True
 
+    from agents.ci_native_lane import (  # noqa: PLC0415 - lazy by design
+        maybe_run_ci_native_lane,
+    )
+
+    await maybe_run_ci_native_lane(spec_dir)
+
     try:
         _write_status_patch(
             spec_dir,
