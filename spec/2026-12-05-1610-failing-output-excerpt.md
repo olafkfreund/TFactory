@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1610
 intent: intent/2026-12-05-1610-failing-output-excerpt.md
 ---
@@ -14,7 +14,8 @@ Take the issue's second option: a deterministic excerpt appended after the judge
    - Input: a bundle's `StabilityResult` (or `None`). Uses the first run with `returncode != 0`; returns `None` when there is none.
    - Text: `stdout_tail` then `stderr_tail` of that run, each cut to the last `_RUN_TAIL_CHARS` and passed through `scrub_log_text` **before** any line is picked or cut, exactly as `_persist_run_output` does.
    - Lines: stripped, non-empty. Pick the first 3 that match a failure marker (`--- FAIL`, `FAIL`, a word ending in `Error`, `assert`, `panic`, `_test.go:<n>:`); if none match, the last 3 lines.
-   - Output: the picked lines joined with ` | ` on one line (a reason is rendered as one Markdown list item), cut to 400 characters. `None` when there are no lines.
+   - Output: the picked lines joined with ` | ` on one line (a reason is rendered as one Markdown list item), cut to 400 characters, backticks replaced by `'`, then wrapped in one pair of backticks. `None` when there are no lines.
+   - The code span makes the PR comment and hand-back Markdown show the output literally: test output is untrusted text and must not render as links, HTML or `@mentions`.
 2. **Hook** in `_enrich_evaluator_verdicts` (`evaluator.py`), right after the `enrich_verdicts(...)` call. For each verdict dict, look up its bundle by `test_id` and, when the helper returns an excerpt, call `add_system_reason(verdict, f"failing run output: {excerpt}")`.
    - This function is the one place both the first judge pass (`_run_evaluator_session`) and the regeneration pass (`_judge_replacements`) go through with the bundles in scope, so both get the line with their own evidence.
    - It runs after `enrich_verdicts` because the #629 classifier there replaces all reasons with `set_system_reasons`; appending earlier would lose the excerpt.
@@ -35,6 +36,7 @@ The line says "failing run output", not "this test's failure": in lanes where on
 
 ## Risks
 
+- Publication policy: the excerpt goes where reasons already go (triage report, PR comment, hand-back). That is the policy #892 set when it appended `failure_detail`, an unscrubbed exception line from the same tails, to reasons; the excerpt is stricter because it is scrubbed with `scrub_log_text` first. `scrub_log_text` masks key-shaped secrets and `KEY=value` assignments; a bare secret printed with no key name (`Error: s3cr3tvalue`) is not recognisable by it and would be published, as it would be through `failure_detail` today. Accepted as the existing residual risk, not widened in kind; flagged to the owner in the PR.
 - Shared-run lanes may quote another test's failure line in the excerpt. Mitigated by the label; `lane_runs.json` has the full tail.
 - The regeneration brief (`Rejection reasons: ...`) and `regeneration_plan` rows now include the excerpt. It is scrubbed and bounded; it gives the regenerator real output, but it is new prompt input for that pass.
 - `triager._extract_candidate_ac` falls back to the first reason starting with `AC`. The fixed prefix `failing run output:` keeps the new line from matching.
@@ -43,6 +45,6 @@ The line says "failing run output", not "this test's failure": in lanes where on
 
 ## Verification
 
-- New unit tests: a failing Go-style run (`--- FAIL: TestRunTotal` plus an assertion line) with a model reason claiming duplicate `_tfgen1_test.go` declarations gains exactly one `system` reason quoting the `--- FAIL` line; `reasons_source` stays aligned; a secret in the output is scrubbed; a passing test gains nothing; the line is bounded; output without markers falls back to its last lines.
+- New unit tests: a failing Go-style run (`--- FAIL: TestRunTotal` plus an assertion line) with a model reason claiming duplicate `_tfgen1_test.go` declarations gains exactly one `system` reason quoting the `--- FAIL` line; `reasons_source` stays aligned; a secret assignment on a quoted line is masked while the line is kept; a passing test gains nothing; the line is bounded; output without markers falls back to its last lines; the excerpt survives the #629 classifier replacing the model reasons; Markdown in the output stays inside one code span.
 - `apps/backend/.venv/bin/pytest tests/test_run_output_persistence.py tests/test_reason_provenance.py tests/test_triage_report.py tests/test_triager.py tests/test_evaluator.py tests/test_evaluator_regeneration.py tests/test_verdict_vote.py -q` passes from the repo root.
 - `ruff check` and `ruff format --check` on the two touched files.
