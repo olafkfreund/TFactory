@@ -102,6 +102,7 @@ Round 2: NOT READY, 5 findings. This was the last round allowed for this wave; t
 - Steps 1-3: pytest was run as `env -u PYTHONPATH apps/backend/.venv/bin/pytest …`. The implementer's shell exports a Nix `PYTHONPATH` that shadows the venv's pytest (`ImportError: cannot import name '_console_main'`); CI has no such variable, so the command there is unchanged.
 - No existing test needed a changed assertion; no file outside `files:` was touched.
 - Step 2, after diff review round 1 (F1): the helper scrubs each tail whole instead of first cutting it to its last `_RUN_TAIL_CHARS`, then removes the truncation marker that capture inserts (`stability_runner._clip` keeps both ends) together with the line before it and the line after it. Both the slice and the capture cut could leave a secret's value without the key name the scrubber needs. New test `test_a_secret_cut_by_the_capture_clip_is_not_quoted` (14 tests in the file, 311 in the step 3 command). Not covered: the Nix lane hands over a `tail` that may already start mid-line with no marker, so its first line cannot be told apart from a whole one.
+- Step 2, follow-up to F1: the capture marker and the two lines beside it are now removed before scrubbing, not after. When the kept head ended on `KEY=`, the scrubber took the marker as the value, the marker no longer matched, and the rest of the secret after it was quoted. The same test gained that case (`key_then_cut`); it failed before the change.
 
 ## Evidence
 

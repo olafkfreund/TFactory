@@ -3189,12 +3189,12 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     if not failing:
         return None
     run = failing[0]
-    # Scrub the whole tail, uncut: a slice here could leave a secret's value
+    # Scrub whole lines only: a slice here could leave a secret's value
     # without the key name the scrubber needs. Capture already did cut the
-    # middle (_clip), so the two lines beside its marker are dropped.
-    text = _CLIP_CUT.sub(
-        "",
-        scrub_log_text(run.stdout_tail) + "\n" + scrub_log_text(run.stderr_tail),
+    # middle (_clip), so the two lines beside its marker are dropped first;
+    # scrubbing first could eat the marker as the value of a cut "KEY=".
+    text = scrub_log_text(
+        _CLIP_CUT.sub("", run.stdout_tail) + "\n" + _CLIP_CUT.sub("", run.stderr_tail)
     )
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:

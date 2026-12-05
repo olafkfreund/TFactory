@@ -283,7 +283,11 @@ def test_a_secret_cut_by_the_capture_clip_is_not_quoted(tmp_path):
     line = "AWS_SECRET_ACCESS_KEY=" + secret + after
     cut_at_start = "y" * 6000 + "\n" + line + "z" * (2000 - len(after) - 10)
     cut_at_end = "x" * 1990 + " Error: ghp_" + "a" * 36 + "\n" + "y" * 6000 + "\nFAIL\n"
-    for output in (cut_at_start, cut_at_end, line + "x\n" * 3000):
+    # The head ends on "KEY=": the scrubber would take the marker as the value.
+    key_then_cut = "x" * 1977 + " AWS_SECRET_ACCESS_KEY=" + secret + after + "FAIL\n"
+    key_then_cut += "z" * (2000 - len(after) - 15)
+    cases = (cut_at_start, cut_at_end, key_then_cut, line + "x\n" * 3000)
+    for output in cases:
         clipped = _clip(output, 4000)
         assert clipped != output
         doc = _doc("m")
