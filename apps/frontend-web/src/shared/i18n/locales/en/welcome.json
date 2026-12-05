@@ -1,7 +1,7 @@
 {
   "hero": {
     "title": "Welcome to TFactory",
-    "subtitle": "Build software autonomously with AI-powered agents"
+    "subtitle": "Generate, run and triage tests for your changes with AI agents"
   },
   "actions": {
     "newProject": "New Project",
