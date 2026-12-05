@@ -1,0 +1,165 @@
+"""Reject a correction that edits tests or test configuration without saying so (#1647).
+
+A correction is meant to fix the code under test. When it also changes a test
+file, the change must be declared with a line ``Test changed: <file> - <why>``
+in the correction message or a commit message. Stdlib only; never raises.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import tomllib
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_DECL_RE = re.compile(
+    r"^[ \t]*Test changed:[ \t]+(\S+)[ \t]+-[ \t]+(\S.*?)[ \t]*$", re.MULTILINE
+)
+# Basename patterns of assertion_manifest._TEST_GLOBS (without the "**/").
+_TEST_BASENAMES = (
+    "test_*.py", "*_test.py", "*.test.ts", "*.test.tsx", "*.test.js", "*.test.jsx",
+    "*.spec.ts", "*.spec.tsx", "*.spec.js", "*.spec.jsx",
+    "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "Makefile", ".tfactory.yml",
+    "vitest.config.*", "jest.config.*",
+)  # fmt: skip
+_TEST_DIRS = frozenset({"tests", "test", "__tests__"})
+_CONFIG_FILES = frozenset({"package.json", "pyproject.toml"})
+_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+
+
+def is_test_surface(path: str) -> bool:
+    """True for a test file, a test directory entry or test configuration (not package.json/pyproject)."""
+    p = PurePosixPath(path)
+    return bool(_TEST_DIRS & set(p.parts[:-1])) or any(
+        fnmatch.fnmatchcase(p.name, pat) for pat in _TEST_BASENAMES
+    )
+
+
+def parse_declarations(text: str) -> dict[str, str]:
+    """``{file: why}`` from every ``Test changed: <file> - <why>`` line."""
+    return {m.group(1): m.group(2) for m in _DECL_RE.finditer(text or "")}
+
+
+def _git(sut_dir: Path, *args: str) -> str | None:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["git", "-C", str(sut_dir), *args],  # noqa: S607
+            capture_output=True, text=True, timeout=30, check=False, shell=False, env=env,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _handover_sha(spec_dir: Path) -> str | None:
+    try:
+        src = json.loads(
+            (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(src, dict):
+        return None
+    for key in ("source_sha", "sha_at_handover"):
+        val = src.get(key)
+        if isinstance(val, str) and _SHA_RE.match(val):
+            return val
+    return None
+
+
+def _section(path: str, text: str | None) -> Any:
+    """The test-relevant part of package.json / pyproject.toml; a bad parse is a sentinel."""
+    if text is None:
+        return None
+    try:
+        if path.endswith("package.json"):
+            doc = json.loads(text)
+            return {"scripts": doc.get("scripts"), "jest": doc.get("jest")}
+        return tomllib.loads(text).get("tool", {}).get("pytest")
+    except (ValueError, AttributeError):
+        return object()  # unparsable counts as changed
+
+
+def _config_changed(sut_dir: Path, sha: str, path: str) -> bool:
+    old = _git(sut_dir, "show", f"{sha}:{path}")
+    try:
+        new = (sut_dir / path).read_text(encoding="utf-8")
+    except OSError:
+        new = None
+    a, b = _section(path, old), _section(path, new)
+    return a != b or type(a) is object
+
+
+def _result(
+    status: str, reason: str, sha: str | None = None, **kw: Any
+) -> dict[str, Any]:
+    return {
+        "status": status, "reason": reason, "base_sha": sha,
+        "changed": [], "declared": [], "undeclared": [], **kw,
+    }  # fmt: skip
+
+
+def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
+    sha = _handover_sha(spec_dir)
+    if sha is None:
+        return _result("not_checked", "no handover sha")
+    diff = _git(sut_dir, "diff", "--no-renames", "--name-only", sha)
+    untracked = _git(sut_dir, "ls-files", "--others", "--exclude-standard")
+    if diff is None or untracked is None:
+        return _result("not_checked", "git failed", sha)
+    log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD") or ""
+    files = sorted({f for f in (diff + "\n" + untracked).splitlines() if f})
+    changed = [
+        f for f in files
+        if is_test_surface(f)
+        or (PurePosixPath(f).name in _CONFIG_FILES and _config_changed(sut_dir, sha, f))
+    ]  # fmt: skip
+    declared = parse_declarations(log)
+    declared.update(parse_declarations(message))
+    prior = _prior_declared(spec_dir)
+    for k, v in prior.items():
+        declared.setdefault(k, v)
+    undeclared = [f for f in changed if f not in declared]
+    kept = [
+        {"file": f, "why": w} for f, w in declared.items() if f in changed or f in prior
+    ]
+    return _result(
+        "rejected" if undeclared else "accepted",
+        "undeclared test changes" if undeclared else "ok",
+        sha, changed=changed, declared=kept, undeclared=undeclared,
+    )  # fmt: skip
+
+
+def _prior_declared(spec_dir: Path) -> dict[str, str]:
+    try:
+        doc = json.loads(
+            (spec_dir / "findings" / "test_change_guard.json").read_text("utf-8")
+        )
+        if doc.get("status") != "accepted":
+            return {}
+        return {d["file"]: d["why"] for d in doc["declared"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def check_correction(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
+    """Compare the SUT with the handover sha and write ``findings/test_change_guard.json``."""
+    try:
+        result = _check(Path(spec_dir), Path(sut_dir), message or "")
+    except Exception as exc:  # noqa: BLE001 - the guard must never break the webhook
+        result = _result("not_checked", type(exc).__name__)
+    try:
+        out = Path(spec_dir) / "findings"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "test_change_guard.json").write_text(
+            json.dumps(result, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+    return result

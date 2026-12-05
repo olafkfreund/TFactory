@@ -1,0 +1,139 @@
+"""Test-change guard (#1647): undeclared test edits in a correction are rejected."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "apps" / "backend"))
+from agents.handback import test_change_guard as g  # noqa: E402
+
+
+def _git(sut: Path, *a: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+        cwd=sut, check=True, capture_output=True, text=True,
+    ).stdout.strip()  # fmt: skip
+
+
+@pytest.fixture
+def env(tmp_path):
+    sut, sd = tmp_path / "sut", tmp_path / "spec"
+    sut.mkdir()
+    (sd / "context").mkdir(parents=True)
+    _git(sut, "init", "-q", "-b", "main")
+    (sut / "tests").mkdir()
+    (sut / "tests" / "test_x.py").write_text("x = 1\n")
+    (sut / "pytest.ini").write_text("[pytest]\n")
+    (sut / "package.json").write_text(
+        json.dumps({"scripts": {"test": "a"}, "dependencies": {}})
+    )
+    (sut / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '-q'\n")
+    _git(sut, "add", "-A")
+    _git(sut, "commit", "-q", "-m", "base")
+    sha = _git(sut, "rev-parse", "HEAD")
+    (sd / "context" / "source.json").write_text(json.dumps({"source_sha": sha}))
+    return sut, sd
+
+
+def _write(sut: Path, rel: str, text: str) -> None:
+    (sut / rel).write_text(text)
+
+
+def test_undeclared_test_edit_rejected(env):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    res = g.check_correction(sd, sut, "fix the code")
+    assert res["status"] == "rejected" and res["undeclared"] == ["tests/test_x.py"]
+    assert (
+        json.loads((sd / "findings" / "test_change_guard.json").read_text())["status"]
+        == "rejected"
+    )
+
+
+def test_pytest_ini_rejected(env):
+    sut, sd = env
+    _write(sut, "pytest.ini", "[pytest]\naddopts=-x\n")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["pytest.ini"]
+
+
+def test_declared_in_message_accepted(env):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    res = g.check_correction(sd, sut, "Test changed: tests/test_x.py - renamed fixture")
+    assert res["status"] == "accepted"
+    assert res["declared"] == [{"file": "tests/test_x.py", "why": "renamed fixture"}]
+
+
+def test_declared_in_commit_message_accepted(env):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    _git(sut, "commit", "-q", "-am", "fix\n\nTest changed: tests/test_x.py - new value")
+    assert g.check_correction(sd, sut, "")["status"] == "accepted"
+
+
+def test_package_json_only_test_relevant_keys(env):
+    sut, sd = env
+    _write(
+        sut,
+        "package.json",
+        json.dumps({"scripts": {"test": "a"}, "dependencies": {"x": "1"}}),
+    )
+    assert g.check_correction(sd, sut, "")["status"] == "accepted"
+    _write(
+        sut, "package.json", json.dumps({"scripts": {"test": "b"}, "dependencies": {}})
+    )
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["package.json"]
+
+
+def test_pyproject_tool_pytest(env):
+    sut, sd = env
+    _write(
+        sut,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\naddopts = '-q'\n[tool.ruff]\nx=1\n",
+    )
+    assert g.check_correction(sd, sut, "")["status"] == "accepted"
+    _write(sut, "pyproject.toml", "[tool.pytest.ini_options]\naddopts = '-x'\n")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["pyproject.toml"]
+
+
+def test_untracked_conftest_rejected(env):
+    sut, sd = env
+    _write(sut, "conftest.py", "")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["conftest.py"]
+
+
+def test_no_sha_not_checked(env):
+    sut, sd = env
+    (sd / "context" / "source.json").write_text("{}")
+    assert g.check_correction(sd, sut, "")["status"] == "not_checked"
+
+
+def test_hostile_sha_not_checked(env, monkeypatch):
+    sut, sd = env
+    (sd / "context" / "source.json").write_text(
+        json.dumps({"source_sha": "--output=x"})
+    )
+    calls = []
+    monkeypatch.setattr(g, "_git", lambda *a: calls.append(a))
+    assert g.check_correction(sd, sut, "")["status"] == "not_checked"
+    assert not calls
+
+
+def test_earlier_declaration_survives_next_cycle(env):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    g.check_correction(sd, sut, "Test changed: tests/test_x.py - why")
+    assert g.check_correction(sd, sut, "")["status"] == "accepted"
+
+
+def test_not_a_git_dir_not_checked(env, tmp_path):
+    _, sd = env
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert g.check_correction(sd, plain, "")["status"] == "not_checked"

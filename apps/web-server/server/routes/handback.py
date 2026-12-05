@@ -26,7 +26,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi import status as http_status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..config import get_settings
 from ..rate_limit import FixedWindowLimiter
@@ -69,6 +69,7 @@ class AIFactoryCompletePayload(BaseModel):
     spec_id: str | None = None
     status: str = "complete"  # "complete" | "failed"
     lane: str = "unit"
+    correction_message: str | None = Field(default=None, max_length=20000)
 
 
 def _resolve_workspace_root() -> Path:
@@ -194,7 +195,8 @@ async def aifactory_complete(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import rerun_pipeline
+    from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
+    from agents.handback.test_change_guard import check_correction
 
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
@@ -219,6 +221,24 @@ async def aifactory_complete(
         return {
             "action": "already_running",
             "status": status.get("status"),
+            "task_id": task_id,
+        }
+
+    guard = check_correction(
+        spec_dir,
+        _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root()),
+        payload.correction_message or "",
+    )
+    if guard["status"] == "rejected":
+        reason = (
+            "correction changed tests without a 'Test changed:' line: "
+            + ", ".join(guard["undeclared"])
+        )
+        _mark_stuck(spec_dir, reason)
+        return {
+            "action": "rejected",
+            "reason": reason,
+            "undeclared": guard["undeclared"],
             "task_id": task_id,
         }
 

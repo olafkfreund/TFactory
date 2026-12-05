@@ -283,3 +283,56 @@ async def test_wrong_token_is_401(tmp_path):
     with pytest.raises(HTTPException) as ei:
         await _call(token="not-the-secret")
     assert ei.value.status_code == 401
+
+
+# ── test-change guard (#1647) ────────────────────────────────────────────
+
+
+def _git_sut(path: Path) -> str:
+    import subprocess
+
+    def g(*a):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            cwd=path, check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+
+    path.mkdir()
+    g("init", "-q", "-b", "main")
+    (path / "tests").mkdir()
+    (path / "tests" / "test_x.py").write_text("def test_a():\n    assert 1\n")
+    g("add", "-A")
+    g("commit", "-q", "-m", "base")
+    sha = g("rev-parse", "HEAD")
+    (path / "tests" / "test_x.py").write_text("def test_a():\n    assert True\n")
+    return sha
+
+
+def _seed_git(root: Path) -> Path:
+    sha = _git_sut(root / "sut")
+    sd = _seed(root, source_extra={"source_sha": sha})
+    (sd / ".worktree").symlink_to(root / "sut")
+    return sd
+
+
+async def test_undeclared_test_edit_is_rejected(tmp_path, monkeypatch):
+    sd = _seed_git(tmp_path)
+    import agents.handback.rerun as rr
+
+    fired = []
+    monkeypatch.setattr(rr, "rerun_pipeline", lambda *a, **k: fired.append(1))
+    res = await _call()
+    assert res["action"] == "rejected" and res["undeclared"] == ["tests/test_x.py"]
+    assert json.loads((sd / "status.json").read_text())["status"] == "stuck"
+    assert "correction_cycle" not in json.loads(
+        (sd / "context" / "source.json").read_text()
+    )
+    assert not fired
+
+
+async def test_declared_test_edit_retests(tmp_path):
+    _seed_git(tmp_path)
+    res = await _call(
+        correction_message="Test changed: tests/test_x.py - simplified assert"
+    )
+    assert res["action"] == "retest"
