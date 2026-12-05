@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1648
 intent: intent/2026-12-05-1648-freeze-review-scope.md
 ---
