@@ -3175,6 +3175,8 @@ _EXCERPT_CHARS = 400
 _FAILURE_MARKER = re.compile(
     r"--- FAIL|\bFAIL|\w*Error\b|\bassert|\bpanic\b|_test\.go:\d+:"
 )
+# The line cut at its end, _clip's marker, and the line cut at its start.
+_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
 
 
 def _failing_output_excerpt(stability: Any) -> str | None:
@@ -3187,11 +3189,12 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     if not failing:
         return None
     run = failing[0]
-    # Scrub the whole tail first, so a secret is never cut into an unmatched shape.
-    text = (
-        scrub_log_text(run.stdout_tail[-_RUN_TAIL_CHARS:])
-        + "\n"
-        + scrub_log_text(run.stderr_tail[-_RUN_TAIL_CHARS:])
+    # Scrub the whole tail, uncut: a slice here could leave a secret's value
+    # without the key name the scrubber needs. Capture already did cut the
+    # middle (_clip), so the two lines beside its marker are dropped.
+    text = _CLIP_CUT.sub(
+        "",
+        scrub_log_text(run.stdout_tail) + "\n" + scrub_log_text(run.stderr_tail),
     )
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:

@@ -271,3 +271,28 @@ def test_the_first_failing_run_is_used_stdout_first_three_lines(tmp_path):
     assert _excerpts(doc["verdicts"][0]) == [
         PREFIX + "`--- FAIL: A | FAIL one | panic: boom`"
     ]
+
+
+def test_a_secret_cut_by_the_capture_clip_is_not_quoted(tmp_path):
+    # _clip keeps both ends: the cut can leave a value without its key name,
+    # which the scrubber cannot recognise (#1610 diff review).
+    from agents.stability_runner import _clip
+
+    secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"
+    after = " AssertionError boom\n"
+    line = "AWS_SECRET_ACCESS_KEY=" + secret + after
+    cut_at_start = "y" * 6000 + "\n" + line + "z" * (2000 - len(after) - 10)
+    cut_at_end = "x" * 1990 + " Error: ghp_" + "a" * 36 + "\n" + "y" * 6000 + "\nFAIL\n"
+    for output in (cut_at_start, cut_at_end, line + "x\n" * 3000):
+        clipped = _clip(output, 4000)
+        assert clipped != output
+        doc = _doc("m")
+
+        _enrich_evaluator_verdicts(
+            tmp_path, doc, [_failing(clipped, verdict=StabilityVerdict.FLAKY)]
+        )
+
+        assert len(_excerpts(doc["verdicts"][0])) == 1
+        dumped = json.dumps(doc)
+        assert secret[-10:] not in dumped
+        assert "ghp_" not in dumped

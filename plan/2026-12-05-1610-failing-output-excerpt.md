@@ -101,6 +101,7 @@ Round 2: NOT READY, 5 findings. This was the last round allowed for this wave; t
 - Step 1: the new tests share three small helpers in the test file (`_doc`, `_failing`, `_excerpts`) instead of repeating the fixture in each test. Tests whose stability verdict the plan did not fix use `StabilityVerdict.FLAKY`, so the #629 classifier leaves the model reason in place; the unhashable-row test uses stdout `--- FAIL: TestX`.
 - Steps 1-3: pytest was run as `env -u PYTHONPATH apps/backend/.venv/bin/pytest …`. The implementer's shell exports a Nix `PYTHONPATH` that shadows the venv's pytest (`ImportError: cannot import name '_console_main'`); CI has no such variable, so the command there is unchanged.
 - No existing test needed a changed assertion; no file outside `files:` was touched.
+- Step 2, after diff review round 1 (F1): the helper scrubs each tail whole instead of first cutting it to its last `_RUN_TAIL_CHARS`, then removes the truncation marker that capture inserts (`stability_runner._clip` keeps both ends) together with the line before it and the line after it. Both the slice and the capture cut could leave a secret's value without the key name the scrubber needs. New test `test_a_secret_cut_by_the_capture_clip_is_not_quoted` (14 tests in the file, 311 in the step 3 command). Not covered: the Nix lane hands over a `tail` that may already start mid-line with no marker, so its first line cannot be told apart from a whole one.
 
 ## Evidence
 
@@ -115,4 +116,10 @@ Implementer run, 2026-12-05, on `origin/dev` `9780e493`.
 
 ## Review triage
 
-None yet.
+Codex diff review (`codex exec --sandbox read-only`, 2026-12-05), round 1: NOT READY. Review output is advice, not approval.
+
+- F1 [blocker] CONFIRMED, reproduced, fixed: an `AWS_SECRET_ACCESS_KEY=` assignment cut by the capture clip or by the helper's own slice lost its key name, and the value was quoted in the excerpt. See Deviations, step 2.
+- F2 CONFIRMED, not fixed: an earlier reason with an unmatched backtick can break the code span in the hand-back's joined line (`handback/render.py:28`). Already the plan's known limit; the fix is outside this issue.
+- F3 UNVERIFIED: the PR description must state the wider publication and the owner must accept it before merge. Open until the PR exists.
+- REFUTED by the reviewer: intent and spec in the diff are workflow files, not a `files:` violation.
+- Reviewer confirmed: hook order after the classifier in both judge passes, provenance alignment, the nine tests, the red run against step 1, and the scrub mutation. Its sandbox could not run the 310-test suite.
