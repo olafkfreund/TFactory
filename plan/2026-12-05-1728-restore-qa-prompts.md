@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1728
 spec: spec/2026-12-05-1728-restore-qa-prompts.md
 coders: # this wave is Fable-only: every step goes to a Claude team member
