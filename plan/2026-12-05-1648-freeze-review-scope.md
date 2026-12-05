@@ -1,0 +1,274 @@
+---
+status: draft
+issue: 1648
+spec: spec/2026-12-05-1648-freeze-review-scope.md
+coders:
+  1: claude # Wave is Claude-only by owner decision; the team's implementer runs steps 1-6 in order in one session.
+  2: claude # Same session as step 1.
+  3: claude # Same session as step 1.
+  4: claude # Same session as step 1.
+  5: claude # Same session as step 1.
+  6: claude # Same session as step 1.
+tiers:
+  1: "standard — new pure classifier and payload fields, with regression tests"
+  2: "standard — new persisted loop state with a backward-compatibility rule, with tests"
+  3: "standard — new renderer section, with tests"
+  4: "light — three-line caller change in one route, checked by the webhook tests"
+  5: "light — documentation and skill snippets, checked by tests/test_skills.py"
+  6: "light — run the checks, no edits"
+reviewers:
+  - codex (plan) # Independent check of the plan against the code before approval.
+  - codex (diff) # Independent check of the diff against this plan after step 6.
+files:
+  - apps/backend/agents/handback/request.py
+  - apps/backend/agents/handback/loop.py
+  - apps/backend/agents/handback/render.py
+  - apps/web-server/server/routes/handback.py
+  - .claude/skills/tfactory-fixloop/SKILL.md
+  - guides/aifactory-handback.md
+  - tests/test_handback_request.py
+  - tests/test_handback_loop.py
+  - tests/test_handback_webhook.py
+  - plan/2026-12-05-1648-freeze-review-scope.md
+dependencies: []
+---
+
+# Plan: Freeze the review scope after round 1 of the handback loop
+
+Line numbers refer to `origin/dev` at `9780e493`.
+
+## Approved decisions (copied from the spec)
+
+Problem: every handback round treats every `reject` verdict as a blocker, so a
+later round can raise a blocker nobody reported in round 1 and the loop runs
+to its cap. Failures also have no id of their own.
+
+- **D1.** `finding_id(test_id)` is `"F-" + sha256(test_id.encode()).hexdigest()[:10]`.
+  `Failure` gains `finding_id` (property), `harm` (property, returns `reason`)
+  and `category: str | None = None` (field). `Failure.to_dict()` adds the keys
+  `finding_id`, `category`, `harm`. Existing keys and values do not change.
+- **D2.** `context/source.json` gains
+  `"round1_ledger": {"failing": [test ids], "accepted": [test ids]}` (sorted;
+  `failing` = verdict `reject`, `accepted` = verdict `accept`, both from the
+  round-1 run). `record_cycle` writes it only when it is given `verdicts`,
+  `cycle == 1`, and the key is absent. It is never overwritten. No ledger means
+  round 1: no demotion, no category. A legacy `source.json` (no ledger, any
+  cycle) behaves as today and never gets a ledger after cycle 1.
+- **D3.** `blocker_category(entry, ledger)` returns the first match, else
+  `None` (= note): `a` test id in `ledger["failing"]`; `b` test id in
+  `ledger["accepted"]`; `c` entry has a non-empty `acceptance_criterion` or
+  `ac`; `d` the entry's lane (`lane`, else `modality`) equals `"security"`.
+- **D4.** `build_correction_request` keeps its signature and reads the ledger
+  from its `source` argument. With a ledger, classified rejects go to
+  `failures` (with the letter) and the rest to a new
+  `CorrectionRequest.notes`. `to_dict()` adds `"notes"`. `nothing_to_hand_back`
+  is unchanged, so a notes-only run is not handed back. `trigger.py` and
+  `__main__.py` do not change.
+- **D5.** `failure_signature(verdicts, ledger=None)`: with a ledger it returns
+  blockers only. `decide_loop` does not change.
+- **D6.** The webhook route and the fixloop skill read the ledger, pass it to
+  `failure_signature`, and pass `verdicts` to `record_cycle`.
+- **D7.** The markdown shows the finding id (and category) per failure and a
+  `## Notes (non-blocking)` section. No harm line in the markdown.
+
+Not in this plan: refusing malformed findings, a fresh attempt after the last
+round, any AIFactory change, any change to the Triager's own status.
+
+## Steps
+
+1. `apps/backend/agents/handback/request.py` and `tests/test_handback_request.py`: ids, classifier, notes.
+   - `request.py:23`: add `import hashlib`. `request.py:27-31`: add
+     `"blocker_category"` and `"finding_id"` to `__all__`.
+   - After `_FAILING_VERDICTS` (`request.py:41`): add
+     `finding_id(test_id: str) -> str` (D1) and a private
+     `_ledger(source: dict) -> dict | None` that returns
+     `source.get("round1_ledger")` when it is a `dict`, else `None`.
+   - `Failure` (`request.py:44-67`): add field `category: str | None = None`
+     after `reasons`; add properties `finding_id` and `harm`; add the three
+     keys to `to_dict()` after the existing ones.
+   - `CorrectionRequest` (`request.py:70-105`): add field
+     `notes: list[Failure] = field(default_factory=list)` after `visual_plan`;
+     add `"notes": [f.to_dict() for f in self.notes]` to `to_dict()`.
+   - After `_is_failing` (`request.py:123-124`): add
+     `blocker_category(entry: dict, ledger: dict) -> str | None` (D3). Read the
+     two ledger lists with `ledger.get(...) or []` so a ledger with a missing
+     key cannot raise.
+   - `build_correction_request` (`request.py:165-197`): `ledger = _ledger(source)`;
+     inside the loop compute
+     `category = blocker_category(entry, ledger) if ledger is not None else None`,
+     pass `category=category` to `Failure(...)`, and append to `notes` instead
+     of `failures` when `ledger is not None and category is None`. Sort `notes`
+     by `test_id` like `failures`; pass `notes=notes` to `CorrectionRequest`.
+   - Tests (append to `tests/test_handback_request.py`, reuse `SOURCE` and
+     `TRIAGE`): with `source = {**SOURCE, "round1_ledger": {"failing": ["t_old"], "accepted": ["t_was_ok"]}}`
+     and rejects `t_old`, `t_was_ok`, `t_ac` (has `acceptance_criterion`),
+     `t_sec` (`"lane": "security"`), `t_new` (none of these): `failing_tests`
+     holds the first four with categories `a`, `b`, `c`, `d`; `notes` holds
+     only `t_new`. Without a ledger the same verdicts give five
+     `failing_tests`, all `category` `None`, and `notes == []`. The
+     `finding_id` of `t_old` is equal in both requests, starts with `F-`, and
+     is in `to_dict()`. `harm == reason`. A ledger that is not a dict
+     (`"round1_ledger": []`) behaves as no ledger. A notes-only request has
+     `nothing_to_hand_back is True`.
+   → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_request.py tests/test_handback_283.py tests/test_handback_send.py tests/test_reason_provenance.py tests/test_correlation_sync.py`
+   Deps: none
+   Traps: `Failure` and `CorrectionRequest` are frozen dataclasses; a new
+   field must have a default and come last. Do not change the `reason` value
+   or the order of existing keys (`tests/test_handback_283.py:67` and
+   AIFactory's validator read `reason`). `request.py` must not import from
+   `loop.py` (step 2 imports the other way). #1647 edits this package in
+   parallel: touch only the lines named here.
+
+2. `apps/backend/agents/handback/loop.py` and `tests/test_handback_loop.py`: ledger state and blocker-only fingerprint.
+   - `loop.py:26`: add `from .request import blocker_category`.
+     `loop.py:31-38`: add `"read_round1_ledger"` to `__all__`.
+   - `failure_signature` (`loop.py:70-76`): new signature
+     `failure_signature(verdicts: dict, ledger: dict | None = None)`. Keep the
+     existing filter; when `ledger is not None`, also require
+     `blocker_category(entry, ledger) is not None`.
+   - After `read_loop_state` (`loop.py:120-132`, unchanged): add
+     `read_round1_ledger(spec_dir) -> dict | None`: read `source.json` the
+     same way; return the `round1_ledger` value when it is a `dict`, else
+     `None`.
+   - `record_cycle` (`loop.py:135-146`): add keyword `verdicts: dict | None = None`.
+     Before the write: when `verdicts is not None and cycle == 1 and "round1_ledger" not in data`,
+     set `data["round1_ledger"]` to `{"failing": [...], "accepted": [...]}`
+     built from `verdicts["verdicts"]` (sorted test ids with verdict `reject`
+     and `accept`; skip entries that are not dicts or have no `test_id`).
+   - Update the module docstring's "Loop state" paragraph (`loop.py:19-21`) to
+     name `round1_ledger`.
+   - Tests (append to `tests/test_handback_loop.py`, reuse `_seed_source`):
+     `record_cycle(cycle=1, verdicts=...)` writes the ledger with both lists
+     sorted; a second `record_cycle(cycle=2, verdicts=<different>)` leaves it
+     byte-identical; `record_cycle(cycle=2, verdicts=...)` on a file with no
+     ledger writes none; `record_cycle` without `verdicts` writes none (the
+     existing round-trip test stays green unmodified);
+     `read_round1_ledger` returns `None` for a missing file, a missing key and
+     a non-dict value; `failure_signature(verdicts, ledger)` drops a brand-new
+     reject and keeps an `a` reject; with only a brand-new reject it returns
+     `set()` and `decide_loop(cycle=1, current_failures=set(), previous_failures={"x"}, cap=2)`
+     is `passed`; `failure_signature(verdicts)` without a ledger is unchanged.
+   → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_loop.py`
+   Deps: 1
+   Traps: inside `record_cycle` the keyword argument `failure_signature`
+   shadows the module function of the same name: build the ledger lists with a
+   comprehension over `verdicts`, do not call `failure_signature(...)` there.
+   Do not change the two-value return of `read_loop_state` (callers unpack two
+   values). Keep the `cycle == 1` condition: without it a legacy workspace at
+   cycle 1 would record round 2 as "round 1".
+
+3. `apps/backend/agents/handback/render.py` and `tests/test_handback_request.py`: ids and notes in the markdown.
+   - Summary (`render.py:52-57`): after the `**Source:**` line add
+     `- **Non-blocking notes:** <n>` only when `request.notes` is not empty.
+   - Failure block (`render.py:62-72`): after the `**Verdict:**` line add
+     ``- **Finding:** `<finding_id>` `` plus ` (category <letter>)` when
+     `f.category` is set.
+   - After the failures section and before the visual section
+     (`render.py:74`): when `request.notes` is not empty, add
+     `## Notes (non-blocking)`, a blank line, a quoted line saying these
+     findings are new in this round, outside the frozen review scope, and must
+     not be fixed in this correction, then per note a
+     ``### <test_id>  (`<finding_id>`)`` heading followed by `*_reason_md(f)`
+     and a blank line.
+   - Tests (append to `tests/test_handback_request.py`): a round-2 request
+     with one blocker and one note renders the blocker's finding id with
+     `(category a)`, `**Non-blocking notes:** 1`, the notes heading and the
+     note's test id; `**Failing tests:** 1`. A request with no ledger renders
+     the finding id, no `(category`, and no `## Notes`.
+   → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_request.py tests/test_reason_provenance.py tests/test_handback_send.py`
+   Deps: 1
+   Traps: print a note's reason only through `_reason_md` so model-written
+   text keeps its "LLM-authored" label (#1195, `tests/test_reason_provenance.py`).
+   The renderer must stay deterministic (no time, no randomness).
+
+4. `apps/web-server/server/routes/handback.py:190-223` and `tests/test_handback_webhook.py`: use the ledger in the webhook.
+   - Add `read_round1_ledger` to the lazy import (`handback.py:190-195`).
+   - `handback.py:201`: `current = failure_signature(verdicts, read_round1_ledger(spec_dir))`.
+   - `handback.py:223`: add `verdicts=verdicts` to the `record_cycle` call.
+   - `tests/test_handback_webhook.py`:
+     - `test_retest_fires_rerun` (line 83): also assert
+       `source["round1_ledger"] == {"failing": ["t_bad"], "accepted": ["t_ok"]}`.
+     - `_settle_with_new_failure` (line 133): leave `t_ok` out of the accepted
+       list when it is in `failures`.
+     - `test_failing_verdict_drives_bounded_loop_to_needs_human` (line 145):
+       change the round-2 failure from `("t2",)` to `("t_ok",)` (accepted in
+       round 1, category `b`) and the round-3 failure from `("t3",)` to
+       `("t1",)` (category `a`); fix the two comments. The assertions
+       (retest cycle 1, retest cycle 2, stuck at the cap, `needs_human`) stay.
+     - New test: seed `failures=("t1",)`, call once (retest), settle with
+       `failures=("t_new",)`, call again: `action == "passed"`, and
+       `source["round1_ledger"]["failing"] == ["t1"]` (not overwritten).
+   → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_webhook.py`
+   Deps: 2
+   Traps: keep the import lazy inside the handler as it is now. The route
+   reads `verdicts.json` before the re-run starts, so at cycle 0 it is the
+   round-1 run: do not move `record_cycle` after `rerun_pipeline`.
+   `test_no_progress_failing_verdict_is_stuck_before_cap` must stay green
+   unmodified (same test fails again = category `a`).
+
+5. `.claude/skills/tfactory-fixloop/SKILL.md` and `guides/aifactory-handback.md`: documentation.
+   - `SKILL.md:63-69` (decision snippet): import `read_round1_ledger`; use
+     `cur = failure_signature(verdicts, read_round1_ledger(spec))`.
+   - `SKILL.md:87-92` (cycle bump snippet): import `read_round1_ledger`; keep
+     the verdicts in a variable; compute `cur` the same way; call
+     `record_cycle(spec, cycle=cycle + 1, failure_signature=cur, verdicts=verdicts)`.
+   - `SKILL.md:36-40` (decision table): add one sentence below the table: from
+     round 2, only rejects in the frozen review scope count as failures (still
+     failing since round 1, broken by the repair, tied to an acceptance
+     criterion, or in the security lane); other rejects are listed as
+     non-blocking notes in the hand-back.
+   - `guides/aifactory-handback.md:57`: extend the `context/source.json` row
+     to name `round1_ledger` and add one sentence after the table with the
+     same rule and the new payload keys (`finding_id`, `category`, `harm`,
+     `notes`).
+   → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_skills.py`
+   Deps: 2
+   Traps: `tests/test_skills.py:290` requires the literal
+   `agents.handback <spec_dir> --send` to stay in the skill and to come before
+   any `task_apply_correction(` call. Do not edit skill frontmatter.
+
+6. Whole-change check, no edits: run the commands under Tests; confirm
+   `git diff --stat origin/dev` lists only the paths in `files:` plus
+   `intent/` and `spec/` for this slug.
+   → verify by the commands under Tests
+   Deps: 1, 2, 3, 4, 5
+   Traps: the pre-commit hook runs the repository test suite and needs
+   `apps/backend/.venv` (a symlink to the main clone's venv, already present
+   in the team worktree and excluded from git). Never skip hooks.
+
+## Post-merge
+
+1. None. No deployment step, no migration: the new `source.json` key is
+   written lazily on the next first correction of a workspace.
+
+## Tests
+
+From the repo root:
+
+```
+env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q \
+  tests/test_handback_*.py tests/test_reason_provenance.py \
+  tests/test_correlation_sync.py tests/test_skills.py
+env -u PYTHONPATH apps/backend/.venv/bin/python -m ruff check apps/backend/agents/handback apps/web-server/server/routes/handback.py tests/test_handback_request.py tests/test_handback_loop.py tests/test_handback_webhook.py
+env -u PYTHONPATH apps/backend/.venv/bin/python -m ruff format --check apps/backend/agents/handback apps/web-server/server/routes/handback.py tests/test_handback_request.py tests/test_handback_loop.py tests/test_handback_webhook.py
+git diff --check origin/dev
+```
+
+Expected: all tests pass (120 passed before this change in the first five
+files; the count grows by the new tests), ruff reports nothing, no whitespace
+errors. `env -u PYTHONPATH` is needed on this host: the inherited Nix
+`PYTHONPATH` otherwise shadows the venv's pytest.
+
+## Rollback
+
+Revert the merge commit. The `round1_ledger` key left in existing
+`source.json` files is ignored by the old code. AIFactory needs no rollback:
+it ignores the added payload keys.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
