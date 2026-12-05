@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1648
 intent: intent/2026-12-05-1648-freeze-review-scope.md
 ---
@@ -42,6 +42,12 @@ logic is pure: no LLM call, no network.
   re-run re-plans (`rerun.py` starts the Planner in `initial` mode), and the
   Planner may give an unchanged test a new id. The test file is a second
   identity that the re-run normally keeps.
+- File identity is the file name without its directory. The Evaluator may
+  write the same file as a relative path in one run and an absolute path in
+  the next, and a pure function cannot know the workspace root. The ledger
+  stores the paths as given; the classifier compares file names. Two test
+  files with the same name in different directories match each other, which
+  errs towards blocking.
 - The ledger is built by a pure `round1_ledger(verdicts) -> dict` in
   `request.py`, next to the classifier that reads it.
 - `record_cycle(spec_dir, *, cycle, failure_signature, verdicts=None)` writes
@@ -109,8 +115,12 @@ blockers is the same as without a ledger.
 
 `failure_signature(verdicts, ledger=None)`: without a ledger it returns every
 reject id, as today. With a ledger it returns only rejects for which
-`blocker_category` is not `None`. `decide_loop` is unchanged, so a round-2 run
+`blocker_category` is not `None`. `decide_loop` keeps its logic, so a round-2 run
 whose only rejects are notes has an empty fingerprint and reaches `passed`.
+Its "passed" reason text changes from "no failing tests remain" to "no
+blocking failures remain", because rejects may remain as notes. Sorting of
+ids (request order, stored signature) uses `str` keys so a mix of numeric and
+string test ids cannot raise; payload values are not converted.
 
 ### D6. Callers
 
@@ -121,6 +131,9 @@ whose only rejects are notes has an empty fingerprint and reaches `passed`.
   two changes. Its "passed" message changes from "tests are green" to "no
   blocking failures remain", with a pointer to the triage report for rejects
   that were demoted to notes.
+- `apps/backend/agents/handback/__main__.py`: when there is nothing to hand
+  back but the request has notes, the CLI says so instead of "no failing
+  tests in this run".
 
 ### D7. Renderer (`render.py`)
 
@@ -160,7 +173,10 @@ whose only rejects are notes has an empty fingerprint and reaches `passed`.
   same dependency on stable ids today. A stable test identity across
   re-planning is a separate change.
 - For the same reason a finding id is stable only while the Planner keeps the
-  test id.
+  test id. A renamed test that matches by file stays a blocker (category `a`)
+  but gets a new finding id, and the "no progress" check sees a different
+  fingerprint, so the loop can use one more round before the cap stops it.
+  This is today's behaviour for renamed tests; the cap still bounds the loop.
 - A new test that covers an acceptance criterion but whose verdict does not
   name it is a note, see D3 (c).
 
