@@ -274,6 +274,11 @@ def test_replan_variants_of_one_origin_are_dropped_in_either_order():
         ac = build_ac_ledger(_one_ac_plan("a"), ordered)["acceptance"][0]
         assert ac["status"] == "unverified"
         assert ac["tests"] == []
+    # A doubly named variant still counts as a competitor of the other one.
+    rows = [_regen("a-r1"), dict(_regen("a-r1"), test_id="b"), _regen("a-r2")]
+    for ordered in (rows, rows[::-1]):
+        ac = build_ac_ledger(_one_ac_plan("a"), ordered)["acceptance"][0]
+        assert ac["tests"] == []
     # A single replan-variant link still resolves, as the plain lookup does.
     led = build_ac_ledger(_one_ac_plan("a-r1"), [_regen("a")])
     assert led["acceptance"][0]["status"] == "verified"

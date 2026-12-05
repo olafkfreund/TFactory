@@ -236,6 +236,11 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
   match only when exactly one exists. Step 3 gains a ninth test,
   `test_replan_variants_of_one_origin_are_dropped_in_either_order`;
   `tests/test_ac_fidelity.py` now has 18 tests.
+- Step 1 (diff review round 2, F2): `_regen_lookup` keeps an origin named by
+  more than one row with the value `None` instead of deleting it. Deleted, a
+  doubly named `a-r1` left a single `a-r2` link looking unique to
+  `_find_regen`. The result for the planned cases is the same (no match).
+  The ninth test also covers this mixed case.
 
 ## Evidence
 
@@ -251,6 +256,9 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
   exit 1, `1 failed, 17 passed` (the new test, `flagged_only` instead of
   `unverified`). Green run (fix applied): the command under Tests → exit 0,
   `184 passed`.
+- Diff review round 2 F2, red run (mixed case added to the ninth test, fix
+  not applied): `tests/test_ac_fidelity.py` → exit 1, `1 failed, 17 passed`.
+  Green run (fix applied): the command under Tests → exit 0, `184 passed`.
 
 ## Review triage
 
@@ -275,3 +283,14 @@ verdict NOT READY. Each finding was checked against the code.
 - Codex confirmed steps 1 to 3 are present and reproduced 17 passed at HEAD
   and 13 passed, 4 failed on the merge base. The 183-test run and the mypy
   ratchet were unverified in its read-only sandbox.
+
+Round 2 on 8b593fe2, verdict NOT READY. Round 1 F1 no longer reproduced.
+
+- F1 [high] Same as round 1 F2 (dedup hides a doubly named origin from
+  `ac_fidelity.json`). Confirmed, not fixed, for the reasons above. Left for
+  the owner to accept or to open as a follow-up issue.
+- F2 [medium] Two rows naming `a-r1` and one naming `a-r2`: deleting the
+  ambiguous `a-r1` left `a-r2` as the only replan match, so subtask `a` was
+  `verified`. Confirmed. Fixed: see Deviations.
+
+The round 2 fix was not reviewed again (two-round limit).

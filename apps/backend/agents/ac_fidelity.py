@@ -76,24 +76,20 @@ def _find_verdict(vby: dict, subtask_id: str) -> dict | None:
     return None
 
 
-def _regen_lookup(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _regen_lookup(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
     """Origin id -> its regenerated replacement, for subtasks nothing else matches (#1707)."""
-    regen: dict[str, dict[str, Any]] = {}
-    ambiguous: set[str] = set()
+    regen: dict[str, dict[str, Any] | None] = {}
     for v in verdicts:
         origin = v.get("regenerated_from")
         if not (v.get("test_id") and isinstance(origin, str) and origin):
             continue
-        if origin in regen:
-            ambiguous.add(origin)  # dropped, so row order cannot pick a winner
-        regen[origin] = v
-    for origin in ambiguous:
-        del regen[origin]
+        # Named twice -> None: no winner by row order, and it still competes below.
+        regen[origin] = None if origin in regen else v
     return regen
 
 
 def _find_regen(
-    regen: dict[str, dict[str, Any]], subtask_id: str
+    regen: dict[str, dict[str, Any] | None], subtask_id: str
 ) -> dict[str, Any] | None:
     """Like ``_find_verdict``, but two replan variants of one origin match nothing."""
     if subtask_id in regen:
