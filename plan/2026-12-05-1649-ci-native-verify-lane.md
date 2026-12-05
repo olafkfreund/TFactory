@@ -555,6 +555,59 @@ Codex diff review r1 (all four confirmed, fixed in the commit that adds this tex
   `tests/test_ci_native_lane.py` (it runs the lane, overwrites the file, then
   calls `_record_terminal`).
 
+Review follow-up for agent-mcp run `d484e2de-626e-4606-a02c-50246443ef00`:
+
+- Step 1: JUnit archives with more than 50 XML reports are unreadable. The
+  regression checks both 50 clean reports and a failure in report 51.
+- Step 1: Unreadable or malformed approval history blocks evaluation and
+  clears the Jobs lane grant. The regression covers HTTP 403, invalid JSON,
+  a response object in place of a list, and a list with an invalid entry.
+- Step 1: Every job matching a required display name must succeed. The
+  regression checks both API orderings for a failed and a successful match.
+- Step 1: A failed poll or artifact download retains the dispatched run's
+  known fields in the blocked record and clears the Jobs lane grant.
+- Step 2 needs the owner: credential lookup can miss a recorded denial if
+  the spec path resolves differently after a build step. A temporary test
+  reproduced both resolvers creating a fake broker after a path change.
+  The approved step explicitly keys both operations by the resolved path.
+  Carrying a stable evaluation key or the original policy through resolution
+  needs approval. The temporary test was removed after the red run.
+
+Before the fixes, from `apps/backend`:
+
+```sh
+env -u PYTHONPATH PYTHONPATH=.:../web-server .venv/bin/python -m pytest \
+  ../../tests/test_ci_native_lane.py ../../tests/test_sandbox_credentials.py \
+  -q -k 'required_name or report_count_limit or unverifiable_approval or retains_run_identity or retargeted_path' --tb=short
+```
+
+Exit 1, 9 failed, 2 passed, 72 deselected. Failures by finding were one
+duplicate name ordering, one report limit, four approval cases, two
+post-dispatch transport cases, and one credential lookup case.
+
+After the fixes, from `apps/backend`:
+
+```sh
+env -u PYTHONPATH PYTHONPATH=.:../web-server .venv/bin/python -m pytest \
+  ../../tests/test_ci_native_lane.py ../../tests/test_sandbox_credentials.py \
+  -q -k 'required_name or report_count_limit or unverifiable_approval or retains_run_identity' --tb=short
+
+env -u PYTHONPATH PYTHONPATH=.:../web-server .venv/bin/python -m pytest \
+  ../../tests/test_ci_native_lane.py ../../tests/test_verify_dispatch.py \
+  ../../tests/test_sandbox_credentials.py ../../tests/test_evaluator_test_creds.py \
+  ../../tests/test_verify_pipeline.py ../../tests/test_triage_report.py \
+  ../../tests/test_triager.py ../../tests/test_evaluator.py \
+  ../../tests/test_resolve_test_target_credentials.py -q
+```
+
+Focused run exited 0 with 10 passed and 72 deselected. The related suites
+exited 0 with 434 passed.
+
+From the repo root, `ruff check apps/backend/agents/ci_native_lane.py
+tests/test_ci_native_lane.py` and `ruff format --check
+apps/backend/agents/ci_native_lane.py tests/test_ci_native_lane.py` both
+exited 0 on two Python files. `git diff --check` exited 0.
+
 ## Evidence
 
 None yet.

@@ -300,6 +300,18 @@ async def test_required_job_not_successful_fails(spec_dir, gate_calls, jobs, sta
 
 
 @pytest.mark.parametrize(
+    "conclusions", [("failure", "success"), ("success", "failure")]
+)
+async def test_all_jobs_with_required_name_must_succeed(
+    spec_dir, gate_calls, conclusions
+):
+    jobs = [{"name": "test", "conclusion": state} for state in conclusions]
+    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": {"jobs": jobs}}))
+    assert doc["ci_run"]["status"] == "failed"
+    assert doc["ci_run"]["jobs"] == {"test": "failure"}
+
+
+@pytest.mark.parametrize(
     ("route", "answer", "reason"),
     [
         (f"{RUNS}/artifacts", {"artifacts": []}, "junit artifact missing"),
@@ -360,6 +372,20 @@ async def test_junit_sums_namespaced_and_nested_suites(spec_dir, gate_calls):
     }
 
 
+@pytest.mark.parametrize(("count", "status"), [(50, "passed"), (51, "failed")])
+async def test_junit_report_count_limit(spec_dir, gate_calls, count, status):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for i in range(count):
+            xml = f'<testsuite tests="1" failures="{int(i == 50)}"/>'
+            archive.writestr(f"junit-{i}.xml", xml)
+    gh = FakeGitHub(**{"/a.zip": httpx.Response(200, content=data.getvalue())})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == status
+    if status == "failed":
+        assert doc["ci_run"]["reason"] == "junit unreadable"
+
+
 async def test_artifact_download_carries_no_token(spec_dir, gate_calls):
     gh = FakeGitHub()
     await _go(spec_dir, gh)
@@ -392,6 +418,27 @@ async def test_rejected_approval_is_blocked(spec_dir, gate_calls):
         "blocked",
         "approval rejected",
     )
+
+
+@pytest.mark.parametrize(
+    ("approvals", "reason"),
+    [
+        (httpx.Response(403), "approvals 403"),
+        (httpx.Response(200, text="invalid JSON"), "approvals invalid"),
+        ({}, "approvals invalid"),
+        ([{}], "approvals invalid"),
+    ],
+)
+async def test_unverifiable_approval_history_is_blocked(
+    spec_dir, gate_calls, approvals, reason
+):
+    gh = FakeGitHub(
+        **{RUNS: _run(conclusion="failure"), f"{RUNS}/approvals": approvals}
+    )
+    doc = await _go(spec_dir, gh)
+    assert (doc["ci_run"]["status"], doc["ci_run"]["reason"]) == ("blocked", reason)
+    assert gate_calls[-1] == (spec_dir, frozenset())
+    assert f"{RUNS}/jobs" not in gh.paths()
 
 
 @pytest.mark.parametrize(
@@ -565,6 +612,21 @@ async def test_artifact_download_transport_error_fails_closed(spec_dir, gate_cal
     doc = await _go(spec_dir, gh)
     assert doc["ci_run"]["status"] == "blocked"
     assert gate_calls[-1][1] == frozenset()
+
+
+@pytest.mark.parametrize("route", [RUNS, "/a.zip"])
+async def test_post_dispatch_transport_error_retains_run_identity(
+    spec_dir, gate_calls, route
+):
+    doc = await _go(spec_dir, FakeGitHub(**{route: httpx.ConnectError("boom")}))
+    ci_run = doc["ci_run"]
+    assert (ci_run["status"], ci_run["reason"]) == ("blocked", "github unreachable")
+    assert ci_run["run_id"] == 123
+    assert ci_run["url"] == f"https://github.com/{REPO}/actions/runs/123"
+    assert ci_run["workflow"] == "factory-verify.yml"
+    assert ci_run["workflow_sha"] == ("b" * 40 if route == "/a.zip" else None)
+    assert doc["jobs_lane"]["allowed"] is False
+    assert gate_calls[-1] == (spec_dir, frozenset())
 
 
 async def test_truncated_root_listing_is_not_proof_of_absence(spec_dir, gate_calls):

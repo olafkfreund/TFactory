@@ -128,14 +128,14 @@ def _set_gate(spec_dir: Path, refs: frozenset[str] | None) -> None:
     sandbox_credentials.set_jobs_lane_policy(spec_dir, refs)
 
 
-def _record(sha: str, workflow: str | None = None) -> dict[str, Any]:
+def _record(sha: str) -> dict[str, Any]:
     return {
         "status": "blocked",
         "reason": "",
         "run_id": None,
         "url": None,
         "sha": sha,
-        "workflow": workflow,
+        "workflow": None,
         "workflow_sha": None,
         "jobs": {},
         "junit": None,
@@ -283,7 +283,9 @@ def _parse_junit(data: bytes) -> dict[str, int]:
             for info in archive.infolist()
             if not info.is_dir() and info.filename.lower().endswith(".xml")
         ]
-        for info in members[:_XML_MAX_FILES]:
+        if len(members) > _XML_MAX_FILES:
+            raise ValueError("too many junit members")
+        for info in members:
             if info.file_size > _XML_MAX_BYTES:
                 raise ValueError("junit member too large")
             with archive.open(info) as member:
@@ -324,16 +326,16 @@ async def _fetch_junit(
 async def _run_ci(  # noqa: PLR0911, PLR0912 - one linear sequence of gates
     gh: _GitHubClient,
     api: httpx.AsyncClient,
-    sha: str,
+    rec: dict[str, Any],
     policy: dict[str, Any],
     sleep: Sleep,
-) -> dict[str, Any]:
+) -> None:
     repo, workflow, branch = gh.repo, policy["workflow"], policy["branch"]
-    rec = _record(sha, workflow)
+    sha = rec["sha"]
+    rec["workflow"] = workflow
 
-    def done(status: str, reason: str = "") -> dict[str, Any]:
+    def done(status: str, reason: str = "") -> None:
         rec.update(status=status, reason=reason)
-        return rec
 
     resp = await api.post(
         f"/repos/{repo}/actions/workflows/{workflow}/dispatches",
@@ -381,22 +383,35 @@ async def _run_ci(  # noqa: PLR0911, PLR0912 - one linear sequence of gates
 
     if run.get("conclusion") != "success":
         resp = await api.get(f"{base}/approvals")
-        approvals = resp.json() if resp.status_code == httpx.codes.OK else []
-        if isinstance(approvals, list) and any(
-            isinstance(a, dict) and a.get("state") == "rejected" for a in approvals
+        if resp.status_code != httpx.codes.OK:
+            raise _BlockedError(f"approvals {resp.status_code}")
+        try:
+            approvals = resp.json()
+        except ValueError:
+            raise _BlockedError("approvals invalid") from None
+        if not isinstance(approvals, list) or any(
+            not isinstance(a, dict) or a.get("state") not in ("approved", "rejected")
+            for a in approvals
         ):
+            raise _BlockedError("approvals invalid")
+        if any(a["state"] == "rejected" for a in approvals):
             return done("blocked", "approval rejected")
 
     resp = await api.get(f"{base}/jobs", params={"filter": "latest", "per_page": 100})
     if resp.status_code != httpx.codes.OK:
         return done("blocked", f"jobs {resp.status_code}")
-    concluded = {
-        job.get("name"): str(job.get("conclusion"))
+    jobs = [
+        (job.get("name"), str(job.get("conclusion")))
         for job in resp.json().get("jobs", [])
         if isinstance(job, dict)
-    }
+    ]
     rec["jobs"] = {
-        name: concluded.get(name, "missing") for name in policy["required_jobs"]
+        name: min(
+            (conclusion for job_name, conclusion in jobs if job_name == name),
+            key=lambda conclusion: (conclusion == "success", conclusion),
+            default="missing",
+        )
+        for name in policy["required_jobs"]
     }
     for name, conclusion in rec["jobs"].items():
         if conclusion != "success":
@@ -437,11 +452,11 @@ async def _run_ci(  # noqa: PLR0911, PLR0912 - one linear sequence of gates
 async def _phase_b(
     spec_dir: Path,
     repo: str,
-    sha: str,
+    ci_run: dict[str, Any],
     transport: httpx.AsyncBaseTransport | None,
     sleep: Sleep,
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """``(ci_run, jobs_lane)``, or ``None`` when the repository did not opt in."""
+) -> dict[str, Any] | None:
+    """Return the Jobs lane policy, or ``None`` when the repo did not opt in."""
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         raise _BlockedError("no token")
@@ -462,10 +477,10 @@ async def _phase_b(
             "reason": "" if secrets else _JOBS_DENIED,
         }
         try:
-            ci_run = await _run_ci(gh, api, sha, policy, sleep)
+            await _run_ci(gh, api, ci_run, policy, sleep)
         except httpx.HTTPError:
             raise _BlockedError("github unreachable") from None
-        return ci_run, jobs_lane
+        return jobs_lane
 
 
 def _finish(
@@ -506,13 +521,13 @@ async def maybe_run_ci_native_lane(
     if source is None:
         return None
     repo, sha = source
+    ci_run = _record(sha)
 
     try:
         try:
-            outcome = await _phase_b(spec_dir, repo, sha, transport, sleep)
-            if outcome is None:
+            jobs_lane = await _phase_b(spec_dir, repo, ci_run, transport, sleep)
+            if jobs_lane is None:
                 return None
-            ci_run, jobs_lane = outcome
         except Exception as exc:  # noqa: BLE001 - fail closed from here on
             reason = (
                 str(exc)
@@ -521,7 +536,7 @@ async def maybe_run_ci_native_lane(
             )
             logger.warning("ci-native lane blocked: %s", reason)
             _set_gate(spec_dir, frozenset())
-            ci_run = dict(_record(sha), reason=reason)
+            ci_run.update(status="blocked", reason=reason)
             jobs_lane = {"allowed": False, "secrets": [], "reason": reason}
         return _finish(spec_dir, ci_run, jobs_lane)
     except Exception:  # noqa: BLE001 - the lane never breaks the evaluator
