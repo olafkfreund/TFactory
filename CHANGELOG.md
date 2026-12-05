@@ -10,6 +10,10 @@ Merged to `dev` since 0.14.8.
 
 ## Unreleased
 
+### Added
+
+- Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates Jobs credentials by policy (Part of #1649)
+
 ## 0.14.8 — top-bar project dropdown fix (2026-11-25)
 
 ### Fixed

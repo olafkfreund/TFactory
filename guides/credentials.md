@@ -130,6 +130,81 @@ Seam: `tools/runners/sandbox_credentials.resolve_sandbox_credentials(project_dir
 spec_dir, network)` → `DockerRunner.run(..., secret_files=…)`; wired into the
 Evaluator's pytest runner for the api lane.
 
+## CI-native verify lane (#1649)
+
+For repositories that already hold their test secrets in CI, TFactory can
+dispatch a trusted workflow on GitHub and read the result, instead of
+injecting credentials into its own sandbox. TFactory never reads or copies CI
+secrets. GitLab is not supported yet.
+
+Two opt-ins, both required:
+
+- the backend runs with `TFACTORY_CI_NATIVE_LANE=1` (optional
+  `TFACTORY_CI_NATIVE_TIMEOUT_S` sets the poll deadline);
+- the repository's default branch has a `.factory.yml` that lists the `ci`
+  lane.
+
+```yaml
+# .factory.yml on the default branch
+verify:
+  lanes: [ci, jobs]
+  ci:
+    workflow: factory-verify.yml
+    required_jobs: [test]
+    junit_artifact: junit
+  jobs:
+    secrets: [env:A, cloud:aws]
+```
+
+The result is one of four statuses: `passed`, `failed`, `blocked` (not
+dispatched or not trusted, for example a refused dispatch or a run waiting
+for approval) and `timeout`. The evidence is `ci_run` in
+`findings/ci_lane.json`, the job-state row and a `## CI-native lane` section
+at the top of the triage report.
+
+Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
+`cloud:<provider>`, ...), not names. With the flag on, TFactory's own
+credential injection for that verify is limited to those refs. A policy that
+does not list `jobs` (or lists it with no secrets) means no Jobs credentials.
+
+Fail-closed rule: with the flag on, the backend `GITHUB_TOKEN` must be able to
+read every GitHub repository TFactory verifies; otherwise those runs get
+`blocked` and no Jobs credentials. Token permissions: `actions: write`,
+`actions: read`, `contents: read`.
+
+The workflow must be on the default branch, and `run-name` must contain the
+`candidate_sha` input so TFactory can check the run is for that commit:
+
+```yaml
+# .github/workflows/factory-verify.yml on the default branch
+name: factory-verify
+run-name: factory-verify ${{ inputs.candidate_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Commit to verify
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    environment: factory-verify   # protection rules decide who may run
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - run: make test-junit      # writes junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit
+          path: junit.xml
+```
+
 ## Workload-identity federation (#74)
 
 Instead of a long-lived secret, mint **short-lived scoped** creds from an OIDC
