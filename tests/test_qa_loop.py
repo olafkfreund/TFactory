@@ -247,6 +247,71 @@ def test_loop_halted_reviewer_never_approves(spec_dir, monkeypatch):
     assert approved is False
 
 
+def _run_loop(spec_dir: Path) -> bool:
+    return asyncio.run(
+        qa_loop.run_qa_validation_loop(
+            project_dir=spec_dir, spec_dir=spec_dir, model="sonnet"
+        )
+    )
+
+
+def _counting(calls: dict, key: str, inner=None, result=("complete", "", {})):
+    """Wrap a stub so it counts its calls and can return a fixed session result."""
+
+    async def _stub(project_dir, sd, model, verbose):
+        calls[key] = calls.get(key, 0) + 1
+        if inner is not None:
+            await inner(project_dir, sd, model, verbose)
+        return result
+
+    return _stub
+
+
+def test_loop_stale_approval_does_not_pass(spec_dir, monkeypatch):
+    """#1728: an approval from an earlier run is not this round's verdict."""
+    _write_plan(spec_dir, qa_signoff={"status": "approved"})
+    calls: dict = {}
+    monkeypatch.setattr(qa_loop, "_run_qa_reviewer", _counting(calls, "review"))
+    monkeypatch.setattr(qa_loop, "_run_qa_fixer", _counting(calls, "fix"))
+    assert _run_loop(spec_dir) is False
+    assert calls.get("fix", 0) == 0
+
+
+def test_loop_in_review_only_skips_fixer(spec_dir, monkeypatch):
+    """#1728: without a `rejected` from this round the fixer does not run."""
+    _write_plan(spec_dir)
+    calls: dict = {}
+    monkeypatch.setattr(
+        qa_loop,
+        "_run_qa_reviewer",
+        _counting(calls, "review", _signoff_writer(spec_dir, "in_review")),
+    )
+    monkeypatch.setattr(qa_loop, "_run_qa_fixer", _counting(calls, "fix"))
+    assert _run_loop(spec_dir) is False
+    assert calls == {"review": 1}
+
+
+def test_loop_fixer_cannot_approve(spec_dir, monkeypatch):
+    """#1728: an `approved` written by a failing fixer is not a pass."""
+    _write_plan(spec_dir)
+    calls: dict = {}
+    monkeypatch.setattr(
+        qa_loop, "_run_qa_reviewer", _signoff_writer(spec_dir, "rejected")
+    )
+    monkeypatch.setattr(
+        qa_loop,
+        "_run_qa_fixer",
+        _counting(
+            calls,
+            "fix",
+            _signoff_writer(spec_dir, "approved"),
+            ("error", "", {"message": "boom"}),
+        ),
+    )
+    assert _run_loop(spec_dir) is False
+    assert calls == {"fix": 1}
+
+
 # ─── prompt getters (#1728) ───
 
 _MARKER_FIRST = "<!-- PROJECT-SPECIFIC VALIDATION TOOLS WILL BE INJECTED HERE -->"

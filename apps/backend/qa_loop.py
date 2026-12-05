@@ -213,7 +213,9 @@ async def run_qa_validation_loop(
     ``test_plan.json["qa_signoff"]`` via the ``update_qa_status`` tool). On
     approval the loop returns ``True`` immediately. On rejection it runs the
     qa_fixer agent and re-reviews, up to ``QA_MAX_ITERATIONS`` rounds, after
-    which it returns the final approval state (``False`` → human review).
+    which it returns ``False`` (→ human review). A verdict counts only if it
+    was written in the current round, and the fixer runs only after a
+    ``rejected`` from that round (#1728).
 
     Keyword-only to match the call sites in ``cli/qa_commands.py`` and
     ``cli/build_commands.py``.
@@ -225,15 +227,23 @@ async def run_qa_validation_loop(
         if verbose:
             print(f"\n── QA round {round_num}/{QA_MAX_ITERATIONS} ──")
 
+        before = _qa_signoff(spec_dir)
         status, _response, err = await _run_qa_reviewer(
             project_dir, spec_dir, model, verbose
         )
+        # Only a sign-off written during this round counts (#1728): an older
+        # "approved" must not stand in for a reviewer that recorded nothing.
+        signoff = _qa_signoff(spec_dir)
+        verdict = signoff.get("status") if signoff != before else None
         if status == "error":
             print(f"\n⚠️  QA reviewer error: {err.get('message', 'unknown error')}")
-            return _stopped(err) is None and is_qa_approved(spec_dir)
+            return _stopped(err) is None and verdict == "approved"
 
-        if is_qa_approved(spec_dir):
+        if verdict == "approved":
             return True
+        if verdict != "rejected":
+            print("\n⚠️  QA reviewer recorded no verdict; not approved.")
+            return False
 
         # Not approved — run the fixer, unless this was the final round.
         if round_num == QA_MAX_ITERATIONS:
@@ -246,6 +256,6 @@ async def run_qa_validation_loop(
         )
         if fix_status == "error":
             print(f"\n⚠️  QA fixer error: {fix_err.get('message', 'unknown error')}")
-            return _stopped(fix_err) is None and is_qa_approved(spec_dir)
+            return False
 
-    return is_qa_approved(spec_dir)
+    return False
