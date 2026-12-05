@@ -20,6 +20,8 @@ later without touching the rest of the builder.
 
 from __future__ import annotations
 
+import hashlib
+import os
 from dataclasses import dataclass, field
 
 from agents.confidence import reason_lines
@@ -27,7 +29,10 @@ from agents.confidence import reason_lines
 __all__ = [
     "CorrectionRequest",
     "Failure",
+    "blocker_category",
     "build_correction_request",
+    "finding_id",
+    "round1_ledger",
 ]
 
 # Explains ``failing_tests[].reasons[].source`` inside the payload itself.
@@ -39,6 +44,47 @@ _REASON_PROVENANCE = (
 
 # The verdict label(s) that signal a feature problem worth handing back.
 _FAILING_VERDICTS = frozenset({"reject"})
+
+
+def finding_id(test_id: str) -> str:
+    """Stable id of a finding, derived from its test id (#1648)."""
+    # str(): the verdict validator accepts a non-string test_id.
+    return "F-" + hashlib.sha256(str(test_id).encode()).hexdigest()[:10]
+
+
+def _ledger(source: dict) -> dict | None:
+    """The round-1 ledger in source.json, or None (= round 1, or legacy)."""
+    ledger = source.get("round1_ledger")
+    return ledger if isinstance(ledger, dict) else None
+
+
+def _entry_file(entry: dict) -> str | None:
+    return entry.get("test_file") or entry.get("file")
+
+
+def round1_ledger(verdicts: dict) -> dict:
+    """What round 1 rejected and accepted: the frozen review scope (#1648).
+
+    Test files are a second identity, because the re-run re-plans and the
+    Planner may rename an unchanged test.
+    """
+    ids: dict[str, list[str]] = {"reject": [], "accept": []}
+    files: dict[str, set[str]] = {"reject": set(), "accept": set()}
+    for entry in verdicts.get("verdicts", []) or []:
+        if not isinstance(entry, dict) or entry.get("test_id") is None:
+            continue
+        verdict = entry.get("verdict")
+        if verdict not in ids:
+            continue
+        ids[verdict].append(str(entry["test_id"]))
+        if _entry_file(entry):
+            files[verdict].add(str(_entry_file(entry)))
+    return {
+        "failing": sorted(set(ids["reject"])),
+        "accepted": sorted(set(ids["accept"])),
+        "failing_files": sorted(files["reject"]),
+        "accepted_files": sorted(files["accept"]),
+    }
 
 
 @dataclass(frozen=True)
@@ -54,6 +100,17 @@ class Failure:
     # (text, "model" | "system") per reason line (#1195). ``reason`` above is
     # kept byte-identical for AIFactory's current receiver; this is additive.
     reasons: tuple[tuple[str, str], ...] = ()
+    # Why this reject blocks, "a".."d" (see ``blocker_category``). None in
+    # round 1 and for a non-blocking note (#1648).
+    category: str | None = None
+
+    @property
+    def finding_id(self) -> str:
+        return finding_id(self.test_id)
+
+    @property
+    def harm(self) -> str:
+        return self.reason
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +121,9 @@ class Failure:
             "reason": self.reason,
             "reasons": [{"text": t, "source": s} for t, s in self.reasons],
             "acceptance_criterion": self.acceptance_criterion,
+            "finding_id": self.finding_id,
+            "category": self.category,
+            "harm": self.harm,
         }
 
 
@@ -80,6 +140,8 @@ class CorrectionRequest:
     failures: list[Failure] = field(default_factory=list)
     source_kind: str = "triage"  # "triage" | "visual_inspection"
     visual_plan: str | None = None
+    # Rejects outside the frozen round-1 review scope: reported, not fixed.
+    notes: list[Failure] = field(default_factory=list)
 
     @property
     def aifactory_task_id(self) -> str:
@@ -102,6 +164,7 @@ class CorrectionRequest:
             "failing_tests": [f.to_dict() for f in self.failures],
             "reason_provenance": _REASON_PROVENANCE,
             "has_visual_plan": self.visual_plan is not None,
+            "notes": [f.to_dict() for f in self.notes],
         }
 
 
@@ -122,6 +185,36 @@ def _join_reasons(verdict_entry: dict) -> str:
 
 def _is_failing(verdict_entry: dict) -> bool:
     return verdict_entry.get("verdict") in _FAILING_VERDICTS
+
+
+def blocker_category(entry: dict, ledger: dict) -> str | None:
+    """Why a reject blocks after round 1, or None when it is only a note.
+
+    First match: ``a`` it already failed in round 1; ``b`` round 1 accepted it
+    (the repair broke it); ``c`` it names an acceptance criterion; ``d`` it is
+    in the security lane. A test matches the ledger by id or by file name:
+    the same file can be a relative path in one run and absolute in the next.
+    """
+    test_id = str(entry.get("test_id"))
+    file = _entry_file(entry)
+    name = os.path.basename(str(file)) if file else None
+
+    def _in(ids_key: str, files_key: str) -> bool:
+        if test_id in (ledger.get(ids_key) or []):
+            return True
+        return name is not None and name in {
+            os.path.basename(str(f)) for f in ledger.get(files_key) or []
+        }
+
+    if _in("failing", "failing_files"):
+        return "a"
+    if _in("accepted", "accepted_files"):
+        return "b"
+    if entry.get("acceptance_criterion") or entry.get("ac"):
+        return "c"
+    if (entry.get("lane") or entry.get("modality")) == "security":
+        return "d"
+    return None
 
 
 def _file_map(triage_report: dict | None) -> dict[str, str]:
@@ -164,13 +257,17 @@ def build_correction_request(
     """
     aifactory = dict(source.get("aifactory") or {})
     files = _file_map(triage_report)
+    ledger = _ledger(source)
 
     failures: list[Failure] = []
+    notes: list[Failure] = []
     for entry in verdicts.get("verdicts", []) or []:
         if not isinstance(entry, dict) or not _is_failing(entry):
             continue
         test_id = entry.get("test_id") or "(unknown test)"
-        failures.append(
+        category = blocker_category(entry, ledger) if ledger is not None else None
+        is_note = ledger is not None and category is None
+        (notes if is_note else failures).append(
             Failure(
                 test_id=test_id,
                 test_file=entry.get("test_file")
@@ -182,11 +279,13 @@ def build_correction_request(
                 reasons=tuple(reason_lines(entry)),
                 acceptance_criterion=entry.get("acceptance_criterion")
                 or entry.get("ac"),
+                category=category,
             )
         )
 
     # Stable ordering — deterministic renders + diffs.
-    failures.sort(key=lambda f: f.test_id)
+    failures.sort(key=lambda f: str(f.test_id))
+    notes.sort(key=lambda f: str(f.test_id))
 
     source_kind = "visual_inspection" if visual_correction_plan else "triage"
     return CorrectionRequest(
@@ -194,4 +293,5 @@ def build_correction_request(
         failures=failures,
         source_kind=source_kind,
         visual_plan=visual_correction_plan,
+        notes=notes,
     )
