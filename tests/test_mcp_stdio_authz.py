@@ -425,6 +425,22 @@ def test_registration_hides_foreign_checkout_and_nested_path(env, tmp_path):
     assert not (foreign / "nested").exists()
 
 
+def test_registration_hides_foreign_checkout_inside_allowed_roots(env, tmp_path):
+    # A passing APP_PROJECT_ROOTS check must not replace the 404 hiding (#1652).
+    env.monkeypatch.setenv("APP_PROJECT_ROOTS", str(tmp_path))
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    env.registered["pB"]["path"] = str(foreign)
+    env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
+    for target in (foreign, foreign / "nested"):
+        response = env.client.post("/api/projects", json={"path": str(target)})
+        assert (response.status_code, response.json()["detail"]) == (
+            404,
+            "Project not found",
+        )
+    assert not (foreign / "nested").exists()
+
+
 def test_file_routes_reject_env_and_resolved_foreign_symlink(env, tmp_path):
     own = tmp_path / "own"
     foreign = tmp_path / "foreign"

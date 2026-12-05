@@ -126,3 +126,95 @@ def test_clone_register_stamps_org(env, tmp_path, monkeypatch):
         )
     )
     assert pdata["org_id"] == "A" and env.store[pid]["org_id"] == "A"
+
+
+# --- APP_PROJECT_ROOTS allowlist on add_project (#1652) ---------------------
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    (tmp_path / "roots").mkdir()
+    monkeypatch.setenv(
+        "APP_PROJECT_ROOTS", f"{tmp_path / 'roots'}, {tmp_path / 'more'}"
+    )
+    return tmp_path / "roots"
+
+
+def _add(env, path, user=None):
+    from server.routes import projects
+
+    principal = {"id": "solo"} if user is None else user
+    req = SimpleNamespace(state=SimpleNamespace(user=principal or None))
+    body = projects.ProjectCreate(path=str(path))
+    return env.run(lambda db: projects.add_project(body, req, db))
+
+
+def test_allowlist_accepts_path_under_root(env, roots):
+    out = _add(env, roots / "proj")
+    assert env.store[out["id"]]["org_id"] == "A"
+    assert env.store[out["id"]]["path"] == str((roots / "proj").resolve())
+
+
+@pytest.mark.parametrize("case", ["outside", "dotdot", "symlink"])
+def test_allowlist_refuses_path_outside_roots(env, roots, tmp_path, case):
+    created = tmp_path / "outside"
+    target = {
+        "outside": tmp_path / "outside",
+        "dotdot": roots / ".." / "outside",
+        "symlink": roots / "link" / "x",
+    }[case]
+    if case == "symlink":
+        (tmp_path / "outside-target").mkdir()
+        (roots / "link").symlink_to(tmp_path / "outside-target")
+        created = tmp_path / "outside-target" / "x"
+    with pytest.raises(HTTPException) as exc:
+        _add(env, target)
+    assert exc.value.status_code == 403
+    assert "allowed project roots" in exc.value.detail
+    assert str(tmp_path) not in exc.value.detail
+    assert not created.exists()
+
+
+def test_allowlist_registers_canonical_path_not_request_spelling(env, roots, tmp_path):
+    # mkdir(parents=True) on the request's spelling would create ``ghost``.
+    out = _add(env, tmp_path / "ghost" / ".." / "roots" / "p2")
+    assert env.store[out["id"]]["path"] == str((roots / "p2").resolve())
+    assert (roots / "p2").is_dir()
+    assert not (tmp_path / "ghost").exists()
+
+
+def test_allowlist_root_need_not_exist(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_PROJECT_ROOTS", str(tmp_path / "missing"))
+    assert _add(env, tmp_path / "missing" / "p")["id"]
+    with pytest.raises(HTTPException) as exc:
+        _add(env, tmp_path / "beside")
+    assert exc.value.status_code == 403
+
+
+def test_allowlist_exempts_legacy_token(env, roots, tmp_path):
+    out = _add(env, tmp_path / "outside", {"id": "default", "is_legacy_token": True})
+    assert out["id"] in env.store
+
+
+def test_allowlist_exempts_local_mode(env, roots, tmp_path, monkeypatch):
+    monkeypatch.setattr(env.pa.get_settings(), "DISABLE_AUTH", True)
+    out = _add(env, tmp_path / "outside", {})
+    assert out["id"] in env.store
+
+
+def test_allowlist_exempts_clone_registration(env, roots, tmp_path, monkeypatch):
+    from server.routes import projects
+
+    monkeypatch.setenv("PROJECT_WORKSPACE_ROOT", str(tmp_path / "ws"))
+    (tmp_path / "ws" / "y").mkdir(parents=True)
+
+    async def fake_clone(**_kw):
+        return tmp_path / "ws" / "y"
+
+    monkeypatch.setattr(
+        "server.services.project_workspace_service.clone_or_update", fake_clone
+    )
+    req = SimpleNamespace(state=SimpleNamespace(user={"id": "solo"}))
+    body = projects.ProjectCreate(gitUrl="https://x/y.git")
+    out = env.run(lambda db: projects.add_project(body, req, db))
+    assert out["id"] in env.store

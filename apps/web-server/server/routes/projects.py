@@ -38,7 +38,13 @@ MemoryBackendType = Literal["graphiti", "file"]
 
 from ..config import get_settings
 from . import changelog, context, files, git, github, github_pr
-from ._specpath import browse_roots, safe_component, trusted_project_root, within_roots
+from ._specpath import (
+    allowed_project_path,
+    browse_roots,
+    safe_component,
+    trusted_project_root,
+    within_roots,
+)
 
 router = APIRouter()
 
@@ -638,7 +644,8 @@ async def add_project(
             target = workspace_root() / slug_from_git_url(project.gitUrl)
         else:
             # Local registration accepts a chosen path after org and claim checks.
-            target = project.path or ""
+            target = allowed_project_path(project.path or "")
+            project = project.model_copy(update={"path": target})
         target = trusted_project_root(str(target), must_exist=False)
         parent_id = project_id_for_path(str(target))
         if parent_id:
