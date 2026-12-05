@@ -1,0 +1,474 @@
+"""CI-native verify lane (#1649).
+
+Every test talks to a fake GitHub through ``httpx.MockTransport``: no network,
+no waiting (``sleep`` is a no-op and the deadline is counted in polls).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from agents import ci_native_lane as lane
+from tools.runners import sandbox_credentials
+
+SHA = "a" * 40
+REPO = "o/r"
+TOKEN = "ghs_test_token_value"  # noqa: S105 - fake
+RUNS = f"/repos/{REPO}/actions/runs/123"
+POLICY = """
+verify:
+  lanes: [ci, jobs]
+  ci:
+    workflow: factory-verify.yml
+    required_jobs: [test]
+    junit_artifact: junit
+  jobs:
+    secrets: [env:A]
+"""
+CI_ONLY = POLICY.replace("[ci, jobs]", "[ci]")
+
+
+def _zip(xml: str = '<testsuite tests="10" failures="0" errors="0" skipped="1"/>'):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("junit.xml", xml)
+    return buf.getvalue()
+
+
+def _run(**over: Any) -> dict[str, Any]:
+    return {
+        "status": "completed",
+        "conclusion": "success",
+        "path": ".github/workflows/factory-verify.yml",
+        "head_branch": "main",
+        "head_sha": "b" * 40,
+        "event": "workflow_dispatch",
+        "display_title": f"factory-verify {SHA}",
+        **over,
+    }
+
+
+class FakeGitHub:
+    """Answers the lane's requests; ``routes`` overrides a path's response."""
+
+    def __init__(self, policy: str | None = POLICY, **routes: Any) -> None:
+        self.requests: list[httpx.Request] = []
+        self.routes: dict[str, Any] = {
+            f"/repos/{REPO}": {"default_branch": "main"},
+            f"/repos/{REPO}/contents": [{"name": "README.md"}]
+            + ([{"name": ".factory.yml"}] if policy is not None else []),
+            f"/repos/{REPO}/contents/.factory.yml": httpx.Response(
+                200, text=policy or ""
+            ),
+            f"/repos/{REPO}/actions/workflows/factory-verify.yml/dispatches": {
+                "workflow_run_id": 123
+            },
+            RUNS: _run(),
+            f"{RUNS}/approvals": [],
+            f"{RUNS}/jobs": {"jobs": [{"name": "test", "conclusion": "success"}]},
+            f"{RUNS}/artifacts": {
+                "artifacts": [{"id": 7, "name": "junit", "size_in_bytes": 100}]
+            },
+            f"/repos/{REPO}/actions/artifacts/7/zip": httpx.Response(
+                302, headers={"Location": "https://blob.example/a.zip?sig=x"}
+            ),
+            "/a.zip": httpx.Response(200, content=_zip()),
+            **routes,
+        }
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        answer = self.routes.get(request.url.path, httpx.Response(404))
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, httpx.Response):
+            return httpx.Response(
+                answer.status_code, headers=answer.headers, content=answer.content
+            )
+        return httpx.Response(200, json=answer)
+
+    def paths(self, method: str | None = None) -> list[str]:
+        return [r.url.path for r in self.requests if method in (None, r.method)]
+
+
+@pytest.fixture
+def gate_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, Any]]:
+    calls: list[tuple[Path, Any]] = []
+    monkeypatch.setattr(
+        sandbox_credentials,
+        "set_jobs_lane_policy",
+        lambda spec_dir, refs: calls.append((spec_dir, refs)),
+        raising=False,
+    )
+    return calls
+
+
+@pytest.fixture
+def spec_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / "context").mkdir()
+    (tmp_path / "context" / "source.json").write_text(
+        json.dumps(
+            {
+                "provider": "github",
+                "repo_slug": REPO,
+                "source_sha": SHA,
+                "source_branch": "feature/candidate-branch",
+            }
+        )
+    )
+    (tmp_path / "status.json").write_text(json.dumps({"status": "generated"}))
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_TIMEOUT_S", "45")
+    monkeypatch.setattr(lane, "_CI_RUNS", {})
+    return tmp_path
+
+
+async def _noop(_seconds: float) -> None:
+    return None
+
+
+async def _go(spec_dir: Path, gh: FakeGitHub) -> dict[str, Any] | None:
+    return await lane.maybe_run_ci_native_lane(
+        spec_dir, transport=httpx.MockTransport(gh), sleep=_noop
+    )
+
+
+def _file(spec_dir: Path) -> Path:
+    return spec_dir / "findings" / "ci_lane.json"
+
+
+async def test_flag_unset_does_nothing(spec_dir, gate_calls, monkeypatch):
+    monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE")
+    gh = FakeGitHub()
+    assert await _go(spec_dir, gh) is None
+    assert gh.requests == [] and not _file(spec_dir).exists()
+    assert gate_calls == [(spec_dir, None)]
+
+
+@pytest.mark.parametrize("policy", [None, "verify:\n  lanes: [jobs]\n", "other: 1\n"])
+async def test_repository_not_opted_in_is_todays_behaviour(
+    spec_dir, gate_calls, policy
+):
+    gh = FakeGitHub(policy)
+    assert await _go(spec_dir, gh) is None
+    assert gh.paths("POST") == [] and not _file(spec_dir).exists()
+    assert gate_calls == [(spec_dir, None)]
+
+
+@pytest.mark.parametrize(
+    ("route", "answer", "reason"),
+    [
+        (f"/repos/{REPO}/contents", httpx.Response(404), "policy 404"),
+        (f"/repos/{REPO}/contents/.factory.yml", httpx.Response(404), "policy 404"),
+        (f"/repos/{REPO}/contents/.factory.yml", httpx.Response(500), "policy 500"),
+        (f"/repos/{REPO}", httpx.Response(404), "repo 404"),
+        (f"/repos/{REPO}", httpx.ConnectError("down"), "policy unreachable"),
+        (
+            f"/repos/{REPO}/contents/.factory.yml",
+            httpx.Response(200, text="verify: [unclosed"),
+            "policy invalid",
+        ),
+        (
+            f"/repos/{REPO}/contents/.factory.yml",
+            httpx.Response(200, text="verify:\n  lanes: [ci]\n  ci: {workflow: ../x}"),
+            "policy invalid",
+        ),
+        (
+            f"/repos/{REPO}/contents/.factory.yml",
+            httpx.Response(200, text="#" * (64 * 1024 + 1)),
+            "policy invalid",
+        ),
+    ],
+)
+async def test_policy_failures_fail_closed(spec_dir, gate_calls, route, answer, reason):
+    gh = FakeGitHub(**{route: answer})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == "blocked" and doc["ci_run"]["reason"] == reason
+    assert doc["jobs_lane"]["allowed"] is False
+    assert gate_calls[-1] == (spec_dir, frozenset())
+    assert gh.paths("POST") == []
+    assert json.loads(_file(spec_dir).read_text()) == doc
+
+
+async def test_no_token_fails_closed(spec_dir, gate_calls, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN")
+    gh = FakeGitHub()
+    doc = await _go(spec_dir, gh)
+    assert (doc["ci_run"]["status"], doc["ci_run"]["reason"]) == ("blocked", "no token")
+    assert doc["jobs_lane"]["allowed"] is False and gh.requests == []
+    assert gate_calls[-1] == (spec_dir, frozenset())
+
+
+async def test_unexpected_error_fails_closed_with_class_name_only(spec_dir, gate_calls):
+    gh = FakeGitHub(**{RUNS: ["not", "a", "run"]})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["reason"] == "lane error: AttributeError"
+    assert gate_calls[-1] == (spec_dir, frozenset())
+
+
+async def test_happy_path(spec_dir, gate_calls):
+    gh = FakeGitHub()
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"] == {
+        "status": "passed",
+        "reason": "",
+        "run_id": 123,
+        "url": f"https://github.com/{REPO}/actions/runs/123",
+        "sha": SHA,
+        "workflow": "factory-verify.yml",
+        "workflow_sha": "b" * 40,
+        "jobs": {"test": "success"},
+        "junit": {"tests": 10, "failures": 0, "errors": 0, "skipped": 1, "files": 1},
+    }
+    assert doc["jobs_lane"] == {"allowed": True, "secrets": ["env:A"], "reason": ""}
+    (post,) = [r for r in gh.requests if r.method == "POST"]
+    assert json.loads(post.content) == {
+        "ref": "main",
+        "inputs": {"candidate_sha": SHA},
+        "return_run_details": True,
+    }
+    for request in gh.requests:
+        assert "candidate-branch" not in str(request.url)
+        assert b"candidate-branch" not in request.content
+        assert not request.url.path.endswith("/actions/runs")
+    assert RUNS in gh.paths("GET")
+    assert json.loads((spec_dir / "status.json").read_text())["ci_run"] == doc["ci_run"]
+    assert lane.read_ci_run(spec_dir, memory_only=True) == doc["ci_run"]
+    # The gate is set before the dispatch, from the policy's refs.
+    assert gate_calls == [(spec_dir, None), (spec_dir, frozenset({"env:A"}))]
+    policy_read = gh.paths().index(f"/repos/{REPO}/contents/.factory.yml")
+    assert policy_read < gh.paths().index(post.url.path)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx.Response(204), {"id": 5}, {"workflow_run_id": "123"}],
+)
+async def test_dispatch_without_run_id_is_blocked(spec_dir, gate_calls, answer):
+    route = f"/repos/{REPO}/actions/workflows/factory-verify.yml/dispatches"
+    gh = FakeGitHub(**{route: answer})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == "blocked"
+    assert doc["ci_run"]["reason"] == "dispatch returned no run id"
+    assert not any("/actions/runs" in p for p in gh.paths())
+
+
+@pytest.mark.parametrize("code", [403, 404])
+async def test_dispatch_refused_is_blocked(spec_dir, gate_calls, code):
+    route = f"/repos/{REPO}/actions/workflows/factory-verify.yml/dispatches"
+    gh = FakeGitHub(**{route: httpx.Response(code, text="secret body")})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == "blocked"
+    assert doc["ci_run"]["reason"] == f"dispatch {code}"
+    assert gh.paths()[-1] == route
+    assert "secret body" not in _file(spec_dir).read_text()
+
+
+@pytest.mark.parametrize(
+    ("over", "status"),
+    [
+        ({"display_title": "factory-verify " + "c" * 40}, "blocked"),
+        ({"path": ".github/workflows/other.yml"}, "blocked"),
+        ({"head_branch": "feature"}, "blocked"),
+        ({"event": "push"}, "blocked"),
+        ({"path": ".github/workflows/factory-verify.yml@main"}, "passed"),
+        ({"path": ".github/workflows/factory-verify.yml@refs/heads/main"}, "passed"),
+        ({"path": ".github/workflows/factory-verify.yml@feature"}, "blocked"),
+    ],
+)
+async def test_trust_check(spec_dir, gate_calls, over, status):
+    doc = await _go(spec_dir, FakeGitHub(**{RUNS: _run(**over)}))
+    assert doc["ci_run"]["status"] == status
+
+
+@pytest.mark.parametrize(
+    ("jobs", "state"),
+    [([], "missing"), ([{"name": "test", "conclusion": "failure"}], "failure")],
+)
+async def test_required_job_not_successful_fails(spec_dir, gate_calls, jobs, state):
+    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": {"jobs": jobs}}))
+    assert doc["ci_run"]["status"] == "failed"
+    assert doc["ci_run"]["jobs"] == {"test": state}
+    assert doc["ci_run"]["reason"] == "required job not successful: test"
+
+
+@pytest.mark.parametrize(
+    ("route", "answer", "reason"),
+    [
+        (f"{RUNS}/artifacts", {"artifacts": []}, "junit artifact missing"),
+        (
+            f"{RUNS}/artifacts",
+            {"artifacts": [{"id": 7, "name": "junit", "size_in_bytes": 21 << 20}]},
+            "junit artifact too large",
+        ),
+        (
+            "/a.zip",
+            httpx.Response(200, content=_zip('<testsuite tests="2" failures="1"/>')),
+            "junit reports failures",
+        ),
+        (
+            "/a.zip",
+            httpx.Response(200, content=_zip('<testsuite tests="0"/>')),
+            "junit empty",
+        ),
+        ("/a.zip", httpx.Response(200, content=b"not a zip"), "junit unreadable"),
+        (
+            "/a.zip",
+            httpx.Response(
+                200,
+                content=_zip(
+                    '<!DOCTYPE x [<!ENTITY a "b">]><testsuite tests="1">&a;</testsuite>'
+                ),
+            ),
+            "junit unreadable",
+        ),
+        (
+            f"/repos/{REPO}/actions/artifacts/7/zip",
+            httpx.Response(302, headers={"Location": "http://blob.example/a.zip"}),
+            "junit unreadable",
+        ),
+    ],
+)
+async def test_junit_failures(spec_dir, gate_calls, route, answer, reason):
+    gh = FakeGitHub(**{route: answer})
+    doc = await _go(spec_dir, gh)
+    assert (doc["ci_run"]["status"], doc["ci_run"]["reason"]) == ("failed", reason)
+    if "http://" in str(getattr(answer, "headers", {}).get("Location", "")):
+        assert "/a.zip" not in gh.paths()
+
+
+async def test_junit_sums_namespaced_and_nested_suites(spec_dir, gate_calls):
+    xml = (
+        '<testsuites xmlns="urn:j"><testsuite tests="3" skipped="1"/>'
+        '<testsuite tests="4" errors="0"/></testsuites>'
+    )
+    gh = FakeGitHub(**{"/a.zip": httpx.Response(200, content=_zip(xml))})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["junit"] == {
+        "tests": 7,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1,
+        "files": 1,
+    }
+
+
+async def test_artifact_download_carries_no_token(spec_dir, gate_calls):
+    gh = FakeGitHub()
+    await _go(spec_dir, gh)
+    (download,) = [r for r in gh.requests if r.url.host == "blob.example"]
+    assert "authorization" not in download.headers
+    api = [r for r in gh.requests if r.url.host == "api.github.com"]
+    assert all(r.headers["authorization"] == f"Bearer {TOKEN}" for r in api)
+
+
+@pytest.mark.parametrize(
+    ("run_status", "status"), [("waiting", "blocked"), ("in_progress", "timeout")]
+)
+async def test_deadline(spec_dir, gate_calls, run_status, status):
+    gh = FakeGitHub(**{RUNS: _run(status=run_status, conclusion=None)})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == status
+    # 45 s at a 15 s interval: three polls, then stop.
+    assert gh.paths().count(RUNS) == 3
+
+
+async def test_rejected_approval_is_blocked(spec_dir, gate_calls):
+    gh = FakeGitHub(
+        **{
+            RUNS: _run(conclusion="failure"),
+            f"{RUNS}/approvals": [{"state": "rejected"}],
+        }
+    )
+    doc = await _go(spec_dir, gh)
+    assert (doc["ci_run"]["status"], doc["ci_run"]["reason"]) == (
+        "blocked",
+        "approval rejected",
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "allowed", "refs"),
+    [
+        (CI_ONLY, False, frozenset()),
+        (POLICY, True, frozenset({"env:A"})),
+        (POLICY.replace("[env:A]", "[]"), False, frozenset()),
+    ],
+)
+async def test_jobs_lane_gate(spec_dir, gate_calls, policy, allowed, refs):
+    doc = await _go(spec_dir, FakeGitHub(policy))
+    assert doc["jobs_lane"]["allowed"] is allowed
+    assert doc["jobs_lane"]["reason"] == (
+        "" if allowed else "jobs lane not allowed by policy"
+    )
+    assert gate_calls[-1] == (spec_dir, refs)
+
+
+async def test_token_is_not_in_repr_or_record(spec_dir, gate_calls):
+    client = lane._GitHubClient(_repo=REPO, _token=TOKEN)
+    assert TOKEN not in repr(client)
+    await _go(spec_dir, FakeGitHub())
+    assert TOKEN not in _file(spec_dir).read_text()
+    assert TOKEN not in (spec_dir / "status.json").read_text()
+
+
+async def test_stored_record_is_never_reused(spec_dir, gate_calls):
+    _file(spec_dir).parent.mkdir()
+    stale = {"ci_run": {"status": "passed", "sha": SHA}, "jobs_lane": {}}
+    _file(spec_dir).write_text(json.dumps(stale))
+    gh = FakeGitHub()
+    doc = await _go(spec_dir, gh)
+    assert len(gh.paths("POST")) == 1
+
+    # The findings file is writable by build steps: memory does not follow it.
+    _file(spec_dir).write_text(json.dumps({"ci_run": {"status": "failed"}}))
+    assert lane.read_ci_run(spec_dir, memory_only=True) == doc["ci_run"]
+    assert lane.read_ci_run(spec_dir) == doc["ci_run"]
+
+    # A later evaluation that finds no policy leaves nothing behind in memory.
+    assert await _go(spec_dir, FakeGitHub(None)) is None
+    assert lane.read_ci_run(spec_dir, memory_only=True) is None
+    assert gate_calls[-1] == (spec_dir, None)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"provider": "gitlab", "repo_slug": REPO, "source_sha": SHA},
+        {"repo_slug": REPO, "source_sha": "abc"},
+        {"source_sha": SHA},
+        {"repo_slug": "../..", "source_sha": SHA},
+        {"repo_slug": "o/r/contents?x", "source_sha": SHA},
+    ],
+)
+async def test_ineligible_spec_does_nothing(spec_dir, gate_calls, source):
+    (spec_dir / "context" / "source.json").write_text(json.dumps(source))
+    gh = FakeGitHub()
+    assert await _go(spec_dir, gh) is None
+    assert gh.requests == [] and not _file(spec_dir).exists()
+
+
+async def test_report_section(spec_dir, gate_calls):
+    assert lane.report_section(spec_dir) == ""
+    await _go(spec_dir, FakeGitHub())
+    section = lane.report_section(spec_dir)
+    assert section.startswith("## CI-native lane\n")
+    for expected in (
+        "`passed`",
+        f"https://github.com/{REPO}/actions/runs/123",
+        "`test` success",
+        "10 tests",
+        "0 failures",
+        "1 skipped",
+    ):
+        assert expected in section
+    # With no in-memory record the file is the fallback.
+    lane._CI_RUNS.clear()
+    assert lane.report_section(spec_dir) == section
