@@ -240,6 +240,16 @@ def test_designer_auth_contract_marker():
     assert lines.count('DESIGNER_AUTH_CONTRACT = "console_api_key_v1"') == 1
 
 
+def _flag_value(command: list[str], flag: str) -> str:
+    # The SDK passes a value as "--flag value" up to 0.2.119 and "--flag=value" later.
+    for i, arg in enumerate(command):
+        if arg == flag:
+            return command[i + 1]
+        if arg.startswith(flag + "="):
+            return arg[len(flag) + 1 :]
+    raise AssertionError(f"{flag} is not in {command}")
+
+
 def test_protocol_and_isolated_sdk_profile(
     monkeypatch, tmp_path, capsys, fake_provider
 ):
@@ -313,7 +323,7 @@ def test_protocol_and_isolated_sdk_profile(
     assert provider.cwd_entries == []
     assert not opts.cwd.exists()
     assert opts.tools == opts.allowed_tools == opts.setting_sources == []
-    assert provider.command[provider.command.index("--tools") + 1] == ""
+    assert _flag_value(provider.command, "--tools") == ""
     assert "--setting-sources=" in provider.command
     assert "--strict-mcp-config" in provider.command
     assert "--no-session-persistence" in provider.command
@@ -374,9 +384,7 @@ def test_factory_preflight_protocol(monkeypatch, capsys, fake_provider, budget):
         "criteria": {"AC-1": "add(2, 3) returns 5."},
     }
     assert provider.options.max_budget_usd == budget
-    assert provider.command[provider.command.index("--max-budget-usd") + 1] == str(
-        budget
-    )
+    assert _flag_value(provider.command, "--max-budget-usd") == str(budget)
 
 
 def test_rejects_missing_budget_before_sdk(monkeypatch, capsys, caplog, fake_provider):
