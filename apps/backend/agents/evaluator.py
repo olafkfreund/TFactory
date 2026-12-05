@@ -4414,6 +4414,8 @@ async def _run_evaluator_session(
             spec_dir, project_dir, verdicts_path, source_rows
         )
 
+    _maybe_stamp_red_proof(spec_dir, project_dir, bundles, verdicts_path)
+
     # Vote splits ride on status.json so the Triager's completion envelope
     # surfaces them (calibration hook, #649 step 5).
     _extra_fields: dict[str, object] = (
@@ -4443,6 +4445,57 @@ def _equivalence_lane_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+def _red_proof_enabled() -> bool:
+    return os.getenv("TFACTORY_RED_PROOF", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _maybe_stamp_red_proof(
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    verdicts_path: Path,
+) -> None:
+    """Label each verdict row with its red proof when enabled (#1647).
+
+    Additive metadata only: it never changes a verdict, and any failure leaves
+    verdicts.json as it was.
+    """
+    if not _red_proof_enabled():
+        return
+
+    def _drop_host_venv(base_dir: Path) -> None:
+        # The host runner caches one venv per project directory; the base
+        # checkout is a new directory, so it would leave one behind per run.
+        venv = _HOST_VENVS.pop(str(base_dir.resolve()), None)
+        if venv is not None:
+            shutil.rmtree(venv, ignore_errors=True)
+
+    try:
+        from agents import red_proof  # noqa: PLC0415 - only when enabled
+
+        doc = json.loads(verdicts_path.read_text())
+        stamped = red_proof.run_red_proof(
+            spec_dir,
+            project_dir,
+            doc["verdicts"],
+            _read_plan(spec_dir) or {},
+            bundles,
+            _resolve_runner_fn(spec_dir, project_dir),
+            cleanup=_drop_host_venv,
+        )
+        if stamped is None:
+            return
+        doc["red_proof"] = stamped
+        verdicts_path.write_text(json.dumps(doc, indent=2))
+    except Exception as exc:  # noqa: BLE001 - red proof never fails the verify
+        _eval_log.warning("red proof skipped: %s", exc)
 
 
 def _record_equivalence_not_measured(

@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agents import red_proof
+from agents import evaluator, red_proof
 
 PASS = SimpleNamespace(returncode=0, stdout="1 passed in 0.01s", stderr="")
 ASSERT_FAIL = SimpleNamespace(
@@ -283,3 +283,60 @@ def test_base_run_keeps_the_candidate_artifacts(spec, repo):
     assert rows[0]["red_proof"]["label"] == "fails_before"
     assert (artifacts / "coverage.xml").read_text() == "candidate"
     assert not artifacts.with_name("test_t1.candidate").exists()
+
+
+# ─── Evaluator wiring (plan step 2) ─────────────────────────────────────
+
+
+def _verdicts(spec: Path) -> Path:
+    path = spec / "findings" / "verdicts.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"verdicts": [_row()]}, indent=2))
+    (spec / "test_plan.json").write_text(json.dumps(_plan()))
+    return path
+
+
+def test_evaluator_writes_nothing_when_switched_off(spec, repo, monkeypatch):
+    monkeypatch.delenv("TFACTORY_RED_PROOF", raising=False)
+    monkeypatch.setattr(evaluator, "_resolve_runner_fn", pytest.fail)
+    path = _verdicts(spec)
+    before = path.read_bytes()
+    evaluator._maybe_stamp_red_proof(spec, repo, [_bundle(spec)], path)
+    assert path.read_bytes() == before
+
+
+def test_evaluator_stamps_rows_and_drops_the_base_venv(
+    spec, repo, monkeypatch, tmp_path
+):
+    venv = tmp_path / "tf-hostvenv-base"
+
+    class Seeding(FakeRunner):
+        def __call__(self, test_file, project_dir, seed):
+            venv.mkdir(exist_ok=True)
+            evaluator._HOST_VENVS[str(Path(project_dir).resolve())] = venv
+            return super().__call__(test_file, project_dir, seed)
+
+    runner = Seeding(repo, ASSERT_FAIL)
+    monkeypatch.setenv("TFACTORY_RED_PROOF", "1")
+    monkeypatch.setattr(evaluator, "_resolve_runner_fn", lambda *_: runner)
+    path = _verdicts(spec)
+    evaluator._maybe_stamp_red_proof(spec, repo, [_bundle(spec)], path)
+    doc = json.loads(path.read_text())
+    assert doc["verdicts"][0]["red_proof"]["label"] == "fails_before"
+    assert doc["red_proof"]["base_ref"] == "main"
+    assert str(runner.base_dirs[0].resolve()) not in evaluator._HOST_VENVS
+    assert not venv.exists()
+    assert _worktrees(repo) == 1
+
+
+def test_evaluator_keeps_the_verdicts_when_red_proof_raises(spec, repo, monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setenv("TFACTORY_RED_PROOF", "true")
+    monkeypatch.setattr(evaluator, "_resolve_runner_fn", lambda *_: None)
+    monkeypatch.setattr(red_proof, "run_red_proof", _boom)
+    path = _verdicts(spec)
+    before = path.read_bytes()
+    evaluator._maybe_stamp_red_proof(spec, repo, [_bundle(spec)], path)
+    assert path.read_bytes() == before
