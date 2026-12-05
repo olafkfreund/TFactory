@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1648
 intent: intent/2026-12-05-1648-freeze-review-scope.md
 ---
@@ -13,7 +13,8 @@ logic is pure: no LLM call, no network.
 
 ### D1. Finding id, category and harm (`request.py`)
 
-- `finding_id(test_id: str) -> str` returns `"F-" + sha256(test_id)[:10]`.
+- `finding_id(test_id) -> str` returns `"F-" + sha256(str(test_id))[:10]`.
+  `str()` because the verdict validator accepts a non-string `test_id`.
   It depends on the test id only, so the same test has the same id in every
   round and after an AIFactory correction, without AIFactory echoing anything.
 - `Failure` gains:
@@ -26,13 +27,23 @@ logic is pure: no LLM call, no network.
 ### D2. Round-1 ledger (`loop.py`, stored in `context/source.json`)
 
 ```json
-"round1_ledger": {"failing": ["<test_id>", ...], "accepted": ["<test_id>", ...]}
+"round1_ledger": {
+  "failing": ["<test_id>", ...], "accepted": ["<test_id>", ...],
+  "failing_files": ["<test_file>", ...], "accepted_files": ["<test_file>", ...]
+}
 ```
 
 - `failing` is every test with verdict `reject` in round 1; `accepted` is
-  every test with verdict `accept`. Both are sorted lists of test ids. Test
-  ids are stored, not finding ids, because the finding id is a pure function
-  of the test id and the test id stays readable.
+  every test with verdict `accept`. Both are sorted lists of `str(test_id)`.
+  Test ids are stored, not finding ids, because the finding id is a pure
+  function of the test id and the test id stays readable.
+- `failing_files` and `accepted_files` are the sorted test file paths
+  (`test_file`, else `file`) of the same entries, when the entry has one. The
+  re-run re-plans (`rerun.py` starts the Planner in `initial` mode), and the
+  Planner may give an unchanged test a new id. The test file is a second
+  identity that the re-run normally keeps.
+- The ledger is built by a pure `round1_ledger(verdicts) -> dict` in
+  `request.py`, next to the classifier that reads it.
 - `record_cycle(spec_dir, *, cycle, failure_signature, verdicts=None)` writes
   the ledger only when `verdicts` is given, `cycle == 1` and the key is not
   present yet. It never overwrites it. At that moment `findings/verdicts.json`
@@ -52,13 +63,21 @@ verdict entry and returns the first category that applies, or `None`:
 
 | Category | Rule |
 | --- | --- |
-| `a` | `test_id` is in `ledger["failing"]` (round-1 finding still failing) |
-| `b` | `test_id` is in `ledger["accepted"]` (passed in round 1, the repair broke it) |
+| `a` | `str(test_id)` is in `ledger["failing"]`, or the entry's test file is in `ledger["failing_files"]` (round-1 finding still failing) |
+| `b` | `str(test_id)` is in `ledger["accepted"]`, or the entry's test file is in `ledger["accepted_files"]` (passed in round 1, the repair broke it) |
 | `c` | the entry has a non-empty `acceptance_criterion` or `ac` |
 | `d` | the entry's lane (`lane`, else `modality`) is `security` |
 
 `None` means the reject is a non-blocking note.
 
+- (c) reads only what the verdict entry itself states (the same two keys the
+  builder already copies into `acceptance_criterion`). The Planner writes a
+  criterion into every subtask's `rationale`; using that would make every
+  planned test a blocker and the freeze would never demote anything. Ordinary
+  Evaluator rejects do not carry the field today, so (c) applies only to
+  verdicts that name a criterion explicitly.
+- Matching on the file as well as the id errs towards blocking: a new test
+  added to a file that had a round-1 failure counts as (a).
 - `security` is the only safety lane name TFactory knows
   (`agents/task_contract.py`, `_KNOWN_LANES`). Verdicts carry no structured
   signal for data loss or a leak, so (d) cannot detect those without a model
@@ -99,7 +118,9 @@ whose only rejects are notes has an empty fingerprint and reaches `passed`.
   ledger, pass it to `failure_signature`, and pass `verdicts=verdicts` to
   `record_cycle`.
 - `.claude/skills/tfactory-fixloop/SKILL.md` (both Python snippets): the same
-  two changes.
+  two changes. Its "passed" message changes from "tests are green" to "no
+  blocking failures remain", with a pointer to the triage report for rejects
+  that were demoted to notes.
 
 ### D7. Renderer (`render.py`)
 
@@ -133,6 +154,15 @@ whose only rejects are notes has an empty fingerprint and reaches `passed`.
   second changes what the cap means.
 
 ## Risks
+
+- A round-1 failure whose test id **and** file both change in the re-run is
+  not recognised and becomes a note. The existing "no progress" check has the
+  same dependency on stable ids today. A stable test identity across
+  re-planning is a separate change.
+- For the same reason a finding id is stable only while the Planner keeps the
+  test id.
+- A new test that covers an acceptance criterion but whose verdict does not
+  name it is a note, see D3 (c).
 
 - A real defect that first shows in round 2, in a brand-new test with no
   acceptance criterion and outside the security lane, is demoted to a note and
@@ -169,8 +199,10 @@ New tests must show:
    `failing_tests` with that category letter.
 3. `finding_id` is identical for the same test in a round-1 request (no
    ledger) and a round-2 request (ledger), and appears in `to_dict()`.
-4. `record_cycle` writes the ledger at cycle 1, does not overwrite it at
-   cycle 2, and does not write it at cycle 2 for a legacy file without one.
+4. `record_cycle` writes the ledger at cycle 1, does not overwrite it on a
+   second call at cycle 1 or at cycle 2, and does not write it at cycle 2 for a legacy file without one.
+4a. A round-1 failure that comes back with a new test id but the same test
+   file stays a blocker (category `a`). A numeric `test_id` does not raise.
 5. `failure_signature` with a ledger excludes notes, and `decide_loop` on that
    empty set returns `passed`.
 6. A `source.json` without a ledger: the request and the fingerprint are the
