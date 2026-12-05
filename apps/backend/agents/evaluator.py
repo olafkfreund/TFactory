@@ -1081,6 +1081,7 @@ def _apply_lane_attribution(spec_dir: Path, verdicts_path: Path) -> None:
     stamped, unmatched = _stamp_verdict_lanes(spec_dir, doc)
     measured, unmeasured = _stamp_verdict_coverage(spec_dir, doc)
     _stamp_unresolvable_import_reasons(spec_dir, doc)
+    _stamp_test_changes(spec_dir, doc)
     with contextlib.suppress(OSError):
         verdicts_path.write_text(json.dumps(doc, indent=2))
     _eval_log.info(
@@ -4310,22 +4311,34 @@ def _append_source_verdicts(
     return len(doc["verdicts"])
 
 
+def _stamp_test_changes(spec_dir: Path, doc: dict[str, Any]) -> None:
+    """Carry the test files a correction declared into verdicts.json (#1647)."""
+    try:
+        guard = json.loads(
+            (spec_dir / "findings" / "test_change_guard.json").read_text("utf-8")
+        )
+    except (OSError, ValueError):
+        return
+    if not isinstance(guard, dict):
+        return
+    declared = guard.get("declared")
+    if guard.get("status") == "accepted" and isinstance(declared, list) and declared:
+        doc["test_changes"] = declared
+
+
 def _write_deterministic_verdicts(
     spec_dir: Path, mode: str, rows: list[dict[str, Any]]
 ) -> None:
     path = spec_dir / "findings" / "verdicts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "evaluator_version": _VERDICTS_SCHEMA_VERSION,
-                "mode": mode,
-                "generated_at": _now_iso(),
-                "verdicts": rows,
-            },
-            indent=2,
-        )
-    )
+    doc = {
+        "evaluator_version": _VERDICTS_SCHEMA_VERSION,
+        "mode": mode,
+        "generated_at": _now_iso(),
+        "verdicts": rows,
+    }
+    _stamp_test_changes(spec_dir, doc)
+    path.write_text(json.dumps(doc, indent=2))
 
 
 async def _run_evaluator_session(

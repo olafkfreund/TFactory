@@ -340,3 +340,35 @@ def test_evaluator_keeps_the_verdicts_when_red_proof_raises(spec, repo, monkeypa
     before = path.read_bytes()
     evaluator._maybe_stamp_red_proof(spec, repo, [_bundle(spec)], path)
     assert path.read_bytes() == before
+
+
+# ── test_changes stamping (#1647 step 4) ──────────────────────────────
+
+
+def test_accepted_guard_file_reaches_verdicts_and_report(tmp_path):
+    from agents import evaluator
+    from agents.triage_report import build_report, render_markdown
+
+    sd = tmp_path / "spec"
+    (sd / "findings").mkdir(parents=True)
+    declared = [{"file": "tests/a.py", "why": "renamed fixture"}]
+    (sd / "findings" / "test_change_guard.json").write_text(
+        json.dumps({"status": "accepted", "declared": declared})
+    )
+    evaluator._write_deterministic_verdicts(sd, "initial", [])
+    vp = sd / "findings" / "verdicts.json"
+    assert json.loads(vp.read_text())["test_changes"] == declared
+    vp.write_text(json.dumps({"verdicts": []}))
+    evaluator._apply_lane_attribution(sd, vp)
+    doc = json.loads(vp.read_text())
+    assert doc["test_changes"] == declared
+    report = build_report(
+        mode="initial", generated_at="t", committed=[], flagged=[], rejected=[],
+        collisions=[], dedup_input_count=0, test_changes=doc["test_changes"],
+    )  # fmt: skip
+    assert "`tests/a.py` — renamed fixture" in render_markdown(report)
+    (sd / "findings" / "test_change_guard.json").write_text(
+        json.dumps({"status": "rejected"})
+    )
+    evaluator._write_deterministic_verdicts(sd, "initial", [])
+    assert "test_changes" not in json.loads(vp.read_text())
