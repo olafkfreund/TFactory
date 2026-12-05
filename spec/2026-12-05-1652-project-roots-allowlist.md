@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1652
 intent: intent/2026-12-05-1652-project-roots-allowlist.md
 ---
@@ -13,9 +13,13 @@ intent: intent/2026-12-05-1652-project-roots-allowlist.md
 **Helpers** in `apps/web-server/server/routes/_specpath.py`, next to `browse_roots()`:
 
 - `project_roots() -> list[str]` returns the stripped, non-blank entries, unresolved.
-- `check_project_roots(path) -> None` does nothing when `project_roots()` is empty, and otherwise calls the existing `within_roots(path, roots, "allowed project roots", expand_user=True)`.
+- `allowed_project_path(path: str) -> str` returns `path` unchanged when `project_roots()` is empty, and otherwise returns `str(within_roots(path, roots, "allowed project roots", expand_user=True))`, the canonical path that passed the check.
+
+Each caller replaces the request's path with that return value (`project.model_copy(update={"path": ...})`) before it calls `create_project`. `create_project` runs `mkdir(parents=True)` on the path it is given, and for a spelling such as `<missing>/../<root>/x` that would create `<missing>` outside the roots even though the canonical target is inside. Handing it the canonical path means the directory that is created is the one that was checked. With the allowlist unset the path is passed through byte for byte, so nothing changes.
 
 `within_roots` already resolves the candidate (`~`, `..`, symlinks) before testing containment, resolves each root itself, skips a root it cannot resolve, and raises HTTP 403 `Access denied: path is outside the allowed project roots` without echoing the path. Returning the entries unresolved is deliberate: a value that is set but has no resolvable entry then matches nothing and refuses every path (fail closed), where resolving and dropping entries in `project_roots()` would have produced an empty list, which means "unrestricted".
+
+A listed root does not have to exist yet. A path under a listed, missing root is accepted and registration creates it, as it does for any missing project directory today; the operator named that location. Roots are not checked with `is_dir()`.
 
 **Where it is enforced.** Both multi-user entry points that take a request-chosen local path, inside their existing `if not is_service_principal(principal):` block and only on the local-path branch:
 
@@ -46,6 +50,7 @@ Org-scoped service keys (`scoped_service`) are multi-user principals, not servic
 ## Risks
 
 - An operator sets the variable and omits a directory people already use: new registrations there get 403. Existing registered projects are not re-checked and keep working. Fix is configuration, not code.
+- A symlink swapped between the check and the directory creation is not defended against; that race exists for every registration today and needs filesystem access the caller does not have through the portal.
 - A relative entry resolves against the server's working directory. Documented as "absolute directories"; not validated.
 - The CodeQL alert may not close from this change alone: the default (unset) path still accepts any directory by design, and `create_project` re-derives the path from the request. Whether the alert closes can only be seen from the scan on the PR.
 - Other teams are editing `projects.py` and `mcp_stdio/router.py` in this wave; the diff is a few lines in each, so conflicts are small but possible.
@@ -53,7 +58,7 @@ Org-scoped service keys (`scoped_service`) are multi-user principals, not servic
 ## Verification
 
 - Unit: `project_roots()` parsing (unset, blanks, comma list) in `apps/web-server/tests/test_specpath.py`.
-- Route, `tests/test_project_org_stamp.py`: unset accepts any path (existing test, untouched); set accepts a path under a root; set refuses a path outside, `root/../outside`, and a symlink under a root that points outside, each with 403, no path in the detail and no directory created; legacy-token principal and `DISABLE_AUTH` still accepted outside the roots; a `gitUrl` registration is accepted while the workspace root is not listed; a set value with no usable root refuses.
+- Route, `tests/test_project_org_stamp.py`: unset accepts any path (existing test, untouched); set accepts a path under a root; set refuses a path outside, `root/../outside`, and a symlink under a root that points outside, each with 403, no path in the detail and no directory created; `missing/../root/x` is accepted and creates nothing outside the root; legacy-token principal and `DISABLE_AUTH` still accepted outside the roots; a `gitUrl` registration is accepted while the workspace root is not listed; with a listed root that does not exist, a path under it is accepted and a path beside it is refused.
 - MCP proxy, `tests/test_mcp_stdio_authz.py`: a member key with `project:write` gets 403 outside the roots and 201 inside.
 - Regression: `tests/test_project_authz_route_table.py`, `tests/test_mcp_stdio_authz.py` and `apps/web-server/tests/test_specpath.py` stay green with no edits to existing tests.
-- `ruff check` and `ruff format --check` through pre-commit.
+- `ruff check` and `ruff format --check` run by hand on the changed Python files (the pre-commit ruff hooks only cover `apps/backend/`); the violation count must not rise above the baseline.
