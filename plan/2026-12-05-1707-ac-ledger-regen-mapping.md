@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1707
 spec: spec/2026-12-05-1707-ac-ledger-regen-mapping.md
 coders:
