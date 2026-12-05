@@ -10,7 +10,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 import { TFactoryTaskDetail, statusSeverity } from '../TFactoryTaskDetail';
 
@@ -35,6 +35,16 @@ describe('statusSeverity', () => {
 
   it('null status → muted', () => {
     expect(statusSeverity(null)).toBe('muted');
+  });
+
+  // #1706: only a triaged run the envelope calls a failure is destructive.
+  it.each([
+    ['triaged', 'failure', 'destructive'],
+    ['triaged', 'success', 'success'],
+    ['triaged', undefined, 'success'],
+    ['triaged_empty', 'empty', 'muted'],
+  ])('maps %s with outcome %s → %s', (status, outcome, expected) => {
+    expect(statusSeverity(status, outcome)).toBe(expected);
   });
 });
 
@@ -165,6 +175,18 @@ describe('<TFactoryTaskDetail> status tab', () => {
 // ── Lanes tab ────────────────────────────────────────────────────────
 
 describe('<TFactoryTaskDetail> lanes tab', () => {
+  it('shows a triaged run with outcome failure as failed (#1706)', async () => {
+    const fetchFn = makeUrlAwareFetch({
+      '/spec-x': { jsonBody: { ...sampleDetail({ status: 'triaged' }), outcome: 'failure' } },
+    });
+    render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
+    const header = (await screen.findByRole('heading', { name: 'spec-x' })).parentElement!;
+    expect(within(header).getByText('triaged')).toHaveClass('text-destructive');
+
+    fireEvent.click(screen.getByTestId('tab-lanes'));
+    expect(screen.getByTestId('lane-card-unit')).toHaveAttribute('data-lane-state', 'failure');
+  });
+
   it('switches to lanes tab and renders the grid with unit status', async () => {
     const fetchFn = makeUrlAwareFetch({
       '/spec-x': { jsonBody: sampleDetail({ status: 'triaged' }) },

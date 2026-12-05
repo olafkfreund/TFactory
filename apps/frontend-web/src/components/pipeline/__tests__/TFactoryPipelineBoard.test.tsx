@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
-import { TFactoryPipelineBoard } from '../TFactoryPipelineBoard';
+import { TFactoryPipelineBoard, isDone, isFailed, phaseStrip } from '../TFactoryPipelineBoard';
 import { TFactoryPipelineView } from '../TFactoryPipelineView';
 import i18n from '../../../shared/i18n';
 
@@ -31,6 +31,39 @@ const renderBoard = (t: ReturnType<typeof task>) =>
 
 beforeEach(() => {
   localStorage.clear();
+});
+
+describe('a triaged run the envelope calls a failure (#1706)', () => {
+  const triaged = (outcome?: string) => ({ ...task('triaged', 'triager_complete'), outcome });
+
+  it('is failed, not done, and fails the report stage', () => {
+    expect(isFailed(triaged('failure'))).toBe(true);
+    expect(isDone(triaged('failure'))).toBe(false);
+    expect(phaseStrip(triaged('failure')).find((p) => p.key === 'report')?.state).toBe('failed');
+  });
+
+  it.each(['success', undefined])('stays done with outcome %s', (outcome) => {
+    expect(isDone(triaged(outcome))).toBe(true);
+    expect(isFailed(triaged(outcome))).toBe(false);
+  });
+
+  it('does not fail a non-triaged status', () => {
+    expect(isFailed({ ...task('pending', 'planner'), outcome: 'failure' })).toBe(false);
+  });
+
+  it('lands in failed-runs with Dismiss and no Re-run', () => {
+    renderBoard(triaged('failure'));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Failed (1)' })[0]);
+    const card = within(screen.getByTestId('failed-runs')).getByTestId('task-row-t1');
+    expect(within(card).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: 'Re-run' })).not.toBeInTheDocument();
+  });
+
+  it('stays out of failed-runs with outcome success', () => {
+    renderBoard(triaged('success'));
+    expect(screen.queryByTestId('failed-runs')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Failed (1)' })).not.toBeInTheDocument();
+  });
 });
 
 describe('TFactoryPipelineBoard shared WorkColumn and WorkCard', () => {

@@ -1008,6 +1008,91 @@ def test_summary_row_declares_correlation_key_and_created_at(tmp_path: Path) -> 
     assert row["created_at"] == "2026-06-01T10:00:00Z"
 
 
+_ALL_REJECT = {
+    "verdicts_count": 3,
+    "accepted_count": 0,
+    "flagged_count": 0,
+    "rejected_count": 3,
+}
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        (_ALL_REJECT, "failure"),
+        (
+            {
+                "verdicts_count": 3,
+                "accepted_count": 2,
+                "flagged_count": 0,
+                "rejected_count": 1,
+            },
+            "success",
+        ),
+        # all-flagged needs a human; it is not a failure
+        (
+            {
+                "verdicts_count": 2,
+                "accepted_count": 0,
+                "flagged_count": 2,
+                "rejected_count": 0,
+            },
+            "success",
+        ),
+    ],
+)
+def test_summary_row_outcome_follows_the_envelope_rule(
+    tmp_path: Path, counts: dict[str, int], expected: str
+) -> None:
+    """#1706: an all-reject triaged run carries outcome=failure; status stays."""
+    spec_dir = _make_task(
+        tmp_path, project_id="p", spec_id="001-x", status="triaged", extra_status=counts
+    )
+    row = _summary_row(spec_dir / "status.json")
+    assert row["outcome"] == expected
+    assert row["status"] == "triaged"
+
+
+@pytest.mark.parametrize(
+    ("status", "extra"),
+    [
+        ("triaged", None),  # no counts recorded
+        ("evaluating", {"verdicts_count": 0}),  # not terminal
+        ("triaged", {"status": ["triaged"], "verdicts_count": 1}),
+        ("triaged", {"verdicts_count": 1, "accepted_count": [], "rejected_count": 1}),
+    ],
+)
+def test_summary_row_omits_outcome_when_unknown(
+    tmp_path: Path, status: str, extra: dict[str, Any] | None
+) -> None:
+    """#1706: no outcome from missing, non-terminal or malformed status.json."""
+    spec_dir = _make_task(
+        tmp_path, project_id="p", spec_id="001-x", status=status, extra_status=extra
+    )
+    assert "outcome" not in _summary_row(spec_dir / "status.json")
+
+
+def test_summary_row_omits_outcome_for_an_infinite_count(tmp_path: Path) -> None:
+    """#1706: json reads 1e309 as inf; the list row must not raise on it."""
+    spec_dir = _make_task(tmp_path, project_id="p", spec_id="001-x")
+    (spec_dir / "status.json").write_text(
+        '{"status": "triaged", "verdicts_count": 1e309, "rejected_count": 1}'
+    )
+    assert "outcome" not in _summary_row(spec_dir / "status.json")
+
+
+def test_get_task_carries_the_outcome(workspace_root: Path) -> None:
+    """#1706: the detail response has the same derived outcome as the list."""
+    _make_task(
+        workspace_root,
+        project_id="p",
+        spec_id="001-x",
+        status="triaged",
+        extra_status=_ALL_REJECT,
+    )
+    assert get_task("001-x")["outcome"] == "failure"
+
+
 def test_list_and_get_task_filter_by_visible_projects(
     workspace_root: Path,
     monkeypatch: pytest.MonkeyPatch,
