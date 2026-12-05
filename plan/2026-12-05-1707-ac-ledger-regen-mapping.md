@@ -228,6 +228,14 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
 - Step 2: `_row` is annotated `(c: Any, label: str) -> dict[str, Any]`. The
   plan's untyped form added two `mypy --strict` errors to `triager.py`, which
   the ratchet blocks (base 45, head 47; 45 after the annotation).
+- Step 1 (diff review F1): the fallback uses a new `_find_regen` instead of
+  `_find_verdict(regen, ...)`. `_find_verdict` strips replan suffixes and
+  takes the first match, so two links naming replan variants of one origin
+  (`a-r1`, `a-r2`) were resolved by row order, which the approved decision
+  forbids. `_find_regen` takes an exact origin first, and a replan-variant
+  match only when exactly one exists. Step 3 gains a ninth test,
+  `test_replan_variants_of_one_origin_are_dropped_in_either_order`;
+  `tests/test_ac_fidelity.py` now has 18 tests.
 
 ## Evidence
 
@@ -238,6 +246,32 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
 - Green run (steps 1 and 2 applied): the command under Tests → exit 0,
   `183 passed`.
 
+- Diff review F1, red run (ninth test added, fix not applied):
+  `apps/backend/.venv/bin/python -m pytest tests/test_ac_fidelity.py -q` →
+  exit 1, `1 failed, 17 passed` (the new test, `flagged_only` instead of
+  `unverified`). Green run (fix applied): the command under Tests → exit 0,
+  `184 passed`.
+
 ## Review triage
 
-None yet.
+Codex diff review, `codex exec --sandbox read-only`, round 1 on 91a2b050,
+verdict NOT READY. Each finding was checked against the code.
+
+- F1 [high] Two links naming replan variants of one origin are resolved by
+  row order, so the two reports can cite different tests. Confirmed
+  (`_find_verdict` takes the first replan match). Fixed: `_find_regen`, see
+  Deviations.
+- F2 [high] Two accepted rows naming the same origin with identical test
+  source: traceability sees both and drops the origin (`not_run`); the
+  triager's dedup removes one before `_write_ac_fidelity`, so
+  `ac_fidelity.json` reports `verified`. Confirmed, not fixed. The evaluator
+  never writes two rows for one origin, a single judge-written link gets the
+  same credit under the approved decisions, and the two paths already see
+  different row sets after dedup for any test. Making both read one verdict
+  set is a change to the triager's inputs, outside this issue.
+- F3 [low] The branch diff holds `intent/` and `spec/`, which the plan's
+  `files:` does not list. Refuted as a defect: they are the required workflow
+  documents, committed before the plan was approved.
+- Codex confirmed steps 1 to 3 are present and reproduced 17 passed at HEAD
+  and 13 passed, 4 failed on the merge base. The 183-test run and the mypy
+  ratchet were unverified in its read-only sandbox.

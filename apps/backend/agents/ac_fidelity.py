@@ -92,6 +92,18 @@ def _regen_lookup(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return regen
 
 
+def _find_regen(
+    regen: dict[str, dict[str, Any]], subtask_id: str
+) -> dict[str, Any] | None:
+    """Like ``_find_verdict``, but two replan variants of one origin match nothing."""
+    if subtask_id in regen:
+        return regen[subtask_id]
+    base = re.sub(r"(-r\d+)+$", "", subtask_id)
+    hits = [v for o, v in regen.items() if re.sub(r"(-r\d+)+$", "", o) == base]
+    # One hit only: taking the first would let row order pick the verdict.
+    return hits[0] if len(hits) == 1 else None
+
+
 def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
     """Spec-body sections that never became acceptance criteria (#855).
 
@@ -154,7 +166,7 @@ def build_ac_ledger(
         tests: list[dict] = []
         for s in ph.get("subtasks", []) or []:
             sid = s.get("id", "")
-            v = _find_verdict(vby, sid) or _find_verdict(regen, sid)
+            v = _find_verdict(vby, sid) or _find_regen(regen, sid)
             if v:
                 tests.append(
                     {

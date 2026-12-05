@@ -268,6 +268,17 @@ def test_origin_named_by_two_rows_is_dropped_in_either_order():
         assert ac["tests"] == []
 
 
+def test_replan_variants_of_one_origin_are_dropped_in_either_order():
+    rows = [_regen("a-r2", "flag"), _regen("a-r1")]
+    for ordered in (rows, rows[::-1]):
+        ac = build_ac_ledger(_one_ac_plan("a"), ordered)["acceptance"][0]
+        assert ac["status"] == "unverified"
+        assert ac["tests"] == []
+    # A single replan-variant link still resolves, as the plain lookup does.
+    led = build_ac_ledger(_one_ac_plan("a-r1"), [_regen("a")])
+    assert led["acceptance"][0]["status"] == "verified"
+
+
 def test_markdown_flags_incomplete_run():
     md = render_markdown(build_ac_ledger(_PLAN, _VERDICTS))
     assert "Verified 1/4" in md
