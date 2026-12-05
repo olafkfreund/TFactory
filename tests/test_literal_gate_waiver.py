@@ -10,11 +10,12 @@ from agents.gen_functional import (
     _waive_repeated_literal_rejection,
 )
 
-# Real criteria from the 0.13.1 runs: the 8 is a derived field width, 101 is
-# CRITERION_MAX_TITLE_CHARS + 1 (the 201 belongs to a different case).
+# Real criteria from the 0.13.1 runs: the 8 is a derived field width; 101 is
+# CRITERION_MAX_TITLE_CHARS + 1, derived and now folded; 201 belongs to another case.
 GO_CRITERION = 'formatLine pads a single column to width 8, e.g. "      61 file"'
 GO_TEST = 'want := "      61 file"\nif got != want { t.Fatal(got) }\n'
 NOTES_CRITERION = "POST /notes returns 201; a title of 101 chars returns 422"
+NOTES_DERIVED_CRITERION = "a title of 101 chars returns 422"
 NOTES_TEST = (
     "CRITERION_MAX_TITLE_CHARS = 100\n"
     "def test_long_title():\n"
@@ -23,10 +24,16 @@ NOTES_TEST = (
 )
 
 
-def test_gate_still_flags_derived_values_so_the_waiver_is_what_ends_the_loop():
+def test_derived_value_passes_the_gate():
     # #1630: the field width is a layout parameter, no longer demanded as a literal.
     assert check_criterion_literals(GO_CRITERION, GO_TEST, language="go").ok
-    assert not check_criterion_literals(NOTES_CRITERION, NOTES_TEST).ok
+    assert check_criterion_literals(NOTES_DERIVED_CRITERION, NOTES_TEST).ok
+
+
+def test_cross_case_value_is_still_flagged_so_the_waiver_ends_that_loop():
+    result = check_criterion_literals(NOTES_CRITERION, NOTES_TEST)
+    assert not result.ok
+    assert result.missing == ["201"]
 
 
 def _spec(tmp_path, lineage_ids):

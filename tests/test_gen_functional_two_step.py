@@ -23,6 +23,8 @@ _ASSERT_IMPL = (
     "from shop import total\n\n\ndef test_total():\n    assert total() == 11.75\n"
 )
 _WIRED_KEEPS = _ASSERT_CRITERION.replace("from shop", "import shop\nfrom shop")
+# 11.76 is never written out: the draft derives it (#1619).
+_DERIVED = "from shop import total\n\nNET = 10\n\n\ndef test_total():\n    assert total() == NET + 1.76\n"
 
 
 @pytest.fixture(autouse=True)
@@ -156,6 +158,25 @@ async def test_wiring_that_adopts_the_implementation_value_is_rejected(
 
     rr = _replan(spec)
     assert rr is not None and "11.76" in rr["reason"]
+
+
+async def test_a_value_derived_in_the_draft_may_be_written_out_by_wiring(
+    spec: Path, project: Path, sdk
+) -> None:
+    sdk(_DERIVED, _WIRED_KEEPS)
+
+    assert await run_gen_functional(spec, project) is True
+
+
+async def test_a_value_derived_in_the_draft_is_locked(
+    spec: Path, project: Path, sdk
+) -> None:
+    sdk(_DERIVED, _ASSERT_IMPL)
+
+    assert await run_gen_functional(spec, project) is False
+
+    status = json.loads((spec / "status.json").read_text())
+    assert status["phase"] == "gen_functional_assertions_changed"
 
 
 async def test_an_import_retry_that_overwrites_the_value_is_rejected(
