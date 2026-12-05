@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1610
 intent: intent/2026-12-05-1610-failing-output-excerpt.md
 ---
