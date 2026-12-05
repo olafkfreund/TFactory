@@ -29,6 +29,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .request import blocker_category, round1_ledger
 
@@ -72,7 +73,7 @@ def max_cycles() -> int:
     return val if val > 0 else _DEFAULT_MAX_CYCLES
 
 
-def failure_signature(verdicts: dict, ledger: dict | None = None) -> set[str]:
+def failure_signature(verdicts: dict, ledger: dict[str, Any] | None = None) -> set[str]:
     """The set of failing test_ids in a run — the loop's progress fingerprint.
 
     With a round-1 ``ledger`` only blockers count; other rejects are notes.
@@ -142,7 +143,7 @@ def read_loop_state(spec_dir: Path | str) -> tuple[int, set[str] | None]:
     return cycle, (set(sig) if isinstance(sig, list) else None)
 
 
-def read_round1_ledger(spec_dir: Path | str) -> dict | None:
+def read_round1_ledger(spec_dir: Path | str) -> dict[str, Any] | None:
     """The round-1 ledger from source.json, or ``None`` when there is none."""
     try:
         data = json.loads(_source_path(spec_dir).read_text())
@@ -157,7 +158,7 @@ def record_cycle(
     *,
     cycle: int,
     failure_signature: set[str],
-    verdicts: dict | None = None,
+    verdicts: dict[str, Any] | None = None,
 ) -> None:
     """Persist the new cycle count + failing signature into source.json.
 

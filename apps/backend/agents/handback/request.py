@@ -21,8 +21,9 @@ later without touching the rest of the builder.
 from __future__ import annotations
 
 import hashlib
-import os
 from dataclasses import dataclass, field
+from pathlib import PurePath
+from typing import Any
 
 from agents.confidence import reason_lines
 
@@ -46,23 +47,24 @@ _REASON_PROVENANCE = (
 _FAILING_VERDICTS = frozenset({"reject"})
 
 
-def finding_id(test_id: str) -> str:
+def finding_id(test_id: object) -> str:
     """Stable id of a finding, derived from its test id (#1648)."""
     # str(): the verdict validator accepts a non-string test_id.
     return "F-" + hashlib.sha256(str(test_id).encode()).hexdigest()[:10]
 
 
-def _ledger(source: dict) -> dict | None:
+def _ledger(source: dict[str, Any]) -> dict[str, Any] | None:
     """The round-1 ledger in source.json, or None (= round 1, or legacy)."""
     ledger = source.get("round1_ledger")
     return ledger if isinstance(ledger, dict) else None
 
 
-def _entry_file(entry: dict) -> str | None:
-    return entry.get("test_file") or entry.get("file")
+def _entry_file(entry: dict[str, Any]) -> str | None:
+    file = entry.get("test_file") or entry.get("file")
+    return str(file) if file else None
 
 
-def round1_ledger(verdicts: dict) -> dict:
+def round1_ledger(verdicts: dict[str, Any]) -> dict[str, list[str]]:
     """What round 1 rejected and accepted: the frozen review scope (#1648).
 
     Test files are a second identity, because the re-run re-plans and the
@@ -77,8 +79,9 @@ def round1_ledger(verdicts: dict) -> dict:
         if verdict not in ids:
             continue
         ids[verdict].append(str(entry["test_id"]))
-        if _entry_file(entry):
-            files[verdict].add(str(_entry_file(entry)))
+        file = _entry_file(entry)
+        if file:
+            files[verdict].add(file)
     return {
         "failing": sorted(set(ids["reject"])),
         "accepted": sorted(set(ids["accept"])),
@@ -187,7 +190,7 @@ def _is_failing(verdict_entry: dict) -> bool:
     return verdict_entry.get("verdict") in _FAILING_VERDICTS
 
 
-def blocker_category(entry: dict, ledger: dict) -> str | None:
+def blocker_category(entry: dict[str, Any], ledger: dict[str, Any]) -> str | None:
     """Why a reject blocks after round 1, or None when it is only a note.
 
     First match: ``a`` it already failed in round 1; ``b`` round 1 accepted it
@@ -197,13 +200,13 @@ def blocker_category(entry: dict, ledger: dict) -> str | None:
     """
     test_id = str(entry.get("test_id"))
     file = _entry_file(entry)
-    name = os.path.basename(str(file)) if file else None
+    name = PurePath(file).name if file else None
 
     def _in(ids_key: str, files_key: str) -> bool:
         if test_id in (ledger.get(ids_key) or []):
             return True
         return name is not None and name in {
-            os.path.basename(str(f)) for f in ledger.get(files_key) or []
+            PurePath(str(f)).name for f in ledger.get(files_key) or []
         }
 
     if _in("failing", "failing_files"):

@@ -48,13 +48,13 @@ def main(argv: list[str] | None = None) -> int:
 
     request = build_correction_request(verdicts, triage, source)
     if request.nothing_to_hand_back:
+        why = "no failing tests in this run."
         if request.notes:
-            print(
-                f"Nothing to hand back — {len(request.notes)} reject(s) are "
-                "non-blocking notes (outside the round-1 review scope)."
+            why = (
+                f"{len(request.notes)} reject(s) are non-blocking notes "
+                "(outside the round-1 review scope)."
             )
-        else:
-            print("Nothing to hand back — no failing tests in this run.")
+        print(f"Nothing to hand back — {why}")
         return 0
 
     result = send_correction(request, spec, dry_run=not args.send, confirm=args.send)

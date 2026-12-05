@@ -357,7 +357,18 @@ not reviewed again.
 
 ## Deviations
 
-None yet.
+- Steps 1 and 2 (ratchet): the CI ratchet (`scripts/ratchet_lint.py`, ruff
+  strict bar and `mypy --strict` no-regression) blocked the first version.
+  File identity uses `pathlib.PurePath(...).name` instead of
+  `os.path.basename` (ruff PTH119); the result is the same for the relative
+  and absolute paths D2 names. New signatures use `dict[str, Any]` instead of
+  a bare `dict`, and `finding_id` takes `object`, because D1 allows a
+  non-string id. `_entry_file` returns `str(...)` of the path.
+- Step 1: `round1_ledger` removes duplicate ids before sorting.
+- Step 4 (ratchet): the CLI builds the reason and prints once, so
+  `__main__.py` gains no `print` (ruff T201). The printed text is as planned.
+- Step 4: `test_retest_fires_rerun` asserts the whole ledger dict (all four
+  lists), which is stricter than the two keys the plan names.
 
 ## Evidence
 
