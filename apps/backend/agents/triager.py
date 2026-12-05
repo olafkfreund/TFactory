@@ -1563,7 +1563,7 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
             return {}
         plan = json.loads(plan_path.read_text())
 
-        def _row(c, label: str) -> dict:
+        def _row(c: Any, label: str) -> dict[str, Any]:
             row = {"test_id": c.test_id, "test_file": c.test_file, "verdict": label}
             # #1707: keep the link from a regenerated test to the subtask it
             # replaced, or the ledger cannot place it under its criterion.

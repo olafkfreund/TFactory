@@ -225,6 +225,9 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
   commit as the code), instead of one commit per step.
 - Step 1: the lookup line reads the subtask ID into a local `sid` first, so
   the line fits the formatter's width. Behaviour is as planned.
+- Step 2: `_row` is annotated `(c: Any, label: str) -> dict[str, Any]`. The
+  plan's untyped form added two `mypy --strict` errors to `triager.py`, which
+  the ratchet blocks (base 45, head 47; 45 after the annotation).
 
 ## Evidence
 
