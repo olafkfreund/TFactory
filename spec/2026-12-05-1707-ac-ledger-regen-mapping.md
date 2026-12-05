@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1707
 intent: intent/2026-12-05-1707-ac-ledger-regen-mapping.md
 ---
@@ -18,11 +18,15 @@ gets the same rule in two places.
 
 1. **Ledger key** (`apps/backend/agents/ac_fidelity.py:127`).
    `build_ac_ledger` builds `vby`, the lookup from subtask ID to verdict row.
-   Key each row by `regenerated_from` when that is a non-empty string, and by
-   `test_id` otherwise. `_find_verdict` and the replan-suffix matching are
-   unchanged. The entry the ledger reports (`ac_fidelity.py:141-147`) still
-   uses the row's own `test_id`, `test_file` and `verdict`, so the report shows
-   `<id>-regen1` under the original criterion.
+   Keep every row keyed by its `test_id` as today. Then, for each row whose
+   `regenerated_from` is a non-empty string, add that origin ID as a second
+   key for the row, but only when no row already owns the ID
+   (`vby.setdefault(origin, row)`). The change only adds keys, so every
+   lookup that matched before matches the same row now. `_find_verdict` and
+   the replan-suffix matching are unchanged. The entry the ledger reports
+   (`ac_fidelity.py:141-147`) still uses the row's own `test_id`, `test_file`
+   and `verdict`, so the report shows `<id>-regen1` under the original
+   criterion.
 
 2. **Rows the triager hands to the ledger**
    (`apps/backend/agents/triager.py:1565-1578`). There are two call sites:
@@ -42,9 +46,15 @@ gets the same rule in two places.
    wrong for `_write_ac_fidelity`; without change 2 the report in the issue
    would stay at 0/N.
 
-If an original row and its replacement were ever both present, the later row
-in the list wins the key. The evaluator appends the replacement after removing
-the original, so the replacement wins.
+If a row with the origin's own `test_id` is present, it keeps the key and the
+`regenerated_from` link is ignored. The evaluator removes the original when it
+appends the replacement, so a real replacement always gets the key. This
+guard exists because `regenerated_from` is not evaluator-owned in every path:
+the verdict validator does not strip the field, so a judge-written row could
+carry it (plan review, round 1). A forged link can then never take a
+criterion away from a test that has its own verdict; it can at most fill a
+subtask that had no verdict row at all. Closing that last gap needs the
+evaluator to strip or own the field, which is outside this issue.
 
 ## Alternatives rejected
 
@@ -56,6 +66,10 @@ the original, so the replacement wins.
 - **Pass `c.verdict` rows whole from `_write_ac_fidelity`.** The triager's own
   accept/flag/reject label can differ from the row's verdict (an empty source
   file turns an accept into a reject), so the rebuilt rows must stay.
+- **Key the row by `regenerated_from` instead of `test_id`** (the first
+  draft, and what `evaluator._plan_row` does). It lets a row that names another
+  test's ID as its origin take that test's place in the ledger, and removes
+  the row's own key.
 - **Rename the replacement to the original ID in the report.** It would hide
   that the evidence came from a regenerated test.
 
@@ -63,8 +77,11 @@ the original, so the replacement wins.
 
 - A malformed `regenerated_from` (not a string, or empty) is ignored and the
   row falls back to its `test_id`, which is today's behaviour.
-- A replacement and an unrelated row keyed to the same subtask ID: the later
-  row wins. The evaluator's merge invariant prevents this today.
+- The two report paths can still differ in the verdict label, as they do
+  today for any test: traceability reads the evaluator's rows, while
+  `ac_fidelity.json` uses the triager's label, which turns an accept into a
+  reject when the test source is missing or empty. This change makes both
+  paths map a replacement to the same criterion; it does not unify the labels.
 - Other teams in this wave change `evaluator.py` regeneration code. This
   change does not touch that file, but it depends on the `regenerated_from`
   field name staying as it is (`tests/test_evaluator_regeneration.py:837`
@@ -74,12 +91,18 @@ the original, so the replacement wins.
 
 New tests in `tests/test_ac_fidelity.py`:
 
-- A subtask `a` with a verdict row `{test_id: "a-regen1", regenerated_from:
-  "a", verdict: "accept"}` gives status `verified` and
-  `tests[0].test_id == "a-regen1"`.
+- A subtask `a` with a verdict row `{test_id: "a-regen1", test_file: ...,
+  regenerated_from: "a", verdict: "accept"}` gives status `verified`, with
+  the replacement's own `test_id` and `test_file` in `tests[0]`; the Markdown
+  summary says 1/1 and the traceability row is `passed` and references
+  `<file>::a-regen1`.
+- The same with verdict `flag` gives `flagged_only`.
 - A run where every subtask was regenerated and accepted reports N/N verified.
 - A row named `a-regen1` without `regenerated_from` leaves the criterion
   `unverified`.
+- A rejected row `a` plus an accepted row `b` with `regenerated_from: "a"`,
+  plan subtasks `a` and `b` under two criteria: `a`'s criterion stays
+  `unverified` and `b`'s stays `verified` (same as before the change).
 - `_write_ac_fidelity` given candidates whose `verdict` carries
   `regenerated_from` writes an `ac_fidelity.json` that is fully verified.
 
