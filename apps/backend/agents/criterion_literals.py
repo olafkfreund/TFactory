@@ -38,6 +38,10 @@ zero on honest specs, where a spurious rejection costs a replan):
   - Negative numbers are not extracted (the leading ``-`` is indistinguishable
     from the hyphen in ``RFC-0002`` without parsing prose). A criterion whose
     only contested value is negative is not covered — a miss, not a misfire.
+  - Derived values count only for Python and only for ``+ - *`` over numeric
+    constants and names bound once to a numeric constant (#1619). Anything
+    else derived (division, calls, Go/JS arithmetic) is still reported and
+    left to the #1619 waiver in ``gen_functional``.
 
 Pure + unit-tested. The caller (``agents.gen_functional``) treats a
 ``not ok`` result exactly as it treats a pre-flight or flake-lint rejection:
@@ -49,10 +53,13 @@ from __future__ import annotations
 
 import ast
 import logging
+import operator
 import os
 import re
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 
 logger = logging.getLogger(__name__)
 
@@ -158,14 +165,134 @@ def _docstring_constant_ids(tree: ast.AST) -> set[int]:
     return ids
 
 
+_FOLD_OPS: dict[type[ast.operator], Callable[[Decimal, Decimal], Decimal]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+}
+
+
+def _number(node: ast.AST) -> Decimal | None:
+    """Exact value of a numeric constant node; ``None`` for anything else (bools too)."""
+    if (
+        isinstance(node, ast.Constant)
+        and not isinstance(node.value, bool)
+        and isinstance(node.value, int | float)
+    ):
+        try:
+            return Decimal(str(node.value))
+        except (ArithmeticError, ValueError):  # e.g. an int too long for str()
+            return None
+    return None
+
+
+def _binding_counts(tree: ast.AST) -> Counter[str]:
+    """How often each identifier is bound anywhere in the file, by any form.
+
+    Read generically so a binding form added by a later Python is still seen:
+    assignment targets, parameters, and every node that carries an identifier in
+    ``name`` (def, class, except, match capture, type parameter, import),
+    ``asname`` or ``rest``. Over-counting is the safe direction.
+    """
+    counts: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store):
+                counts[node.id] += 1
+        elif isinstance(node, ast.arg):
+            counts[node.arg] += 1
+        else:
+            for attr in ("name", "asname", "rest"):
+                ident = getattr(node, attr, None)
+                if isinstance(ident, str):
+                    counts[ident.split(".")[0]] += 1
+    return counts
+
+
+def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
+    """Names the file binds exactly once, to a numeric constant.
+
+    Class-body bindings are skipped: a method cannot read them as bare names.
+    """
+    counts = _binding_counts(tree)
+    in_class_body = {
+        id(stmt)
+        for cls in ast.walk(tree)
+        if isinstance(cls, ast.ClassDef)
+        for stmt in cls.body
+    }
+    names: dict[str, Decimal] = {}
+    for node in ast.walk(tree):
+        target: ast.expr
+        bound: ast.expr
+        if id(node) in in_class_body:
+            continue
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, bound = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, bound = node.target, node.value
+        else:
+            continue
+        if isinstance(target, ast.Name) and counts[target.id] == 1:
+            value = _number(bound)
+            if value is not None:
+                names[target.id] = value
+    return names
+
+
+# Derived values are credited only up to this many significant digits and this
+# magnitude. ``_norm`` rounds longer criterion numbers to the default 28-digit
+# context, so a larger exact product could equal a criterion value it is not.
+_FOLD_DIGITS = 15
+
+
+def _derived_values(tree: ast.AST) -> set[Decimal]:
+    """Results of ``+ - *`` over numeric constants and constant names (#1619).
+
+    A test that asserts ``LIMIT + 1`` asserts 101 although no ``101`` is in the
+    source. Kept narrow on purpose: every operator added here widens what counts
+    as asserted. Exact arithmetic only: a result that would need rounding, or
+    that exceeds ``_FOLD_DIGITS``, is dropped, never credited.
+    """
+    names = _constant_names(tree)
+    folded: dict[int, Decimal] = {}
+
+    def operand(node: ast.expr) -> Decimal | None:
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.BinOp):
+            return folded.get(id(node))
+        return _number(node)
+
+    binops = [n for n in ast.walk(tree) if isinstance(n, ast.BinOp)]
+    with localcontext() as ctx:
+        ctx.prec = _FOLD_DIGITS
+        ctx.traps[Inexact] = True
+        # ast.walk is breadth-first, so reversed order visits operands before
+        # the expression that uses them: no recursion, however long the chain.
+        for node in reversed(binops):
+            op = _FOLD_OPS.get(type(node.op))
+            left, right = operand(node.left), operand(node.right)
+            if op is None or left is None or right is None:
+                continue
+            try:
+                result = op(left, right).normalize()
+            except ArithmeticError:  # inexact, or e.g. inf - inf
+                continue
+            if result.adjusted() < _FOLD_DIGITS:
+                folded[id(node)] = result
+    return set(folded.values())
+
+
 def _python_code_values(source: str) -> set[Decimal] | None:
     """Every numeric value the Python source actually executes on.
 
     Comments never reach the AST; docstrings are excluded explicitly. Numbers
     inside ordinary string constants DO count — a value asserted through a URL
-    or a JSON request body is genuinely asserted. Returns ``None`` when the
-    source does not parse (the caller falls back to text stripping; the
-    pre-flight guard reports the syntax error itself).
+    or a JSON request body is genuinely asserted. Values derived by ``+``,
+    ``-``, ``*`` from numeric constants and constant names count too (#1619).
+    Returns ``None`` when the source does not parse (the caller falls back to
+    text stripping; the pre-flight guard reports the syntax error itself).
     """
     try:
         tree = ast.parse(source)
@@ -185,7 +312,7 @@ def _python_code_values(source: str) -> set[Decimal] | None:
                 values.add(value)
         elif isinstance(raw, str):
             values.update(_numbers_in_text(raw))
-    return values
+    return values | _derived_values(tree)
 
 
 def _stripped_code_values(source: str) -> set[Decimal]:
