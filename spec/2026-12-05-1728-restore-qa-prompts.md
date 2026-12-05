@@ -11,7 +11,7 @@ intent: intent/2026-12-05-1728-restore-qa-prompts.md
 Two new prompt files, one small change to the reviewer prompt getter, a
 current-round rule in the loop, and tests. Nothing is removed.
 
-D6 and the first-action rule in D1 were added after the Codex plan review
+D5 and the first-action rule in D1 were added after the Codex plan review
 (2026-12-05): once the prompts exist the loop runs, and it could then
 return an approval left by an earlier run.
 
@@ -117,8 +117,12 @@ Added to `tests/test_qa_loop.py`:
   (the fall-through path);
 - the fixer prompt contains `QA_FIX_REQUEST.md` and `fixes_applied`, and
   does not start with the contract.
+- the instructions the loop depends on are present: the reviewer prompt
+  has `"in_review"` before `"approved"`, `"rejected"`, the acceptance
+  criteria check and the ban on editing `qa_signoff` by hand; the fixer
+  prompt has the bans on weakening tests and on self-approval.
 
-### D6. `qa_loop.py`: only a verdict from the current round counts
+### D5. `qa_loop.py`: only a verdict from the current round counts
 
 In `run_qa_validation_loop` (`apps/backend/qa_loop.py:202-250`):
 
@@ -144,7 +148,7 @@ fixer; a reviewer that records only `in_review` returns `False` after one
 review and no fixer; a fixer that writes `approved` and then errors returns
 `False`.
 
-### D5. Packaging: no change
+### D6. Packaging: no change
 
 The image copies the repo (`Dockerfile:196`, `COPY . …`). `.dockerignore`
 drops `*.md` but re-includes `apps/**/*.md`, so files under
@@ -194,12 +198,12 @@ drops `*.md` but re-includes `apps/**/*.md`, so files under
   new test would catch a regression for the API doc.
 - **Fixer and `update_qa_status`.** The fixer's tool list includes
   `update_qa_status` (`agents/tools_pkg/models.py:202-212`), so "never
-  approve" is an instruction, not a permission. D6 makes the loop ignore
+  approve" is an instruction, not a permission. D5 makes the loop ignore
   it: after a fixer run only a new reviewer verdict can approve.
 - **Providers without the sign-off tool** (Ollama) can run a review but
-  cannot record a verdict. With D6 that ends not approved, every time. It
+  cannot record a verdict. With D5 that ends not approved, every time. It
   is a limit of the existing tool wiring, not fixed here.
-- **D6 changes when the loop stops.** A reviewer that records nothing used
+- **D5 changes when the loop stops.** A reviewer that records nothing used
   to trigger the fixer; now the loop returns `False` at once. The mocked
   tests that reject every round write an identical sign-off each time, so
   they now stop after round 1; they assert only the result and still pass
