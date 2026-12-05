@@ -379,6 +379,31 @@ def test_int_beyond_float_precision_is_not_folded() -> None:
     assert check_criterion_literals("result is 1", source).missing == ["1"]
 
 
+def test_float_conversion_does_not_invent_a_difference() -> None:
+    source = "x = 1000000000000000128.0 - 1000000000000000000.0\n"
+    values = code_values(source)
+    assert Decimal("100") not in values
+    assert Decimal("128") in values
+
+
+def test_large_integer_subtraction_is_folded() -> None:
+    source = "x = 10000000000000007 - 10000000000000000\n"
+    assert check_criterion_literals("result is 7", source).ok
+
+
+def test_class_control_flow_does_not_expose_constants_to_methods() -> None:
+    source = """\
+class T:
+    if True:
+        N = 100
+
+    def test_x(self):
+        local = 200
+        assert f(N + 1, local + 1)
+"""
+    assert check_criterion_literals("result is 101 and 201", source).missing == ["101"]
+
+
 def test_arithmetic_error_drops_only_that_expression() -> None:
     source = "def test_x():\n    a = 1e999 - 1e999\n    b = 1 + 2\n"
     assert check_criterion_literals("sum is 3", source).ok is True

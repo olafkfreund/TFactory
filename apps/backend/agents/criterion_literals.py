@@ -172,20 +172,24 @@ _FOLD_OPS: dict[type[ast.operator], Callable[[Decimal, Decimal], Decimal]] = {
 }
 
 
-def _number(node: ast.AST) -> Decimal | None:
-    """Exact value of a numeric constant node; ``None`` for anything else (bools too)."""
-    if (
-        isinstance(node, ast.Constant)
-        and not isinstance(node.value, bool)
-        and isinstance(node.value, int | float)
-        # Beyond 2**53 an int mixed with a float is rounded by Python, not Decimal.
-        and not (isinstance(node.value, int) and abs(node.value) > 2**53)
-    ):
-        try:
-            return Decimal(str(node.value))
-        except (ArithmeticError, ValueError):  # e.g. an int too long for str()
-            return None
-    return None
+def _number(node: ast.AST, source_lines: list[bytes]) -> int | Decimal | None:
+    """Read a numeric constant, preserving its integer or float origin."""
+    if not isinstance(node, ast.Constant) or isinstance(node.value, bool):
+        return None
+    raw = node.value
+    if isinstance(raw, int):
+        return raw
+    if not isinstance(raw, float):
+        return None
+    try:
+        # AST columns are UTF-8 byte offsets. A numeric token spans one line.
+        spelling = source_lines[node.lineno - 1][node.col_offset : node.end_col_offset]
+        value = Decimal(spelling.decode())
+        # Shortest float spellings can hide whole-digit differences at this size.
+        converted = Decimal.from_float(raw) if abs(raw) >= 2**53 else Decimal(str(raw))
+        return value if value == converted else None
+    except (ArithmeticError, ValueError):
+        return None
 
 
 def _binding_counts(tree: ast.AST) -> Counter[str]:
@@ -211,7 +215,9 @@ def _binding_counts(tree: ast.AST) -> Counter[str]:
     return counts
 
 
-def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
+def _constant_names(
+    tree: ast.AST, source_lines: list[bytes]
+) -> dict[str, int | Decimal]:
     """Names the file binds exactly once, to a numeric constant.
 
     Class-body bindings are skipped: a method cannot read them as bare names.
@@ -222,17 +228,18 @@ def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
     ):  # a wildcard import may rebind any name
         return {}
     counts = _binding_counts(tree)
-    in_class_body = {
-        id(stmt)
-        for cls in ast.walk(tree)
-        if isinstance(cls, ast.ClassDef)
-        for stmt in cls.body
-    }
-    names: dict[str, Decimal] = {}
-    for node in ast.walk(tree):
+    names: dict[str, int | Decimal] = {}
+    pending = [(tree, False)]
+    while pending:
+        node, in_class = pending.pop()
+        if isinstance(node, ast.ClassDef):
+            in_class = True
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            in_class = False
+        pending.extend((child, in_class) for child in ast.iter_child_nodes(node))
         target: ast.expr
         bound: ast.expr
-        if id(node) in in_class_body:
+        if in_class:
             continue
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, bound = node.targets[0], node.value
@@ -241,7 +248,7 @@ def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
         else:
             continue
         if isinstance(target, ast.Name) and counts[target.id] == 1:
-            value = _number(bound)
+            value = _number(bound, source_lines)
             if value is not None:
                 names[target.id] = value
     return names
@@ -253,7 +260,7 @@ def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
 _FOLD_DIGITS = 15
 
 
-def _derived_values(tree: ast.AST) -> set[Decimal]:
+def _derived_values(tree: ast.AST, source: str) -> set[Decimal]:
     """Results of ``+ - *`` over numeric constants and constant names (#1619).
 
     A test that asserts ``LIMIT + 1`` asserts 101 although no ``101`` is in the
@@ -261,15 +268,16 @@ def _derived_values(tree: ast.AST) -> set[Decimal]:
     as asserted. Exact arithmetic only: a result that would need rounding, or
     that exceeds ``_FOLD_DIGITS``, is dropped, never credited.
     """
-    names = _constant_names(tree)
-    folded: dict[int, Decimal] = {}
+    source_lines = source.encode().splitlines()
+    names = _constant_names(tree, source_lines)
+    folded: dict[int, int | Decimal] = {}
 
-    def operand(node: ast.expr) -> Decimal | None:
+    def operand(node: ast.expr) -> int | Decimal | None:
         if isinstance(node, ast.Name):
             return names.get(node.id)
         if isinstance(node, ast.BinOp):
             return folded.get(id(node))
-        return _number(node)
+        return _number(node, source_lines)
 
     binops = [n for n in ast.walk(tree) if isinstance(n, ast.BinOp)]
     with localcontext() as ctx:
@@ -282,13 +290,19 @@ def _derived_values(tree: ast.AST) -> set[Decimal]:
             left, right = operand(node.left), operand(node.right)
             if op is None or left is None or right is None:
                 continue
+            integer_only = isinstance(left, int) and isinstance(right, int)
+            # Python may round a large int when it participates in float arithmetic.
+            if not integer_only and any(
+                isinstance(value, int) and abs(value) > 2**53 for value in (left, right)
+            ):
+                continue
             try:
-                result = op(left, right).normalize()
+                result = op(Decimal(left), Decimal(right)).normalize()
             except ArithmeticError:  # inexact, or e.g. inf - inf
                 continue
             if result.adjusted() < _FOLD_DIGITS:
-                folded[id(node)] = result
-    return set(folded.values())
+                folded[id(node)] = int(result) if integer_only else result
+    return {Decimal(value) for value in folded.values()}
 
 
 def _python_code_values(source: str) -> set[Decimal] | None:
@@ -319,7 +333,7 @@ def _python_code_values(source: str) -> set[Decimal] | None:
                 values.add(value)
         elif isinstance(raw, str):
             values.update(_numbers_in_text(raw))
-    return values | _derived_values(tree)
+    return values | _derived_values(tree, source)
 
 
 def _stripped_code_values(source: str) -> set[Decimal]:
