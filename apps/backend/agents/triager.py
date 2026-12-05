@@ -1567,19 +1567,20 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         if not plan_path.is_file():
             return {}
         plan = json.loads(plan_path.read_text())
+
+        def _row(c: Any, label: str) -> dict[str, Any]:
+            row = {"test_id": c.test_id, "test_file": c.test_file, "verdict": label}
+            # #1707: keep the link from a regenerated test to the subtask it
+            # replaced, or the ledger cannot place it under its criterion.
+            origin = (getattr(c, "verdict", None) or {}).get("regenerated_from")
+            if isinstance(origin, str) and origin:
+                row["regenerated_from"] = origin
+            return row
+
         verdicts = (
-            [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "accept"}
-                for c in committed
-            ]
-            + [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "flag"}
-                for c in flagged
-            ]
-            + [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "reject"}
-                for c in rejects
-            ]
+            [_row(c, "accept") for c in committed]
+            + [_row(c, "flag") for c in flagged]
+            + [_row(c, "reject") for c in rejects]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were

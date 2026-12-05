@@ -7,7 +7,7 @@ no AIFactory, no LLM — exactly the seam the live send (P4) will wrap.
 from __future__ import annotations
 
 from agents.handback import build_correction_request, render_fix_request_md
-from agents.handback.request import CorrectionRequest
+from agents.handback.request import CorrectionRequest, finding_id, round1_ledger
 
 # A representative source.json (post-P1) carrying the aifactory envelope.
 SOURCE = {
@@ -230,3 +230,124 @@ def test_render_empty_request_still_well_formed() -> None:
     md = render_fix_request_md(req)
     assert "**Failing tests:** 0" in md
     assert "## Failures" not in md  # no failures section when there are none
+
+
+# ── #1648: frozen review scope after round 1 ─────────────────────────────
+
+# Ordinary rejects carry no acceptance_criterion, like real Evaluator output.
+ROUND2 = {
+    "verdicts": [
+        {"test_id": "t_old", "verdict": "reject", "reasons": ["still 500"]},
+        {"test_id": "t_was_ok", "verdict": "reject", "reasons": ["now 500"]},
+        {
+            "test_id": "t_ac",
+            "verdict": "reject",
+            "acceptance_criterion": "login returns 200",
+        },
+        {"test_id": "t_sec", "verdict": "reject", "lane": "security"},
+        {"test_id": "t_new", "verdict": "reject", "reasons": ["new nit"]},
+    ]
+}
+LEDGER_SOURCE = {
+    **SOURCE,
+    "round1_ledger": {"failing": ["t_old"], "accepted": ["t_was_ok"]},
+}
+
+
+def test_round2_classifies_blockers_and_demotes_the_rest() -> None:
+    req = build_correction_request(ROUND2, TRIAGE, LEDGER_SOURCE)
+    assert {f.test_id: f.category for f in req.failures} == {
+        "t_old": "a",
+        "t_was_ok": "b",
+        "t_ac": "c",
+        "t_sec": "d",
+    }
+    assert [f.test_id for f in req.notes] == ["t_new"]
+    d = req.to_dict()
+    assert len(d["failing_tests"]) == 4
+    assert [n["test_id"] for n in d["notes"]] == ["t_new"]
+
+
+def test_no_ledger_is_round1_nothing_demoted() -> None:
+    for source in (SOURCE, {**SOURCE, "round1_ledger": []}):  # non-dict = none
+        req = build_correction_request(ROUND2, TRIAGE, source)
+        assert len(req.failures) == 5
+        assert all(f.category is None for f in req.failures)
+        assert req.notes == [] and req.to_dict()["notes"] == []
+
+
+def test_finding_id_is_stable_and_in_payload() -> None:
+    first = build_correction_request(ROUND2, TRIAGE, SOURCE)
+    second = build_correction_request(ROUND2, TRIAGE, LEDGER_SOURCE)
+    old1 = next(f for f in first.failures if f.test_id == "t_old")
+    old2 = next(f for f in second.failures if f.test_id == "t_old")
+    assert old1.finding_id == old2.finding_id == finding_id("t_old")
+    assert old1.finding_id.startswith("F-")
+    assert old1.to_dict()["finding_id"] == old1.finding_id
+    assert old1.harm == old1.reason == old1.to_dict()["harm"]
+
+
+def test_notes_only_request_is_not_handed_back() -> None:
+    verdicts = {"verdicts": [{"test_id": "t_new", "verdict": "reject"}]}
+    req = build_correction_request(verdicts, None, LEDGER_SOURCE)
+    assert [f.test_id for f in req.notes] == ["t_new"]
+    assert req.nothing_to_hand_back is True
+
+
+def test_renamed_test_matches_round1_by_file_name() -> None:
+    round1 = {
+        "verdicts": [
+            {"test_id": "old-slug", "verdict": "reject", "test_file": "tests/test_x.py"}
+        ]
+    }
+    source = {**SOURCE, "round1_ledger": round1_ledger(round1)}
+    for path in ("tests/test_x.py", "/abs/workspace/tests/test_x.py"):
+        verdicts = {
+            "verdicts": [
+                {"test_id": "new-slug", "verdict": "reject", "test_file": path}
+            ]
+        }
+        req = build_correction_request(verdicts, None, source)
+        assert [f.category for f in req.failures] == ["a"]
+        assert req.notes == []
+
+
+def test_numeric_test_id_does_not_raise() -> None:
+    verdicts = {
+        "verdicts": [
+            {"test_id": 123, "verdict": "reject"},
+            {"test_id": "t_str", "verdict": "reject"},
+            {"test_id": 7, "verdict": "accept"},
+        ]
+    }
+    ledger = round1_ledger(verdicts)
+    assert ledger["failing"] == ["123", "t_str"] and ledger["accepted"] == ["7"]
+    for source in (SOURCE, {**SOURCE, "round1_ledger": ledger}):
+        req = build_correction_request(verdicts, None, source)
+        payload = req.to_dict()["failing_tests"]
+        numeric = next(f for f in payload if f["test_id"] == 123)  # not converted
+        assert numeric["finding_id"] == finding_id("123")
+
+
+def test_render_round2_shows_finding_ids_and_notes() -> None:
+    verdicts = {"verdicts": ROUND2["verdicts"][:1] + ROUND2["verdicts"][-1:]}
+    md = render_fix_request_md(build_correction_request(verdicts, None, LEDGER_SOURCE))
+    assert f"- **Finding:** `{finding_id('t_old')}` (category a)" in md
+    assert "**Failing tests:** 1" in md
+    assert "**Non-blocking notes:** 1" in md
+    assert "## Notes (non-blocking)" in md
+    assert f"### t_new  (`{finding_id('t_new')}`)" in md
+
+
+def test_render_round1_has_finding_id_but_no_category_or_notes() -> None:
+    md = render_fix_request_md(build_correction_request(VERDICTS, TRIAGE, SOURCE))
+    assert f"- **Finding:** `{finding_id('t_bad')}`\n" in md
+    assert "(category" not in md
+    assert "## Notes" not in md and "Non-blocking notes" not in md
+
+
+def test_zero_test_id_keeps_its_identity() -> None:
+    verdicts = {"verdicts": [{"test_id": 0, "verdict": "reject"}]}
+    source = {**SOURCE, "round1_ledger": round1_ledger(verdicts)}
+    (failure,) = build_correction_request(verdicts, TRIAGE, source).failures
+    assert failure.test_id == 0 and failure.finding_id == finding_id(0)
