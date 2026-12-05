@@ -152,7 +152,11 @@ Round 2 (final, on commit after the r1 fixes): NOT READY, 5 findings, all confir
 
 ## Deviations
 
-None yet.
+- Step 6, `scripts/demo/full-pipeline.py`: the lint ratchet rejected the planned form (`E402` +1, `PLR0912` +1, mypy +2). Changed, same behaviour for pass/fail:
+  - the new import carries `# noqa: E402` (the env loop must run before any agent import; the three older imports have the same finding in the baseline);
+  - no separate `if` and log line for a failed triage; the `RESULT:` line now also prints `outcome=` and `halt_reason=` (one branch fewer);
+  - `log` is annotated (`*a: object) -> None`) to offset the `import-not-found` mypy reports for `agents.triager` from `scripts/`, which cannot be fixed in this file.
+- Steps 2 to 6: the listed test cases are written as parametrized tests where they share a body. Every listed case is present.
 
 ## Evidence
 

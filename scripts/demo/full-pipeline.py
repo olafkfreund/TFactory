@@ -29,7 +29,7 @@ for var in (
 
 from agents.planner import schedule_planner
 from agents.tools_pkg.tools import task_control as TC
-from agents.triager import _completion_evidence, _status_verdict
+from agents.triager import _completion_evidence, _status_verdict  # noqa: E402
 from workspaces import snapshot_aifactory_spec  # type: ignore
 
 MODEL = os.environ["TF_MODEL"]
@@ -51,7 +51,7 @@ TERMINAL = {
 }
 
 
-def log(*a):
+def log(*a: object) -> None:
     print(f"[{LABEL} {time.strftime('%H:%M:%S')}]", *a, flush=True)
 
 
@@ -160,11 +160,12 @@ async def main() -> int:
     outcome, halt_reason = _status_verdict(
         final, _completion_evidence(final_doc), final_doc
     )
-    triaged = final in {"triaged", "triaged_empty"}
-    reached = triaged and outcome != "failure"
-    if triaged and not reached:
-        log("triaged, but the completion outcome is failure:", halt_reason)
-    log("RESULT:", "PASS" if reached else "FAIL", f"| final_status={final}")
+    reached = final in {"triaged", "triaged_empty"} and outcome != "failure"
+    log(
+        "RESULT:",
+        "PASS" if reached else "FAIL",
+        f"| final_status={final} outcome={outcome} halt_reason={halt_reason}",
+    )
     return 0 if reached else 1
 
 
