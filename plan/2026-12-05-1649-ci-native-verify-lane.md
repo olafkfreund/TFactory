@@ -47,10 +47,14 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   `github` or no provider, a `repo_slug`, and a 40-hex `source_sha`. Otherwise
   it returns without doing anything.
 - **Policy from the default branch through the API**, never from the local
-  clone or the candidate worktree: `GET /repos/{repo}` for `default_branch`,
-  then `GET /repos/{repo}/contents/.factory.yml?ref=<default_branch>` with
-  `Accept: application/vnd.github.raw+json`. `yaml.safe_load`, 64 KiB cap.
-  Only the top-level `verify` key is read:
+  clone or the candidate worktree: `GET /repos/{repo}` for `default_branch`;
+  `GET /repos/{repo}/contents?ref=<default_branch>` for the root listing;
+  when the listing has an entry named `.factory.yml`,
+  `GET /repos/{repo}/contents/.factory.yml?ref=<default_branch>` with
+  `Accept: application/vnd.github.raw+json`. A 200 listing without the entry
+  is the only accepted proof of "no policy": GitHub answers 404 for content a
+  token may not read. `yaml.safe_load`, 64 KiB cap. Only the top-level
+  `verify` key is read:
 
   ```yaml
   verify:
@@ -73,22 +77,24 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
 
 - **Fail closed once the flag is on and the spec is an eligible GitHub
   spec.** Each of these gives a `blocked` record and an empty Jobs lane
-  entry (no credentials): no token; `GET /repos/{repo}` not 200; the policy
-  read answering anything other than 200 or 404; a transport error; a file
-  over 64 KiB or one that does not parse; a `verify` block that fails
-  validation; any unexpected exception after the eligibility checks. Exactly
-  two outcomes leave today's behaviour: the policy read answers 404, or the
-  parsed policy does not list `ci`.
+  entry (no credentials): no token; `GET /repos/{repo}` not 200; the root
+  listing not 200; the file read not 200 although the listing names it; a
+  transport error; a file over 64 KiB or one that does not parse; a `verify`
+  block that fails validation; any unexpected exception after the
+  eligibility checks. Exactly two outcomes leave today's behaviour: a 200
+  root listing without `.factory.yml`, or a parsed policy that does not list
+  `ci`.
 - **Dispatch** `POST /repos/{repo}/actions/workflows/{workflow}/dispatches`
-  with `{"ref": <default_branch>, "inputs": {"candidate_sha": <source_sha>}}`.
-  The candidate branch name is never sent.
-- **Run identity.** Before dispatch, read the highest existing run id of the
-  workflow (`.../runs?per_page=1`, 0 when none). After dispatch, poll
-  `.../runs?event=workflow_dispatch&branch=<default_branch>&per_page=20` for
-  the lowest id above that baseline whose `display_title` contains the
-  candidate commit. GitHub does not expose dispatch inputs on a run, so the
-  trusted workflow must set `run-name` to include
-  `${{ inputs.candidate_sha }}`. Bound: 120 s.
+  with `{"ref": <default_branch>, "inputs": {"candidate_sha": <source_sha>},
+  "return_run_details": true}`. The candidate branch name is never sent.
+- **Run identity.** The answer must be 200 with an integer
+  `workflow_run_id`; that id is the run. No list of runs is searched, so a
+  concurrent dispatch for the same commit cannot be picked up. 2xx without
+  the id: `blocked`, reason `dispatch returned no run id`. Later request
+  paths are built from the id; URLs in the answer are never fetched. GitHub
+  does not expose dispatch inputs on a run, so the trusted workflow must set
+  `run-name` to include `${{ inputs.candidate_sha }}`; the trust check below
+  reads it from `display_title`.
 - **Poll** `GET /repos/{repo}/actions/runs/{id}` until `status` is
   `completed`. Bound: `TFACTORY_CI_NATIVE_TIMEOUT_S`, default 1800; interval
   15 s.
@@ -118,8 +124,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   | ------ | ---- |
   | `passed` | trusted run completed, every required job `success`, JUnit present and parsed, `tests > 0`, no failures or errors |
   | `failed` | trusted run completed and a required job is missing or not `success`, or JUnit is missing, unreadable, empty, or reports failures or errors |
-  | `blocked` | no token; policy unreadable or invalid; dispatch not 2xx (401, 403, 404, 422, others) or transport error; run still `waiting` at the deadline; an approval rejected; trust check failed |
-  | `timeout` | no run for the candidate commit within 120 s; run still queued or in progress at the deadline |
+  | `blocked` | no token; policy unreadable or invalid; dispatch not 2xx (401, 403, 404, 422, others), 2xx without a run id, or transport error; run still `waiting` at the deadline; an approval rejected; trust check failed |
+  | `timeout` | run still queued or in progress at the deadline |
 
   `reason` is a fixed short string plus a status code or a job name. Never a
   response body, header or URL with a query string.
@@ -145,11 +151,12 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   under `ci_run`, into the durable job-state row's `result`, and into the
   triage report. No existing key is reused; commit-status signals are not
   touched.
-- **Rerun.** The policy is fetched and the Jobs lane entry is set on every
-  run. Only after that: when `findings/ci_lane.json` already holds
-  `ci_run.status` `passed` for the same `sha` and the same `workflow`, its
-  `ci_run` is kept, `jobs_lane` is rewritten from the fresh policy, and
-  nothing is dispatched.
+- **No reuse.** Every evaluation fetches the policy and dispatches again. A
+  stored record is never read to skip a dispatch: the findings file is
+  writable by the repository's `build:` steps.
+- **In-memory result.** The lane keeps the current `ci_run` in a module-level
+  mapping keyed by the resolved spec directory. The job-state row is written
+  from that copy only; the report prefers it and falls back to the file.
 - **Durable row.** `ci_run` reaches the job-state row's `result` only in
   verify-Job mode. The in-pod terminal writer in
   `apps/web-server/server/services/agent_service.py` passes no `result` and
@@ -176,7 +183,15 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   test-target spec is kept only when every ref it carries (`ref`, plus
   `username_ref` and `totp_ref` when set) is in the set; a cloud provider is
   resolved only when `cloud:<provider>` is in the set. The existing
-  hermetic-lane and egress gates stay.
+  hermetic-lane and egress gates stay. The entry is scoped to one
+  evaluation: the lane's first action, before the flag check, removes any
+  entry for the spec directory.
+- **Known gap, not closed here.** `provider`, `repo_slug` and `source_sha`
+  come from `context/source.json` in the workspace, which the candidate's
+  host-run `build:` commands can rewrite before a later evaluation. That can
+  make a rerun skip the lane and its gate, which gives today's behaviour. It
+  needs isolated build steps or an identity kept outside the workspace, and
+  an owner decision. Do not try to fix it in this PR.
 - **One call site**: `run_evaluator`, after the services gate.
 
 ## Steps
@@ -186,29 +201,36 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - Public surface, used by later steps:
      `async def maybe_run_ci_native_lane(spec_dir: Path, *, transport: httpx.AsyncBaseTransport | None = None, sleep=asyncio.sleep) -> dict | None`
      (returns the written document, or `None` when it did nothing; never
-     raises), `def read_ci_run(spec_dir: Path) -> dict | None` (the `ci_run`
-     object from `findings/ci_lane.json`, `None` when absent or unreadable),
+     raises),
+     `def read_ci_run(spec_dir: Path, *, memory_only: bool = False) -> dict | None`
+     (the `ci_run` this process recorded for the spec directory; when there
+     is none and `memory_only` is false, the `ci_run` object from
+     `findings/ci_lane.json`; `None` when absent or unreadable),
      `def report_section(spec_dir: Path) -> str` (Markdown starting with
      `## CI-native lane`, empty string when there is no record).
-   - Order inside `maybe_run_ci_native_lane`, in two phases.
-     Phase A, eligibility, returns `None` with no side effect: flag check
-     (`os.environ.get("TFACTORY_CI_NATIVE_LANE") == "1"`); read
-     `context/source.json`; `provider` is GitHub
-     (`repo_ref.is_github`), `repo_slug` present, `source_sha` is 40 hex.
+   - Order inside `maybe_run_ci_native_lane`.
+     First, unconditionally: remove this spec directory's entries, both the
+     Jobs lane entry
+     (`tools.runners.sandbox_credentials.set_jobs_lane_policy(spec_dir, None)`)
+     and the module's own in-memory `ci_run`.
+     Phase A, eligibility, returns `None` with no further side effect: flag
+     check (`os.environ.get("TFACTORY_CI_NATIVE_LANE") == "1"`); read
+     `context/source.json`; `provider` is GitHub (`repo_ref.is_github`),
+     `repo_slug` present, `source_sha` is 40 hex.
      Phase B, fail closed, starts here: token from
-     `os.environ.get("GITHUB_TOKEN")`; `GET /repos/{repo}`; policy read and
-     validation. Policy 404 or no `ci` lane: return `None`, no file, no gate
-     entry. Otherwise call
-     `tools.runners.sandbox_credentials.set_jobs_lane_policy(spec_dir, refs)`
-     (empty set when the lane is not allowed) **before** any dispatch; then
-     rerun reuse; then the sequence in the decisions above; write
+     `os.environ.get("GITHUB_TOKEN")`; `GET /repos/{repo}`; root listing;
+     policy read and validation. A 200 listing without `.factory.yml`, or a
+     policy without the `ci` lane: return `None`, no file, no entry.
+     Otherwise call `set_jobs_lane_policy(spec_dir, refs)` (empty set when
+     the lane is not allowed) **before** the dispatch; then the sequence in
+     the decisions above; store the `ci_run` in memory; write
      `findings/ci_lane.json`; `write_status_patch(spec_dir, "ci_native_lane",
      ci_run=<record>)` from `agents.workspace_status`.
      Until step 2 lands the setter does not exist: import it lazily inside
      the function and, in this step's tests, monkeypatch
      `tools.runners.sandbox_credentials.set_jobs_lane_policy` with
-     `raising=False` to a recorder. Step 3 removes nothing; it adds the
-     round-trip test against the real setter.
+     `raising=False` to a recorder. Step 3 adds the round-trip test against
+     the real setter.
    - The client: a `@dataclass` with `_token: str = field(repr=False)`,
      `_base_url = "https://api.github.com"`, `_transport`, and an
      `httpx.AsyncClient` built exactly like
@@ -228,15 +250,23 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - Tests, all with `httpx.MockTransport`, `sleep` replaced by a no-op
      coroutine, a `tmp_path` spec dir holding `context/source.json` and
      `status.json`, and `monkeypatch.setenv`:
-     1. flag unset: the transport handler is never called, no file;
-     2. policy 404, and policy without `ci` in lanes: no `POST`, no file;
+     1. flag unset: the transport handler is never called, no file, and the
+        recorder saw only `set_jobs_lane_policy(spec_dir, None)`;
+     2. root listing 200 without `.factory.yml`, and a policy without `ci`
+        in lanes: no `POST`, no file, no entry set; a root listing that
+        answers 404, and a listing that names the file while the file read
+        answers 404: `blocked` with the empty set;
      3. happy path: the `POST` body's `ref` is the default branch, the
         candidate branch name (`source_branch` in `source.json`) appears in no
-        request URL or body, `inputs.candidate_sha` is `source_sha`, status
+        request URL or body, `inputs.candidate_sha` is `source_sha`,
+        `return_run_details` is `true`, the run polled is the
+        `workflow_run_id` from the answer and no `.../runs?` list request is
+        made, status
         `passed`, the record has every field above, `status.json` has
         `ci_run`;
-     4. a new run whose `display_title` holds a different commit is not
-        accepted: `timeout`, reason `no run for candidate sha`;
+     4. the run's `display_title` holds a different commit: `blocked`; the
+        dispatch answers 204, or 200 without `workflow_run_id`: `blocked`,
+        reason `dispatch returned no run id`;
      5. the final run object has another `path` or `head_branch`: `blocked`;
         `path` `.github/workflows/factory-verify.yml@main` (the shape in
         GitHub's documented response) is accepted with default branch
@@ -244,8 +274,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      6. required job absent, and required job `failure`: `failed`;
      7. JUnit artifact absent: `failed`; JUnit with `failures="1"`: `failed`;
      8. dispatch 403 and 404: `blocked`, no run lookups after the `POST`;
-     9. run `waiting` until the deadline: `blocked`; approvals with
-        `rejected`: `blocked`;
+     9. run `waiting` until the deadline: `blocked`; run `in_progress` until
+        the deadline: `timeout`; approvals with `rejected`: `blocked`;
      10. policy read 500, repository read 404, a transport error
          (`httpx.ConnectError` raised by the handler), invalid YAML, and
          `GITHUB_TOKEN` unset: each `blocked`, `jobs_lane.allowed` false, and
@@ -259,17 +289,22 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
          `http://` location is refused (`failed`, JUnit unreadable);
      13. the token string is absent from `repr(client)` and from the text of
          `findings/ci_lane.json`;
-     14. rerun with an existing `passed` record for the same `sha` and
-         workflow: the policy is fetched again, the gate entry is set from
-         the fresh policy, `jobs_lane` in the file is rewritten, and there is
-         no `POST`;
+     14. an existing `passed` record for the same `sha` in
+         `findings/ci_lane.json` does not stop a new dispatch; after a run,
+         overwriting the file with another status leaves
+         `read_ci_run(spec_dir, memory_only=True)` unchanged; a second call
+         in the same process that finds no policy leaves
+         `read_ci_run(spec_dir, memory_only=True)` as `None` and the
+         recorder's last call is `(spec_dir, None)`;
      15. `report_section` returns `""` without a record and names the status,
          run URL, jobs and JUnit counts with one.
    → verify by
    `cd apps/backend && env -u PYTHONPATH PYTHONPATH=. .venv/bin/python -m pytest ../../tests/test_ci_native_lane.py -q`
    (all pass) and `ruff check` plus `ruff format --check` on both files.
    Deps: none
-   Traps: the repository security gate rejects `xml.etree` (ruff S314; see
+   Traps: count the poll deadline in sleep intervals
+   (`ceil(timeout / interval)` polls), not wall-clock time, so a test with a
+   no-op `sleep` ends at once and no test waits. The repository security gate rejects `xml.etree` (ruff S314; see
    `apps/backend/agents/nix_env.py:1425-1430`), so parse only through
    `agents.safe_xml.fromstring`. `agents.safe_xml` qualifies namespaced tags
    as `{uri}local`; match `testsuite` on the local name. Read the zip from
@@ -345,7 +380,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      uses.
    - `apps/backend/agents/verify_pipeline.py:166-169` (`_record_terminal`):
      inside the existing `if spec_dir is not None:`, set
-     `result["ci_run"] = read_ci_run(spec_dir)` when it is not `None`.
+     `result["ci_run"] = read_ci_run(spec_dir, memory_only=True)` when it is
+     not `None`. The Job runs the evaluator and this write in one process
+     (`verify_pipeline.py:89` and `:343-344`), so the in-memory copy is there.
    - `apps/backend/agents/verify_dispatch.py:210-260`
      (`_SDK_PASSTHROUGH_ENV`): append `"TFACTORY_CI_NATIVE_LANE"` and
      `"TFACTORY_CI_NATIVE_TIMEOUT_S"`. Do not add them to
@@ -361,14 +398,35 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      lines 686-700: with both variables set, both appear as plain `value`
      entries in the Job env; (c) in `tests/test_verify_pipeline.py`, extend
      the `_record_with_store` helper at lines 89-107 with an optional
-     `spec_dir` and assert `result["ci_run"]` equals the record for a spec
-     directory that has one, and that `result` has no `ci_run` key without
-     one; (d)
+     `spec_dir` and assert `result["ci_run"]` equals the in-memory record
+     after a lane run, stays equal after `findings/ci_lane.json` is
+     overwritten, and that `result` has no `ci_run` key when only the file
+     exists; (e) in `tests/test_ci_native_lane.py`, two evaluations in one
+     process: the first sets an allowlist, the second finds no policy, and
+     `resolve_test_target_credentials` is then unrestricted; (d)
      `_render_and_write_report`'s output: with a record,
      `findings/triage_report.md` contains `## CI-native lane`; without one it
      does not. If calling `_render_and_write_report` directly needs more than
      its positional report inputs, test `report_section` plus a source check
-     that the triager calls it, and record that under `## Deviations`.
+     that the triager calls it, and record that under `## Draft review
+
+Codex plan review, read-only, from the CLI (`codex exec --sandbox read-only`),
+two rounds, both ending NOT READY. Review output is advice, not approval.
+
+- Round 1: six findings, all accepted. The spec went back to draft, was
+  revised and re-approved; the plan was revised.
+- Round 2: five findings. Four accepted and fixed in the spec and the plan.
+  One blocker is not fixed: repository identity is read from the workspace,
+  which the candidate's host-run `build:` steps can rewrite. It is recorded
+  under "Known gap" above and in the spec's risks, and goes to the owner.
+- Round 1 items the reviewer rechecked in round 2: F1, F3 and F6 closed; F2,
+  F4 and F5 were reopened as round 2 F2, F1 and F3/F4 and handled there.
+- No third round was run (limit of two). The round 2 fixes have therefore not
+  been seen by the reviewer.
+- Unverified by the reviewer and by the planner: that the listed test suites
+  pass after the change, and a live dispatch against GitHub.
+
+## Deviations`.
    → verify by
    `cd apps/backend && env -u PYTHONPATH PYTHONPATH=. .venv/bin/python -m pytest ../../tests/test_ci_native_lane.py ../../tests/test_verify_dispatch.py ../../tests/test_sandbox_credentials.py ../../tests/test_verify_pipeline.py ../../tests/test_triage_report.py ../../tests/test_triager.py ../../tests/test_evaluator.py -q`
    (all pass). `tests/test_verify_dispatch.py` imports `server.*`; if it
@@ -469,12 +527,12 @@ the pre-commit hooks; never `--no-verify`.
 
 ## Rollback
 
-Unset `TFACTORY_CI_NATIVE_LANE` (the default): from the next evaluator run
-no dispatch happens and no Jobs lane entry is set, because the entry lives in
-process memory and is only ever set by the lane. Reports and job-state rows
-written while the flag was on keep their `ci_run` evidence, and a spec that
-still has `findings/ci_lane.json` shows it in a later report; that file
-grants or denies nothing. To remove the code, revert the PR's merge commit;
+Unset `TFACTORY_CI_NATIVE_LANE` (the default): from the next evaluation no
+dispatch happens and no Jobs lane entry exists, because the lane removes the
+spec's entry before it checks the flag. Reports and job-state rows written
+while the flag was on keep their `ci_run` evidence, and a spec that still has
+`findings/ci_lane.json` shows it in a later report; that file grants or
+denies nothing. To remove the code, revert the PR's merge commit;
 there is no data migration.
 
 ## Deviations
@@ -487,4 +545,16 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex-plan r1: 6 findings
+- codex-plan r1 F1 [blocker] allowed names are not bound to trusted refs; the name-to-ref map comes from the candidate worktree => fixed (ab6ae986, 3439506e: `jobs.secrets` lists refs; resolvers compare refs)
+- codex-plan r1 F2 [blocker] a workspace file is used as the authorization boundary while host-run build steps can change it => fixed (ab6ae986, 3439506e: decision held in process memory)
+- codex-plan r1 F3 [blocker] exact `path` match rejects GitHub's `...yml@main` shape => fixed (3439506e: optional `@<default>` suffix, production-shaped fixture)
+- codex-plan r1 F4 fail-closed instructions conflict before opt-in is known => fixed (3439506e: phase A / phase B order)
+- codex-plan r1 F5 flag-off rollback and rerun reuse keep a stale grant => fixed (this commit: entry cleared first on every evaluation, no reuse)
+- codex-plan r1 F6 Job env forwarding and durable-result test missing => fixed (3439506e: `_SDK_PASSTHROUGH_ENV`, tests b and c in step 3)
+- codex-plan r2: 5 findings
+- codex-plan r2 F1 [blocker] a 404 on the policy file is not proof of absence => fixed (this commit: 200 root listing without the entry is the only proof)
+- codex-plan r2 F2 [blocker] repository identity still comes from workspace `context/source.json`, writable by host-run build steps => rejected: not fixable inside this slice; the whole pipeline trusts that file and closing it needs isolated build steps or an identity outside the workspace. Recorded as a known gap in the plan and the spec's risks; the outcome of the bypass is today's behaviour. Needs an owner decision and a follow-up issue.
+- codex-plan r2 F3 the grant survives into a later evaluation in the same process => fixed (this commit: lane removes the entry before the flag check; test e in step 3)
+- codex-plan r2 F4 the findings file can suppress a dispatch and feed the durable row => fixed (this commit: no reuse; row written from the in-memory copy)
+- codex-plan r2 F5 run discovery can attach another dispatch's run => fixed (this commit: `return_run_details`, run id from the dispatch answer)
