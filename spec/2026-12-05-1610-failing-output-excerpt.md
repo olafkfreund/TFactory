@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1610
 intent: intent/2026-12-05-1610-failing-output-excerpt.md
 ---
@@ -19,6 +19,7 @@ Take the issue's second option: a deterministic excerpt appended after the judge
 2. **Hook** in `_enrich_evaluator_verdicts` (`evaluator.py`), right after the `enrich_verdicts(...)` call. For each verdict dict, look up its bundle by `test_id` and, when the helper returns an excerpt, call `add_system_reason(verdict, f"failing run output: {excerpt}")`.
    - This function is the one place both the first judge pass (`_run_evaluator_session`) and the regeneration pass (`_judge_replacements`) go through with the bundles in scope, so both get the line with their own evidence.
    - It runs after `enrich_verdicts` because the #629 classifier there replaces all reasons with `set_system_reasons`; appending earlier would lose the excerpt.
+   - A verdict whose `test_id` is not a string is skipped (the validator allows it; a list would be unhashable), the same guard `enrich_verdicts` uses.
    - It is wrapped like the contract-scope block below it: an exception is logged and swallowed unless `strict=True`.
 3. **No renderer change.** `agents.confidence.reason_lines` already tags the line `system`; `triage_report._candidate_md_block` prints it as `measured:` and `handback/request.py` sends it as `{"text", "source": "system"}`. Neither `handback-triage-contract.v1.schema.json` nor `evaluator_verdicts.py` caps the number or length of reasons (checked: no `maxItems`/`maxLength` on reasons).
 4. **Tests** added to `tests/test_run_output_persistence.py`, reusing its `_Bundle` stand-in.
@@ -36,7 +37,8 @@ The line says "failing run output", not "this test's failure": in lanes where on
 
 ## Risks
 
-- Publication policy: the excerpt goes where reasons already go (triage report, PR comment, hand-back). That is the policy #892 set when it appended `failure_detail`, an unscrubbed exception line from the same tails, to reasons; the excerpt is stricter because it is scrubbed with `scrub_log_text` first. `scrub_log_text` masks key-shaped secrets and `KEY=value` assignments; a bare secret printed with no key name (`Error: s3cr3tvalue`) is not recognisable by it and would be published, as it would be through `failure_detail` today. Accepted as the existing residual risk, not widened in kind; flagged to the owner in the PR.
+- Publication policy (owner must acknowledge before merge): the excerpt goes where reasons already go — triage report, PR comment, hand-back, the regeneration brief, the replacement judge's prompt and the copied original row in `verdicts.json`. This **widens** what is published: today the only output line in reasons is `failure_detail` (#892), which extracts `ImportError`/`ModuleNotFoundError` lines only. The excerpt is scrubbed with `scrub_log_text`, which masks key-shaped secrets and `KEY=value` assignments; a bare secret printed with no key name (`Error: s3cr3tvalue`) is not recognisable and would be published. The issue asks for exactly this output beside the rationale, so the design keeps it; the residual risk is the owner's to accept at PR review.
+- Hand-back Markdown joins all measured reasons on one line with `; ` (`handback/render.py:28`). If an earlier measured reason holds an odd number of backticks, it can pair with the excerpt's opening backtick and the excerpt is no longer a code span there. The PR comment renders each reason as its own list item and is not affected. Fixing the join belongs to `handback/render.py` and is left out; the hand-back is read by AIFactory's fixer, not rendered publicly.
 - Shared-run lanes may quote another test's failure line in the excerpt. Mitigated by the label; `lane_runs.json` has the full tail.
 - The regeneration brief (`Rejection reasons: ...`) and `regeneration_plan` rows now include the excerpt. It is scrubbed and bounded; it gives the regenerator real output, but it is new prompt input for that pass.
 - `triager._extract_candidate_ac` falls back to the first reason starting with `AC`. The fixed prefix `failing run output:` keeps the new line from matching.
@@ -45,6 +47,6 @@ The line says "failing run output", not "this test's failure": in lanes where on
 
 ## Verification
 
-- New unit tests: a failing Go-style run (`--- FAIL: TestRunTotal` plus an assertion line) with a model reason claiming duplicate `_tfgen1_test.go` declarations gains exactly one `system` reason quoting the `--- FAIL` line; `reasons_source` stays aligned; a secret assignment on a quoted line is masked while the line is kept; a passing test gains nothing; the line is bounded; output without markers falls back to its last lines; the excerpt survives the #629 classifier replacing the model reasons; Markdown in the output stays inside one code span.
+- New unit tests: a failing Go-style run (`--- FAIL: TestRunTotal` plus an assertion line) with a model reason claiming duplicate `_tfgen1_test.go` declarations gains exactly one `system` reason quoting the `--- FAIL` line; `reasons_source` stays aligned; a secret assignment on a quoted line is masked while the line is kept; a passing test gains nothing; the line is bounded; output without markers falls back to its last lines; the excerpt survives the #629 classifier replacing the model reasons; Markdown in the output stays inside one code span in the rendered report; a row with a non-string `test_id` does not stop later rows; with several runs the first failing one is used, stdout before stderr, at most three lines.
 - `apps/backend/.venv/bin/pytest tests/test_run_output_persistence.py tests/test_reason_provenance.py tests/test_triage_report.py tests/test_triager.py tests/test_evaluator.py tests/test_evaluator_regeneration.py tests/test_verdict_vote.py -q` passes from the repo root.
 - `ruff check` and `ruff format --check` on the two touched files.
