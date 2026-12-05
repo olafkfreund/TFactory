@@ -9,6 +9,7 @@ from agents.handback.loop import (
     failure_signature,
     max_cycles,
     read_loop_state,
+    read_round1_ledger,
     record_cycle,
 )
 
@@ -113,3 +114,82 @@ def test_record_then_read_round_trip(tmp_path) -> None:
 
 def test_read_loop_state_missing_source_is_safe(tmp_path) -> None:
     assert read_loop_state(tmp_path) == (0, None)
+
+
+# ── #1648: round-1 ledger + blocker-only fingerprint ─────────────────────
+
+ROUND1 = {
+    "verdicts": [
+        {"test_id": "t_bad", "verdict": "reject", "test_file": "tests/b.py"},
+        {"test_id": "t_also", "verdict": "reject", "test_file": "tests/a.py"},
+        {"test_id": "t_ok", "verdict": "accept", "file": "tests/ok.py"},
+        {"test_id": "t_flag", "verdict": "flag"},
+    ]
+}
+OTHER = {"verdicts": [{"test_id": "t_new", "verdict": "reject"}]}
+ROUND1_LEDGER = {
+    "failing": ["t_also", "t_bad"],
+    "accepted": ["t_ok"],
+    "failing_files": ["tests/a.py", "tests/b.py"],
+    "accepted_files": ["tests/ok.py"],
+}
+
+
+def _source(tmp_path) -> dict:
+    return json.loads((tmp_path / "context" / "source.json").read_text())
+
+
+def test_record_cycle_writes_ledger_once(tmp_path) -> None:
+    _seed_source(tmp_path)
+    record_cycle(tmp_path, cycle=1, failure_signature={"t_bad"}, verdicts=ROUND1)
+    assert _source(tmp_path)["round1_ledger"] == ROUND1_LEDGER
+    assert read_round1_ledger(tmp_path) == ROUND1_LEDGER
+    # Never overwritten: not by a second cycle-1 write, not by round 2.
+    record_cycle(tmp_path, cycle=1, failure_signature={"t_new"}, verdicts=OTHER)
+    record_cycle(tmp_path, cycle=2, failure_signature={"t_new"}, verdicts=OTHER)
+    assert _source(tmp_path)["round1_ledger"] == ROUND1_LEDGER
+
+
+def test_record_cycle_writes_no_ledger_after_round1_or_without_verdicts(
+    tmp_path,
+) -> None:
+    _seed_source(tmp_path)  # legacy: no ledger
+    record_cycle(tmp_path, cycle=2, failure_signature={"t_bad"}, verdicts=ROUND1)
+    record_cycle(tmp_path, cycle=1, failure_signature={"t_bad"})
+    assert "round1_ledger" not in _source(tmp_path)
+
+
+def test_read_round1_ledger_absent_or_malformed_is_none(tmp_path) -> None:
+    assert read_round1_ledger(tmp_path) is None  # missing file
+    _seed_source(tmp_path)
+    assert read_round1_ledger(tmp_path) is None  # missing key
+    _seed_source(tmp_path / "bad", round1_ledger=["t_bad"])
+    assert read_round1_ledger(tmp_path / "bad") is None  # not a dict
+
+
+def test_failure_signature_with_ledger_counts_blockers_only() -> None:
+    verdicts = {
+        "verdicts": [
+            {"test_id": "t_bad", "verdict": "reject"},  # category a
+            {"test_id": "t_new", "verdict": "reject"},  # note
+        ]
+    }
+    assert failure_signature(verdicts, ROUND1_LEDGER) == {"t_bad"}
+    assert failure_signature(verdicts) == {"t_bad", "t_new"}  # unchanged
+    assert failure_signature(OTHER, ROUND1_LEDGER) == set()
+    d = decide_loop(cycle=1, current_failures=set(), previous_failures={"x"}, cap=2)
+    assert d.action == "passed" and d.reason == "no blocking failures remain"
+
+
+def test_record_cycle_mixed_numeric_and_string_ids(tmp_path) -> None:
+    _seed_source(tmp_path)
+    verdicts = {
+        "verdicts": [
+            {"test_id": 123, "verdict": "reject"},
+            {"test_id": "t_bad", "verdict": "reject"},
+        ]
+    }
+    record_cycle(tmp_path, cycle=1, failure_signature={123, "t_bad"}, verdicts=verdicts)
+    data = _source(tmp_path)
+    assert data["last_failure_signature"] == [123, "t_bad"]
+    assert data["round1_ledger"]["failing"] == ["123", "t_bad"]

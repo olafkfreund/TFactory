@@ -40,6 +40,11 @@ set — never improvise it:
 | has failures | under cap | same tests still fail | **stuck** → stop (no progress) |
 | has failures | under cap | different/fewer failures | **retest** → hand back + re-run |
 
+From round 2, only rejects in the frozen review scope count as failures: still
+failing since round 1, broken by the repair, tied to an acceptance criterion,
+or in the security lane. Other rejects are listed as non-blocking notes in the
+hand-back.
+
 Cap defaults to **2** (override `TFACTORY_HANDBACK_MAX_CYCLES`).
 
 ## Procedure (one cycle)
@@ -60,21 +65,25 @@ Read the latest run + loop state and decide, in one shot:
 cd apps/backend && python - <<'PY'
 import json, sys
 from pathlib import Path
-from agents.handback.loop import failure_signature, read_loop_state, decide_loop
+from agents.handback.loop import (
+    decide_loop, failure_signature, read_loop_state, read_round1_ledger,
+)
 
 spec = Path("<spec_dir>")
 verdicts = json.loads((spec / "findings" / "verdicts.json").read_text())
 cycle, prev = read_loop_state(spec)
-cur = failure_signature(verdicts)
+cur = failure_signature(verdicts, read_round1_ledger(spec))
 d = decide_loop(cycle=cycle, current_failures=cur, previous_failures=prev)
 print(json.dumps({"action": d.action, "reason": d.reason, "cycle": cycle,
-                  "current": sorted(cur)}))
+                  "current": sorted(cur, key=str)}))
 PY
 ```
 
 ### 3. Act on the decision
 
-- **passed** → stop the loop. Report: tests are green, the feature is fixed.
+- **passed** → stop the loop. Report: no blocking failures remain. If
+  `findings/triage_report.md` still lists rejects, they were demoted to
+  non-blocking notes: report them, do not fix them.
 - **stuck** → stop the loop. Report the reason (cap hit, or no progress) and
   surface `findings/triage_report.md` so a human can take over.
 - **retest** →
@@ -84,12 +93,15 @@ PY
      cd apps/backend && python -m agents.handback <spec_dir> --send
      python - <<'PY'
      from pathlib import Path
-     from agents.handback.loop import failure_signature, read_loop_state, record_cycle
+     from agents.handback.loop import (
+         failure_signature, read_loop_state, read_round1_ledger, record_cycle,
+     )
      import json
      spec = Path("<spec_dir>")
-     cur = failure_signature(json.loads((spec/"findings"/"verdicts.json").read_text()))
+     verdicts = json.loads((spec/"findings"/"verdicts.json").read_text())
+     cur = failure_signature(verdicts, read_round1_ledger(spec))
      cycle, _ = read_loop_state(spec)
-     record_cycle(spec, cycle=cycle + 1, failure_signature=cur)
+     record_cycle(spec, cycle=cycle + 1, failure_signature=cur, verdicts=verdicts)
      PY
      ```
   2. Wait for AIFactory's QA Fixer to finish — poll `mcp__aifactory__task_status`

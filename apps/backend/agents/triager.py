@@ -837,6 +837,23 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
     return {k: status[k] for k in keys if k in status}
 
 
+def _completion_evidence(status: dict[str, Any]) -> CompletionEvidence:
+    """The verdict counts `_status_verdict` judges, read from status.json."""
+    _verdicts = int(status.get("verdicts_count") or 0)
+    return {
+        "proof_kind": "tests",
+        "verdicts": _verdicts,
+        # #1260: the accept count, which is what "did this evaluate anything"
+        # asks. `committed_count` now reads 0 when delivery failed, and a
+        # delivery failure must not be laundered into `no_evidence`.
+        "accepted": int(
+            status.get("accepted_count") or status.get("committed_count") or 0
+        ),
+        "flagged": int(status.get("flagged_count") or 0),
+        "rejected": int(status.get("rejected_count") or 0),
+    }
+
+
 def _build_completion_envelope(
     spec_dir: Path, status: dict, *, archived: bool = False
 ) -> CompletionEnvelope:
@@ -862,19 +879,7 @@ def _build_completion_envelope(
     # `status` (its state machine + handback read it) and we deliberately do NOT
     # treat all-flagged as a failure — `flag` means "needs human attention" by
     # design and drives the handback loop, which is a valid non-failure outcome.
-    _verdicts = int(status.get("verdicts_count") or 0)
-    evidence: CompletionEvidence = {
-        "proof_kind": "tests",
-        "verdicts": _verdicts,
-        # #1260: the accept count, which is what "did this evaluate anything"
-        # asks. `committed_count` now reads 0 when delivery failed, and a
-        # delivery failure must not be laundered into `no_evidence`.
-        "accepted": int(
-            status.get("accepted_count") or status.get("committed_count") or 0
-        ),
-        "flagged": int(status.get("flagged_count") or 0),
-        "rejected": int(status.get("rejected_count") or 0),
-    }
+    evidence = _completion_evidence(status)
     outcome, halt_reason = _status_verdict(status_value, evidence, status)
     # Token ceiling (#1510): stopped for cost, whatever verdicts it wrote.
     ceiling = None if archived else ceiling_exceeded(spec_dir)

@@ -191,6 +191,7 @@ async def aifactory_complete(
         decide_loop,
         failure_signature,
         read_loop_state,
+        read_round1_ledger,
         record_cycle,
     )
     from agents.handback.rerun import rerun_pipeline
@@ -198,7 +199,8 @@ async def aifactory_complete(
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
     verdicts = _read_json(spec_dir / "findings" / "verdicts.json") or {}
-    current = failure_signature(verdicts)
+    # From round 2 only rejects in the frozen round-1 scope count (#1648).
+    current = failure_signature(verdicts, read_round1_ledger(spec_dir))
     cycle, previous = read_loop_state(spec_dir)
     decision = decide_loop(
         cycle=cycle, current_failures=current, previous_failures=previous
@@ -220,7 +222,9 @@ async def aifactory_complete(
             "task_id": task_id,
         }
 
-    record_cycle(spec_dir, cycle=cycle + 1, failure_signature=current)
+    record_cycle(
+        spec_dir, cycle=cycle + 1, failure_signature=current, verdicts=verdicts
+    )
     result = rerun_pipeline(
         resolved_id, spec_id, lane=payload.lane, root=_resolve_workspace_root()
     )

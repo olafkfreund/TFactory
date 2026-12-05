@@ -169,6 +169,48 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
+_OUTCOME_COUNT_KEYS = (
+    "verdicts_count",
+    "accepted_count",
+    "committed_count",
+    "flagged_count",
+    "rejected_count",
+    "source_suites_passed",
+)
+
+
+def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
+    """``{"outcome": ...}`` for a finished task, or ``{}`` when unknown."""
+    # The portal must colour by the envelope's rule, not by raw status (#1706).
+    # Non-terminal statuses are skipped: `_status_verdict` maps them to failure.
+    if "verdicts_count" not in status_doc:
+        return {}
+    for key in _OUTCOME_COUNT_KEYS:
+        value = status_doc.get(key)
+        # `int(x or 0)` downstream would turn [] or "" into 0; bool and float
+        # (1e309 parses to inf) are not counts either.
+        if value is not None and type(value) is not int:
+            return {}
+    try:
+        from agents.triager import (  # noqa: PLC0415 - triager is heavy
+            _TERMINAL_STATUSES,
+            _completion_evidence,
+            _status_verdict,
+        )
+    except ImportError:
+        return {}
+    status_value = status_doc.get("status")
+    if not (isinstance(status_value, str) and status_value in _TERMINAL_STATUSES):
+        return {}
+    try:
+        outcome, _ = _status_verdict(
+            status_value, _completion_evidence(status_doc), status_doc
+        )
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    return {"outcome": outcome}
+
+
 def _summary_row(status_path: Path) -> dict[str, Any]:
     """Pluck the public fields from a status.json for the list response.
 
@@ -225,6 +267,7 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
         if isinstance(aifactory_src, dict)
         else {},
         **extra,
+        **_derived_outcome(status_doc),
     }
 
 
@@ -389,6 +432,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
         "project_id": project_id,
         "spec_id": spec_id,
         "status_json": status_doc,
+        **_derived_outcome(status_doc),
         # The commit the spec's worktree was pinned to, i.e. what was tested.
         # AIFactory's merge gate compares it to the PR head (AIFactory#1766).
         "source_sha": source_doc.get("source_sha") or None,

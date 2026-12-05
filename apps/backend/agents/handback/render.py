@@ -54,22 +54,37 @@ def render_fix_request_md(request: CorrectionRequest) -> str:
         f"- **Spec:** `{task_id}`",
         f"- **Failing tests:** {len(request.failures)}",
         f"- **Source:** {request.source_kind}",
-        "",
     ]
+    if request.notes:
+        lines.append(f"- **Non-blocking notes:** {len(request.notes)}")
+    lines.append("")
 
     if request.failures:
         lines += ["## Failures", ""]
         for i, f in enumerate(request.failures, start=1):
             loc = f"`{f.test_file}`" if f.test_file else "(file unknown)"
             lane = f", lane: {f.lane}" if f.lane else ""
+            category = f" (category {f.category})" if f.category else ""
             lines += [
                 f"### {i}. {f.test_id}  ({loc}{lane})",
                 "",
                 f"- **Verdict:** {f.verdict}",
+                f"- **Finding:** `{f.finding_id}`{category}",
                 f"- **Acceptance criterion:** {f.acceptance_criterion or '—'}",
                 *_reason_md(f),
                 "",
             ]
+
+    if request.notes:
+        lines += [
+            "## Notes (non-blocking)",
+            "",
+            "> New in this round and outside the frozen review scope. Reported",
+            "> for information only: do not fix them in this correction.",
+            "",
+        ]
+        for f in request.notes:
+            lines += [f"### {f.test_id}  (`{f.finding_id}`)", "", *_reason_md(f), ""]
 
     if request.visual_plan:
         lines += [
