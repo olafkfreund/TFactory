@@ -252,6 +252,8 @@ Unverified by the reviewer in both rounds: the full pytest run (its sandbox had 
 - Steps 1 and 2, tests: the `LIMIT = 100` / `LIMIT + 1` source is one module constant (`_LIMIT_PLUS_ONE`) used by the three tests that share it, and the four `test_shadowed_name_is_not_folded` cases carry `ids=`. No case, source or expected value differs from the plan.
 - Step 2: the docstring of `_python_code_values` was re-wrapped around the added sentence. The folding code is the plan's block, unchanged.
 
+- Diff review round 1 (two confirmed blockers): `_constant_names` returns no names when the file has `from x import *`; `_number` refuses ints above 2**53 so a float-mixed result is never credited by exact Decimal arithmetic. Two tests added (`wildcard-import` case, `test_int_beyond_float_precision_is_not_folded`).
+
 ## Evidence
 
 Implementer, 2026-12-05, in the team worktree:
@@ -263,4 +265,4 @@ Implementer, 2026-12-05, in the team worktree:
 
 ## Review triage
 
-None yet.
+Codex diff review round 1: NOT READY, two confirmed (wildcard import rebinding; int/float rounding). Both fixed, see Deviations.

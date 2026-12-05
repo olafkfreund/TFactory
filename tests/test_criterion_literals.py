@@ -352,8 +352,15 @@ def test_nested_expression_is_asserted() -> None:
         "N = 100\ndef test_x():\n    match 5:\n        case N:\n            assert f(N + 1)\n",
         "class T:\n    N = 100\n    def test_x(self):\n        assert f(N + 1)\n",
         "N = 100\ndef test_x[N]():\n    assert f(N + 1)\n",
+        "pi = 100\nfrom math import *\ndef test_x():\n    assert f(pi + 1)\n",
     ],
-    ids=["parameter", "match-capture", "class-body", "type-parameter"],
+    ids=[
+        "parameter",
+        "match-capture",
+        "class-body",
+        "type-parameter",
+        "wildcard-import",
+    ],
 )
 def test_shadowed_name_is_not_folded(source: str) -> None:
     assert check_criterion_literals("limit is 101", source).missing == ["101"]
@@ -364,6 +371,12 @@ def test_inexact_arithmetic_is_not_credited() -> None:
     big = "1" + "0" * 28
     source = f"def test_x():\n    y = ({big} + 13) - {big}\n"
     assert check_criterion_literals("result is 10", source).missing == ["10"]
+
+
+def test_int_beyond_float_precision_is_not_folded() -> None:
+    """Python rounds 9999999999999999 to a float when mixed with one; Decimal would not."""
+    source = "def test_x():\n    assert 10000000000000000.0 - 9999999999999999 == 0\n"
+    assert check_criterion_literals("result is 1", source).missing == ["1"]
 
 
 def test_arithmetic_error_drops_only_that_expression() -> None:
