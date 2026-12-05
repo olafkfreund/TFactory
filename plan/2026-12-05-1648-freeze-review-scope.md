@@ -13,7 +13,7 @@ tiers:
   1: "standard — new pure classifier and payload fields, with regression tests"
   2: "standard — new persisted loop state with a backward-compatibility rule, with tests"
   3: "standard — new renderer section, with tests"
-  4: "light — three-line caller change in one route, checked by the webhook tests"
+  4: "light — a few changed lines in one route and one CLI message, checked by the webhook tests"
   5: "light — documentation and skill snippets, checked by tests/test_skills.py"
   6: "light — run the checks, no edits"
 reviewers:
@@ -23,6 +23,7 @@ files:
   - apps/backend/agents/handback/request.py
   - apps/backend/agents/handback/loop.py
   - apps/backend/agents/handback/render.py
+  - apps/backend/agents/handback/__main__.py
   - apps/web-server/server/routes/handback.py
   - .claude/skills/tfactory-fixloop/SKILL.md
   - guides/aifactory-handback.md
@@ -54,7 +55,11 @@ to its cap. Failures also have no id of their own.
   with verdict `reject` / `accept`; the `_files` lists are the sorted test
   file paths (`test_file`, else `file`) of the same entries that have one. The
   file is a second identity, because the re-run re-plans and the Planner may
-  rename an unchanged test. A pure `round1_ledger(verdicts)` in `request.py`
+  rename an unchanged test. File identity is the file name without its
+  directory (`os.path.basename`), because the same file can be written as a
+  relative path in one run and an absolute path in the next; the ledger
+  stores paths as given and the classifier compares names. A pure
+  `round1_ledger(verdicts)` in `request.py`
   builds it. `record_cycle` writes it only when it is given `verdicts`,
   `cycle == 1`, and the key is absent. It is never overwritten. No ledger means
   round 1: no demotion, no category. A legacy `source.json` (no ledger, any
@@ -73,9 +78,12 @@ to its cap. Failures also have no id of their own.
   is unchanged, so a notes-only run is not handed back. `trigger.py` and
   `__main__.py` do not change.
 - **D5.** `failure_signature(verdicts, ledger=None)`: with a ledger it returns
-  blockers only. `decide_loop` does not change.
+  blockers only. `decide_loop` keeps its logic; its "passed" reason becomes
+  "no blocking failures remain". Sorting of ids uses `str` keys so mixed
+  numeric and string ids cannot raise; payload values are not converted.
 - **D6.** The webhook route and the fixloop skill read the ledger, pass it to
-  `failure_signature`, and pass `verdicts` to `record_cycle`.
+  `failure_signature`, and pass `verdicts` to `record_cycle`. The CLI
+  (`__main__.py`) says when the only rejects are notes.
 - **D7.** The markdown shows the finding id (and category) per failure and a
   `## Notes (non-blocking)` section. No harm line in the markdown.
 
@@ -105,13 +113,15 @@ round, any AIFactory change, any change to the Triager's own status.
      `blocker_category(entry: dict, ledger: dict) -> str | None` (D3). Read the
      four ledger lists with `ledger.get(...) or []` so a ledger with a missing
      key cannot raise. Compare `str(entry.get("test_id"))` and
-     `_entry_file(entry)`; a missing file never matches.
+     the basename of `_entry_file(entry)` against the basenames of the ledger
+     files; a missing file never matches.
    - `build_correction_request` (`request.py:165-197`): `ledger = _ledger(source)`;
      inside the loop compute
      `category = blocker_category(entry, ledger) if ledger is not None else None`,
      pass `category=category` to `Failure(...)`, and append to `notes` instead
-     of `failures` when `ledger is not None and category is None`. Sort `notes`
-     by `test_id` like `failures`; pass `notes=notes` to `CorrectionRequest`.
+     of `failures` when `ledger is not None and category is None`. Change
+     the existing sort key (`request.py:189`) to `str(f.test_id)` and sort
+     `notes` the same way; pass `notes=notes` to `CorrectionRequest`.
    - Tests (append to `tests/test_handback_request.py`, reuse `SOURCE` and
      `TRIAGE`): with `source = {**SOURCE, "round1_ledger": {"failing": ["t_old"], "accepted": ["t_was_ok"]}}`
      and rejects `t_old`, `t_was_ok`, `t_ac` (has `acceptance_criterion`),
@@ -125,7 +135,8 @@ round, any AIFactory change, any change to the Triager's own status.
      `nothing_to_hand_back is True`. A round-1 reject
      `{"test_id": "old-slug", "test_file": "tests/test_x.py"}` that comes back
      as `{"test_id": "new-slug", "test_file": "tests/test_x.py"}` is category
-     `a` (ledger built with `round1_ledger`). Verdicts with `test_id: 123`
+     `a` (ledger built with `round1_ledger`), and so is the same entry
+     with `"test_file": "/abs/workspace/tests/test_x.py"`. Verdicts with `test_id: 123`
      next to a string id: `round1_ledger`, `build_correction_request` (with
      and without a ledger) and `to_dict()` do not raise, and the numeric
      entry has a finding id. This fixture has no `acceptance_criterion` on
@@ -154,6 +165,8 @@ round, any AIFactory change, any change to the Triager's own status.
    - `record_cycle` (`loop.py:135-146`): add keyword `verdicts: dict | None = None`.
      Before the write: when `verdicts is not None and cycle == 1 and "round1_ledger" not in data`,
      set `data["round1_ledger"] = round1_ledger(verdicts)`.
+   - `record_cycle` (`loop.py:145`): `sorted(failure_signature, key=str)`.
+     `decide_loop` (`loop.py:98`): reason `"no blocking failures remain"`.
    - Update the module docstring's "Loop state" paragraph (`loop.py:19-21`) to
      name `round1_ledger`.
    - Tests (append to `tests/test_handback_loop.py`, reuse `_seed_source`):
@@ -166,7 +179,9 @@ round, any AIFactory change, any change to the Triager's own status.
      a non-dict value; `failure_signature(verdicts, ledger)` drops a brand-new
      reject and keeps an `a` reject; with only a brand-new reject it returns
      `set()` and `decide_loop(cycle=1, current_failures=set(), previous_failures={"x"}, cap=2)`
-     is `passed`; `failure_signature(verdicts)` without a ledger is unchanged.
+     is `passed`; `failure_signature(verdicts)` without a ledger is unchanged;
+     `record_cycle(cycle=1, failure_signature={123, "t_bad"}, verdicts=<both rejected>)`
+     does not raise and stores both.
    → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_loop.py`
    Deps: 1
    Traps: inside `record_cycle` the keyword argument `failure_signature`
@@ -200,7 +215,11 @@ round, any AIFactory change, any change to the Triager's own status.
    text keeps its "LLM-authored" label (#1195, `tests/test_reason_provenance.py`).
    The renderer must stay deterministic (no time, no randomness).
 
-4. `apps/web-server/server/routes/handback.py:190-223` and `tests/test_handback_webhook.py`: use the ledger in the webhook.
+4. `apps/web-server/server/routes/handback.py:190-223`, `apps/backend/agents/handback/__main__.py:50-52` and `tests/test_handback_webhook.py`: use the ledger in the webhook; honest CLI message.
+   - `__main__.py:50-52`: when `request.nothing_to_hand_back` and
+     `request.notes` is not empty, print
+     `Nothing to hand back — <n> reject(s) are non-blocking notes (outside the round-1 review scope).`
+     instead of the existing line; exit code stays 0.
    - Add `read_round1_ledger` to the lazy import (`handback.py:190-195`).
    - `handback.py:201`: `current = failure_signature(verdicts, read_round1_ledger(spec_dir))`.
    - `handback.py:223`: add `verdicts=verdicts` to the `record_cycle` call.
@@ -217,7 +236,8 @@ round, any AIFactory change, any change to the Triager's own status.
        `("t1",)` (category `a`); fix the two comments. The assertions
        (retest cycle 1, retest cycle 2, stuck at the cap, `needs_human`) stay.
      - New test: seed `failures=("t1",)`, call once (retest), settle with
-       `failures=("t_new",)`, call again: `action == "passed"`, and
+       `failures=("t_new",)`, call again: `action == "passed"`,
+       `reason == "no blocking failures remain"`, and
        `source["round1_ledger"]["failing"] == ["t1"]` (not overwritten).
    → verify by `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q tests/test_handback_webhook.py`
    Deps: 2
@@ -312,6 +332,28 @@ NOT READY, four confirmed findings.
   notes-only run. Fixed: step 5 changes the message.
 - Also taken: a second ledger write at `cycle=1` is tested (step 2); the
   unverifiable "120 passed" baseline was removed.
+
+Codex plan review, round 2 (same command, 2026-12-05): NOT READY, four
+confirmed findings. Round 2 was the last round allowed; the fixes below were
+not reviewed again.
+
+- F1 (high, confirmed): mixed numeric and string ids still raise in the
+  request sort (`request.py:189`) and in `sorted(failure_signature)`
+  (`loop.py:145`); both exist today. Fixed: `str` sort keys in steps 1 and 2,
+  with a mixed-id `record_cycle` test.
+- F2 (high, confirmed): the same file can be spelled as a relative or an
+  absolute path. Fixed: file identity is the basename (D2, step 1), with a
+  relative/absolute test.
+- F3 (medium, confirmed): a renamed test that matches by file still gets a
+  new finding id and looks like progress to the loop. Not fixed: it needs a
+  test identity that survives re-planning, which is a separate change. The
+  cap still bounds the loop. Recorded in the spec's risks.
+- F4 (medium, confirmed): the webhook reason and the CLI still said "no
+  failing tests". Fixed: `decide_loop` reason (step 2, asserted in step 4) and
+  the CLI message (step 4).
+- Unverified by the reviewer: it could not run pytest in its read-only
+  sandbox. The designer ran the baseline: the existing handback, provenance
+  and correlation tests pass on `9780e493`.
 
 ## Deviations
 
