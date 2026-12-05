@@ -7,9 +7,9 @@ coders:
   2: claude # wave rule: Fable-only team; the implementer member takes it
   3: claude # wave rule: Fable-only team; the implementer member takes it
 tiers:
-  1: "standard — three-line lookup rule, covered by the step 3 regression tests"
+  1: "standard — small fallback lookup, covered by the step 3 regression tests"
   2: "standard — small local change to the rows the triager builds, covered by step 3"
-  3: "standard — six regression tests in an existing test file"
+  3: "standard — eight regression tests in an existing test file"
 reviewers:
   - codex (plan) # independent check of the call-site analysis before approval
   - codex (diff) # provider other than the implementer checks the diff against this plan
@@ -33,14 +33,19 @@ acceptance criteria verified.
 
 Approved decisions (from the spec):
 
-- Keep every verdict row keyed by its `test_id`, as today. For a row whose
-  `regenerated_from` is a non-empty string, also make that origin ID point to
-  the row, but only when no row owns the ID already (`setdefault`). The change
-  only adds keys, so a lookup that matched before matches the same row now.
-- A row with its own `test_id` always beats a `regenerated_from` link. The
-  verdict validator does not strip the field, so a judge-written row could
-  carry it; with this rule such a link cannot take a criterion away from a
-  test that has its own verdict. (`evaluator._plan_row`,
+- The existing lookup (`vby` by `test_id`, then `_find_verdict` with its
+  replan-suffix rule) is unchanged and runs first. A second lookup, from
+  origin ID to the row whose `regenerated_from` names it, is used only for a
+  subtask the existing lookup finds nothing for. So a subtask that had a
+  verdict before keeps exactly that verdict; only one that had none can gain
+  one.
+- If two or more rows name the same origin, that origin is dropped from the
+  second lookup. The evaluator never produces this, and dropping it gives the
+  same result whatever order the rows arrive in (the two callers pass rows in
+  different orders).
+- Why the guards: the verdict validator does not strip `regenerated_from`, so
+  a judge-written row could carry it. With them, such a link cannot change a
+  criterion that already had a verdict. (`evaluator._plan_row`,
   `evaluator.py:4034-4037`, replaces the key instead; do not copy that, do not
   import the evaluator, and do not edit `evaluator.py`.)
 - No `-regen1` suffix stripping. A row without `regenerated_from` stays
@@ -61,22 +66,26 @@ Approved decisions (from the spec):
 
 ## Steps
 
-1. `apps/backend/agents/ac_fidelity.py:127`: leave the `vby` comprehension as
-   it is and add, directly after it, a second pass over `verdicts or []`:
-   for each row `v` with a `test_id`, read `origin = v.get("regenerated_from")`
-   and, when `isinstance(origin, str) and origin`, call
-   `vby.setdefault(origin, v)`. Add a one-line comment: a regenerated
-   replacement answers for its original subtask unless that ID has its own
-   row (#1707). Leave `_find_verdict` (68-76) and the emitted entry (141-147)
-   unchanged.
-   → verify by step 3 tests (a), (b), (c), (e), (f).
+1. `apps/backend/agents/ac_fidelity.py`: leave `_find_verdict` (68-76), the
+   `vby` comprehension (127) and the emitted entry (141-147) unchanged. Add a
+   module helper next to `_find_verdict`, for example
+   `_regen_lookup(verdicts) -> dict`: for each row with a truthy `test_id`
+   and an `origin = row.get("regenerated_from")` where
+   `isinstance(origin, str) and origin`, map `origin -> row`; an origin named
+   by more than one row is removed from the result (collect duplicates in a
+   set, delete them after the loop). Call it once after line 127
+   (`regen = _regen_lookup(verdicts or [])`) and change line 137 to
+   `v = _find_verdict(vby, s.get("id", "")) or _find_verdict(regen, s.get("id", ""))`.
+   One-line docstring or comment: a regenerated replacement answers for its
+   original subtask when nothing else does (#1707).
+   → verify by step 3 tests (a), (b), (c), (e), (f), (g), (h).
    Deps: none
    Traps: `regenerated_from` may be any JSON type, so check
    `isinstance(origin, str) and origin` before using it as a key (an
-   unhashable list would raise). The second pass must run after the whole
-   comprehension, not inside it: a replacement can come before a row that
-   owns the origin ID, and that row must still win. Do not import from
-   `agents.evaluator`.
+   unhashable list would raise). Do not add origin keys to `vby`: an exact
+   key there is found before the replan-suffix fallback and can change an
+   existing match. Do not resolve competing origins by row order: the two
+   callers order rows differently. Do not import from `agents.evaluator`.
 
 2. `apps/backend/agents/triager.py:1565-1578` (inside `_write_ac_fidelity`):
    the three list comprehensions build `{"test_id", "test_file", "verdict"}`
@@ -100,7 +109,7 @@ Approved decisions (from the spec):
    (`triager.py:1357`) may copy it with the verdict changed to `reject`, and
    the copy keeps `regenerated_from`.
 
-3. `tests/test_ac_fidelity.py`: add six tests after
+3. `tests/test_ac_fidelity.py`: add eight tests after
    `test_replan_suffix_matches_base_ac` (line 147), each with a small inline
    plan (do not change `_PLAN` or `_VERDICTS`). Add
    `from agents.traceability import build_traceability` to the imports.
@@ -131,9 +140,18 @@ Approved decisions (from the spec):
      `[{"test_id": "b", "regenerated_from": "a", "verdict": "accept"},
      {"test_id": "a", "verdict": "reject"}]` (the linked row first) → `AC#1`
      is `unverified` with `tests[0]["test_id"] == "a"`, `AC#2` is `verified`.
+   - (g) plan subtask `a`; verdicts
+     `[{"test_id": "a-r1", "verdict": "reject"},
+     {"test_id": "b", "regenerated_from": "a", "verdict": "accept"}]` →
+     status `unverified`, `tests[0]["test_id"] == "a-r1"` (the replan match
+     keeps priority over the link).
+   - (h) plan subtask `a`; rows
+     `{"test_id": "b", "regenerated_from": "a", "verdict": "reject"}` and
+     `{"test_id": "a-regen1", "regenerated_from": "a", "verdict": "accept"}`,
+     checked in both orders → each time status `unverified` and `tests == []`.
    → verify by the command under Tests. Before steps 1 and 2 are applied,
-   (a), (b), (d) and (e) must fail and (c) and (f) must pass; record that red
-   run in Evidence.
+   (a), (b), (d) and (e) must fail and (c), (f), (g) and (h) must pass;
+   record that red run in Evidence.
    Deps: 1, 2 (write the tests first if you want the red run; they land in
    the same commit as the code)
    Traps: run pytest from the repo root, not from `apps/backend`. In a
@@ -155,8 +173,8 @@ From the repo root:
 apps/backend/.venv/bin/python -m pytest tests/test_ac_fidelity.py tests/test_criterion_conflict.py tests/test_traceability.py tests/test_evaluator_regeneration.py tests/test_triager.py -q
 ```
 
-Expected: all pass, including the six new tests. `tests/test_ac_fidelity.py`
-has 9 tests on `origin/dev` (9780e493) and 15 after this change.
+Expected: all pass, including the eight new tests. `tests/test_ac_fidelity.py`
+has 9 tests on `origin/dev` (9780e493) and 17 after this change.
 
 ## Rollback
 
@@ -165,7 +183,41 @@ ledgers already written are regenerated on the next triage of a run.
 
 ## Draft review
 
-Pending.
+Codex plan review, `codex exec --sandbox read-only`, two rounds (the limit).
+Codex marks a plan claim it disproved as REFUTED.
+
+Round 1 (draft f2825cb5), verdict NOT READY:
+
+- F1 [blocker] Keying rows by `regenerated_from` lets a judge-written link
+  move an accepted row onto another test's subtask, so a run without real
+  regeneration can change. Confirmed (the validator does not strip the
+  field). Fixed: the existing lookup is kept and the link is only a fallback.
+- F2 [blocker] `ac_fidelity.json` and traceability can show different verdict
+  labels for a replacement whose source is missing at triage. Confirmed, but
+  it is the existing behaviour for every test. Not fixed here: stated under
+  the approved decisions and in the spec's Risks as out of scope.
+- F3 Step 3 missed a regenerated `flag`, the replacement's file path, the
+  Markdown and the traceability row. Confirmed. Fixed: tests (a) and (e).
+
+Round 2 (draft 224d2ab9, which added the origin to `vby` with `setdefault`),
+verdict NOT READY:
+
+- F1 [blocker] The added exact key is found before the replan-suffix
+  fallback, so subtask `a` matched through a rejected `a-r1` could switch to
+  an accepted row linked to `a`. Confirmed (Codex reproduced it in memory).
+  Fixed: separate fallback lookup, used only when the existing one finds
+  nothing; test (g).
+- F2 [blocker] With two rows naming one origin, first-row-wins depends on row
+  order, and the two callers order rows differently. Confirmed. Fixed: an
+  origin named by more than one row is dropped; test (h) checks both orders.
+
+Both rounds: the call-site analysis (traceability passes rows through,
+`_write_ac_fidelity` drops the field, candidates keep it) was confirmed. The
+red and green test runs are unverified: Codex's read-only sandbox had no
+writable temporary directory, so pytest could not start there.
+
+The round 2 fixes were not reviewed again (two-round limit). The diff review
+(`codex (diff)`) is the next independent check.
 
 ## Deviations
 
