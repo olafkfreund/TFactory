@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -155,6 +156,64 @@ def test_non_ascii_test_path_is_seen(env):
     sut, sd = env
     (sut / "test_café.py").write_text("")
     assert g.check_correction(sd, sut, "")["undeclared"] == ["test_café.py"]
+
+
+def test_non_utf8_path_does_not_hide_test_edits(env):
+    sut, sd = env
+    name = os.fsdecode(b"test_\xff.py")
+    (sut / name).touch()
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    assert g.check_correction(sd, sut, "")["undeclared"] == [name, "tests/test_x.py"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_nonregular_config_counts_as_changed_without_reading(env, kind, monkeypatch):
+    sut, sd = env
+    config = sut / "package.json"
+    contents = config.read_bytes()
+    config.unlink()
+    if kind == "symlink":
+        outside = sut.parent / "outside.json"
+        outside.write_bytes(contents)
+        config.symlink_to(outside)
+    else:
+        os.mkfifo(config)
+
+    read_text = Path.read_text
+
+    def reject_config_read(path, *args, **kwargs):
+        assert path != config, "the guard tried to read a non-regular config"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_config_read)
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["package.json"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        (None, b'{"dependencies": {"x": "1"}}', []),
+        (b'{"dependencies": {"x": "1"}}', None, []),
+        (b"\xff", b"[project]\nname = 'example'\n", ["pyproject.toml"]),
+    ],
+)
+def test_config_absence_differs_from_an_unreadable_blob(env, old, new, expected):
+    sut, sd = env
+    config = sut / ("pyproject.toml" if expected else "package.json")
+    if old is None:
+        config.unlink()
+    else:
+        config.write_bytes(old)
+    _git(sut, "commit", "-qam", "handover configuration")
+    sha = _git(sut, "rev-parse", "HEAD")
+    (sd / "context" / "source.json").write_text(json.dumps({"source_sha": sha}))
+    if new is None:
+        config.unlink()
+    else:
+        config.write_bytes(new)
+    result = g.check_correction(sd, sut, "")
+    assert result["status"] == ("rejected" if expected else "accepted")
+    assert result["undeclared"] == expected
 
 
 def test_binary_config_counts_as_changed(env):

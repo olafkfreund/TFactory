@@ -11,8 +11,10 @@ import fnmatch
 import json
 import os
 import re
+import stat
 import subprocess
 import tomllib
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -45,14 +47,14 @@ def parse_declarations(text: str) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in _DECL_RE.finditer(text or "")}
 
 
-def _git(sut_dir: Path, *args: str) -> str | None:
+def _git(sut_dir: Path, *args: str) -> bytes | None:
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
     try:
         proc = subprocess.run(  # noqa: S603
             ["git", "-C", str(sut_dir), *args],  # noqa: S607
-            capture_output=True, text=True, timeout=30, check=False, shell=False, env=env,
+            capture_output=True, timeout=30, check=False, shell=False, env=env,
         )  # fmt: skip
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):
         return None
     return proc.stdout if proc.returncode == 0 else None
 
@@ -73,27 +75,61 @@ def _handover_sha(spec_dir: Path) -> str | None:
     return None
 
 
-def _section(path: str, text: str | None) -> Any:
-    """The test-relevant part of package.json / pyproject.toml; a bad parse is a sentinel."""
-    if text is None:
-        return None
+def _section(path: str, data: bytes | None) -> Any:
+    """The test-relevant part of a config, with empty settings for a missing file."""
+    if path.endswith("package.json"):
+        doc = json.loads(data.decode("utf-8")) if data is not None else {}
+        return doc.get("scripts"), doc.get("jest")
+    doc = tomllib.loads(data.decode("utf-8")) if data is not None else {}
+    return doc.get("tool", {}).get("pytest")
+
+
+def _worktree_config(sut_dir: Path, path: str) -> bytes | None:
+    """Read a regular config without following symlinks below the checkout root."""
+    relative = PurePosixPath(path)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("config path is outside the checkout")
+    *parents, name = relative.parts
     try:
-        if path.endswith("package.json"):
-            doc = json.loads(text)
-            return {"scripts": doc.get("scripts"), "jest": doc.get("jest")}
-        return tomllib.loads(text).get("tool", {}).get("pytest")
-    except (ValueError, AttributeError):
-        return object()  # unparsable counts as changed
+        with ExitStack() as stack:
+            parent = os.open(sut_dir, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, parent)
+            for part in parents:
+                parent = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+                )
+                stack.callback(os.close, parent)
+            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            if not stat.S_ISREG(mode):
+                raise ValueError("config is not a regular file")
+            # Nonblocking open and fstat also cover replacement after the stat.
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("config is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read()
+    except FileNotFoundError:
+        return None
 
 
 def _config_changed(sut_dir: Path, sha: str, path: str) -> bool:
-    old = _git(sut_dir, "show", f"{sha}:{path}")
+    entry = _git(sut_dir, "--literal-pathspecs", "ls-tree", "-z", sha, "--", path)
+    if entry is None:
+        return True
+    old = None
+    if entry:
+        if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+            return True
+        old = _git(sut_dir, "show", f"{sha}:{path}")
+        if old is None:
+            return True
     try:
-        new = (sut_dir / path).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        new = "\x00"  # unreadable: parses as nothing, so it counts as changed
-    a, b = _section(path, old), _section(path, new)
-    return a != b or type(a) is object
+        return _section(path, old) != _section(path, _worktree_config(sut_dir, path))
+    except (OSError, ValueError, AttributeError):
+        return True
 
 
 def _result(
@@ -115,13 +151,17 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD")
     if diff is None or untracked is None or log is None:
         return _result("not_checked", "git failed", sha)
-    files = sorted({f for f in (diff + "\0" + untracked).split("\0") if f})
+    try:
+        log_text = log.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError:
+        return _result("not_checked", "git failed", sha)
+    files = sorted({os.fsdecode(f) for f in (diff + untracked).split(b"\0") if f})
     changed = [
         f for f in files
         if is_test_surface(f)
         or (PurePosixPath(f).name in _CONFIG_FILES and _config_changed(sut_dir, sha, f))
     ]  # fmt: skip
-    declared = parse_declarations(log)
+    declared = parse_declarations(log_text)
     declared.update(parse_declarations(message))
     prior = _prior_declared(spec_dir)
     for k, v in prior.items():

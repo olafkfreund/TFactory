@@ -9,8 +9,11 @@ Skipped automatically in venvs without FastAPI (see tests/conftest.py).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -21,6 +24,7 @@ if str(_WEB_SERVER) not in sys.path:
     sys.path.insert(0, str(_WEB_SERVER))
 
 from fastapi import HTTPException  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
 from server.routes import handback as hb  # noqa: E402
 
 SECRET = "s3cret"
@@ -315,14 +319,20 @@ def _seed_git(root: Path) -> Path:
     return sd
 
 
-async def test_undeclared_test_edit_is_rejected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra_test", [None, b"test_\xff.py"])
+async def test_undeclared_test_edit_is_rejected(tmp_path, monkeypatch, extra_test):
     sd = _seed_git(tmp_path)
     import agents.handback.rerun as rr
 
+    expected = ["tests/test_x.py"]
+    if extra_test is not None:
+        (sd / ".worktree" / os.fsdecode(extra_test)).touch()
+        expected.insert(0, r"test_\udcff.py")
     fired = []
     monkeypatch.setattr(rr, "rerun_pipeline", lambda *a, **k: fired.append(1))
     res = await _call()
-    assert res["action"] == "rejected" and res["undeclared"] == ["tests/test_x.py"]
+    assert res["action"] == "rejected"
+    assert json.loads(JSONResponse(res).body)["undeclared"] == expected
     assert json.loads((sd / "status.json").read_text())["status"] == "stuck"
     assert "correction_cycle" not in json.loads(
         (sd / "context" / "source.json").read_text()
@@ -336,3 +346,38 @@ async def test_declared_test_edit_retests(tmp_path):
         correction_message="Test changed: tests/test_x.py - simplified assert"
     )
     assert res["action"] == "retest"
+
+
+async def test_guard_runs_off_loop_and_serializes_same_task(tmp_path, monkeypatch):
+    from agents.handback import test_change_guard
+
+    sd = _seed(tmp_path)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    scan_threads = []
+
+    def guard(*_):
+        scan_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(started.set)
+        if threading.get_ident() != loop_thread:
+            assert release.wait(5)
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(test_change_guard, "check_correction", guard)
+    first = asyncio.create_task(_call())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert scan_threads[0] != loop_thread
+        second = asyncio.create_task(_call())
+        await asyncio.sleep(0)
+        assert not second.done()
+    finally:
+        release.set()
+        result = await first
+
+    assert result["action"] == "retest"
+    assert (await second)["action"] == "already_running"
+    assert len(scan_threads) == 1
+    assert json.loads((sd / "status.json").read_text())["rerun_count"] == 1
