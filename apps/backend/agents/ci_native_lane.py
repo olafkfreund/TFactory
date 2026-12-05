@@ -41,6 +41,21 @@ from repo_ref import is_github
 
 logger = logging.getLogger(__name__)
 
+#: GitHub's contents listing returns at most this many entries.
+_LISTING_CAP = 1000
+
+
+class _RedactQuery(logging.Filter):
+    """httpx logs full URLs at INFO; the artifact Location carries a signed query."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = re.sub(r"\?[^\s\"]*", "?<redacted>", record.getMessage())
+        record.args = ()
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactQuery())
+
 _FLAG_ENV = "TFACTORY_CI_NATIVE_LANE"
 _TIMEOUT_ENV = "TFACTORY_CI_NATIVE_TIMEOUT_S"
 _DEFAULT_TIMEOUT_S = 1800
@@ -211,6 +226,8 @@ async def _load_policy(api: httpx.AsyncClient, repo: str) -> dict[str, Any] | No
     if not isinstance(listing, list):
         raise _BlockedError("policy invalid")
     if not any(isinstance(e, dict) and e.get("name") == _POLICY_FILE for e in listing):
+        if len(listing) >= _LISTING_CAP:  # GitHub truncates here: absence is unproven
+            raise _BlockedError("policy invalid")
         return None
     resp = await api.get(
         f"/repos/{repo}/contents/{_POLICY_FILE}",
@@ -402,6 +419,8 @@ async def _run_ci(  # noqa: PLR0911, PLR0912 - one linear sequence of gates
         return done("failed", "junit artifact too large")
     try:
         junit = await _fetch_junit(gh, api, artifact["id"])
+    except httpx.HTTPError:
+        raise  # transport trouble is not a verdict: fail closed in phase B
     except Exception:  # noqa: BLE001 - untrusted bytes: any failure is "unreadable"
         return done("failed", "junit unreadable")
     rec["junit"] = junit

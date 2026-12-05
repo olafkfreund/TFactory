@@ -558,3 +558,52 @@ async def test_triage_report_leads_with_ci_section(spec_dir):
     _, md = write(dedup)
     assert md.lstrip().startswith("## CI-native lane")
     assert "## CI-native lane" in (spec_dir / "findings/triage_report.md").read_text()
+
+
+async def test_artifact_download_transport_error_fails_closed(spec_dir, gate_calls):
+    gh = FakeGitHub(**{"/a.zip": httpx.ConnectError("boom")})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == "blocked"
+    assert gate_calls[-1][1] == frozenset()
+
+
+async def test_truncated_root_listing_is_not_proof_of_absence(spec_dir, gate_calls):
+    listing = [{"name": f"f{i}"} for i in range(lane._LISTING_CAP)]
+    doc = await _go(spec_dir, FakeGitHub(**{f"/repos/{REPO}/contents": listing}))
+    assert doc["ci_run"]["status"] == "blocked"
+    assert gate_calls[-1][1] == frozenset()
+
+
+async def test_signed_query_is_not_logged(spec_dir, gate_calls, caplog):
+    caplog.set_level("INFO", logger="httpx")
+    await _go(spec_dir, FakeGitHub())
+    assert "sig=x" not in caplog.text
+
+
+async def test_lane_record_reaches_terminal_row_not_the_file(
+    spec_dir, gate_calls, monkeypatch
+):
+    import sys
+    import types
+
+    from agents import verify_pipeline as vp
+
+    await _go(spec_dir, FakeGitHub())
+    _file(spec_dir).write_text(json.dumps({"ci_run": {"status": "failed"}}))
+    rows: list[dict] = []
+
+    async def record_terminal(job_id, **kw):
+        rows.append(kw["result"])
+
+    jss = types.ModuleType("server.services.job_state_store")
+    jss.record_terminal = record_terminal
+    for name, mod in (
+        ("server", types.ModuleType("server")),
+        ("server.services", types.ModuleType("server.services")),
+        ("server.services.job_state_store", jss),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    sys.modules["server"].services = sys.modules["server.services"]
+    sys.modules["server.services"].job_state_store = jss
+    await vp._record_terminal("j", final_status="completed", spec_dir=spec_dir)
+    assert rows[-1]["ci_run"]["status"] == "passed"

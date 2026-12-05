@@ -537,7 +537,19 @@ there is no data migration.
 
 ## Deviations
 
-None yet.
+Codex diff review r1 (all four confirmed, fixed in the commit that adds this text):
+
+- Step 1: a transport error while downloading the JUnit artifact now reaches
+  the phase B handler (`blocked`, empty allowlist) instead of `failed` with the
+  lane still allowed.
+- Step 1: a root listing of 1000 entries (GitHub's cap) that lacks `.factory.yml`
+  is not proof of absence: `blocked`, reason `policy invalid`.
+- Step 1: an `httpx` log filter redacts URL query strings, so the signed
+  artifact URL never reaches the Job logs. It applies to every `httpx` log
+  record in the process.
+- Step 3: the lane-to-durable-row round trip test lives in
+  `tests/test_ci_native_lane.py` (it runs the lane, overwrites the file, then
+  calls `_record_terminal`).
 
 ## Evidence
 
