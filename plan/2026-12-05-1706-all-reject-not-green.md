@@ -173,4 +173,9 @@ Run in the worktree at commit 28976dc2, 2026-12-05. Local setup only: `apps/back
 
 ## Review triage
 
-None yet.
+Codex diff review, round 1 (2026-12-05, read-only, at 828374fa): NOT READY, two findings.
+
+- Confirmed, fixed: `test_demo_pass_uses_the_envelope_verdict` still passed when the demo's comparison was reversed, `and` became `or`, or the exit codes were swapped. The test now requires `outcome != "failure"` as a conjunct of `reached` and `return 0 if reached else 1`. All three mutations fail it; `pytest tests/test_e2e_smoke_script.py`: 33 passed, exit 0. The demo itself was already correct and is unchanged.
+- Confirmed, no change: the diff holds `intent/` and `spec/`, which the plan's file list does not name. They are the artifact workflow's own files.
+- Unverified by the reviewer: the full pytest and vitest runs under `## Evidence` (its sandbox is read-only).
+- No second round was run, to save tokens: the fix is test-only and checked with the reviewer's own mutations.

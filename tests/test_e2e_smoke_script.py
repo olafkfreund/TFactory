@@ -378,6 +378,8 @@ def test_demo_pass_uses_the_envelope_verdict() -> None:
         return (
             isinstance(node, ast.Compare)
             and is_name(node.left, "outcome")
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.NotEq)
             and len(node.comparators) == 1
             and isinstance(node.comparators[0], ast.Constant)
             and node.comparators[0].value == "failure"
@@ -390,4 +392,15 @@ def test_demo_pass_uses_the_envelope_verdict() -> None:
         if isinstance(n, ast.Assign) and is_name(n.targets[0], "reached")
     ]
     assert len(reached) == 1
-    assert any(compares_outcome(n) for n in ast.walk(reached[0].value))
+    # The outcome must be a required conjunct, and a miss must exit 1.
+    value = reached[0].value
+    assert isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And)
+    assert any(compares_outcome(n) for n in value.values)
+    assert any(
+        isinstance(n, ast.Return)
+        and isinstance(n.value, ast.IfExp)
+        and is_name(n.value.test, "reached")
+        and ast.literal_eval(n.value.body) == 0
+        and ast.literal_eval(n.value.orelse) == 1
+        for n in ast.walk(tree)
+    )
