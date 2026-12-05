@@ -16,7 +16,12 @@ from agents.evaluator import (
     _enrich_evaluator_verdicts,
     _persist_run_output,
 )
-from agents.stability_runner import StabilityResult, StabilityRun, StabilityVerdict
+from agents.stability_runner import (
+    StabilityResult,
+    StabilityRun,
+    StabilityVerdict,
+    _clip,
+)
 
 
 class _Bundle:
@@ -276,7 +281,6 @@ def test_the_first_failing_run_is_used_stdout_first_three_lines(tmp_path):
 def test_a_secret_cut_by_the_capture_clip_is_not_quoted(tmp_path):
     # _clip keeps both ends: the cut can leave a value without its key name,
     # which the scrubber cannot recognise (#1610 diff review).
-    from agents.stability_runner import _clip
 
     secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"
     after = " AssertionError boom\n"
@@ -309,6 +313,14 @@ def test_a_key_ending_stdout_does_not_redact_the_stderr_failure(tmp_path):
         stderr_tail="AssertionError: expected 4, got 3",
     )
     doc = _doc("m")
+    bundle = _Bundle("t1", _result(StabilityVerdict.FLAKY, [run]))
+    _enrich_evaluator_verdicts(tmp_path, doc, [bundle])
+    assert "AssertionError: expected 4, got 3" in _excerpts(doc["verdicts"][0])[0]
+
+    # The same across a capture cut inside one stream.
+    cut = "Error: API_TOKEN=\n" + "x" * 6000 + "\nAssertionError: expected 4, got 3\n"
+    doc = _doc("m")
+    run = StabilityRun(returncode=1, stdout_tail=_clip(cut, 4000))
     bundle = _Bundle("t1", _result(StabilityVerdict.FLAKY, [run]))
     _enrich_evaluator_verdicts(tmp_path, doc, [bundle])
     assert "AssertionError: expected 4, got 3" in _excerpts(doc["verdicts"][0])[0]
