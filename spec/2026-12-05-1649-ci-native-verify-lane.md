@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1649
 intent: intent/2026-12-05-1649-ci-native-verify-lane.md
 ---
@@ -26,7 +26,11 @@ and a 40-hex `source_sha`. Anything else is skipped silently, as today.
 ### D2. Policy comes from the default branch through the GitHub API
 
 `GET /repos/{repo}` gives `default_branch`. `GET
-/repos/{repo}/contents/.factory.yml?ref=<default_branch>` with
+/repos/{repo}/contents?ref=<default_branch>` lists the root directory. A 200
+listing without an entry named `.factory.yml` is the only accepted proof that
+the repository has no policy; GitHub also answers 404 for content a token may
+not read, so a 404 on the file itself proves nothing. When the entry exists,
+`GET /repos/{repo}/contents/.factory.yml?ref=<default_branch>` with
 `Accept: application/vnd.github.raw+json` gives the file. It is parsed with
 `yaml.safe_load`, capped at 64 KiB. Only the top-level `verify` key is read:
 
@@ -58,13 +62,13 @@ contains only `ci` and `jobs`; `jobs.secrets` is a list of non-empty strings.
 
 Once the operator flag is on and the spec is an eligible GitHub spec (D1), the
 reader fails closed. Each of these gives a `blocked` record and denies the
-Jobs lane its credentials: no token; `GET /repos/{repo}` not 200; the policy
-read answering anything other than 200 or 404; a transport error; a file that
-is too large or does not parse; a `verify` block that fails validation. Only
-two outcomes leave today's behaviour in place: the policy read answers 404,
-or the parsed policy does not list `ci`. An operator who turns the flag on
-therefore needs a token that can read every GitHub repository TFactory
-verifies.
+Jobs lane its credentials: no token; `GET /repos/{repo}` not 200; the root
+listing not 200; the file read not 200 although the listing names it; a
+transport error; a file that is too large or does not parse; a `verify` block
+that fails validation. Only two outcomes leave today's behaviour in place: a
+200 root listing without `.factory.yml`, or a parsed policy that does not
+list `ci`. An operator who turns the flag on therefore needs a token that can
+read every GitHub repository TFactory verifies.
 
 ### D3. New module `apps/backend/agents/ci_native_lane.py`
 
@@ -80,15 +84,15 @@ Job.
 Sequence, given policy `P`, repository `R`, default branch `B` and candidate
 commit `S` (`source_sha`):
 
-1. Baseline: `GET /repos/R/actions/workflows/{P.workflow}/runs?per_page=1`,
-   remember the highest run id (0 when none).
-2. Dispatch: `POST /repos/R/actions/workflows/{P.workflow}/dispatches` with
-   `{"ref": B, "inputs": {"candidate_sha": S}}`. The ref is always `B`. The
-   candidate branch name is never sent.
-3. Find the run: poll
-   `GET .../workflows/{P.workflow}/runs?event=workflow_dispatch&branch=B&per_page=20`
-   for the lowest run id above the baseline whose `display_title` contains
-   `S`. Run ids only grow, so no clock is compared. Bound: 120 s.
+1. Dispatch: `POST /repos/R/actions/workflows/{P.workflow}/dispatches` with
+   `{"ref": B, "inputs": {"candidate_sha": S}, "return_run_details": true}`.
+   The ref is always `B`. The candidate branch name is never sent.
+2. The answer must be 200 with an integer `workflow_run_id`. That id is the
+   run; no list of runs is searched, so a concurrent dispatch for the same
+   commit cannot be mistaken for this one. A 2xx answer without the id is
+   `blocked` (`dispatch returned no run id`).
+3. Later requests build their path from that id. URLs in the dispatch answer
+   (`run_url`, `html_url`) are never fetched.
 4. Poll `GET /repos/R/actions/runs/{id}` until `status` is `completed` or the
    deadline passes. Bound: `TFACTORY_CI_NATIVE_TIMEOUT_S`, default 1800;
    interval 15 s.
@@ -125,8 +129,8 @@ branch, so candidate code cannot change the title.
 | ------ | ---- |
 | `passed` | trusted run completed, every required job `success`, JUnit artifact present and parsed with `tests > 0` and no failures or errors |
 | `failed` | trusted run completed and a required job is missing or not `success`, or the JUnit artifact is missing, unreadable, empty, or reports failures or errors |
-| `blocked` | no token; policy unreadable or invalid; dispatch answered 401, 403, 404 or 422, or any other non-2xx, or a transport error; the run is still `waiting` at the deadline (environment approval pending); an approval was rejected; the run fails the trust check |
-| `timeout` | no run for the candidate commit appeared in 120 s, or the run was still queued or in progress at the deadline |
+| `blocked` | no token; policy unreadable or invalid; dispatch answered 401, 403, 404 or 422, or any other non-2xx, or 2xx without a run id, or a transport error; the run is still `waiting` at the deadline (environment approval pending); an approval was rejected; the run fails the trust check |
+| `timeout` | the run was still queued or in progress at the deadline |
 
 `reason` is a short fixed string plus a status code or job name. It never
 contains a response body or a header.
@@ -156,11 +160,14 @@ job-state row's `result` by `verify_pipeline._record_terminal`, and rendered
 as a `## CI-native lane` section at the top of `findings/triage_report.md`.
 No existing key is reused: commit-status signals stay where they are.
 
-The policy is fetched and the Jobs lane decision is made on every run. Only
-then may a rerun skip the dispatch: when the record already holds
-`status: passed` for the same `sha` and the same `workflow`, its `ci_run` is
-kept and `jobs_lane` is rewritten from the fresh policy. Any other record is
-replaced by a new dispatch.
+Every evaluation fetches the policy and dispatches again. An earlier record
+is never reused: the findings file is writable by the repository's build
+steps, so a stored `passed` proves nothing.
+
+The lane also keeps the current `ci_run` in process memory. The job-state row
+is written from that copy, and the report prefers it over the file, so a
+build step that rewrites `findings/ci_lane.json` or `status.json` cannot
+change what the row says.
 
 The durable job-state row gets `ci_run` only in verify-Job mode
 (`TFACTORY_VERIFY_EXEC=kubejob`); the in-pod terminal writer
@@ -202,9 +209,11 @@ credentials.
   in the set, and `resolve_sandbox_credentials` resolves a cloud provider
   only when `cloud:<provider>` is in the set.
 
-Because the entry lives in process memory, it is set again at the start of
-every `run_evaluator` call and disappears with the process. Unsetting the
-operator flag removes the gate for the next run.
+The entry is scoped to one evaluation: the lane's first action, before the
+flag check, is to remove any entry for the spec directory, and it sets a new
+one only when the policy opts in or a fail-closed case applies. A second
+evaluation in the same process that ends in "flag off", "no policy" or "no
+`ci` lane" therefore runs without a leftover grant or denial.
 
 The hermetic unit lane and the egress opt-in keep their existing gates; this
 gate is added on top of them.
@@ -247,11 +256,9 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
   API read asks the host directly and needs no git credentials in the Job.
 - **Wire at `run_verify_pipeline` (`verify_pipeline.py:68`).** Skips the
   default in-pod mode.
-- **Find the run by creation time.** Needs clock agreement between the Job and
-  GitHub. The id baseline does not.
-- **Identify the run from the dispatch response.** Not available on every
-  GitHub version; the list-and-title path works everywhere and is the only
-  path that needs testing.
+- **Find the run by listing runs** (by creation time, or by an id baseline
+  plus the run title). Two verifies of the same commit could pick up each
+  other's run. `return_run_details` returns the id of this dispatch.
 - **Trust the run's `head_sha`.** It is the default-branch head, by design. It
   is recorded as `workflow_sha` and never compared to the candidate commit.
 - **Fail open when the policy cannot be read.** A transient API error would
@@ -269,11 +276,23 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
 - `GITHUB_TOKEN` in the backend may lack `actions: write` on an opted-in
   repository. Result: every run is `blocked` with `dispatch 403`. Visible in
   the report; no test failure is invented.
-- A trusted workflow without `run-name` containing the commit is never
-  matched: `timeout` with reason `no run for candidate sha`. The guide states
-  the requirement.
-- Two verifies of the same commit can match each other's run. Both runs are
-  the trusted workflow on the same commit, so the result is still valid.
+- A trusted workflow without `run-name` containing the commit fails the trust
+  check: `blocked`. The guide states the requirement.
+- `return_run_details` is a github.com API feature. A GitHub Enterprise Server
+  that answers 204 gives `blocked`; Enterprise hosts are not supported in
+  this slice anyway (fixed base URL).
+- **Not closed by this slice:** repository identity (`provider`, `repo_slug`,
+  `source_sha`) comes from `context/source.json` in the workspace, and the
+  evaluator runs the candidate's `build:` commands on the host with write
+  access to that workspace (`build_runner.py:52-81`). A build step could
+  rewrite the file so that a later evaluation of the same spec skips the lane
+  and its gate. The result is today's behaviour, not a new exposure, but the
+  promise "Jobs credentials only where policy allows" does not hold against
+  a malicious build step on a rerun. Closing it needs isolated build steps
+  or a repository identity kept outside the workspace; both are outside
+  #1649's first slice and need an owner decision.
+- Every evaluation of an opted-in spec dispatches the workflow again,
+  including reruns. That costs CI minutes.
 - The gate lives in process memory. A code path that resolves credentials in
   another process than the one that ran `run_evaluator` would see no entry
   and apply today's behaviour. Both resolver call sites
@@ -296,8 +315,8 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
 
 - `tests/test_ci_native_lane.py` with `httpx.MockTransport`:
   dispatch sends the default branch as `ref` and never the candidate branch;
-  a run whose title lacks the candidate commit is not accepted; a run that
-  fails the trust check is `blocked`; a missing required job is `failed`;
+  the run is the one the dispatch answer names; a run whose title lacks the
+  candidate commit, or that fails another trust check, is `blocked`; a missing required job is `failed`;
   a missing JUnit artifact is `failed`; pending and rejected environment
   approvals and a 403 or 404 on dispatch are `blocked`; no policy or no `ci`
   lane means no dispatch and no file; the flag off means no HTTP call;
@@ -316,6 +335,11 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
   directory puts `ci_run` into `result`.
 - The trust check accepts `.github/workflows/x.yml@main` and rejects another
   ref suffix.
+- A 404 on the policy file without a clean root listing is `blocked`, not
+  "no policy".
+- Two evaluations in one process: a grant from the first does not survive
+  into a second that finds no policy.
+- A rewritten `findings/ci_lane.json` does not change the job-state row.
 - `pytest tests/test_ci_native_lane.py tests/test_verify_dispatch.py
   tests/test_sandbox_credentials.py` passes, plus the evaluator, triager and
   verify-pipeline suites touched by the wiring.
