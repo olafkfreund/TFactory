@@ -295,7 +295,10 @@ def _parse_junit(data: bytes) -> dict[str, int]:
                 if element.tag.rpartition("}")[2] != "testsuite":
                     continue
                 for counter in ("tests", "failures", "errors", "skipped"):
-                    totals[counter] += int(element.get(counter, "0") or "0")
+                    value = int(element.get(counter, "0") or "0")
+                    if value < 0:
+                        raise ValueError("negative junit counter")
+                    totals[counter] += value
             totals["files"] += 1
     return totals
 

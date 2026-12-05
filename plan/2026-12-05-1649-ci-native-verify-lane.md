@@ -547,6 +547,10 @@ Codex diff review r1 (all four confirmed, fixed in the commit that adds this tex
 - Step 1: an `httpx` log filter redacts URL query strings, so the signed
   artifact URL never reaches the Job logs. It applies to every `httpx` log
   record in the process.
+- Round 2: negative JUnit counters are rejected (`failed`, unreadable).
+  Not changed: `httpcore` DEBUG logs can show the signed `Location` (the Job
+  logs at INFO); the poll deadline counts sleep intervals, not request time
+  (as the plan prescribes). Both go to the owner as follow-ups.
 - Step 3: the lane-to-durable-row round trip test lives in
   `tests/test_ci_native_lane.py` (it runs the lane, overwrites the file, then
   calls `_record_terminal`).

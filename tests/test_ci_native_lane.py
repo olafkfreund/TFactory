@@ -607,3 +607,10 @@ async def test_lane_record_reaches_terminal_row_not_the_file(
     sys.modules["server.services"].job_state_store = jss
     await vp._record_terminal("j", final_status="completed", spec_dir=spec_dir)
     assert rows[-1]["ci_run"]["status"] == "passed"
+
+
+async def test_negative_junit_counter_is_unreadable(spec_dir, gate_calls):
+    xml = '<testsuites><testsuite tests="2" failures="1"/><testsuite tests="1" failures="-1"/></testsuites>'
+    gh = FakeGitHub(**{"/a.zip": httpx.Response(200, content=_zip(xml))})
+    doc = await _go(spec_dir, gh)
+    assert doc["ci_run"]["status"] == "failed"
