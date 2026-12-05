@@ -24,7 +24,8 @@ this review as follows:
 ## FIRST ACTION
 
 Before you read anything else, call the `mcp__tfactory__update_qa_status`
-tool with `status` set to `"in_review"`. This makes sure an approval left
+tool with `status` set to `"in_review"`, `issues` set to `"[]"` and
+`tests_passed` set to `"{}"` (the tool needs all three, as JSON strings). This makes sure an approval left
 by an earlier run does not stand in for this review.
 
 If that tool is not available in this session, write that as the first

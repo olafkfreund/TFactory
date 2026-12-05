@@ -31,5 +31,6 @@ Do not self-approve. Never call `update_qa_status` with `approved` or
 
 Call `mcp__tfactory__update_qa_status` with `status` set to
 `"fixes_applied"` and `issues` set to a JSON array string that lists what
-you fixed and what you did not. The reviewer reviews the work again in the
+you fixed and what you did not, and `tests_passed` set to `"{}"` (the
+tool needs all three, as JSON strings). The reviewer reviews the work again in the
 next round.

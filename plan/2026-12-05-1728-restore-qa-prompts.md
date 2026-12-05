@@ -462,3 +462,9 @@ in its read-only sandbox, so `19 passed` is this session's observation.
 - codex r2 F1 [blocker] a reviewer that writes nothing still passes on an old approval => fixed (plan/2026-12-05-1728-restore-qa-prompts.md, step 5; spec/2026-12-05-1728-restore-qa-prompts.md D5)
 - codex r2 F2 a missing verdict launches the fixer => fixed (plan/2026-12-05-1728-restore-qa-prompts.md, step 5)
 - codex r2 F3 the smoke check passes on in_review alone => fixed (plan/2026-12-05-1728-restore-qa-prompts.md)
+- Diff review (Codex): prompt tool-call examples now name all three required
+  `update_qa_status` arguments (`status`, `issues`, `tests_passed`) in
+  `qa_reviewer.md` and `qa_fixer.md`. Findings on concurrent runs sharing
+  `qa_signoff` and a stale approval after a guardrail failure are the
+  pre-existing single-file sign-off design, outside this issue's approved
+  scope (spec decisions); reported for the owner, not changed.
