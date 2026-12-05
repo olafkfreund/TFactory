@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1707
 intent: intent/2026-12-05-1707-ac-ledger-regen-mapping.md
 ---
@@ -16,17 +16,21 @@ original subtask ID. The evaluator already resolves such a row to its subtask
 through `regenerated_from` (`_plan_row`, `evaluator.py:4034-4037`). The ledger
 gets the same rule in two places.
 
-1. **Ledger key** (`apps/backend/agents/ac_fidelity.py:127`).
-   `build_ac_ledger` builds `vby`, the lookup from subtask ID to verdict row.
-   Keep every row keyed by its `test_id` as today. Then, for each row whose
-   `regenerated_from` is a non-empty string, add that origin ID as a second
-   key for the row, but only when no row already owns the ID
-   (`vby.setdefault(origin, row)`). The change only adds keys, so every
-   lookup that matched before matches the same row now. `_find_verdict` and
-   the replan-suffix matching are unchanged. The entry the ledger reports
-   (`ac_fidelity.py:141-147`) still uses the row's own `test_id`, `test_file`
-   and `verdict`, so the report shows `<id>-regen1` under the original
-   criterion.
+1. **Ledger lookup** (`apps/backend/agents/ac_fidelity.py:127-137`).
+   `build_ac_ledger` builds `vby`, the lookup from test ID to verdict row,
+   and calls `_find_verdict(vby, subtask_id)` for each plan subtask. Both stay
+   as they are. Add a second lookup, `regen`, from origin ID to the row whose
+   `regenerated_from` names it (non-empty strings only). A subtask uses
+   `regen` only when the existing lookup finds nothing:
+   `_find_verdict(vby, sid) or _find_verdict(regen, sid)`. So every subtask
+   that had a verdict before keeps exactly that verdict, including matches
+   made through the replan-suffix rule; only a subtask that had none can gain
+   one. If two or more rows name the same origin, that origin gets no entry
+   in `regen`: the evaluator never produces that, and dropping it gives the
+   same answer whatever order the rows arrive in. The entry the ledger
+   reports (`ac_fidelity.py:141-147`) still uses the row's own `test_id`,
+   `test_file` and `verdict`, so the report shows `<id>-regen1` under the
+   original criterion.
 
 2. **Rows the triager hands to the ledger**
    (`apps/backend/agents/triager.py:1565-1578`). There are two call sites:
@@ -46,15 +50,14 @@ gets the same rule in two places.
    wrong for `_write_ac_fidelity`; without change 2 the report in the issue
    would stay at 0/N.
 
-If a row with the origin's own `test_id` is present, it keeps the key and the
-`regenerated_from` link is ignored. The evaluator removes the original when it
-appends the replacement, so a real replacement always gets the key. This
-guard exists because `regenerated_from` is not evaluator-owned in every path:
-the verdict validator does not strip the field, so a judge-written row could
-carry it (plan review, round 1). A forged link can then never take a
-criterion away from a test that has its own verdict; it can at most fill a
-subtask that had no verdict row at all. Closing that last gap needs the
-evaluator to strip or own the field, which is outside this issue.
+These two guards (existing lookup first, competing links dropped) exist
+because `regenerated_from` is not evaluator-owned in every path: the verdict
+validator does not strip the field, so a judge-written row could carry it
+(plan review, rounds 1 and 2). A forged link can then never change a
+criterion that already had a verdict, and the two callers, which pass rows in
+different orders, cannot cite different tests. It can at most fill a subtask
+that had no verdict at all. Closing that last gap needs the evaluator to
+strip or own the field, which is outside this issue.
 
 ## Alternatives rejected
 
@@ -70,6 +73,11 @@ evaluator to strip or own the field, which is outside this issue.
   draft, and what `evaluator._plan_row` does). It lets a row that names another
   test's ID as its origin take that test's place in the ledger, and removes
   the row's own key.
+- **Add the origin as a second key in `vby` (`setdefault`)** (the second
+  draft). The new exact key is found before the replan-suffix fallback, so a
+  subtask matched today through `a-r1` could switch to another row; and with
+  two rows naming one origin the winner depends on row order, which differs
+  between the two callers.
 - **Rename the replacement to the original ID in the report.** It would hide
   that the evidence came from a regenerated test.
 
@@ -103,6 +111,10 @@ New tests in `tests/test_ac_fidelity.py`:
 - A rejected row `a` plus an accepted row `b` with `regenerated_from: "a"`,
   plan subtasks `a` and `b` under two criteria: `a`'s criterion stays
   `unverified` and `b`'s stays `verified` (same as before the change).
+- Subtask `a`, a rejected row `a-r1` and an accepted row `b` with
+  `regenerated_from: "a"`: the criterion stays `unverified`, citing `a-r1`.
+- Two rows that both name origin `a`, in either order: the criterion is
+  `unverified` with no test.
 - `_write_ac_fidelity` given candidates whose `verdict` carries
   `regenerated_from` writes an `ac_fidelity.json` that is fully verified.
 
