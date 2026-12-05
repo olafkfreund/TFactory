@@ -435,7 +435,17 @@ in its read-only sandbox, so `19 passed` is this session's observation.
 
 ## Deviations
 
-None yet.
+- Step 5: the "QA reviewer recorded no verdict" message is a
+  `logger.warning`, not the `print` the step gives. The lint ratchet
+  (`scripts/ratchet_lint.py --base origin/dev`) blocks a net-new T201 in a
+  changed file (`apps/backend/qa_loop.py: T201 +1 (base 11 -> head 12)`).
+  `qa_loop.py` gains `import logging` and a module `logger` (stdlib, so
+  `import qa_loop` stays light, #227). Behaviour of the loop is as planned.
+- Step 5 tests: two small helpers, `_run_loop` and `_counting`, carry the
+  call counting for the three new tests instead of three hand-written stubs.
+- Test command: in this Nix devshell the venv's `pytest` needs
+  `env -u PYTHONPATH` in front (the shell's `PYTHONPATH` shadows the venv's
+  pytest). CI is not affected.
 
 ## Evidence
 

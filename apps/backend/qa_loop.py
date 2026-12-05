@@ -28,7 +28,10 @@ exactly the property the CI import-guard (#227) protects.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Bounded number of reviewer→fixer rounds before giving up and handing
 # off to human review. Keeps the loop from spinning forever on an issue
@@ -242,7 +245,7 @@ async def run_qa_validation_loop(
         if verdict == "approved":
             return True
         if verdict != "rejected":
-            print("\n⚠️  QA reviewer recorded no verdict; not approved.")
+            logger.warning("QA reviewer recorded no verdict; not approved.")
             return False
 
         # Not approved — run the fixer, unless this was the final round.
