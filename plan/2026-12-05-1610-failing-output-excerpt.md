@@ -98,11 +98,20 @@ Round 2: NOT READY, 5 findings. This was the last round allowed for this wave; t
 
 ## Deviations
 
-None yet.
+- Step 1: the new tests share three small helpers in the test file (`_doc`, `_failing`, `_excerpts`) instead of repeating the fixture in each test. Tests whose stability verdict the plan did not fix use `StabilityVerdict.FLAKY`, so the #629 classifier leaves the model reason in place; the unhashable-row test uses stdout `--- FAIL: TestX`.
+- Steps 1-3: pytest was run as `env -u PYTHONPATH apps/backend/.venv/bin/pytest …`. The implementer's shell exports a Nix `PYTHONPATH` that shadows the venv's pytest (`ImportError: cannot import name '_console_main'`); CI has no such variable, so the command there is unchanged.
+- No existing test needed a changed assertion; no file outside `files:` was touched.
 
 ## Evidence
 
-None yet.
+Implementer run, 2026-12-05, on `origin/dev` `9780e493`.
+
+- Step 1 (commit `aa2c492f`), red: `pytest tests/test_run_output_persistence.py -q` → exit 1, `8 failed, 5 passed`. The 4 existing tests and `test_a_passing_test_gets_no_excerpt` pass; the 8 tests that expect a line fail on their assertions (no `failing run output:` reason).
+- Step 2 (commit `ddcec835`): `pytest tests/test_run_output_persistence.py tests/test_reason_provenance.py -q` → exit 0, `28 passed`.
+- Scrubbing check: with `scrub_log_text` removed from the stdout tail, `test_the_excerpt_masks_a_secret_on_a_quoted_line` fails (`1 failed, 12 passed`); restored afterwards.
+- Step 3: the eight-file pytest command → exit 0, `310 passed`. `ruff check apps/backend/agents/evaluator.py tests/test_run_output_persistence.py` → exit 0. `ruff format --check` on the same files → exit 0, `2 files already formatted`.
+- Ratchet, after committing: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → exit 0, `ratchet PASSED: no changed file regressed (ruff + mypy)`.
+- Pre-commit hook on the step 2 commit: `801 passed, 1 skipped`, `All pre-commit checks passed!`.
 
 ## Review triage
 
