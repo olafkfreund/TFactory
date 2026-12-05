@@ -25,6 +25,25 @@ _CONTAINER_KUBECONFIG = "/root/.kube/config"
 #: Cloud providers the broker may resolve env credentials for.
 _CLOUD_PROVIDERS = ("gcp", "aws", "azure", "kubernetes")
 
+#: Per-spec-dir allowlist of credential refs set by the CI-native lane (#1649).
+#: Process memory only, never read from the workspace. No entry = unrestricted.
+_JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}
+
+
+def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None:
+    """Set (or with ``None`` remove) the allowed credential refs for a spec dir."""
+    key = str(Path(spec_dir).resolve())
+    if refs is None:
+        _JOBS_LANE_POLICY.pop(key, None)
+    else:
+        _JOBS_LANE_POLICY[key] = frozenset(refs)
+
+
+def _allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
+    if spec_dir is None:
+        return None
+    return _JOBS_LANE_POLICY.get(str(Path(spec_dir).resolve()))
+
 
 @dataclass
 class SandboxCredentials:
@@ -70,6 +89,11 @@ def resolve_sandbox_credentials(
     if network in (None, "", "none"):
         return SandboxCredentials()
 
+    allowed = _allowed_refs(spec_dir)
+    if allowed is not None and not any(r.startswith("cloud:") for r in allowed):
+        logger.info("jobs lane not allowed by policy; no sandbox credentials")
+        return SandboxCredentials()
+
     try:
         from tfactory_secrets.egress import egress_enabled
 
@@ -86,6 +110,8 @@ def resolve_sandbox_credentials(
     files: dict[str, str] = {}
     try:
         for provider in _CLOUD_PROVIDERS:
+            if allowed is not None and f"cloud:{provider}" not in allowed:
+                continue
             status = broker.resolve_cloud(provider)
             if status and getattr(status, "available", False):
                 env.update(getattr(status, "env_vars", {}) or {})
@@ -152,6 +178,17 @@ def resolve_test_target_credentials(
     ``wipe()`` materialised files after the run.
     """
     specs = list(specs or [])
+    allowed = _allowed_refs(spec_dir)
+    if allowed is not None:
+        kept = [
+            sp
+            for sp in specs
+            if {sp.ref, sp.username_ref, sp.totp_ref} - {None, ""} <= allowed
+        ]
+        for sp in specs:
+            if sp not in kept:
+                logger.info("test credential %r dropped by jobs lane policy", sp.name)
+        specs = kept
     if network in (None, "", "none") or not specs:
         return SandboxCredentials()
 
@@ -239,4 +276,5 @@ __all__ = [
     "config_to_credential_specs",
     "resolve_sandbox_credentials",
     "resolve_test_target_credentials",
+    "set_jobs_lane_policy",
 ]
