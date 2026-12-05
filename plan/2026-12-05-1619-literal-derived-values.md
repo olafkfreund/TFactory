@@ -249,11 +249,16 @@ Unverified by the reviewer in both rounds: the full pytest run (its sandbox had 
 
 ## Deviations
 
-None yet.
+- Steps 1 and 2, tests: the `LIMIT = 100` / `LIMIT + 1` source is one module constant (`_LIMIT_PLUS_ONE`) used by the three tests that share it, and the four `test_shadowed_name_is_not_folded` cases carry `ids=`. No case, source or expected value differs from the plan.
+- Step 2: the docstring of `_python_code_values` was re-wrapped around the added sentence. The folding code is the plan's block, unchanged.
 
 ## Evidence
 
-None yet.
+Implementer, 2026-12-05, in the team worktree:
+
+- Step 1 alone (tests only, before the fix): `env -u PYTHONPATH apps/backend/.venv/bin/pytest -q tests/test_criterion_literals.py tests/test_literal_gate_waiver.py tests/test_gen_functional_two_step.py` → 12 failed, 65 passed; the failures are exactly the twelve tests named in step 1.
+- Step 2 (same command) → 77 passed, exit 0.
+- Step 3: `env -u PYTHONPATH apps/backend/.venv/bin/pytest -q tests/test_criterion_literals.py tests/test_literal_gate_waiver.py tests/test_gen_functional*.py tests/test_criterion_authority.py` → 194 passed, exit 0. `ruff check apps/backend tests scripts` → exit 0. `ruff format --check` on the four changed Python files → exit 0.
 
 ## Review triage
 
