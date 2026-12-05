@@ -152,7 +152,7 @@ Codex plan review, round 2 (final round allowed): NOT READY, 3 findings. All thr
 
 ## Deviations
 
-None yet.
+- Step 1 check command: `apps/web-server/tests/test_specpath.py` run alone with `env -u PYTHONPATH` fails two existing tests (`test_canonical_project_path_checks_resolved_containment`, `test_browse_roots_env_not_registry`) with `ModuleNotFoundError: No module named 'core'`, before and after this change: importing `server.routes.projects` needs `apps/backend` on `sys.path`, which the root `tests/` files add but this file does not. The step 1 check was run as `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider apps/web-server/tests/test_specpath.py`. The combined command under `## Tests` is unaffected (the `tests/` files are collected first). No code differs from the plan.
 
 ## Evidence
 
