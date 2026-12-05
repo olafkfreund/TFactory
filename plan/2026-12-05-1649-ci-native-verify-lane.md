@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1649
 spec: spec/2026-12-05-1649-ci-native-verify-lane.md
 coders:
