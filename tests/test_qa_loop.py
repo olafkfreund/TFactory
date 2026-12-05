@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 import qa_loop
+from prompts_pkg import get_qa_fixer_prompt, get_qa_reviewer_prompt
+from prompts_pkg.prompts import PROMPTS_DIR
 
 # ─── fixtures ───────────────────────────────────────────────────────────
 
@@ -243,3 +245,75 @@ def test_loop_halted_reviewer_never_approves(spec_dir, monkeypatch):
         )
     )
     assert approved is False
+
+
+# ─── prompt getters (#1728) ───
+
+_MARKER_FIRST = "<!-- PROJECT-SPECIFIC VALIDATION TOOLS WILL BE INJECTED HERE -->"
+_MARKER_LAST = "API validation (for projects with API endpoints) -->"
+
+
+def test_reviewer_prompt_contract_first(spec_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("QUICK_MODE", raising=False)
+    contract = (PROMPTS_DIR / "reviewer_contract.md").read_text()
+    prompt = get_qa_reviewer_prompt(spec_dir, tmp_path)
+    assert prompt.startswith(contract)
+    rest = prompt[len(contract) :]
+    for needle in (
+        "## SPEC LOCATION",
+        "update_qa_status",
+        f"{spec_dir}/qa_report.md",
+        f"{spec_dir}/QA_FIX_REQUEST.md",
+        _MARKER_FIRST,  # no project index, so nothing is injected
+    ):
+        assert needle in rest, needle
+
+
+def test_reviewer_prompt_required_instructions(spec_dir, tmp_path, monkeypatch):
+    """The instructions the loop depends on (current-round verdict, one writer)."""
+    monkeypatch.delenv("QUICK_MODE", raising=False)
+    prompt = get_qa_reviewer_prompt(spec_dir, tmp_path)
+    for needle in (
+        '"in_review"',
+        '"approved"',
+        '"rejected"',
+        "acceptance criteri",
+        "Never edit `qa_signoff`",
+    ):
+        assert needle in prompt, needle
+    assert prompt.index("in_review") < prompt.index('"approved"')
+
+
+def test_reviewer_prompt_quick_mode_falls_through(spec_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("QUICK_MODE", "true")
+    contract = (PROMPTS_DIR / "reviewer_contract.md").read_text()
+    prompt = get_qa_reviewer_prompt(spec_dir, tmp_path)
+    assert prompt.startswith(contract)
+    assert "update_qa_status" in prompt
+
+
+def test_reviewer_prompt_injects_project_tools(spec_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("QUICK_MODE", raising=False)
+    index = tmp_path / ".tfactory" / "project_index.json"
+    index.parent.mkdir()
+    index.write_text(
+        json.dumps({"services": {"api": {"api": {"routes": ["/health"]}}}})
+    )
+    prompt = get_qa_reviewer_prompt(spec_dir, tmp_path)
+    assert _MARKER_FIRST not in prompt
+    assert _MARKER_LAST not in prompt
+    assert "## PROJECT-SPECIFIC VALIDATION TOOLS" in prompt
+    assert "## API VALIDATION" in prompt
+
+
+def test_fixer_prompt_loads_without_contract(spec_dir, tmp_path):
+    prompt = get_qa_fixer_prompt(spec_dir, tmp_path)
+    assert prompt.startswith("## SPEC LOCATION")
+    for needle in (
+        f"{spec_dir}/QA_FIX_REQUEST.md",
+        '"fixes_applied"',
+        "Do not weaken",
+        "Do not self-approve",
+    ):
+        assert needle in prompt, needle
+    assert "Claims are testimony" not in prompt
