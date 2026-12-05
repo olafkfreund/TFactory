@@ -52,7 +52,7 @@ def _git(sut_dir: Path, *args: str) -> str | None:
             ["git", "-C", str(sut_dir), *args],  # noqa: S607
             capture_output=True, text=True, timeout=30, check=False, shell=False, env=env,
         )  # fmt: skip
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
     return proc.stdout if proc.returncode == 0 else None
 
@@ -90,8 +90,8 @@ def _config_changed(sut_dir: Path, sha: str, path: str) -> bool:
     old = _git(sut_dir, "show", f"{sha}:{path}")
     try:
         new = (sut_dir / path).read_text(encoding="utf-8")
-    except OSError:
-        new = None
+    except (OSError, UnicodeError):
+        new = "\x00"  # unreadable: parses as nothing, so it counts as changed
     a, b = _section(path, old), _section(path, new)
     return a != b or type(a) is object
 
@@ -153,6 +153,12 @@ def check_correction(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, A
         result = _check(Path(spec_dir), Path(sut_dir), message or "")
     except Exception as exc:  # noqa: BLE001 - the guard must never break the webhook
         result = _result("not_checked", type(exc).__name__)
+    if (
+        result["status"] == "not_checked"
+    ):  # a git hiccup must not erase earlier declarations
+        result["declared"] = [
+            {"file": f, "why": w} for f, w in _prior_declared(Path(spec_dir)).items()
+        ]
     try:
         out = Path(spec_dir) / "findings"
         out.mkdir(parents=True, exist_ok=True)

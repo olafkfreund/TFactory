@@ -155,3 +155,19 @@ def test_non_ascii_test_path_is_seen(env):
     sut, sd = env
     (sut / "test_café.py").write_text("")
     assert g.check_correction(sd, sut, "")["undeclared"] == ["test_café.py"]
+
+
+def test_binary_config_counts_as_changed(env):
+    sut, sd = env
+    (sut / "pyproject.toml").write_bytes(b"\xff\xfe\x00")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["pyproject.toml"]
+
+
+def test_not_checked_keeps_earlier_declarations(env, monkeypatch):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    g.check_correction(sd, sut, "Test changed: tests/test_x.py - why")
+    monkeypatch.setattr(g, "_git", lambda *a: None)
+    assert g.check_correction(sd, sut, "")["status"] == "not_checked"
+    monkeypatch.undo()
+    assert g.check_correction(sd, sut, "")["status"] == "accepted"

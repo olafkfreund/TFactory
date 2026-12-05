@@ -239,9 +239,13 @@ def _base_run(
     """Run on base without letting its junit/coverage replace the candidate's."""
     artifacts = spec_dir / "findings" / "_run_artifacts" / test_file.stem
     aside = artifacts.with_name(artifacts.name + ".candidate")
-    if aside.exists():  # left by a killed run: it holds the candidate's files
-        shutil.rmtree(artifacts, ignore_errors=True)
-        aside.rename(artifacts)
+    if aside.exists():  # left by a killed run
+        # shortcut: fresh files win over a stale backup; a killed run followed by no
+        # candidate rerun keeps the base run's files (rare, never the verdict).
+        if artifacts.exists():
+            shutil.rmtree(aside, ignore_errors=True)
+        else:
+            aside.rename(artifacts)
     moved = artifacts.exists()
     if moved:
         artifacts.rename(aside)
