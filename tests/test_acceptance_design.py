@@ -241,7 +241,7 @@ def test_designer_auth_contract_marker():
 
 
 def _flag_value(command: list[str], flag: str) -> str:
-    # The SDK passes a value as "--flag value" up to 0.2.119 and "--flag=value" later.
+    # Older SDKs pass "--flag", "value"; newer ones (0.2.190) pass "--flag=value".
     for i, arg in enumerate(command):
         if arg == flag:
             return command[i + 1]
