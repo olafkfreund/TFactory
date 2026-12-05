@@ -21,8 +21,11 @@ files:
   - apps/backend/agents/evaluator.py
   - apps/backend/agents/triager.py
   - apps/backend/agents/verify_pipeline.py
+  - apps/backend/agents/verify_dispatch.py
   - tests/test_ci_native_lane.py # new
   - tests/test_sandbox_credentials.py
+  - tests/test_verify_dispatch.py
+  - tests/test_verify_pipeline.py
   - guides/credentials.md
   - CHANGELOG.md
   - plan/2026-12-05-1649-ci-native-verify-lane.md
@@ -57,12 +60,25 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
       required_jobs: [test]          # non-empty list of exact job names
       junit_artifact: junit          # non-empty artifact name
     jobs:
-      secrets: [staging-login, aws]  # list of names
+      secrets:                       # list of non-empty secret refs
+        - env:STAGING_PASSWORD
+        - vault:kv/staging#password
+        - cloud:aws                  # cloud:<gcp|aws|azure|kubernetes>
   ```
 
-- **Fail closed once the flag is on.** No token, a policy read that is not 200
-  or 404, a transport error, unparseable YAML, or `ci` listed with an invalid
-  `ci` block: the record is `blocked` and the Jobs lane gets no credentials.
+  `jobs.secrets` holds refs, not names: `test_credentials` in `.tfactory.yml`
+  maps names to refs and is read from the candidate worktree
+  (`apps/backend/agents/evaluator_targets.py:170-180`), so a name alone could
+  be pointed at another secret by candidate code.
+
+- **Fail closed once the flag is on and the spec is an eligible GitHub
+  spec.** Each of these gives a `blocked` record and an empty Jobs lane
+  entry (no credentials): no token; `GET /repos/{repo}` not 200; the policy
+  read answering anything other than 200 or 404; a transport error; a file
+  over 64 KiB or one that does not parse; a `verify` block that fails
+  validation; any unexpected exception after the eligibility checks. Exactly
+  two outcomes leave today's behaviour: the policy read answers 404, or the
+  parsed policy does not list `ci`.
 - **Dispatch** `POST /repos/{repo}/actions/workflows/{workflow}/dispatches`
   with `{"ref": <default_branch>, "inputs": {"candidate_sha": <source_sha>}}`.
   The candidate branch name is never sent.
@@ -77,7 +93,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   `completed`. Bound: `TFACTORY_CI_NATIVE_TIMEOUT_S`, default 1800; interval
   15 s.
 - **Trust check** on the final run object: `path` equals
-  `.github/workflows/{workflow}`, `head_branch` equals the default branch,
+  `.github/workflows/{workflow}`, optionally followed by `@<default_branch>`
+  or `@refs/heads/<default_branch>` (GitHub returns both the bare and the
+  `@ref` shape; any other suffix fails), `head_branch` equals the default branch,
   `event` equals `workflow_dispatch`, `display_title` contains the candidate
   commit. The run's `head_sha` is the default-branch head; it is stored as
   `workflow_sha` and never compared to the candidate commit.
@@ -118,7 +136,7 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
       "jobs": {"test": "success"},
       "junit": {"tests": 10, "failures": 0, "errors": 0, "skipped": 1, "files": 1}
     },
-    "jobs_lane": {"allowed": true, "secrets": ["staging-login"], "reason": ""}
+    "jobs_lane": {"allowed": true, "secrets": ["env:STAGING_PASSWORD"], "reason": ""}
   }
   ```
 
@@ -127,18 +145,38 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   under `ci_run`, into the durable job-state row's `result`, and into the
   triage report. No existing key is reused; commit-status signals are not
   touched.
-- **Rerun.** When `findings/ci_lane.json` already holds `ci_run.status`
-  `passed` for the same `sha`, it is kept and nothing is dispatched.
+- **Rerun.** The policy is fetched and the Jobs lane entry is set on every
+  run. Only after that: when `findings/ci_lane.json` already holds
+  `ci_run.status` `passed` for the same `sha` and the same `workflow`, its
+  `ci_run` is kept, `jobs_lane` is rewritten from the fresh policy, and
+  nothing is dispatched.
+- **Durable row.** `ci_run` reaches the job-state row's `result` only in
+  verify-Job mode. The in-pod terminal writer in
+  `apps/web-server/server/services/agent_service.py` passes no `result` and
+  is not changed; in-pod runs have `status.json`, the findings file and the
+  report.
+- **Job environment.** `TFACTORY_CI_NATIVE_LANE` and
+  `TFACTORY_CI_NATIVE_TIMEOUT_S` are forwarded to the verify Job as plain
+  values through `_SDK_PASSTHROUGH_ENV`
+  (`apps/backend/agents/verify_dispatch.py:210-260`).
 - **Verdict.** The record does not change `status.json`'s `status` or the
   triage verdict in this slice.
 - **Jobs lane gate.** `jobs_lane.allowed` is true only when the policy lists
   `jobs` and `jobs.secrets` is non-empty; otherwise false with reason
-  `jobs lane not allowed by policy`. Both resolvers in
-  `sandbox_credentials.py` read the file from the `spec_dir` they already
-  receive: absent file or `spec_dir` `None` means no restriction; unreadable
-  file or `allowed` false means empty credentials; `allowed` true keeps only
-  the test credentials whose `name` is listed and only the cloud providers
-  whose name is listed. The existing hermetic-lane and egress gates stay.
+  `jobs lane not allowed by policy`. The decision is held in process memory
+  in `sandbox_credentials.py` (a module-level mapping from the resolved spec
+  directory to a `frozenset` of refs, set through
+  `set_jobs_lane_policy(spec_dir, refs)`), not in the workspace: the
+  evaluator runs the repository's `build:` steps as host subprocesses
+  (`apps/backend/agents/evaluator.py:4588`,
+  `apps/backend/tools/runners/build_runner.py:52-70`) between the lane and
+  credential resolution, so a workspace file is not an authorization
+  boundary. `findings/ci_lane.json` is evidence only. No entry: no
+  restriction. Empty set: both resolvers return empty credentials. Refs: a
+  test-target spec is kept only when every ref it carries (`ref`, plus
+  `username_ref` and `totp_ref` when set) is in the set; a cloud provider is
+  resolved only when `cloud:<provider>` is in the set. The existing
+  hermetic-lane and egress gates stay.
 - **One call site**: `run_evaluator`, after the services gate.
 
 ## Steps
@@ -152,13 +190,25 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      object from `findings/ci_lane.json`, `None` when absent or unreadable),
      `def report_section(spec_dir: Path) -> str` (Markdown starting with
      `## CI-native lane`, empty string when there is no record).
-   - Order inside `maybe_run_ci_native_lane`: flag check
+   - Order inside `maybe_run_ci_native_lane`, in two phases.
+     Phase A, eligibility, returns `None` with no side effect: flag check
      (`os.environ.get("TFACTORY_CI_NATIVE_LANE") == "1"`); read
-     `context/source.json`; GitHub and `repo_slug` and 40-hex `source_sha`
-     checks; rerun reuse; token from `os.environ["GITHUB_TOKEN"]`; policy
-     fetch and validation; then the sequence in the decisions above; write
+     `context/source.json`; `provider` is GitHub
+     (`repo_ref.is_github`), `repo_slug` present, `source_sha` is 40 hex.
+     Phase B, fail closed, starts here: token from
+     `os.environ.get("GITHUB_TOKEN")`; `GET /repos/{repo}`; policy read and
+     validation. Policy 404 or no `ci` lane: return `None`, no file, no gate
+     entry. Otherwise call
+     `tools.runners.sandbox_credentials.set_jobs_lane_policy(spec_dir, refs)`
+     (empty set when the lane is not allowed) **before** any dispatch; then
+     rerun reuse; then the sequence in the decisions above; write
      `findings/ci_lane.json`; `write_status_patch(spec_dir, "ci_native_lane",
      ci_run=<record>)` from `agents.workspace_status`.
+     Until step 2 lands the setter does not exist: import it lazily inside
+     the function and, in this step's tests, monkeypatch
+     `tools.runners.sandbox_credentials.set_jobs_lane_policy` with
+     `raising=False` to a recorder. Step 3 removes nothing; it adds the
+     round-trip test against the real setter.
    - The client: a `@dataclass` with `_token: str = field(repr=False)`,
      `_base_url = "https://api.github.com"`, `_transport`, and an
      `httpx.AsyncClient` built exactly like
@@ -166,10 +216,15 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      (`follow_redirects=False`, 10 s timeout, the three headers). The artifact
      `Location` fetch uses a separate `httpx.AsyncClient(transport=...,
      follow_redirects=False)` with no default headers.
-   - Wrap the whole body in one `try/except Exception` that records `blocked`
-     with reason `lane error: <ExceptionClassName>` (class name only) when the
-     policy had already opted in, and returns `None` otherwise. A
-     `status.json` patch failure is logged and does not undo the file.
+   - Phase A has its own `try/except Exception` that returns `None`. Phase B
+     is wrapped in one `try/except Exception` that sets the gate entry to the
+     empty set and records `blocked` with reason
+     `lane error: <ExceptionClassName>` (class name only). Every named
+     fail-closed case (no token: reason `no token`; repository read:
+     `repo <code>`; policy read: `policy <code>`; transport:
+     `policy unreachable`; parse or validation: `policy invalid`) does the
+     same two things. A `status.json` patch failure is logged and does not
+     undo the file or the gate entry.
    - Tests, all with `httpx.MockTransport`, `sleep` replaced by a no-op
      coroutine, a `tmp_path` spec dir holding `context/source.json` and
      `status.json`, and `monkeypatch.setenv`:
@@ -183,23 +238,31 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      4. a new run whose `display_title` holds a different commit is not
         accepted: `timeout`, reason `no run for candidate sha`;
      5. the final run object has another `path` or `head_branch`: `blocked`;
+        `path` `.github/workflows/factory-verify.yml@main` (the shape in
+        GitHub's documented response) is accepted with default branch
+        `main`, and `...yml@feature` is `blocked`;
      6. required job absent, and required job `failure`: `failed`;
      7. JUnit artifact absent: `failed`; JUnit with `failures="1"`: `failed`;
      8. dispatch 403 and 404: `blocked`, no run lookups after the `POST`;
      9. run `waiting` until the deadline: `blocked`; approvals with
         `rejected`: `blocked`;
-     10. policy read 500, and invalid YAML: `blocked` and
-         `jobs_lane.allowed` false;
+     10. policy read 500, repository read 404, a transport error
+         (`httpx.ConnectError` raised by the handler), invalid YAML, and
+         `GITHUB_TOKEN` unset: each `blocked`, `jobs_lane.allowed` false, and
+         the recorder saw `set_jobs_lane_policy(spec_dir, frozenset())`;
      11. policy lists `ci` only: `jobs_lane.allowed` false, reason
-         `jobs lane not allowed by policy`; `[ci, jobs]` with
-         `secrets: [a]`: allowed with `["a"]`; `jobs` with empty `secrets`:
-         not allowed;
+         `jobs lane not allowed by policy`, recorder saw the empty set;
+         `[ci, jobs]` with `secrets: [env:A]`: allowed, recorder saw
+         `{"env:A"}`, and the setter was called before the `POST`; `jobs`
+         with empty `secrets`: not allowed;
      12. the artifact `Location` request has no `Authorization` header and an
          `http://` location is refused (`failed`, JUnit unreadable);
      13. the token string is absent from `repr(client)` and from the text of
          `findings/ci_lane.json`;
-     14. rerun with an existing `passed` record for the same `sha`: handler
-         never called;
+     14. rerun with an existing `passed` record for the same `sha` and
+         workflow: the policy is fetched again, the gate entry is set from
+         the fresh policy, `jobs_lane` in the file is rewritten, and there is
+         no `POST`;
      15. `report_section` returns `""` without a record and names the status,
          run URL, jobs and JUnit counts with one.
    → verify by
@@ -220,42 +283,56 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    `status.json` must already exist for `write_status_patch`; in tests write
    `{"status": "generated"}` first.
 
-2. `apps/backend/tools/runners/sandbox_credentials.py:53-102,135-194` and
+2. `apps/backend/tools/runners/sandbox_credentials.py:26,53-102,135-194` and
    `tests/test_sandbox_credentials.py`: the Jobs lane gate.
-   - Add a private helper `_policy_allowed_names(spec_dir) -> set[str] | None`
-     next to `_CLOUD_PROVIDERS` (line 26): `None` when `spec_dir` is `None` or
-     `<spec_dir>/findings/ci_lane.json` does not exist; `set()` when the file
-     cannot be read or parsed, `jobs_lane` is not a mapping, or
-     `jobs_lane.allowed` is not exactly `True`; otherwise the set of strings
-     in `jobs_lane.secrets`.
-   - `resolve_sandbox_credentials`: after the hermetic return at line 70-71,
-     call the helper. `set()`: log
+   - Next to `_CLOUD_PROVIDERS` (line 26) add
+     `_JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}`, a public
+     `set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None`
+     (key `str(Path(spec_dir).resolve())`; `None` removes the entry, anything
+     else stores `frozenset(refs)`), and a private
+     `_allowed_refs(spec_dir) -> frozenset[str] | None` (`None` when
+     `spec_dir` is `None` or there is no entry). Export the setter in
+     `__all__`.
+   - `resolve_sandbox_credentials`: after the hermetic return at lines 70-71,
+     call `_allowed_refs`. Empty set: log
      `"jobs lane not allowed by policy; no sandbox credentials"` at INFO and
-     return `SandboxCredentials()` before the broker is built. A non-empty
-     set: in the loop at line 88, skip providers not in the set.
-   - `resolve_test_target_credentials`: after line 154, when the helper
-     returns a set, keep only specs whose `name` is in it; the existing
-     `not specs` return at line 155 then covers the denied case.
+     return `SandboxCredentials()` before the broker is built. Otherwise, in
+     the loop at line 88, skip a provider when the set is not `None` and
+     `f"cloud:{provider}"` is not in it. When the set is not `None` and holds
+     no `cloud:` ref at all, return `SandboxCredentials()` before the broker
+     is built.
+   - `resolve_test_target_credentials`: after line 154, when `_allowed_refs`
+     returns a set, keep only specs for which `ref` and every set
+     `username_ref` and `totp_ref` are in it, and log each dropped spec by
+     `name` only (never the ref's resolved value); the existing `not specs`
+     return at line 155 then covers the denied case.
    - Tests added to `tests/test_sandbox_credentials.py`, reusing its
-     `_FakeBroker` and egress monkeypatches: file absent gives the same
-     result as today; `allowed: false` gives empty credentials and the broker
-     is never constructed; `allowed: true, secrets: ["aws"]` resolves `aws`
-     only; a corrupt file gives empty credentials; test-target specs are
-     filtered by `name`; `spec_dir=None` is unrestricted.
+     `_FakeBroker` and egress monkeypatches, each clearing the entry with
+     `set_jobs_lane_policy(spec_dir, None)` in a `finally` or fixture:
+     no entry gives the same result as today; the empty set gives empty
+     credentials from both resolvers and the broker is never constructed;
+     `{"cloud:aws"}` resolves `aws` only; a spec named `login` with
+     `ref="env:OTHER"` is dropped when the set is `{"env:LOGIN"}` (same name,
+     changed ref) and kept when its ref is in the set; a spec whose
+     `username_ref` is not in the set is dropped; `spec_dir=None` is
+     unrestricted; an entry for one spec directory does not affect another;
+     creating and deleting `<spec_dir>/findings/ci_lane.json` changes
+     nothing.
    → verify by
    `cd apps/backend && env -u PYTHONPATH PYTHONPATH=. .venv/bin/python -m pytest ../../tests/test_sandbox_credentials.py ../../tests/test_evaluator_test_creds.py -q`
    (all pass, the five existing tests unchanged) and `ruff check` on both
    files.
    Deps: none
-   Traps: both resolvers are documented as never raising; the helper must
-   catch `OSError` and `ValueError` and return `set()`. `spec_dir` arrives as
-   `Path | str | None`. Do not import `agents.ci_native_lane` here (`tools`
-   must not depend on `agents`); the path `findings/ci_lane.json` is written
-   out in both modules and step 3's round-trip test keeps them in agreement.
+   Traps: both resolvers are documented as never raising. `spec_dir` arrives
+   as `Path | str | None`; resolve it the same way in the setter and the
+   reader or the lookup misses. The module must be imported as
+   `tools.runners.sandbox_credentials` everywhere (the evaluator does, at
+   `evaluator.py:624,632,1971`); a second import path would create a second
+   mapping. Do not import `agents.ci_native_lane` here (`tools` must not
+   depend on `agents`). Do not read any workspace file for this decision.
    Do not change `config_to_credential_specs` or the `store:` handling.
 
-3. Wiring, three call sites, plus two tests appended to
-   `tests/test_ci_native_lane.py`.
+3. Wiring, four call sites, plus tests.
    - `apps/backend/agents/evaluator.py:4526-4528`: after the
      `halt_if_services_declared` return and before the `try:` that sets
      `evaluating`, add a lazy import and
@@ -269,10 +346,24 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - `apps/backend/agents/verify_pipeline.py:166-169` (`_record_terminal`):
      inside the existing `if spec_dir is not None:`, set
      `result["ci_run"] = read_ci_run(spec_dir)` when it is not `None`.
-   - Tests: (a) round trip: run the lane with a policy that lists only `ci`
-     on a `tmp_path` spec dir, then call `resolve_sandbox_credentials` with
-     that `spec_dir`, `network="host"` and egress monkeypatched on, and assert
-     empty credentials with the broker never built; (b)
+   - `apps/backend/agents/verify_dispatch.py:210-260`
+     (`_SDK_PASSTHROUGH_ENV`): append `"TFACTORY_CI_NATIVE_LANE"` and
+     `"TFACTORY_CI_NATIVE_TIMEOUT_S"`. Do not add them to
+     `_PROVIDER_SECRET_ENV`; they are not secrets.
+   - Tests: (a) in `tests/test_ci_native_lane.py`, round trip against the
+     real setter: run the lane with a policy that lists only `ci` on a
+     `tmp_path` spec dir, delete `findings/ci_lane.json`, then call
+     `resolve_sandbox_credentials` and `resolve_test_target_credentials`
+     with that `spec_dir`, `network="host"` and egress monkeypatched on, and
+     assert empty credentials with the broker never built; repeat with
+     `GITHUB_TOKEN` unset and with a policy transport error; (b) in
+     `tests/test_verify_dispatch.py`, next to the existing forwarding test at
+     lines 686-700: with both variables set, both appear as plain `value`
+     entries in the Job env; (c) in `tests/test_verify_pipeline.py`, extend
+     the `_record_with_store` helper at lines 89-107 with an optional
+     `spec_dir` and assert `result["ci_run"]` equals the record for a spec
+     directory that has one, and that `result` has no `ci_run` key without
+     one; (d)
      `_render_and_write_report`'s output: with a record,
      `findings/triage_report.md` contains `## CI-native lane`; without one it
      does not. If calling `_render_and_write_report` directly needs more than
@@ -280,7 +371,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      that the triager calls it, and record that under `## Deviations`.
    → verify by
    `cd apps/backend && env -u PYTHONPATH PYTHONPATH=. .venv/bin/python -m pytest ../../tests/test_ci_native_lane.py ../../tests/test_verify_dispatch.py ../../tests/test_sandbox_credentials.py ../../tests/test_verify_pipeline.py ../../tests/test_triage_report.py ../../tests/test_triager.py ../../tests/test_evaluator.py -q`
-   (all pass).
+   (all pass). `tests/test_verify_dispatch.py` imports `server.*`; if it
+   does not collect with `PYTHONPATH=.` alone, use
+   `PYTHONPATH=.:../web-server`.
    Deps: 1, 2
    Traps: with the flag unset `maybe_run_ci_native_lane` returns before any
    I/O, so the existing evaluator tests must pass unchanged; if one fails,
@@ -297,7 +390,11 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - New section `## CI-native verify lane (#1649)` between "Sandbox
      credential injection (#73)" and "Workload-identity federation (#74)":
      what it is for, the two opt-ins, the policy shape, the four statuses,
-     the Jobs lane rule, the token permissions (`actions: write`,
+     the Jobs lane rule (`jobs.secrets` lists refs and `cloud:<provider>`
+     entries, not names), the fail-closed rule (with the flag on, the token
+     must be able to read every GitHub repository TFactory verifies, or
+     those runs get `blocked` and no Jobs credentials), the token
+     permissions (`actions: write`,
      `actions: read`, `contents: read`), the statement that TFactory never
      reads or copies CI secrets, and this example workflow:
 
@@ -347,8 +444,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
 ## Post-merge
 
 1. Nothing is deployed by this plan. The feature stays off until the owner
-   sets `TFACTORY_CI_NATIVE_LANE=1` for the backend and the verify Job, which
-   is a chart or factory-gitops change the owner makes.
+   sets `TFACTORY_CI_NATIVE_LANE=1` on the backend, which is a chart or
+   factory-gitops change the owner makes. The backend forwards it to the
+   verify Job (step 3).
 2. Owner step before first use: give the backend's `GITHUB_TOKEN`
    `actions: write` on an opted-in repository, add `.factory.yml` and the
    trusted workflow there, and run one verify to confirm a real dispatch.
@@ -371,10 +469,13 @@ the pre-commit hooks; never `--no-verify`.
 
 ## Rollback
 
-Unset `TFACTORY_CI_NATIVE_LANE` (the default): the code path is dead. To
-remove the code, revert the PR's merge commit; no data migration, no stored
-state outside per-spec `findings/ci_lane.json` files, which nothing reads once
-the code is gone.
+Unset `TFACTORY_CI_NATIVE_LANE` (the default): from the next evaluator run
+no dispatch happens and no Jobs lane entry is set, because the entry lives in
+process memory and is only ever set by the lane. Reports and job-state rows
+written while the flag was on keep their `ci_run` evidence, and a spec that
+still has `findings/ci_lane.json` shows it in a later report; that file
+grants or denies nothing. To remove the code, revert the PR's merge commit;
+there is no data migration.
 
 ## Deviations
 
