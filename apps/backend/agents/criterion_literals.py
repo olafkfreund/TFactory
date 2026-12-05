@@ -178,6 +178,8 @@ def _number(node: ast.AST) -> Decimal | None:
         isinstance(node, ast.Constant)
         and not isinstance(node.value, bool)
         and isinstance(node.value, int | float)
+        # Beyond 2**53 an int mixed with a float is rounded by Python, not Decimal.
+        and not (isinstance(node.value, int) and abs(node.value) > 2**53)
     ):
         try:
             return Decimal(str(node.value))
@@ -214,6 +216,11 @@ def _constant_names(tree: ast.AST) -> dict[str, Decimal]:
 
     Class-body bindings are skipped: a method cannot read them as bare names.
     """
+    if any(
+        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+        for n in ast.walk(tree)
+    ):  # a wildcard import may rebind any name
+        return {}
     counts = _binding_counts(tree)
     in_class_body = {
         id(stmt)
