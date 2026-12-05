@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1649
 intent: intent/2026-12-05-1649-ci-native-verify-lane.md
 ---
@@ -38,17 +38,33 @@ verify:
     required_jobs: [test]          # exact job names, at least one
     junit_artifact: junit          # artifact name
   jobs:
-    secrets: [staging-login, aws]  # names the Jobs lane may resolve
+    secrets:                       # secret refs the Jobs lane may resolve
+      - env:STAGING_PASSWORD
+      - vault:kv/staging#password
+      - cloud:aws
 ```
+
+`jobs.secrets` holds secret **refs**, not names: the same strings the
+credential broker resolves (`env:`, `vault:`, ...), plus `cloud:<provider>`
+for the broker's cloud credentials (`gcp`, `aws`, `azure`, `kubernetes`). A
+name would not be enough, because the name-to-ref mapping
+(`test_credentials` in `.tfactory.yml`) is read from the candidate worktree
+(`apps/backend/agents/evaluator_targets.py:170-180`) and candidate code could
+point an allowed name at another secret.
 
 Validation: `workflow` matches `^[A-Za-z0-9._-]+\.ya?ml$`; `required_jobs` is
 a non-empty list of strings; `junit_artifact` is a non-empty string; `lanes`
-contains only `ci` and `jobs`; `jobs.secrets` is a list of strings.
+contains only `ci` and `jobs`; `jobs.secrets` is a list of non-empty strings.
 
-Once the operator flag is on, the reader fails closed: a policy that cannot be
-fetched (any status other than 200 or 404, or a transport error), cannot be
-parsed, or lists `ci` with an invalid `ci` block gives a `blocked` record and
-denies the Jobs lane its credentials. A missing token is the same case.
+Once the operator flag is on and the spec is an eligible GitHub spec (D1), the
+reader fails closed. Each of these gives a `blocked` record and denies the
+Jobs lane its credentials: no token; `GET /repos/{repo}` not 200; the policy
+read answering anything other than 200 or 404; a transport error; a file that
+is too large or does not parse; a `verify` block that fails validation. Only
+two outcomes leave today's behaviour in place: the policy read answers 404,
+or the parsed policy does not list `ci`. An operator who turns the flag on
+therefore needs a token that can read every GitHub repository TFactory
+verifies.
 
 ### D3. New module `apps/backend/agents/ci_native_lane.py`
 
@@ -77,8 +93,10 @@ commit `S` (`source_sha`):
    deadline passes. Bound: `TFACTORY_CI_NATIVE_TIMEOUT_S`, default 1800;
    interval 15 s.
 5. Trust check on the final run object: `path` is
-   `.github/workflows/{P.workflow}`, `head_branch` is `B`, `event` is
-   `workflow_dispatch`, `display_title` contains `S`.
+   `.github/workflows/{P.workflow}`, optionally followed by `@B` or
+   `@refs/heads/B` (GitHub returns both shapes; any other suffix fails);
+   `head_branch` is `B`; `event` is `workflow_dispatch`; `display_title`
+   contains `S`.
 6. If the run did not conclude `success`:
    `GET /repos/R/actions/runs/{id}/approvals`; a `rejected` entry means
    `blocked`.
@@ -128,7 +146,7 @@ contains a response body or a header.
     "jobs": {"test": "success"},
     "junit": {"tests": 10, "failures": 0, "errors": 0, "skipped": 1, "files": 1}
   },
-  "jobs_lane": {"allowed": true, "secrets": ["staging-login"], "reason": ""}
+  "jobs_lane": {"allowed": true, "secrets": ["env:STAGING_PASSWORD"], "reason": ""}
 }
 ```
 
@@ -138,8 +156,17 @@ job-state row's `result` by `verify_pipeline._record_terminal`, and rendered
 as a `## CI-native lane` section at the top of `findings/triage_report.md`.
 No existing key is reused: commit-status signals stay where they are.
 
-A rerun reuses the record when it already holds `status: passed` for the same
-`sha`. Any other record is replaced by a new dispatch.
+The policy is fetched and the Jobs lane decision is made on every run. Only
+then may a rerun skip the dispatch: when the record already holds
+`status: passed` for the same `sha` and the same `workflow`, its `ci_run` is
+kept and `jobs_lane` is rewritten from the fresh policy. Any other record is
+replaced by a new dispatch.
+
+The durable job-state row gets `ci_run` only in verify-Job mode
+(`TFACTORY_VERIFY_EXEC=kubejob`); the in-pod terminal writer
+(`apps/web-server/server/services/agent_service.py`) passes no `result` and
+is not changed. In-pod runs have the record in `status.json`,
+`findings/ci_lane.json` and the report.
 
 In this slice the record does not change `status.json`'s `status` or the
 triage verdict (intent, open question 1).
@@ -155,15 +182,29 @@ credentialed Jobs.
 `jobs.secrets` is non-empty. Otherwise `allowed` is false with reason
 `jobs lane not allowed by policy`.
 
-`sandbox_credentials.py` gets one helper that reads `findings/ci_lane.json`
-from the `spec_dir` both resolvers already receive:
+The decision is held in the memory of the process that runs the evaluator,
+not in the workspace. `sandbox_credentials.py` gets a module-level mapping
+from the resolved spec directory to the allowed refs and one setter,
+`set_jobs_lane_policy(spec_dir, refs)`. The lane calls it; both resolvers
+consult it. The workspace is not an authorization boundary: the evaluator
+runs the repository's `build:` steps as host subprocesses
+(`apps/backend/tools/runners/build_runner.py:52-70`) between the lane and
+credential resolution, and those could delete or rewrite a file.
+`findings/ci_lane.json` is evidence only; no code reads it to decide about
+credentials.
 
-- file absent: no restriction (today's behaviour);
-- file unreadable, or `allowed` false: both resolvers return empty
-  credentials and log the reason;
-- `allowed` true: `resolve_test_target_credentials` keeps only specs whose
-  `name` is in `secrets`, and `resolve_sandbox_credentials` resolves only the
-  cloud providers (`gcp`, `aws`, `azure`, `kubernetes`) named in `secrets`.
+- no entry for the spec directory (flag off, not a GitHub spec, no policy, no
+  `ci` lane): no restriction, today's behaviour;
+- entry with an empty set (lane not allowed, or any fail-closed case in D2):
+  both resolvers return empty credentials and log the reason;
+- entry with refs: `resolve_test_target_credentials` keeps a spec only when
+  every ref it carries (`ref`, and `username_ref` and `totp_ref` when set) is
+  in the set, and `resolve_sandbox_credentials` resolves a cloud provider
+  only when `cloud:<provider>` is in the set.
+
+Because the entry lives in process memory, it is set again at the start of
+every `run_evaluator` call and disappears with the process. Unsetting the
+operator flag removes the gate for the next run.
 
 The hermetic unit lane and the egress opt-in keep their existing gates; this
 gate is added on top of them.
@@ -181,6 +222,12 @@ credentials. `run_verify_pipeline` itself is used only when
 Two read-only consumers: `triager._render_and_write_report` prepends the
 report section, and `verify_pipeline._record_terminal` adds `ci_run` to the
 row's `result`.
+
+The verify Job gets a curated environment
+(`apps/backend/agents/verify_dispatch.py:210-260`,
+`_SDK_PASSTHROUGH_ENV`). `TFACTORY_CI_NATIVE_LANE` and
+`TFACTORY_CI_NATIVE_TIMEOUT_S` are added to that tuple as plain, non-secret
+values; without them the flag would never reach the Job.
 
 ### D8. Documentation
 
@@ -227,10 +274,16 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
   the requirement.
 - Two verifies of the same commit can match each other's run. Both runs are
   the trusted workflow on the same commit, so the result is still valid.
-- The gate file lives in the spec workspace. If something deletes it between
-  the lane and credential resolution, the resolvers fall back to today's
-  egress-gated behaviour. Lanes run in separate sandboxes and do not get the
-  workspace writable, so this needs a pipeline bug, not candidate code.
+- The gate lives in process memory. A code path that resolves credentials in
+  another process than the one that ran `run_evaluator` would see no entry
+  and apply today's behaviour. Both resolver call sites
+  (`evaluator.py:624-641` and `evaluator.py:1971-1980`) run inside the
+  evaluator process today.
+- With the flag on, a GitHub repository the token cannot read gets a
+  `blocked` record and no Jobs credentials, even if it never opted in. This
+  is the fail-closed rule; the guide tells the operator.
+- A triage report written while the flag was on keeps its CI section after
+  the flag is turned off. It is evidence, not a gate.
 - `status.json` gains a key. Readers that copy the whole file forward it;
   none is known to reject unknown keys, and step 3's tests run the status and
   triager suites to confirm.
@@ -252,8 +305,17 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
   download carries no `Authorization` header; the token is absent from `repr`
   and from the written record.
 - `tests/test_sandbox_credentials.py`: Jobs credentials are refused without
-  named bindings, filtered to the named ones when allowed, and unchanged when
-  the file is absent.
+  named bindings; a test credential whose ref is not in the policy is
+  dropped even when its name is unchanged; cloud providers are filtered by
+  `cloud:<provider>`; no entry means today's behaviour; deleting
+  `findings/ci_lane.json` does not lift the gate.
+- No token, and a policy transport error, both end in empty credentials from
+  both resolvers.
+- `tests/test_verify_dispatch.py`: the two new variables reach the Job
+  manifest. `tests/test_verify_pipeline.py`: `_record_terminal` with a spec
+  directory puts `ci_run` into `result`.
+- The trust check accepts `.github/workflows/x.yml@main` and rejects another
+  ref suffix.
 - `pytest tests/test_ci_native_lane.py tests/test_verify_dispatch.py
   tests/test_sandbox_credentials.py` passes, plus the evaluator, triager and
   verify-pipeline suites touched by the wiring.
