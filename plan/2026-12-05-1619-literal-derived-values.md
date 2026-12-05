@@ -259,6 +259,7 @@ Implementer, 2026-12-05, in the team worktree:
 - Step 1 alone (tests only, before the fix): `env -u PYTHONPATH apps/backend/.venv/bin/pytest -q tests/test_criterion_literals.py tests/test_literal_gate_waiver.py tests/test_gen_functional_two_step.py` → 12 failed, 65 passed; the failures are exactly the twelve tests named in step 1.
 - Step 2 (same command) → 77 passed, exit 0.
 - Step 3: `env -u PYTHONPATH apps/backend/.venv/bin/pytest -q tests/test_criterion_literals.py tests/test_literal_gate_waiver.py tests/test_gen_functional*.py tests/test_criterion_authority.py` → 194 passed, exit 0. `ruff check apps/backend tests scripts` → exit 0. `ruff format --check` on the four changed Python files → exit 0.
+- Step 3, after the implementation commit `6ffc1edd`: `env -u PYTHONPATH apps/backend/.venv/bin/python scripts/ratchet_lint.py --base origin/dev --package apps/backend` → "ratchet PASSED: no changed file regressed (ruff + mypy)", exit 0. The pre-commit hook's critical lane → 801 passed, 1 skipped. `git diff --stat origin/dev...HEAD` lists the five paths in `files:` plus the intent and spec files, nothing else.
 
 ## Review triage
 
