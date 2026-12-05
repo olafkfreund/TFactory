@@ -34,8 +34,16 @@ dependencies: []
   `prompts/qa_fixer.md` through `get_qa_reviewer_prompt` /
   `get_qa_fixer_prompt` (`apps/backend/prompts_pkg/prompts.py:322`, `:442`).
   Neither file exists, so `_load_prompt_file` (`prompts.py:303`) raises
-  `FileNotFoundError` before any QA session. Only the hand-run `run.py` CLI
-  reaches this (`--qa`, and builds without `--skip-qa`).
+  `FileNotFoundError` before any QA session. Callers: `run.py --qa`
+  (`apps/backend/cli/qa_commands.py:112-118`) and any `run.py` build
+  without `--skip-qa` (`apps/backend/cli/build_commands.py:308`).
+- **Impact correction (plan review, round 1).** The intent and spec say
+  only hand-run CLI use is affected. That is too narrow: the web server
+  starts `run.py` builds and adds `--skip-qa` only in quick mode
+  (`apps/web-server/server/services/agent_service.py:3283-3285`), so a
+  full-mode web build that completes its subtasks reaches the same loop.
+  The k8s verify path (`agents/verify_pipeline.py`) still does not. The
+  design is unchanged by this; only the impact statement is.
 - **Restore, do not remove.** `qa_loop.py`, `cli/`, and the #227 import
   guard are not touched. Nothing is deleted.
 - **Reviewer contract first.** The reviewer prompt is
@@ -46,11 +54,29 @@ dependencies: []
 - **The fixer gets no contract** and never records a verdict.
 - **One sign-off writer.** The verdict goes through the
   `mcp__tfactory__update_qa_status` tool
-  (`apps/backend/agents/tools_pkg/tools/qa.py:52-56`; arguments `status`,
+  (`apps/backend/agents/tools_pkg/tools/qa.py:51-55`; arguments `status`,
   `issues`, `tests_passed`, all strings). It writes
   `test_plan.json["qa_signoff"]`, which `qa_loop.is_qa_approved`
-  (`apps/backend/qa_loop.py:60`) reads. Valid statuses: `pending`,
+  (`apps/backend/qa_loop.py:58`) reads. Valid statuses: `pending`,
   `in_review`, `approved`, `rejected`, `fixes_applied`.
+- **Sign-off is tied to this review (plan review, round 1).** `--qa` reruns
+  an already approved spec when `QA_FIX_REQUEST.md` exists
+  (`cli/qa_commands.py:94-99`), and the loop returns whatever
+  `is_qa_approved` reads afterwards (`qa_loop.py:228-236`). A reviewer that
+  ended without a tool call would pass on the old approval. So the
+  reviewer's **first** action is `update_qa_status` with `in_review`, which
+  clears a stale `approved`. Known cosmetic effect: the tool adds 1 to
+  `qa_session` for `in_review` and again for `rejected`
+  (`tools/qa.py:104-108`).
+- **Supported provider scope: Claude.** Only the Claude client wires the
+  `tfactory` MCP server that carries `update_qa_status`
+  (`apps/backend/core/client.py:898-902`). The Ollama provider has six
+  local tools and no MCP (`apps/backend/providers/ollama_agentic.py:76`),
+  so a reviewer there cannot record a verdict. The prompt tells it to say
+  so in `qa_report.md` and stop, never to hand-edit `qa_signoff`. A new
+  review on such a provider therefore ends not approved; a stale `approved`
+  from an earlier run is not cleared there. Closing that needs a change in
+  `qa_loop.py`, which is outside this issue.
 - **No `qa_reviewer_quick.md`.** Quick mode falls through to the full prompt
   when it is absent (`prompts.py:343-345`).
 - **TFactory, not AIFactory.** The reviewer reviews *generated tests*
@@ -101,6 +127,12 @@ dependencies: []
      plus the subtasks in `test_plan.json`. The *diff* is the test files
      those subtasks created in the project root. `build-progress.txt` and
      subtask statuses are claims, not evidence.
+   - **First action.** Before reading anything else, call
+     `mcp__tfactory__update_qa_status` with `status` `"in_review"`, so an
+     approval from an earlier run does not stand in for this review. If the
+     tool is not available in this session, write that as the first line of
+     `qa_report.md`, do the review anyway, and stop without a verdict: never
+     edit `qa_signoff` by hand.
    - **Steps.** (a) Read `spec.md`, `test_plan.json`, and
      `build-progress.txt` if it exists. (b) If `QA_FIX_REQUEST.md` already
      exists it is feedback from a human or an earlier round: check every
@@ -139,7 +171,8 @@ dependencies: []
    prints `1`;
    `grep -c "API validation (for projects with API endpoints) -->" apps/backend/prompts/qa_reviewer.md`
    prints `1`; `grep -c update_qa_status apps/backend/prompts/qa_reviewer.md`
-   prints 1 or more.
+   and `grep -c in_review apps/backend/prompts/qa_reviewer.md` each print 1
+   or more.
    Deps: none
    Traps: the marker's first and last lines must match `prompts.py:420-432`
    byte for byte and each appear exactly once: the regex there is
@@ -203,6 +236,12 @@ dependencies: []
      `## SPEC LOCATION`, `update_qa_status`, `f"{spec_dir}/qa_report.md"`,
      `f"{spec_dir}/QA_FIX_REQUEST.md"`, and the marker's first line (no
      project index, so nothing is injected).
+   - `test_reviewer_prompt_required_instructions`: the reviewer prompt
+     contains each of `"in_review"`, `"approved"`, `"rejected"` (with the
+     double quotes), `acceptance criteri`, ``Never edit `qa_signoff` ``, and
+     `in_review` comes before `"approved"` in the text. These are the
+     instructions the loop depends on; the wording in step 1 is written to
+     match them.
    - `test_reviewer_prompt_quick_mode_falls_through`:
      `monkeypatch.setenv("QUICK_MODE", "true")`; the prompt still starts
      with the contract and contains `update_qa_status`.
@@ -210,7 +249,7 @@ dependencies: []
      `tmp_path / ".tfactory" / "project_index.json"` with
      `{"services": {"api": {"api": {"routes": ["/health"]}}}}`
      (`detect_project_capabilities` sets `has_api`,
-     `apps/backend/prompts_pkg/project_context.py:142-145`); assert the
+     `apps/backend/prompts_pkg/project_context.py:141-144`); assert the
      marker's first line and the string
      `API validation (for projects with API endpoints) -->` are **not** in
      the prompt, and `## PROJECT-SPECIFIC VALIDATION TOOLS` and
@@ -218,12 +257,12 @@ dependencies: []
    - `test_fixer_prompt_loads_without_contract`:
      `prompt = get_qa_fixer_prompt(spec_dir, tmp_path)`;
      `prompt.startswith("## SPEC LOCATION")`; contains
-     `f"{spec_dir}/QA_FIX_REQUEST.md"` and `fixes_applied`; does not contain
-     `Claims are testimony`.
+     `f"{spec_dir}/QA_FIX_REQUEST.md"`, `"fixes_applied"`, `Do not weaken`
+     and `Do not self-approve`; does not contain `Claims are testimony`.
 
-   → verify by: the test command above prints `23 passed`;
+   → verify by: the test command above prints `24 passed`;
    `apps/backend/.venv/bin/ruff check tests/test_qa_loop.py && apps/backend/.venv/bin/ruff format --check tests/test_qa_loop.py`
-   passes. Red check: with the two prompt files moved aside, the four new
+   passes. Red check: with the two prompt files moved aside, the five new
    tests fail with `FileNotFoundError`.
    Deps: 1, 2, 3
    Traps: the commit hook ignores this file
@@ -239,7 +278,9 @@ dependencies: []
 1. None required. Optional, by the owner, needs model credentials: on a
    spec whose `test_plan.json` subtasks are all completed, run
    `python run.py --spec <id> --qa` and confirm a reviewer session starts
-   and `test_plan.json` ends with a `qa_signoff`.
+   and `test_plan.json` ends with a `qa_signoff` whose `timestamp` is from
+   this run. For the reject path, use a spec with a test that fails:
+   expect `QA_FIX_REQUEST.md`, a fixer session, then a second review.
 
 ## Tests
 
@@ -247,21 +288,52 @@ From the repo root:
 
 ```bash
 GRAPHITI_ENABLED=false APP_DISABLE_AUTH=true apps/backend/.venv/bin/pytest -q tests/test_qa_loop.py tests/test_review_lane_contract.py
-# expected: 23 passed (19 on dev + 4 new)
+# expected: 24 passed (19 on dev + 5 new)
 apps/backend/.venv/bin/ruff check apps/backend/prompts_pkg/prompts.py tests/test_qa_loop.py
 apps/backend/.venv/bin/ruff format --check apps/backend/prompts_pkg/prompts.py tests/test_qa_loop.py
 git diff --stat origin/dev -- apps/backend/prompts/reviewer_contract.md apps/backend/agents/review_lane.py apps/backend/qa_loop.py
 # expected: empty (not touched)
 ```
 
+The reject → fix → re-review orchestration is already covered with mocked
+sessions by `test_loop_reject_then_fix_then_approve`
+(`tests/test_qa_loop.py:168`) and is not changed.
+
 Not tested: whether a model follows the prompts. That needs a live run
-(Post-merge 1).
+with model credentials (Post-merge 1); CI cannot do it.
 
 ## Rollback
 
 Revert the squash commit. The two prompt files disappear and the QA loop
 raises `FileNotFoundError` again, as on `dev` today. No data or state to
 undo.
+
+## Draft review
+
+Codex plan review, round 1 (2026-12-05, `codex exec --sandbox read-only`):
+NOT READY, 4 findings. Each was checked against the code before acting.
+
+- F1 (blocker) The sign-off tool is unavailable on the Ollama QA path:
+  **confirmed** (`providers/ollama_agentic.py:76`). Not fixable in a
+  prompt. Recorded as the supported provider scope above; the prompt fails
+  closed when the tool is missing.
+- F2 (blocker) A session without the tool call can pass on a stale
+  approval: **confirmed** (`cli/qa_commands.py:94-99`, `qa_loop.py:228-236`).
+  Fixed for the supported scope: the reviewer's first action is
+  `in_review` (step 1), asserted in step 4. The Post-merge check now asks
+  for a fresh `timestamp`.
+- F3 (high) The checks cover assembly, not the required instructions:
+  **confirmed in part**. Added `test_reviewer_prompt_required_instructions`
+  and fixer phrase checks (step 4). A live approve and reject run through
+  the CLI needs model credentials and stays a manual Post-merge step.
+- F4 (medium) Full-mode web builds reach the same loop: **confirmed**
+  (`agent_service.py:3283-3285`). Impact statement corrected above.
+
+Codex confirmed: both getters raise today; the contract order and separator
+match `review_lane.py`; the API fixture selects `api_validation.md`; the
+tool's three string arguments; the Docker context includes the new files;
+the hook ignores `test_qa_loop.py` and CI runs it. It could not run pytest
+in its read-only sandbox, so `19 passed` is this session's observation.
 
 ## Deviations
 
@@ -273,4 +345,8 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 4 findings
+- codex r1 F1 [blocker] update_qa_status is unavailable on the Ollama QA path => rejected: not fixable in a prompt; provider scope recorded, prompt fails closed
+- codex r1 F2 [blocker] a session without the tool call can pass on a stale approval => fixed (plan/2026-12-05-1728-restore-qa-prompts.md)
+- codex r1 F3 checks cover assembly, not required instructions => fixed (plan/2026-12-05-1728-restore-qa-prompts.md)
+- codex r1 F4 full-mode web builds reach the same loop => fixed (plan/2026-12-05-1728-restore-qa-prompts.md)
