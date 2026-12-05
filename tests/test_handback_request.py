@@ -327,3 +327,20 @@ def test_numeric_test_id_does_not_raise() -> None:
         payload = req.to_dict()["failing_tests"]
         numeric = next(f for f in payload if f["test_id"] == 123)  # not converted
         assert numeric["finding_id"] == finding_id("123")
+
+
+def test_render_round2_shows_finding_ids_and_notes() -> None:
+    verdicts = {"verdicts": ROUND2["verdicts"][:1] + ROUND2["verdicts"][-1:]}
+    md = render_fix_request_md(build_correction_request(verdicts, None, LEDGER_SOURCE))
+    assert f"- **Finding:** `{finding_id('t_old')}` (category a)" in md
+    assert "**Failing tests:** 1" in md
+    assert "**Non-blocking notes:** 1" in md
+    assert "## Notes (non-blocking)" in md
+    assert f"### t_new  (`{finding_id('t_new')}`)" in md
+
+
+def test_render_round1_has_finding_id_but_no_category_or_notes() -> None:
+    md = render_fix_request_md(build_correction_request(VERDICTS, TRIAGE, SOURCE))
+    assert f"- **Finding:** `{finding_id('t_bad')}`\n" in md
+    assert "(category" not in md
+    assert "## Notes" not in md and "Non-blocking notes" not in md
