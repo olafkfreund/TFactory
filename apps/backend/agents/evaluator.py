@@ -4506,7 +4506,9 @@ def _maybe_stamp_red_proof(
         if stamped is None:
             return
         doc["red_proof"] = stamped
-        verdicts_path.write_text(json.dumps(doc, indent=2))
+        tmp = verdicts_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc, indent=2))
+        os.replace(tmp, verdicts_path)  # a failed write must not truncate the live file
     except Exception as exc:  # noqa: BLE001 - red proof never fails the verify
         _eval_log.warning("red proof skipped: %s", exc)
 

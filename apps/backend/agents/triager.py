@@ -1906,9 +1906,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             return False
         verdicts = verdicts_doc.get("verdicts") or []
         regenerated = _regenerated_entries(verdicts_doc)
-        test_changes = [
-            t for t in (verdicts_doc.get("test_changes") or []) if isinstance(t, dict)
-        ]
+        raw_changes = verdicts_doc.get("test_changes")
+        test_changes = (
+            [t for t in raw_changes if isinstance(t, dict)]
+            if isinstance(raw_changes, list)
+            else []
+        )
         # RFC-0006 #75 VAL-3 lane + #650 dependency review (6th verdict
         # signal) — both best-effort side-effects recorded to findings/ before
         # the verification block / completion envelope are read.

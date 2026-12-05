@@ -109,12 +109,13 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     sha = _handover_sha(spec_dir)
     if sha is None:
         return _result("not_checked", "no handover sha")
-    diff = _git(sut_dir, "diff", "--no-renames", "--name-only", sha)
-    untracked = _git(sut_dir, "ls-files", "--others", "--exclude-standard")
-    if diff is None or untracked is None:
+    # -z: git otherwise quotes non-ASCII paths, which would dodge the name patterns.
+    diff = _git(sut_dir, "diff", "-z", "--no-renames", "--name-only", sha)
+    untracked = _git(sut_dir, "ls-files", "-z", "--others", "--exclude-standard")
+    log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD")
+    if diff is None or untracked is None or log is None:
         return _result("not_checked", "git failed", sha)
-    log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD") or ""
-    files = sorted({f for f in (diff + "\n" + untracked).splitlines() if f})
+    files = sorted({f for f in (diff + "\0" + untracked).split("\0") if f})
     changed = [
         f for f in files
         if is_test_surface(f)
@@ -141,8 +142,6 @@ def _prior_declared(spec_dir: Path) -> dict[str, str]:
         doc = json.loads(
             (spec_dir / "findings" / "test_change_guard.json").read_text("utf-8")
         )
-        if doc.get("status") != "accepted":
-            return {}
         return {d["file"]: d["why"] for d in doc["declared"]}
     except (OSError, ValueError, KeyError, TypeError):
         return {}

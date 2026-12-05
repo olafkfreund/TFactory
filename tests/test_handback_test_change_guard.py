@@ -137,3 +137,21 @@ def test_not_a_git_dir_not_checked(env, tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert g.check_correction(sd, plain, "")["status"] == "not_checked"
+
+
+def test_rejected_cycle_keeps_earlier_declarations(env):
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    g.check_correction(sd, sut, "Test changed: tests/test_x.py - why")
+    (sut / "tests" / "test_y.py").write_text("")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["tests/test_y.py"]
+    assert (
+        g.check_correction(sd, sut, "Test changed: tests/test_y.py - new")["status"]
+        == "accepted"
+    )
+
+
+def test_non_ascii_test_path_is_seen(env):
+    sut, sd = env
+    (sut / "test_café.py").write_text("")
+    assert g.check_correction(sd, sut, "")["undeclared"] == ["test_café.py"]

@@ -75,13 +75,14 @@ def resolve_base(
     from agents.dependency_review import _detect_base_ref  # noqa: PLC0415 - lazy
 
     try:
-        candidates = [
-            _json_field(spec_dir / "status.json", "base_ref"),
-            _json_field(spec_dir / "context" / "source.json", "base_ref"),
-            _detect_base_ref(project_dir),
-        ]
+        candidates = (
+            lambda: _json_field(spec_dir / "status.json", "base_ref"),
+            lambda: _json_field(spec_dir / "context" / "source.json", "base_ref"),
+            lambda: _detect_base_ref(project_dir),  # only reached when the others fail
+        )
         ref = None
-        for candidate in candidates:
+        for get in candidates:
+            candidate = get()
             # The ref comes from a status file: never let it be read as an option.
             if not candidate or candidate.startswith("-"):
                 continue
