@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1728
 intent: intent/2026-12-05-1728-restore-qa-prompts.md
 ---
@@ -8,8 +8,12 @@ intent: intent/2026-12-05-1728-restore-qa-prompts.md
 
 ## Design
 
-Two new prompt files, one small change to the reviewer prompt getter, and a
-test that calls both getters. Nothing is removed.
+Two new prompt files, one small change to the reviewer prompt getter, a
+current-round rule in the loop, and tests. Nothing is removed.
+
+D6 and the first-action rule in D1 were added after the Codex plan review
+(2026-12-05): once the prompts exist the loop runs, and it could then
+return an approval left by an earlier run.
 
 ### D1. `apps/backend/prompts/qa_reviewer.md` (new)
 
@@ -28,13 +32,20 @@ It must say, in this order:
    in `test_plan.json`; the *diff* is the test files those subtasks created
    in the project. `build-progress.txt` and subtask statuses are claims, not
    evidence.
-3. **Steps.** Read `spec.md`, `test_plan.json` and `build-progress.txt`
+3. **First action.** Call `mcp__tfactory__update_qa_status` with
+   `status: "in_review"` before anything else, so an approval from an
+   earlier run does not stand in for this review. If the tool is not
+   available in this session (only the Claude client wires it,
+   `apps/backend/core/client.py:898-902`; the Ollama provider has no MCP
+   tools, `apps/backend/providers/ollama_agentic.py:76`), say so in the
+   first line of `qa_report.md`, do the review, and stop without a verdict.
+4. **Steps.** Read `spec.md`, `test_plan.json` and `build-progress.txt`
    (it may be absent). If `QA_FIX_REQUEST.md` already exists, it is feedback
    from a human or an earlier round: check every item in it. Run each
    subtask's verification command, or the project's test command, and keep
    the command and its result. Check each acceptance criterion has a test
    that would fail if the criterion were broken.
-4. **Marker block**, verbatim, so `prompts.py:420-433` can replace it with
+5. **Marker block**, verbatim, so `prompts.py:420-433` can replace it with
    the project-specific tool docs:
 
    ```text
@@ -45,9 +56,9 @@ It must say, in this order:
    <!-- - API validation (for projects with API endpoints) -->
    ```
 
-5. **Report.** Write `qa_report.md` in the contract's output shape
+6. **Report.** Write `qa_report.md` in the contract's output shape
    (verdict, findings, claims checked, not checked).
-6. **Verdict.** The verdict starts at NOT READY.
+7. **Verdict.** The verdict starts at NOT READY.
    - READY: delete `QA_FIX_REQUEST.md` if it exists (a leftover file makes
      `cli/qa_commands.py:96-97` run QA again), then call
      `mcp__tfactory__update_qa_status` with `status: "approved"`.
@@ -107,6 +118,32 @@ Added to `tests/test_qa_loop.py`:
 - the fixer prompt contains `QA_FIX_REQUEST.md` and `fixes_applied`, and
   does not start with the contract.
 
+### D6. `qa_loop.py`: only a verdict from the current round counts
+
+In `run_qa_validation_loop` (`apps/backend/qa_loop.py:202-250`):
+
+- Read `qa_signoff` before each reviewer session and again after it. If it
+  is unchanged, the reviewer recorded nothing: the round has no verdict.
+  (`update_qa_status` stamps every write with a new `timestamp`, so any
+  call changes it.)
+- `approved` written this round returns `True`, as now. A reviewer session
+  error returns `True` only for an approval written this round, and never
+  after a guardrail halt or token ceiling (#1510, unchanged).
+- The fixer runs only after `rejected` written this round. No verdict, or
+  any other status, prints a warning and returns `False`: there is no fix
+  request for this round to act on.
+- A fixer session error returns `False`, and so does the end of the loop.
+  The fixer cannot approve.
+
+The loop still never writes `qa_signoff`. `is_qa_approved`, `should_run_qa`
+and `print_qa_status` are unchanged.
+
+Tests (mocked sessions, in `tests/test_qa_loop.py`): a plan that is already
+`approved` plus a reviewer that writes nothing returns `False` and runs no
+fixer; a reviewer that records only `in_review` returns `False` after one
+review and no fixer; a fixer that writes `approved` and then errors returns
+`False`.
+
 ### D5. Packaging: no change
 
 The image copies the repo (`Dockerfile:196`, `COPY . …`). `.dockerignore`
@@ -115,6 +152,13 @@ drops `*.md` but re-includes `apps/**/*.md`, so files under
 
 ## Alternatives rejected
 
+- **Leave `qa_loop.py` alone and rely on the prompt.** The `in_review`
+  first action only helps when the reviewer gets as far as a tool call.
+  The Codex review reproduced a pass on a stale approval with a reviewer
+  that wrote nothing. A gate should not depend on the model's obedience.
+- **Have the loop reset `qa_signoff` itself before each round.** That would
+  make a second writer of the schema. Comparing before and after needs no
+  write.
 - **Remove the QA loop and its CLI entry points.** That is the other option
   in the issue. Not chosen for this wave: it deletes code and a CLI flag,
   which is the owner's call. Restoring forecloses nothing.
@@ -150,11 +194,19 @@ drops `*.md` but re-includes `apps/**/*.md`, so files under
   new test would catch a regression for the API doc.
 - **Fixer and `update_qa_status`.** The fixer's tool list includes
   `update_qa_status` (`agents/tools_pkg/models.py:202-212`), so "never
-  approve" is an instruction, not a permission. The loop limits the damage:
-  after a fixer run the reviewer always runs again, except that
-  `qa_loop.py` returns `is_qa_approved` if the fixer session errors. Not
-  changed here.
-- No host, cluster or data risk. Only hand-run CLI use is affected.
+  approve" is an instruction, not a permission. D6 makes the loop ignore
+  it: after a fixer run only a new reviewer verdict can approve.
+- **Providers without the sign-off tool** (Ollama) can run a review but
+  cannot record a verdict. With D6 that ends not approved, every time. It
+  is a limit of the existing tool wiring, not fixed here.
+- **D6 changes when the loop stops.** A reviewer that records nothing used
+  to trigger the fixer; now the loop returns `False` at once. The mocked
+  tests that reject every round write an identical sign-off each time, so
+  they now stop after round 1; they assert only the result and still pass
+  (checked with a prototype: 16 passed).
+- No host, cluster or data risk. Affected: `run.py --qa`, and builds
+  without `--skip-qa`, including full-mode builds the web server starts
+  (`apps/web-server/server/services/agent_service.py:3283-3285`).
 
 ## Verification
 
