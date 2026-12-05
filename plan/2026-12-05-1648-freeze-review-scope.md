@@ -369,6 +369,10 @@ not reviewed again.
   `__main__.py` gains no `print` (ruff T201). The printed text is as planned.
 - Step 4: `test_retest_fires_rerun` asserts the whole ledger dict (all four
   lists), which is stricter than the two keys the plan names.
+- Diff review r1 (Codex): `build_correction_request` keeps a `test_id` of `0`
+  instead of replacing it with `(unknown test)`, so its finding id matches the
+  ledger entry `"0"`; the skill's decision snippet prints
+  `sorted(cur, key=str)` so mixed numeric and string ids do not crash it.
 
 ## Evidence
 

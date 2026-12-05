@@ -344,3 +344,10 @@ def test_render_round1_has_finding_id_but_no_category_or_notes() -> None:
     assert f"- **Finding:** `{finding_id('t_bad')}`\n" in md
     assert "(category" not in md
     assert "## Notes" not in md and "Non-blocking notes" not in md
+
+
+def test_zero_test_id_keeps_its_identity() -> None:
+    verdicts = {"verdicts": [{"test_id": 0, "verdict": "reject"}]}
+    source = {**SOURCE, "round1_ledger": round1_ledger(verdicts)}
+    (failure,) = build_correction_request(verdicts, TRIAGE, source).failures
+    assert failure.test_id == 0 and failure.finding_id == finding_id(0)

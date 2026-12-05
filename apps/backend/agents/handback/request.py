@@ -267,7 +267,9 @@ def build_correction_request(
     for entry in verdicts.get("verdicts", []) or []:
         if not isinstance(entry, dict) or not _is_failing(entry):
             continue
-        test_id = entry.get("test_id") or "(unknown test)"
+        test_id = entry.get("test_id")
+        if test_id is None or test_id == "":  # 0 is a real id: the ledger holds "0"
+            test_id = "(unknown test)"
         category = blocker_category(entry, ledger) if ledger is not None else None
         is_note = ledger is not None and category is None
         (notes if is_note else failures).append(

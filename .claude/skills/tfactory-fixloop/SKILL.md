@@ -75,7 +75,7 @@ cycle, prev = read_loop_state(spec)
 cur = failure_signature(verdicts, read_round1_ledger(spec))
 d = decide_loop(cycle=cycle, current_failures=cur, previous_failures=prev)
 print(json.dumps({"action": d.action, "reason": d.reason, "cycle": cycle,
-                  "current": sorted(cur)}))
+                  "current": sorted(cur, key=str)}))
 PY
 ```
 
