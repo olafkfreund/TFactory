@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1706
 intent: intent/2026-12-05-1706-all-reject-not-green.md
 ---
