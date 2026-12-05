@@ -376,4 +376,30 @@ not reviewed again.
 
 ## Evidence
 
+Run in the task worktree; exit codes are from the commands.
+
+- Plan test set (`tests/test_handback_*.py`, `tests/test_reason_provenance.py`,
+  `tests/test_correlation_sync.py`, `tests/test_skills.py`): 184 passed, exit 0.
+- After the diff-review fixes: `tests/test_handback_*.py` and
+  `tests/test_skills.py`: 145 passed, exit 0.
+- `ruff check`, `ruff format --check`, `git diff --check`: exit 0.
+- `scripts/ratchet_lint.py --base origin/dev` (ruff and mypy): passed, exit 0.
+- Pre-commit hook on the fix commit: 802 passed, 1 skipped.
+- Not checked: a live AIFactory receiver reading the new `notes` and
+  `finding_id` payload keys. Both are additive keys.
+
 ## Review triage
+
+Diff review by Codex, read-only, two rounds.
+
+- CONFIRMED, fixed: the skill's decision snippet crashed on mixed numeric and
+  string ids (`.claude/skills/tfactory-fixloop/SKILL.md`). See Deviations.
+- CONFIRMED, fixed: a verdict with `test_id: 0` was renamed to
+  `(unknown test)`, so its finding id did not match the ledger
+  (`apps/backend/agents/handback/request.py`). See Deviations.
+- REFUTED by the reviewer, not changed: the two-dot scope command in step 7
+  lists paths that `dev` changed after the branch point. The three-dot diff
+  lists 13 paths, all in the plan's scope.
+- Round 2: both fixes verified, no new blocking finding. The reviewer could
+  not run the test suite in its read-only sandbox (no temporary directory),
+  so its verdict stayed "not ready"; the suite passed in the worktree.
