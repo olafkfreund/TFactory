@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1648
 intent: intent/2026-12-05-1648-freeze-review-scope.md
 ---
@@ -174,6 +174,13 @@ New tests must show:
 5. `failure_signature` with a ledger excludes notes, and `decide_loop` on that
    empty set returns `passed`.
 6. A `source.json` without a ledger: the request and the fingerprint are the
-   same as before the change (all existing tests still pass unmodified).
-7. The webhook route writes the ledger on the first correction
+   same as before the change. Existing tests pass unmodified, with one
+   exception: `test_failing_verdict_drives_bounded_loop_to_needs_human` in
+   `tests/test_handback_webhook.py` drives three rounds in which a brand-new
+   test fails each time. That is the ping-pong this change removes, so its
+   round-2 and round-3 failures are changed to in-scope ones (a test accepted
+   in round 1, then the round-1 failure) and it keeps asserting retest,
+   retest, stuck at the cap.
+7. The webhook route writes the ledger on the first correction, and a
+   round-2 run whose only reject is a brand-new test returns `passed`
    (`tests/test_handback_webhook.py`).
