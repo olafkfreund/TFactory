@@ -76,6 +76,22 @@ def _find_verdict(vby: dict, subtask_id: str) -> dict | None:
     return None
 
 
+def _regen_lookup(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Origin id -> its regenerated replacement, for subtasks nothing else matches (#1707)."""
+    regen: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
+    for v in verdicts:
+        origin = v.get("regenerated_from")
+        if not (v.get("test_id") and isinstance(origin, str) and origin):
+            continue
+        if origin in regen:
+            ambiguous.add(origin)  # dropped, so row order cannot pick a winner
+        regen[origin] = v
+    for origin in ambiguous:
+        del regen[origin]
+    return regen
+
+
 def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
     """Spec-body sections that never became acceptance criteria (#855).
 
@@ -125,6 +141,7 @@ def build_ac_ledger(
             unverifiable_ids = set()
 
     vby = {v.get("test_id"): v for v in (verdicts or []) if v.get("test_id")}
+    regen = _regen_lookup(verdicts or [])
     acs: list[dict] = []
     # Counted from the grades actually produced, so adding a grade can never
     # KeyError the ledger the way a fixed-key dict would.
@@ -136,7 +153,8 @@ def build_ac_ledger(
         ac_id, text = _split_ac(name, ph.get("phase"))
         tests: list[dict] = []
         for s in ph.get("subtasks", []) or []:
-            v = _find_verdict(vby, s.get("id", ""))
+            sid = s.get("id", "")
+            v = _find_verdict(vby, sid) or _find_verdict(regen, sid)
             if v:
                 tests.append(
                     {

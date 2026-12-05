@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 from agents.ac_fidelity import build_ac_ledger, render_markdown
+from agents.traceability import build_traceability
 from agents.triager import _write_ac_fidelity
 
 _PLAN = {
@@ -152,6 +153,119 @@ def test_replan_suffix_matches_base_ac():
     }
     led = build_ac_ledger(plan, [{"test_id": "root-200-unit", "verdict": "accept"}])
     assert led["acceptance"][0]["status"] == "verified"  # -r1 matched its base verdict
+
+
+# --- #1707: a regenerated replacement answers for its original subtask -------
+
+
+def _one_ac_plan(*ids):
+    return {
+        "phases": [
+            {"phase": n, "name": f"AC#{n}: x", "subtasks": [{"id": i}]}
+            for n, i in enumerate(ids, 1)
+        ]
+    }
+
+
+def _regen(origin, verdict="accept"):
+    return {
+        "test_id": f"{origin}-regen1",
+        "test_file": f"tests/{origin}_regen1.py",
+        "regenerated_from": origin,
+        "verdict": verdict,
+    }
+
+
+def test_regenerated_replacement_verifies_its_original_criterion():
+    led = build_ac_ledger(_one_ac_plan("a"), [_regen("a")])
+    ac = led["acceptance"][0]
+    assert ac["status"] == "verified"
+    assert ac["tests"][0]["test_id"] == "a-regen1"
+    assert ac["tests"][0]["test_file"] == "tests/a_regen1.py"
+    assert "Verified 1/1" in render_markdown(led)
+    row = build_traceability(
+        led, {"target_level": "VAL-2", "achieved_level": "VAL-2", "levels": []}
+    )[0]
+    assert row["status"] == "passed"
+    assert "tests/a_regen1.py::a-regen1" in row["tests"]
+
+
+def test_fully_regenerated_run_reports_every_criterion_verified():
+    s = build_ac_ledger(_one_ac_plan("a", "b"), [_regen("a"), _regen("b")])["summary"]
+    assert s["total"] == 2
+    assert s["verified"] == 2
+    assert s["verified_fraction"] == "2/2"
+    assert s["all_acs_verified"] is True
+
+
+def test_regen_suffix_without_the_link_stays_unmatched():
+    led = build_ac_ledger(
+        _one_ac_plan("a"), [{"test_id": "a-regen1", "verdict": "accept"}]
+    )
+    assert led["acceptance"][0]["status"] == "unverified"
+
+
+def test_triager_carries_the_regeneration_link_into_ac_fidelity(tmp_path):
+    spec_dir = tmp_path / "spec"
+    spec_dir.mkdir()
+    (spec_dir / "test_plan.json").write_text(json.dumps(_one_ac_plan("a")))
+
+    summary = _write_ac_fidelity(
+        spec_dir,
+        [
+            SimpleNamespace(
+                test_id="a-regen1", test_file="f", verdict={"regenerated_from": "a"}
+            )
+        ],
+        [],
+        [],
+    )
+    assert summary["all_acs_verified"] is True
+    written = json.loads((spec_dir / "findings" / "ac_fidelity.json").read_text())
+    assert written["acceptance"][0]["tests"][0]["test_id"] == "a-regen1"
+
+
+def test_regenerated_flag_grades_flagged_only():
+    led = build_ac_ledger(_one_ac_plan("a"), [_regen("a", "flag")])
+    assert led["acceptance"][0]["status"] == "flagged_only"
+
+
+def test_regeneration_link_never_replaces_an_exact_match():
+    led = build_ac_ledger(
+        _one_ac_plan("a", "b"),
+        [
+            {"test_id": "b", "regenerated_from": "a", "verdict": "accept"},
+            {"test_id": "a", "verdict": "reject"},
+        ],
+    )
+    ac1, ac2 = led["acceptance"]
+    assert ac1["status"] == "unverified"
+    assert ac1["tests"][0]["test_id"] == "a"
+    assert ac2["status"] == "verified"
+
+
+def test_replan_match_keeps_priority_over_the_regeneration_link():
+    led = build_ac_ledger(
+        _one_ac_plan("a"),
+        [
+            {"test_id": "a-r1", "verdict": "reject"},
+            {"test_id": "b", "regenerated_from": "a", "verdict": "accept"},
+        ],
+    )
+    ac = led["acceptance"][0]
+    assert ac["status"] == "unverified"
+    assert ac["tests"][0]["test_id"] == "a-r1"
+
+
+def test_origin_named_by_two_rows_is_dropped_in_either_order():
+    rows = [
+        {"test_id": "b", "regenerated_from": "a", "verdict": "reject"},
+        _regen("a"),
+    ]
+    for ordered in (rows, rows[::-1]):
+        ac = build_ac_ledger(_one_ac_plan("a"), ordered)["acceptance"][0]
+        assert ac["status"] == "unverified"
+        assert ac["tests"] == []
 
 
 def test_markdown_flags_incomplete_run():

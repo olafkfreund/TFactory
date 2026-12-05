@@ -221,11 +221,19 @@ The round 2 fixes were not reviewed again (two-round limit). The diff review
 
 ## Deviations
 
-None yet.
+- Steps 1, 2 and 3 land in one commit, as step 3 says (tests in the same
+  commit as the code), instead of one commit per step.
+- Step 1: the lookup line reads the subtask ID into a local `sid` first, so
+  the line fits the formatter's width. Behaviour is as planned.
 
 ## Evidence
 
-None yet.
+- Red run (step 3 tests added, steps 1 and 2 not applied):
+  `apps/backend/.venv/bin/python -m pytest tests/test_ac_fidelity.py -q` →
+  exit 1, `4 failed, 13 passed`. Failed: (a), (b), (d), (e). Passed: (c), (f),
+  (g), (h) and the nine existing tests, as the plan predicted.
+- Green run (steps 1 and 2 applied): the command under Tests → exit 0,
+  `183 passed`.
 
 ## Review triage
 
