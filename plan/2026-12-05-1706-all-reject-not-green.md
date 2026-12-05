@@ -160,7 +160,16 @@ Round 2 (final, on commit after the r1 fixes): NOT READY, 5 findings, all confir
 
 ## Evidence
 
-None yet.
+Run in the worktree at commit 28976dc2, 2026-12-05. Local setup only: `apps/backend/.venv` and the root `node_modules` are symlinks to the main clone; pytest runs with `PYTHONPATH` unset (the shell's Nix `PYTHONPATH` shadows the venv's pytest).
+
+- `pytest` on the seven files under `## Tests`: 216 passed, exit 0.
+- `npx vitest run src/components/tfactory src/components/pipeline`: 10 files, 186 tests passed, exit 0.
+- `npm run typecheck`: exit 0. `npm run lint`: exit 0, 0 errors, 2775 warnings (limit 2817).
+- `bash -n scripts/e2e-smoke.sh && NO_COLOR=1 bash scripts/e2e-smoke.sh --dry-run --all`: exit 0.
+- `ruff check` on the five Python files: one finding, the `I001` on `tfactory_tasks.py`'s import block that `dev` already has. `ruff format --check`: clean, exit 0.
+- `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` (ruff 0.15.17, mypy 1.20.1): PASSED, no new violations, exit 0.
+- `python3 security-lint/security_lint.py .`: PASS, exit 0.
+- Not run: the demo and smoke scenario 3 against a live pipeline (needs model calls); the codex diff review of step 7.
 
 ## Review triage
 
