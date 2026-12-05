@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1619
 spec: spec/2026-12-05-1619-literal-derived-values.md
 coders:
