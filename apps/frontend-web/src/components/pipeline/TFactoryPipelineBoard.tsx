@@ -41,15 +41,18 @@ const STAGES: { key: Stage; label: string; service: string; tone: StageTone }[] 
 
 const _norm = (s: string | null): string => (s || '').toLowerCase();
 
+// a triaged run the envelope calls a failure, e.g. all tests rejected (#1706)
+const failedTriage = (t: TFactoryTaskSummary): boolean => t.status === 'triaged' && t.outcome === 'failure';
+
 /** Terminal "done" verdict — a clean triage outcome. */
 export function isDone(t: TFactoryTaskSummary): boolean {
-  return ['triaged', 'triaged_empty', 'generated_empty', 'evaluated'].includes(_norm(t.status));
+  return !failedTriage(t) && ['triaged', 'triaged_empty', 'generated_empty', 'evaluated'].includes(_norm(t.status));
 }
 
 /** Failure outcome. */
 export function isFailed(t: TFactoryTaskSummary): boolean {
   const s = _norm(t.status);
-  return s.endsWith('_failed') || ['failed', 'stuck', 'stalled', 'replan_needed'].includes(s);
+  return failedTriage(t) || s.endsWith('_failed') || ['failed', 'stuck', 'stalled', 'replan_needed'].includes(s);
 }
 
 /** Which stage a spec sits in, from status (preferred) then phase. */
@@ -400,14 +403,15 @@ export function TFactoryPipelineBoard({ tasks, projectId, onSelectTask, fetchFn 
                   badges={[task.project_id, ...(task.phase ? [task.phase] : [])]}
                   onOpen={() => onSelectTask({ projectId: task.project_id, specId: task.spec_id })}
                   actions={[
-                    {
+                    // the rerun route answers 409 for an undismissed triaged run (#1706)
+                    ...(failedTriage(task) ? [] : [{
                       id: 'rerun',
                       label: t('tasks:pipeline.rerun'),
-                      variant: 'outline',
+                      variant: 'outline' as const,
                       disabled: busy !== null,
                       busy: busy === key,
                       onClick: () => { void actOn(task, 'rerun'); },
-                    },
+                    }]),
                     {
                       id: 'dismiss',
                       label: t('tasks:pipeline.dismiss'),

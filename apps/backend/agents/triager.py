@@ -837,6 +837,23 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
     return {k: status[k] for k in keys if k in status}
 
 
+def _completion_evidence(status: dict[str, Any]) -> CompletionEvidence:
+    """The verdict counts `_status_verdict` judges, read from status.json."""
+    _verdicts = int(status.get("verdicts_count") or 0)
+    return {
+        "proof_kind": "tests",
+        "verdicts": _verdicts,
+        # #1260: the accept count, which is what "did this evaluate anything"
+        # asks. `committed_count` now reads 0 when delivery failed, and a
+        # delivery failure must not be laundered into `no_evidence`.
+        "accepted": int(
+            status.get("accepted_count") or status.get("committed_count") or 0
+        ),
+        "flagged": int(status.get("flagged_count") or 0),
+        "rejected": int(status.get("rejected_count") or 0),
+    }
+
+
 def _build_completion_envelope(
     spec_dir: Path, status: dict, *, archived: bool = False
 ) -> CompletionEnvelope:
@@ -862,19 +879,7 @@ def _build_completion_envelope(
     # `status` (its state machine + handback read it) and we deliberately do NOT
     # treat all-flagged as a failure — `flag` means "needs human attention" by
     # design and drives the handback loop, which is a valid non-failure outcome.
-    _verdicts = int(status.get("verdicts_count") or 0)
-    evidence: CompletionEvidence = {
-        "proof_kind": "tests",
-        "verdicts": _verdicts,
-        # #1260: the accept count, which is what "did this evaluate anything"
-        # asks. `committed_count` now reads 0 when delivery failed, and a
-        # delivery failure must not be laundered into `no_evidence`.
-        "accepted": int(
-            status.get("accepted_count") or status.get("committed_count") or 0
-        ),
-        "flagged": int(status.get("flagged_count") or 0),
-        "rejected": int(status.get("rejected_count") or 0),
-    }
+    evidence = _completion_evidence(status)
     outcome, halt_reason = _status_verdict(status_value, evidence, status)
     # Token ceiling (#1510): stopped for cost, whatever verdicts it wrote.
     ceiling = None if archived else ceiling_exceeded(spec_dir)
@@ -1562,19 +1567,20 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         if not plan_path.is_file():
             return {}
         plan = json.loads(plan_path.read_text())
+
+        def _row(c: Any, label: str) -> dict[str, Any]:
+            row = {"test_id": c.test_id, "test_file": c.test_file, "verdict": label}
+            # #1707: keep the link from a regenerated test to the subtask it
+            # replaced, or the ledger cannot place it under its criterion.
+            origin = (getattr(c, "verdict", None) or {}).get("regenerated_from")
+            if isinstance(origin, str) and origin:
+                row["regenerated_from"] = origin
+            return row
+
         verdicts = (
-            [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "accept"}
-                for c in committed
-            ]
-            + [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "flag"}
-                for c in flagged
-            ]
-            + [
-                {"test_id": c.test_id, "test_file": c.test_file, "verdict": "reject"}
-                for c in rejects
-            ]
+            [_row(c, "accept") for c in committed]
+            + [_row(c, "flag") for c in flagged]
+            + [_row(c, "reject") for c in rejects]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were

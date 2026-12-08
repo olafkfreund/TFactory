@@ -9,7 +9,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 import { TFactoryTaskList, statusColor } from '../TFactoryTaskList';
 
@@ -83,6 +83,17 @@ describe('statusColor', () => {
   it('null status → gray', () => {
     expect(statusColor(null)).toBe('gray');
   });
+
+  // #1706: only a triaged run the envelope calls a failure turns red.
+  it.each([
+    ['triaged', 'failure', 'red'],
+    ['triaged', 'success', 'green'],
+    ['triaged', undefined, 'green'],
+    ['triaged_empty', 'empty', 'yellow'],
+    ['evaluating', 'failure', 'blue'],
+  ])('maps %s with outcome %s → %s', (status, outcome, expected) => {
+    expect(statusColor(status, outcome)).toBe(expected);
+  });
 });
 
 // ── Loading state ────────────────────────────────────────────────────
@@ -129,6 +140,23 @@ describe('<TFactoryTaskList> error state', () => {
 // ── Populated list ───────────────────────────────────────────────────
 
 describe('<TFactoryTaskList> populated', () => {
+  it('badges an all-reject triaged run red, a passing one green (#1706)', async () => {
+    const fetchFn = makeFetch({
+      jsonBody: {
+        tasks: [
+          { ...sampleTask({ spec_id: 'all-reject', status: 'triaged' }), outcome: 'failure' },
+          { ...sampleTask({ spec_id: 'passing', status: 'triaged' }), outcome: 'success' },
+        ],
+        count: 2,
+      },
+    });
+    render(<TFactoryTaskList fetchFn={fetchFn} />);
+    const badge = async (specId: string) =>
+      within(await screen.findByTestId(`task-row-${specId}`)).getByTestId('status-badge');
+    expect(await badge('all-reject')).toHaveAttribute('data-status-color', 'red');
+    expect(await badge('passing')).toHaveAttribute('data-status-color', 'green');
+  });
+
   it('renders a row per task', async () => {
     const fetchFn = makeFetch({
       jsonBody: {

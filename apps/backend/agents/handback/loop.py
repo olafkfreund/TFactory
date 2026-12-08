@@ -16,9 +16,11 @@ The loop is bounded the same way the Planner's replan loop is
   - **retest** — there are failures and we're under the cap and making progress:
     hand back again + re-test.
 
-Loop state (``correction_cycle`` + ``last_failure_signature``) is persisted in
-``context/source.json`` alongside the cycle counter seeded by the snapshotter
-(P1).
+Loop state (``correction_cycle`` + ``last_failure_signature`` +
+``round1_ledger``) is persisted in ``context/source.json`` alongside the cycle
+counter seeded by the snapshotter (P1). ``round1_ledger`` is written once, at
+the first correction, and freezes the review scope: from round 2 only rejects
+that ``request.blocker_category`` classifies count as failures (#1648).
 """
 
 from __future__ import annotations
@@ -27,6 +29,9 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from .request import blocker_category, round1_ledger
 
 __all__ = [
     "LoopDecision",
@@ -34,6 +39,7 @@ __all__ = [
     "failure_signature",
     "max_cycles",
     "read_loop_state",
+    "read_round1_ledger",
     "record_cycle",
 ]
 
@@ -67,12 +73,17 @@ def max_cycles() -> int:
     return val if val > 0 else _DEFAULT_MAX_CYCLES
 
 
-def failure_signature(verdicts: dict) -> set[str]:
-    """The set of failing test_ids in a run — the loop's progress fingerprint."""
+def failure_signature(verdicts: dict, ledger: dict[str, Any] | None = None) -> set[str]:
+    """The set of failing test_ids in a run — the loop's progress fingerprint.
+
+    With a round-1 ``ledger`` only blockers count; other rejects are notes.
+    """
     return {
         entry.get("test_id")
         for entry in verdicts.get("verdicts", []) or []
-        if isinstance(entry, dict) and entry.get("verdict") in _FAILING_VERDICTS
+        if isinstance(entry, dict)
+        and entry.get("verdict") in _FAILING_VERDICTS
+        and (ledger is None or blocker_category(entry, ledger) is not None)
     }
 
 
@@ -95,7 +106,7 @@ def decide_loop(
     limit = max_cycles() if cap is None else cap
 
     if not current_failures:
-        return LoopDecision("passed", "no failing tests remain", cycle)
+        return LoopDecision("passed", "no blocking failures remain", cycle)
 
     if cycle >= limit:
         return LoopDecision(
@@ -132,15 +143,37 @@ def read_loop_state(spec_dir: Path | str) -> tuple[int, set[str] | None]:
     return cycle, (set(sig) if isinstance(sig, list) else None)
 
 
+def read_round1_ledger(spec_dir: Path | str) -> dict[str, Any] | None:
+    """The round-1 ledger from source.json, or ``None`` when there is none."""
+    try:
+        data = json.loads(_source_path(spec_dir).read_text())
+    except (OSError, ValueError):
+        return None
+    ledger = data.get("round1_ledger") if isinstance(data, dict) else None
+    return ledger if isinstance(ledger, dict) else None
+
+
 def record_cycle(
-    spec_dir: Path | str, *, cycle: int, failure_signature: set[str]
+    spec_dir: Path | str,
+    *,
+    cycle: int,
+    failure_signature: set[str],
+    verdicts: dict[str, Any] | None = None,
 ) -> None:
-    """Persist the new cycle count + failing signature into source.json."""
+    """Persist the new cycle count + failing signature into source.json.
+
+    Given the round-1 ``verdicts`` at ``cycle == 1``, also writes
+    ``round1_ledger`` — once, never overwritten.
+    """
     path = _source_path(spec_dir)
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         data = {}
+    # cycle == 1 only: a legacy workspace past round 1 must not record a later
+    # round as "round 1".
+    if verdicts is not None and cycle == 1 and "round1_ledger" not in data:
+        data["round1_ledger"] = round1_ledger(verdicts)
     data["correction_cycle"] = cycle
-    data["last_failure_signature"] = sorted(failure_signature)
+    data["last_failure_signature"] = sorted(failure_signature, key=str)
     path.write_text(json.dumps(data, indent=2))

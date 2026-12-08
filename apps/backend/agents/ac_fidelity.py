@@ -76,6 +76,30 @@ def _find_verdict(vby: dict, subtask_id: str) -> dict | None:
     return None
 
 
+def _regen_lookup(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+    """Origin id -> its regenerated replacement, for subtasks nothing else matches (#1707)."""
+    regen: dict[str, dict[str, Any] | None] = {}
+    for v in verdicts:
+        origin = v.get("regenerated_from")
+        if not (v.get("test_id") and isinstance(origin, str) and origin):
+            continue
+        # Named twice -> None: no winner by row order, and it still competes below.
+        regen[origin] = None if origin in regen else v
+    return regen
+
+
+def _find_regen(
+    regen: dict[str, dict[str, Any] | None], subtask_id: str
+) -> dict[str, Any] | None:
+    """Like ``_find_verdict``, but two replan variants of one origin match nothing."""
+    if subtask_id in regen:
+        return regen[subtask_id]
+    base = re.sub(r"(-r\d+)+$", "", subtask_id)
+    hits = [v for o, v in regen.items() if re.sub(r"(-r\d+)+$", "", o) == base]
+    # One hit only: taking the first would let row order pick the verdict.
+    return hits[0] if len(hits) == 1 else None
+
+
 def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
     """Spec-body sections that never became acceptance criteria (#855).
 
@@ -125,6 +149,7 @@ def build_ac_ledger(
             unverifiable_ids = set()
 
     vby = {v.get("test_id"): v for v in (verdicts or []) if v.get("test_id")}
+    regen = _regen_lookup(verdicts or [])
     acs: list[dict] = []
     # Counted from the grades actually produced, so adding a grade can never
     # KeyError the ledger the way a fixed-key dict would.
@@ -136,7 +161,8 @@ def build_ac_ledger(
         ac_id, text = _split_ac(name, ph.get("phase"))
         tests: list[dict] = []
         for s in ph.get("subtasks", []) or []:
-            v = _find_verdict(vby, s.get("id", ""))
+            sid = s.get("id", "")
+            v = _find_verdict(vby, sid) or _find_regen(regen, sid)
             if v:
                 tests.append(
                     {
