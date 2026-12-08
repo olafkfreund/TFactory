@@ -31,6 +31,8 @@ export interface TFactoryTaskSummary {
   phase: string | null;
   updated_at: string;
   dismissed?: boolean;
+  /** Envelope outcome derived by the server (#1706); absent on older servers and non-terminal tasks. */
+  outcome?: string | null;
 }
 
 export interface TFactoryTaskSelection { projectId: string; specId: string }
@@ -63,6 +65,8 @@ export interface TFactoryTaskDetail {
   project_id: string;
   spec_id: string;
   status_json: Record<string, unknown>;
+  /** Envelope outcome derived by the server (#1706); absent on older servers and non-terminal tasks. */
+  outcome?: string | null;
   artefacts: Record<TFactoryArtefactKey, TFactoryArtefactMeta>;
 }
 

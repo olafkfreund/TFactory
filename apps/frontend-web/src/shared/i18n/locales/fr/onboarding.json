@@ -6,7 +6,7 @@
   },
   "welcome": {
     "title": "Bienvenue sur TFactory",
-    "subtitle": "Construisez des logiciels de manière autonome avec des agents IA",
+    "subtitle": "Générez, exécutez et analysez les tests de vos modifications avec des agents IA",
     "getStarted": "Commencer",
     "skip": "Passer la configuration",
     "features": {

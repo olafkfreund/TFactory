@@ -54,7 +54,14 @@ In the TFactory workspace (`~/.tfactory/workspaces/<project>/specs/<spec>/`):
 |---|---|---|
 | `findings/handback_request.md` | Triager hook (#185) | the `QA_FIX_REQUEST.md`-shaped payload AIFactory's QA Fixer reads |
 | `findings/handback_request.json` | Triager hook | envelope: `aifactory_task_id`, failing tests, source, `dry_run` |
-| `context/source.json` → `aifactory{}` + `correction_cycle` | snapshotter (#183) at handover | the hand-back target + loop state |
+| `context/source.json` → `aifactory{}` + `correction_cycle` + `round1_ledger` | snapshotter (#183) at handover; the loop adds `round1_ledger` at the first correction | the hand-back target + loop state |
+
+`round1_ledger` freezes the review scope (#1648): from round 2, only rejects
+that were already failing in round 1, were broken by the repair, name an
+acceptance criterion, or are in the security lane count as failures. Other
+rejects go to the payload's `notes` and are not handed back for fixing. Every
+entry in `failing_tests` and `notes` carries `finding_id`, `category` (`a`-`d`,
+or `null`) and `harm`.
 
 On the AIFactory side, the receiver writes `QA_FIX_REQUEST.md` into
 `<project>/.aifactory/specs/<spec_id>/` and runs the QA Fixer.

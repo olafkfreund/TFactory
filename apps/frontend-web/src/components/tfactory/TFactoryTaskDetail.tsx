@@ -69,8 +69,10 @@ interface Props {
 
 type Severity = 'success' | 'warning' | 'destructive' | 'info' | 'muted';
 
-export function statusSeverity(status: string | null): Severity {
+export function statusSeverity(status: string | null, outcome?: string | null): Severity {
   if (!status) return 'muted';
+  // all-reject and other failed triages: the envelope says failure (#1706)
+  if (status === 'triaged' && outcome === 'failure') return 'destructive';
   const s = status.toLowerCase();
   if (s.includes('failed') || s.includes('stuck') || s.includes('stalled') || s.includes('error'))
     return 'destructive';
@@ -92,8 +94,8 @@ const SEV_PILL: Record<Severity, string> = {
   muted: 'bg-muted text-muted-foreground border-border',
 };
 
-function StatusPill({ value }: { value: string | null }) {
-  const sev = statusSeverity(value);
+function StatusPill({ value, outcome }: { value: string | null; outcome?: string | null }) {
+  const sev = statusSeverity(value, outcome);
   return (
     <span className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-xs ${SEV_PILL[sev]}`}>
       {value ?? 'unknown'}
@@ -103,7 +105,7 @@ function StatusPill({ value }: { value: string | null }) {
 
 // ── Status panel (replaces the raw <pre>) ───────────────────────────
 
-function StatusPanel({ statusJson }: { statusJson: Record<string, unknown> }) {
+function StatusPanel({ statusJson, outcome }: { statusJson: Record<string, unknown>; outcome?: string | null }) {
   const status = (statusJson.status as string | undefined) ?? null;
   const phase = (statusJson.phase as string | undefined) ?? null;
   const lane = (statusJson.lane_progress as Record<string, string | null> | undefined) ?? {};
@@ -119,7 +121,7 @@ function StatusPanel({ statusJson }: { statusJson: Record<string, unknown> }) {
       {/* Lifecycle strip */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3">
         <span className="text-xs uppercase tracking-wide text-muted-foreground">Status</span>
-        <StatusPill value={status} />
+        <StatusPill value={status} outcome={outcome} />
         {phase && (
           <>
             <span className="text-muted-foreground">·</span>
@@ -800,7 +802,7 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
       <header className="flex items-baseline gap-2 border-b border-border pb-3">
         <h2 className="text-lg font-semibold text-foreground">{detail.spec_id}</h2>
         <span className="text-xs text-muted-foreground">project {detail.project_id}</span>
-        <span className="ml-auto"><StatusPill value={status} /></span>
+        <span className="ml-auto"><StatusPill value={status} outcome={detail.outcome} /></span>
       </header>
 
       <div role="tablist" className="flex flex-wrap border-b border-border">
@@ -816,9 +818,11 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
 
       <div role="tabpanel" id={`tab-panel-${activeTab}`} data-testid={`panel-${activeTab}`}>
         {activeTab === 'status' && (
-          <StatusPanel statusJson={detail.status_json as Record<string, unknown>} />
+          <StatusPanel statusJson={detail.status_json as Record<string, unknown>} outcome={detail.outcome} />
         )}
-        {activeTab === 'lanes' && <LaneStatusGrid laneStatuses={laneStatuses} />}
+        {activeTab === 'lanes' && (
+          <LaneStatusGrid laneStatuses={laneStatuses} outcome={laneProgress ? undefined : detail.outcome} />
+        )}
         {activeTab === 'verdicts' && (
           <>
             {loadingVerdicts && <div role="status" className="p-4 text-sm text-muted-foreground">Loading verdicts…</div>}
