@@ -3170,6 +3170,46 @@ def _persist_run_output(spec_dir: Path, bundles: list[Any]) -> None:
     out.write_text(json.dumps({"tests": entries}, indent=2), encoding="utf-8")
 
 
+_EXCERPT_LINES = 3
+_EXCERPT_CHARS = 400
+_FAILURE_MARKER = re.compile(
+    r"--- FAIL|\bFAIL|\w*Error\b|\bassert|\bpanic\b|_test\.go:\d+:"
+)
+# The line cut at its end, _clip's marker, and the line cut at its start.
+_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
+
+
+def _failing_output_excerpt(stability: Any) -> str | None:
+    """One literal line of the first failing run's output (#1610).
+
+    The judge's rationale is model-written and can cite a cause the run never
+    showed; this puts what the run printed beside it.
+    """
+    failing = [r for r in getattr(stability, "runs", ()) if r.returncode != 0]
+    if not failing:
+        return None
+    run = failing[0]
+    # Scrub whole lines only: a slice here could leave a secret's value
+    # without the key name the scrubber needs. Capture already did cut the
+    # middle (_clip), so the two lines beside its marker are dropped first;
+    # scrubbing first could eat the marker as the value of a cut "KEY=".
+    # Each stream, and each side of a cut, on its own: a "KEY=" ending one
+    # must not take the next one's first line as its value.
+    text = "\n".join(
+        scrub_log_text(part)
+        for tail in (run.stdout_tail, run.stderr_tail)
+        for part in _CLIP_CUT.split(tail)
+    )
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    marked = [ln for ln in lines if _FAILURE_MARKER.search(ln)]
+    picked = marked[:_EXCERPT_LINES] or lines[-_EXCERPT_LINES:]
+    # One code span, no backtick inside: reasons are interpolated raw into
+    # the PR comment, so test output must not render as Markdown.
+    return "`" + " | ".join(picked)[:_EXCERPT_CHARS].replace("`", "'") + "`"
+
+
 def _build_source_suite_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -3640,6 +3680,22 @@ def _enrich_evaluator_verdicts(
                 ),
             }
     enrich_verdicts(doc, flaky_by_test_id, failure_kind_by_test_id)
+    # Quote the failing run beside the rationale (#1610). After
+    # enrich_verdicts: the #629 classifier replaces a row's reasons.
+    try:
+        by_id = {b.test_id: b for b in bundles}
+        for v in doc.get("verdicts") or []:
+            if not isinstance(v, dict) or not isinstance(v.get("test_id"), str):
+                continue
+            excerpt = _failing_output_excerpt(
+                getattr(by_id.get(v["test_id"]), "stability", None)
+            )
+            if excerpt is not None:
+                add_system_reason(v, f"failing run output: {excerpt}")
+    except Exception as exc:
+        if strict:
+            raise
+        _eval_log.warning("failing output excerpt skipped: %s", exc)
     # Honor the RFC-0002 contract execution scope (#247): record declared
     # coverage_target / mutation_scope / security_scope into the run output.
     try:

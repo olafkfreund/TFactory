@@ -59,7 +59,7 @@ RUN mkdir -p apps/web-server/static \
 # digest as frontend-build, so both move together in one Dependabot bump.
 FROM docker.io/node:26-bookworm-slim@sha256:c8fedd782bcd1b68d8a7d1ed2577b5f820eba820871323f605292651ff11e3c6 AS node-runtime
 
-FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261124-fa46950@sha256:231f49e4885c6e119c7a12dd77eaeb0bd5fc5593cd82b4bb1a37625e0dd692a7 AS runtime
+FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261208-7d8983a@sha256:08dc626cdad67fd812db2ce0c1f52d10a59bc9bac25ccdef2756d8852f39846e AS runtime
 
 USER root
 
@@ -84,7 +84,6 @@ RUN --mount=type=bind,from=node-runtime,source=/usr/local/lib/node_modules/npm,t
  && tar xzf /tmp/tar-8.0.2.tgz -C "$M/node_modules/tar" --strip-components=1 \
  && node -e "require('node:assert/strict').equal(require(process.argv[1]).version,'8.0.2')" "$M/node_modules/tar/package.json" \
  && rm -rf /tmp/npm-tar-cache /tmp/tar-8.0.2.tgz /tmp/npm-tar-compat.cjs
-RUN apk add --no-cache 'openssl-4.0-libcrypto>=4.0.4-r0' 'openssl-4.0-libssl>=4.0.4-r0'
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 # .nvmrc is the one declaration of the Node major: fail the build on drift.
@@ -239,9 +238,9 @@ RUN mkdir -p /home/nonroot/.npm-global \
 # because nothing asserted the CLI works. Full path, since PATH is set for the
 # runtime user rather than for RUN.
 RUN npm install -g \
-        @anthropic-ai/claude-code@2.1.325 \
-        @openai/codex@0.170.0 \
-        @google/gemini-cli@0.69.0 \
+        @anthropic-ai/claude-code@2.1.337 \
+        @openai/codex@0.174.0 \
+        @google/gemini-cli@0.72.0 \
  && node /home/nonroot/.npm-global/lib/node_modules/@anthropic-ai/claude-code/install.cjs \
  && /home/nonroot/.npm-global/bin/claude --version \
  && npm cache clean --force \

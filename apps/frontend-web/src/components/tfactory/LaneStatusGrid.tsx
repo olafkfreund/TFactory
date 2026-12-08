@@ -111,13 +111,14 @@ export type LaneCardState =
 export function laneCardState(
   _laneId: LaneId,
   status: string | null,
+  outcome?: string | null,
 ): LaneCardState {
   // lane_progress values (#1259). statusColor knows task statuses, not these,
   // and let both fall through to in_flight. Kept here, not in the shared
   // statusColor, which the task list uses for task statuses.
   if (status === 'executed') return 'success';
   if (status === 'error') return 'failure';
-  const color = statusColor(status);
+  const color = statusColor(status, outcome);
   if (color === 'green') return 'success';
   if (color === 'red') return 'failure';
   if (color === 'yellow') return 'warning';
@@ -262,9 +263,11 @@ interface Props {
    * value drives the unit lane. Deprecated — prefer `laneStatuses`.
    */
   unitStatus?: string | null;
+  /** Task outcome; only meaningful when a lane is fed the task status (#1706). */
+  outcome?: string | null;
 }
 
-export function LaneStatusGrid({ laneStatuses, unitStatus = null }: Props) {
+export function LaneStatusGrid({ laneStatuses, unitStatus = null, outcome }: Props) {
   // Resolve the effective per-lane status map.
   const statuses: Partial<Record<LaneId, string | null>> = laneStatuses ?? {
     unit: unitStatus,
@@ -277,7 +280,7 @@ export function LaneStatusGrid({ laneStatuses, unitStatus = null }: Props) {
     >
       {LANES.map((lane) => {
         const status = statuses[lane.id] ?? null;
-        const state = laneCardState(lane.id, status);
+        const state = laneCardState(lane.id, status, outcome);
         return (
           <LaneCard
             key={lane.id}

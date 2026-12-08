@@ -92,6 +92,13 @@ async def test_retest_fires_rerun(tmp_path):
     source = json.loads((sd / "context" / "source.json").read_text())
     assert source["correction_cycle"] == 1
     assert source["last_failure_signature"] == ["t_bad"]
+    # round 1 frozen as the review scope (#1648); seeded verdicts have no file
+    assert source["round1_ledger"] == {
+        "failing": ["t_bad"],
+        "accepted": ["t_ok"],
+        "failing_files": [],
+        "accepted_files": [],
+    }
 
 
 # ── bounded: stuck ───────────────────────────────────────────────────────
@@ -134,7 +141,7 @@ async def test_already_running_does_not_double_fire(tmp_path):
 def _settle_with_new_failure(sd: Path, *, failures: tuple[str, ...]) -> None:
     """Simulate AIFactory's re-handoff: write a fresh failing verdict set and
     return the task to a settled (triaged) state, ready for the next webhook."""
-    verdicts = [{"test_id": "t_ok", "verdict": "accept"}]
+    verdicts = [] if "t_ok" in failures else [{"test_id": "t_ok", "verdict": "accept"}]
     verdicts += [{"test_id": t, "verdict": "reject"} for t in failures]
     (sd / "findings" / "verdicts.json").write_text(json.dumps({"verdicts": verdicts}))
     status = json.loads((sd / "status.json").read_text())
@@ -158,13 +165,15 @@ async def test_failing_verdict_drives_bounded_loop_to_needs_human(
     r1 = await _call()
     assert r1["action"] == "retest" and r1["cycle"] == 1
 
-    # AIFactory "fixes" but a DIFFERENT test now fails (progress, not stuck).
-    _settle_with_new_failure(sd, failures=("t2",))
+    # AIFactory "fixes" t1 but breaks a test round 1 accepted (category b:
+    # a blocker, and a different failing set, so progress, not stuck).
+    _settle_with_new_failure(sd, failures=("t_ok",))
     r2 = await _call()
     assert r2["action"] == "retest" and r2["cycle"] == 2
 
-    # Still failing after the 2nd correction → cap reached → terminal needs_human.
-    _settle_with_new_failure(sd, failures=("t3",))
+    # The round-1 failure is back after the 2nd correction (category a) → cap
+    # reached → terminal needs_human.
+    _settle_with_new_failure(sd, failures=("t1",))
     r3 = await _call()
     assert r3["action"] == "stuck" and "cap" in r3["reason"]
 
@@ -187,6 +196,19 @@ async def test_no_progress_failing_verdict_is_stuck_before_cap(tmp_path, monkeyp
     r2 = await _call()
     assert r2["action"] == "stuck" and "no progress" in r2["reason"]
     assert json.loads((sd / "status.json").read_text())["needs_human"] is True
+
+
+async def test_new_reject_after_round1_is_a_note_and_passes(tmp_path):
+    """#1648: a reject nobody raised in round 1 does not keep the loop going."""
+    sd = _seed(tmp_path, failures=("t1",))
+    r1 = await _call()
+    assert r1["action"] == "retest"
+    _settle_with_new_failure(sd, failures=("t_new",))
+    r2 = await _call()
+    assert r2["action"] == "passed"
+    assert r2["reason"] == "no blocking failures remain"
+    source = json.loads((sd / "context" / "source.json").read_text())
+    assert source["round1_ledger"]["failing"] == ["t1"]  # not overwritten
 
 
 # ── auth + correlation guards ────────────────────────────────────────────

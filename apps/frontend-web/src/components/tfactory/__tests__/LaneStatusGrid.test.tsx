@@ -46,6 +46,15 @@ describe('laneCardState', () => {
     expect(laneCardState('unit', status)).toBe(expected);
   });
 
+  // #1706: the outcome only recolours a lane fed the task status `triaged`.
+  it.each([
+    ['triaged', 'failure', 'failure'],
+    ['triaged', 'success', 'success'],
+    ['executed', 'failure', 'success'],
+  ])('maps %s with outcome %s → %s', (status, outcome, expected) => {
+    expect(laneCardState('unit', status, outcome)).toBe(expected);
+  });
+
   it('null status → idle', () => {
     expect(laneCardState('unit', null)).toBe('idle');
   });
