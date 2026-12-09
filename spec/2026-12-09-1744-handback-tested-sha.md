@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1744
 intent: intent/2026-12-09-1744-handback-tested-sha.md
 ---
@@ -20,7 +20,9 @@ intent: intent/2026-12-09-1744-handback-tested-sha.md
 
 TFactory's write-back commit (`status.json["git_writer"]`, made after the planner) is never read. AIFactory's stale reply needs no new code: TFactory has no resend loop, and the reply stays in `SendResult.response`.
 
-**Known limit:** on the handover path, the shared checkout could move between planner start and evaluation. A separate TFactory issue will pin the snapshot path (check out `sha_at_handover` in its own worktree, under the drift guard).
+**Known limits:**
+- On the handover path, the shared checkout could move between planner start and evaluation.
+- With `TFACTORY_TRIAGER_GIT_WRITE=1`, a rerun on the handover path tests TFactory's own pushed write-back commit, because nothing fetches the fixer's work first. The handback then names that commit truthfully. AIFactory rejects it as stale if the fixer has pushed since. The post-merge pin and fetch issues remove this case. A separate TFactory issue will pin the snapshot path (check out `sha_at_handover` in its own worktree, under the drift guard).
 
 ## Alternatives rejected
 
@@ -37,4 +39,4 @@ TFactory's write-back commit (`status.json["git_writer"]`, made after the planne
 ## Verification
 
 - O1: `tests/test_planner.py`: `run_planner`, or the helper it calls, records the git HEAD of `project_dir` as `status.json["tested_sha"]`, and `None` when the folder is not a git repo. `tests/test_handback_send.py`: the payload, `handback_request.json` and the `default_sender` body carry `status.json["tested_sha"]`, lower-cased.
-- O2: `tests/test_handback_send.py`: a `git_writer.commit_sha` is never sent, and a missing, non-dict or malformed value gives `None`.
+- O2: `tests/test_handback_send.py`: `send.py` never reads `git_writer`, and a missing, non-dict or malformed value gives `None`. `tests/test_planner.py`: a run whose HEAD is unknown records `None` over an earlier value.

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1744
 spec: spec/2026-12-09-1744-handback-tested-sha.md
 coders:
@@ -41,7 +41,7 @@ TFactory, branch `fix/1744-handback-tested-sha`, base `dev`. Step 1 is handed to
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 Every live handback POST carries the tested 40-hex commit | tests/test_planner.py records HEAD; tests/test_handback_send.py payload, request file and default_sender body carry it | pre-merge |
-| O2 Never the write-back commit; omitted when unknown or malformed | tests/test_handback_send.py: git_writer SHA never sent; missing, non-dict or bad value gives None | pre-merge |
+| O2 The planner-recorded commit, never read from the write-back record; null when unknown or malformed | tests/test_handback_send.py: git_writer never read; missing, non-dict or bad value gives None. tests/test_planner.py: unknown HEAD records None over an earlier value | pre-merge |
 
 ## Steps
 
@@ -97,6 +97,7 @@ Revert the squash commit on `dev`. AIFactory accepts handbacks without `tested_s
 - O1: tests/test_planner.py
 - O1: tests/test_handback_send.py
 - O2: `pytest tests/test_handback_send.py -k "tested_sha" -q` → passed (in the 154)
+- O2: `pytest tests/test_planner.py -k "tested_sha or head_sha" -q` → 4 passed (incl. test_run_planner_clears_an_earlier_tested_sha, added by the manager after the diff review)
 
 ## Review triage
 
@@ -108,3 +109,8 @@ Revert the squash commit on `dev`. AIFactory accepts handbacks without `tested_s
 - agy-plan r2: 2 findings
 - agy-plan r2 F1 the Tests line says all pass, but the statistics run exits 1 by design => fixed (Tests line)
 - agy-plan r2 F2 no local mypy --strict check => fixed (added to the verify block)
+
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 a git-write rerun on the handover path sends TFactory's pushed commit, against O2's wording => fixed (intent O2 and spec known limits narrowed to what the code truthfully does; the pin and fetch issues remove the case)
+- claude-diff r1 F2 no test that an unknown HEAD overwrites an earlier value with null => fixed (test_run_planner_clears_an_earlier_tested_sha)
+- claude-diff r1 F3 one more planner stage event per start => rejected: harmless status patch, consumers read fields by name

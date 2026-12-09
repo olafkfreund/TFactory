@@ -1478,6 +1478,26 @@ async def test_run_planner_records_tested_sha(
     assert status["tested_sha"] == head
 
 
+async def test_run_planner_clears_an_earlier_tested_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rerun whose HEAD is unknown records null, never the earlier run's commit."""
+    proj = tmp_path / "not-a-repo"
+    proj.mkdir()
+    spec = _spec_with_sha(tmp_path, "")
+    status_path = spec / "status.json"
+    status = json.loads(status_path.read_text()) if status_path.exists() else {}
+    status["tested_sha"] = "a" * 40
+    status_path.write_text(json.dumps(status))
+
+    def _halt(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr("agents.services_gate.halt_if_services_declared", _halt)
+    assert await run_planner(spec, proj) is True
+    assert json.loads(status_path.read_text())["tested_sha"] is None
+
+
 def test_replan_budget_partial_verify_records_tests_generated(
     spec_dir: Path, project_dir: Path, monkeypatch
 ) -> None:

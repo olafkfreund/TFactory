@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1744
 author: olafkfreund
 ---
@@ -13,7 +13,7 @@ AIFactory's `POST /api/tasks/{id}/apply-correction` accepts an optional `tested_
 ## Proposed outcome
 
 - **O1.** Every live handback POST carries `tested_sha`: the 40-hex commit the failing run verified.
-- **O2.** `tested_sha` is never TFactory's own test write-back commit. When the tested commit is unknown or malformed, the field is omitted, not guessed.
+- **O2.** `tested_sha` is the commit the failing run tested, read from the planner's record. It is never taken from TFactory's write-back record (`status.json["git_writer"]`). When the tested commit is unknown or malformed, the field is null, not guessed.
 
 ## Affected users and systems
 
