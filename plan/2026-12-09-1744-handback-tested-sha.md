@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1744
 spec: spec/2026-12-09-1744-handback-tested-sha.md
 coders:
