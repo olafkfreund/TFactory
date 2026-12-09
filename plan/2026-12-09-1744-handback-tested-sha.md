@@ -114,3 +114,6 @@ Revert the squash commit on `dev`. AIFactory accepts handbacks without `tested_s
 - claude-diff r1 F1 a git-write rerun on the handover path sends TFactory's pushed commit, against O2's wording => fixed (intent O2 and spec known limits narrowed to what the code truthfully does; the pin and fetch issues remove the case)
 - claude-diff r1 F2 no test that an unknown HEAD overwrites an earlier value with null => fixed (test_run_planner_clears_an_earlier_tested_sha)
 - claude-diff r1 F3 one more planner stage event per start => rejected: harmless status patch, consumers read fields by name
+- claude-diff r2: 2 findings
+- claude-diff r2 F1 the pin sentence sits on the wrong known-limit bullet => rejected: wording only, the meaning is clear; the post-merge issue states it
+- claude-diff r2 F2 O1 alone overstates; O2 adds null when unknown => rejected: the two read together correctly
