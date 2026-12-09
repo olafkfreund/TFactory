@@ -61,6 +61,7 @@ TFactory, branch `fix/1744-handback-tested-sha`, base `dev`. Step 1 is handed to
    /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py
    /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check --config standards/ruff.toml apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py --statistics
    /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py
+   (cd apps/backend && /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/mypy --strict agents/handback/send.py agents/planner.py 2>&1 | tail -1)   # compare the error count with origin/dev; add none
    ```
    Deps: none
    Traps:
@@ -72,7 +73,7 @@ TFactory, branch `fix/1744-handback-tested-sha`, base `dev`. Step 1 is handed to
 
 ## Tests
 
-The step 1 commands. All pass.
+The step 1 commands. pytest, `ruff check` and `ruff format --check` pass. The `standards/ruff.toml --statistics` and `mypy --strict` runs are compared against `origin/dev`: no new findings.
 
 ## Post-merge
 
@@ -91,3 +92,12 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] the handover path never writes source_sha, so the premise fails => fixed (owner chose recording the real HEAD; spec and plan rewritten)
+- agy-plan r1 F2 the drift guard does not cover every run => fixed (the real HEAD is recorded at every planner start; known limit in spec, pin issue post-merge)
+- agy-plan r1 F3 non-dict status JSON raises => fixed (plan: dict check, test case)
+- agy-plan r1 F4 ratchet trap from copying a test => fixed (plan: extend the test; standards/ruff.toml check)
+- agy-plan r2: 2 findings
+- agy-plan r2 F1 the Tests line says all pass, but the statistics run exits 1 by design => fixed (Tests line)
+- agy-plan r2 F2 no local mypy --strict check => fixed (added to the verify block)
