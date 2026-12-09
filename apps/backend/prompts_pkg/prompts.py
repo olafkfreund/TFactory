@@ -357,7 +357,8 @@ The project root is: `{project_dir}`
 ---
 
 """
-            return spec_context + base_prompt
+            contract = (PROMPTS_DIR / "reviewer_contract.md").read_text() + "\n---\n\n"
+            return contract + spec_context + base_prompt
 
     # Load base QA reviewer prompt (full mode with MCP tools)
     base_prompt = _load_prompt_file("qa_reviewer.md")
@@ -436,7 +437,8 @@ The project root is: `{project_dir}`
         base_prompt += "\n\n---\n\n## PROJECT-SPECIFIC VALIDATION TOOLS\n\n"
         base_prompt += "\n\n---\n\n".join(mcp_sections)
 
-    return spec_context + base_prompt
+    contract = (PROMPTS_DIR / "reviewer_contract.md").read_text() + "\n---\n\n"
+    return contract + spec_context + base_prompt
 
 
 def get_qa_fixer_prompt(spec_dir: Path, project_dir: Path) -> str:
