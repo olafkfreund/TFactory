@@ -10,7 +10,7 @@ import json
 
 import pytest
 from agents.handback import build_correction_request
-from agents.handback.send import send_correction
+from agents.handback.send import _tested_sha, send_correction
 from agents.handback.trigger import maybe_handback
 
 SOURCE = {
@@ -93,6 +93,49 @@ def test_send_payload_carries_self_callback(tmp_path, monkeypatch) -> None:
     )
 
 
+def test_send_payload_carries_tested_sha(tmp_path) -> None:
+    upper_sha = "A1B2C3D4" * 5
+    writer_sha = "f" * 40
+    (tmp_path / "status.json").write_text(
+        json.dumps(
+            {
+                "tested_sha": upper_sha,
+                "git_writer": {"commit_sha": writer_sha},
+            }
+        )
+    )
+    captured = {}
+    send_correction(
+        _request(),
+        tmp_path,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: captured.update(p) or {},
+    )
+    expected = upper_sha.lower()
+    assert captured["tested_sha"] == expected
+    assert captured["tested_sha"] != writer_sha
+    doc = json.loads((tmp_path / "findings" / "handback_request.json").read_text())
+    assert doc["tested_sha"] == expected
+
+
+@pytest.mark.parametrize(
+    "status_content",
+    [
+        None,
+        json.dumps({"other": "value"}),
+        json.dumps({"tested_sha": "a" * 39}),
+        json.dumps([]),
+        json.dumps({"tested_sha": 12345}),
+    ],
+    ids=["no_file", "no_key", "short_39", "non_dict", "non_string"],
+)
+def test_tested_sha_is_none_when_unknown(tmp_path, status_content) -> None:
+    if status_content is not None:
+        (tmp_path / "status.json").write_text(status_content)
+    assert _tested_sha(tmp_path) is None
+
+
 def test_default_sender_forwards_callback_fields(monkeypatch) -> None:
     """default_sender includes the self-reference in the POST body to AIFactory."""
     from agents.handback import send as send_mod
@@ -123,12 +166,14 @@ def test_default_sender_forwards_callback_fields(monkeypatch) -> None:
             "confirm": True,
             "tfactory_task_id": "demo:001-login",
             "tfactory_callback_url": "http://tfactory.local:3103/api/handback/aifactory-complete",
+            "tested_sha": "a" * 40,
         }
     )
     assert sent_body["tfactory_task_id"] == "demo:001-login"
     assert sent_body["tfactory_callback_url"].endswith(
         "/api/handback/aifactory-complete"
     )
+    assert sent_body["tested_sha"] == "a" * 40
 
 
 @pytest.mark.parametrize(
