@@ -133,8 +133,7 @@ Call `mcp__tfactory__update_qa_status` (with `status="approved"`, `issues="[]"`,
 {
   "qa_signoff": {
     "status": "approved",
-    "timestamp": "[ISO timestamp]",
-    "report_file": "qa_report.md"
+    "timestamp": "[ISO timestamp]"
   }
 }
 ```

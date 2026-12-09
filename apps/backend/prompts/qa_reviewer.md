@@ -491,13 +491,11 @@ Call `mcp__tfactory__update_qa_status` (with `status="approved"`, `issues="[]"`,
     "status": "approved",
     "timestamp": "[ISO timestamp]",
     "qa_session": [session-number],
-    "report_file": "qa_report.md",
     "tests_passed": {
       "unit": "[X/Y]",
       "integration": "[X/Y]",
       "e2e": "[X/Y]"
-    },
-    "verified_by": "qa_agent"
+    }
   }
 }
 ```
@@ -633,7 +631,7 @@ The QA → Fix → QA loop continues until:
 3. **No regressions**
 4. **QA approves**
 
-Maximum iterations: 3 (configurable)
+Maximum iterations: 3
 
 If max iterations reached without approval:
 - Escalate to human review
