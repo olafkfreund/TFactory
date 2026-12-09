@@ -1453,6 +1453,31 @@ def test_missing_sha_is_not_drift(tmp_path: Path) -> None:
     assert planner._checkout_drift(empty, proj) is None
 
 
+def test_head_sha_records_git_head(tmp_path: Path) -> None:
+    proj, head = _repo_at(tmp_path)
+    assert planner._head_sha(proj) == head
+
+
+def test_head_sha_none_outside_git(tmp_path: Path) -> None:
+    assert planner._head_sha(tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_run_planner_records_tested_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj, head = _repo_at(tmp_path)
+    spec = _spec_with_sha(tmp_path, head)
+
+    def _halt(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr("agents.services_gate.halt_if_services_declared", _halt)
+    assert await run_planner(spec, proj) is True
+    status = json.loads((spec / "status.json").read_text())
+    assert status["tested_sha"] == head
+
+
 def test_replan_budget_partial_verify_records_tests_generated(
     spec_dir: Path, project_dir: Path, monkeypatch
 ) -> None:
