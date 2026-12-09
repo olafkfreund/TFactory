@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1744
 intent: intent/2026-12-09-1744-handback-tested-sha.md
 ---
@@ -8,27 +8,33 @@ intent: intent/2026-12-09-1744-handback-tested-sha.md
 
 ## Design
 
-**Which commit was tested.** Every TFactory run verifies exactly `context/source.json["source_sha"]`. The ingest writer records it from the spec worktree (`agents/tools_pkg/tools/task_control.py:875-922`). The planner refuses to plan when the checkout's HEAD differs from it (`agents/planner.py:1071-1140`, `_checkout_drift`), and that covers reruns too, because `rerun_pipeline` re-plans against the same worktree. So `source_sha` is the tested commit. TFactory's write-back commit (`triager.py:1638-1660`, recorded under `status.json["git_writer"]`) is never read.
+**Which commit was tested.** TFactory has two ingest paths, and neither records the tested commit on its own:
+- **AIFactory handover** (`task_create` → `workspaces/snapshotter.py`): this is the only path that writes `aifactory.api_url`, so it is the only path whose handbacks are actually posted. It records the handed-over branch commit as `sha_at_handover` (`snapshotter.py:107,224`) but never checks it out. The planner runs against the shared project checkout (`task_control.py:1249`), and with no `source_sha` the drift guard (`planner.py:_checkout_drift`) does nothing.
+- **Spec ingest** (`create_spec_ingest_workspace`): writes `source_sha` and a `.worktree`. The drift guard refuses to plan when HEAD differs from `source_sha`.
 
-**Change**, in `apps/backend/agents/handback/send.py`:
+**Owner decision (2026-12-09):** record the real HEAD. At every planner start, once `_planner_blocked` has passed, the planner records `git -C <project_dir> rev-parse HEAD` of the folder it is about to test into `status.json["tested_sha"]`. This covers initial runs, replans and reruns, which all go through `run_planner`. It records `None` when that fails, so a rerun never inherits an earlier value. On spec-ingest workspaces the drift guard makes this equal to `source_sha`.
 
-1. Add a private `_tested_sha(spec: Path) -> str | None`. It reads `spec / "context" / "source.json"` and returns `source_sha` lower-cased if it is exactly 40 hex characters, otherwise `None`. Any read or parse error also returns `None`.
-2. `send_correction` sets `payload["tested_sha"] = _tested_sha(spec)`.
-3. `default_sender` adds `"tested_sha": payload.get("tested_sha")` to the POST body. A `None` value is sent as JSON `null`. AIFactory's request model declares `tested_sha: str | None = Field(None)` (AIFactory `apps/web-server/server/routes/execution.py:171`), so `null` is the same as absent.
-4. `findings/handback_request.json` records `tested_sha` too, for audit.
+**Change:**
+1. `apps/backend/agents/planner.py`: a private `_head_sha(project_dir) -> str | None`, which returns the lower-cased 40-hex HEAD or `None`. `run_planner` calls `_write_status_patch(spec_dir, tested_sha=_head_sha(project_dir))` right after the `_planner_blocked` check.
+2. `apps/backend/agents/handback/send.py`: a private `_tested_sha(spec) -> str | None`. It reads `status.json["tested_sha"]` and returns it lower-cased only if it is 40 hex characters. A missing file, a non-dict or a bad value gives `None`. `send_correction` puts it in the payload and in `findings/handback_request.json`. `default_sender` adds `"tested_sha"` to the POST body. `None` is sent as JSON `null`, which AIFactory treats as absent (AIFactory `apps/web-server/server/routes/execution.py:171`, `tested_sha: str | None = Field(None)`).
 
-**AIFactory's stale reply** (`{"success": false, "rejected": true, "stale": true}`) needs no new code. TFactory sends a handback once per finished run and has no resend loop (`agents/handback/trigger.py:60-100`). The reply is kept in `SendResult.response` as today.
+TFactory's write-back commit (`status.json["git_writer"]`, made after the planner) is never read. AIFactory's stale reply needs no new code: TFactory has no resend loop, and the reply stays in `SendResult.response`.
+
+**Known limit:** on the handover path, the shared checkout could move between planner start and evaluation. A separate TFactory issue will pin the snapshot path (check out `sha_at_handover` in its own worktree, under the drift guard).
 
 ## Alternatives rejected
 
-- **Persist AIFactory's fix-completed `head_sha` and send that.** A rerun re-tests the spec's existing worktree. The planner's drift guard pins it to `source_sha`, and nothing fetches the fixer's commits, so `head_sha` would name code the run did not test. That rerun gap is filed separately.
-- **Read `git rev-parse HEAD` of the worktree at send time.** By then the triager may have written tests to the branch, which is the commit we must not send.
+- **Send `sha_at_handover`.** It is not guaranteed to be what was tested, because nothing checks it out.
+- **Pin the snapshot path's checkout in this change.** That's a larger, heavy-tier change with concurrency risk. It gets its own issue.
+- **Read HEAD at send time.** The triager may have written tests to the branch by then.
+- **Send AIFactory's fix-completed `head_sha`.** Nothing fetches the fixer's commits before a rerun.
 
 ## Risks
 
-- A workspace ingested before `source_sha` existed sends no `tested_sha`. AIFactory accepts that.
+- A workspace planned before this change has no `tested_sha` and sends `null`. AIFactory accepts that.
+- A `git` failure records `None`, and the handback omits the commit. That is the same as today.
 
 ## Verification
 
-- O1: `tests/test_handback_send.py`: with `context/source.json` holding a 40-hex `source_sha`, the captured payload and the `default_sender` POST body both carry it, lower-cased.
-- O2: the same file: a write-back SHA under `status.json["git_writer"]["commit_sha"]` is never sent; a missing or malformed `source_sha` gives `None`. The existing `tests/test_handback_*.py` pass.
+- O1: `tests/test_planner.py`: `run_planner`, or the helper it calls, records the git HEAD of `project_dir` as `status.json["tested_sha"]`, and `None` when the folder is not a git repo. `tests/test_handback_send.py`: the payload, `handback_request.json` and the `default_sender` body carry `status.json["tested_sha"]`, lower-cased.
+- O2: `tests/test_handback_send.py`: a `git_writer.commit_sha` is never sent, and a missing, non-dict or malformed value gives `None`.

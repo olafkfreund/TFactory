@@ -5,12 +5,14 @@ spec: spec/2026-12-09-1744-handback-tested-sha.md
 coders:
   1: agy # owner rule (2026-11-20 and 2026-12-09): agy or Codex implement; Codex out of quota until 2026-12-10 23:52
 tiers:
-  1: "standard — one helper and two payload fields in send.py, with tests"
+  1: "standard — a git-HEAD helper in the planner and one payload field in send.py, with tests"
 reviewers:
   - agy (plan) # agent-team: the step is not light; Codex out of quota
   - claude (diff) # a provider other than the implementer (agy)
 files:
+  - apps/backend/agents/planner.py
   - apps/backend/agents/handback/send.py
+  - tests/test_planner.py
   - tests/test_handback_send.py
   - intent/2026-12-09-1744-handback-tested-sha.md
   - spec/2026-12-09-1744-handback-tested-sha.md
@@ -24,40 +26,49 @@ TFactory, branch `fix/1744-handback-tested-sha`, base `dev`. Step 1 is handed to
 
 ## Decisions carried from the spec
 
-- **The tested commit is `context/source.json["source_sha"]`.** The planner's drift guard (`apps/backend/agents/planner.py:1071-1140`) guarantees every run, reruns included, verifies exactly that commit. Never read `status.json["git_writer"]`, which is TFactory's own write-back.
-- **In `apps/backend/agents/handback/send.py`:**
-  - Add `_tested_sha(spec: Path) -> str | None` near `_correlation_key_for`. It reads `spec / "context" / "source.json"` with `json.loads`, takes `source_sha`, and returns it lower-cased when `re.fullmatch(r"[0-9a-fA-F]{40}", value)` matches. Otherwise, and on `OSError`, `ValueError` or `TypeError`, it returns `None`.
-  - In `send_correction` (payload at lines 282-299), add `"tested_sha": tested_sha`, where `tested_sha = _tested_sha(spec)` is computed once next to `correlation_key`. Add it to `json_doc` (lines 260-267) as well.
-  - In `default_sender` (body at lines 180-196), add `"tested_sha": payload.get("tested_sha")` with a one-line comment: the commit the failing run verified (AIFactory#2178); AIFactory rejects a stale one, and null means unknown.
-- **No resend logic.** AIFactory's stale reply is kept in `SendResult.response` as today.
+- **Owner decision (2026-12-09):** the tested commit is the real HEAD of the folder the planner tests, recorded at every planner start (initial, replan and rerun) into `status.json["tested_sha"]`. On spec-ingest workspaces the drift guard makes it equal `source_sha`. Never read `status.json["git_writer"]`.
+- **`apps/backend/agents/planner.py`:**
+  - Add `_head_sha(project_dir: Path) -> str | None` next to `_checkout_drift` (around line 1071). Run `git -C <dir> rev-parse HEAD` the way `_checkout_drift` does: same subprocess call, timeout and `# noqa`. Return the lower-cased output if it is 40 hex characters, else `None`. On `OSError`, `subprocess.SubprocessError` or a non-zero exit, return `None`.
+  - In `run_planner` (around line 1182), directly after `if _planner_blocked(...): return False`, call `_write_status_patch(spec_dir, tested_sha=_head_sha(project_dir))`, with a one-line comment: the commit this run tests, sent in the handback (#1744).
+- **`apps/backend/agents/handback/send.py`:**
+  - Add `_tested_sha(spec: Path) -> str | None`. It reads `spec / "status.json"` and returns `data["tested_sha"]` lower-cased when `data` is a dict and the value is a `str` that fully matches `[0-9a-fA-F]{40}`. Otherwise, and on `OSError` or `ValueError`, it returns `None`.
+  - `send_correction`: compute it once next to `correlation_key`, and add `"tested_sha"` to the payload (lines 282-299) and to `json_doc` (lines 260-267).
+  - `default_sender` (body at lines 180-196): add `"tested_sha": payload.get("tested_sha")`, with a one-line comment that AIFactory rejects a stale commit and `null` means unknown (AIFactory#2178).
+- No resend logic. Pinning the snapshot path's checkout is out of scope (post-merge issue).
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Every live handback POST carries the tested 40-hex commit | tests/test_handback_send.py: payload and default_sender body carry source_sha | pre-merge |
-| O2 Never the write-back commit; omitted when unknown or malformed | tests/test_handback_send.py: git_writer SHA never sent; missing or bad source_sha gives None | pre-merge |
+| O1 Every live handback POST carries the tested 40-hex commit | tests/test_planner.py records HEAD; tests/test_handback_send.py payload, request file and default_sender body carry it | pre-merge |
+| O2 Never the write-back commit; omitted when unknown or malformed | tests/test_handback_send.py: git_writer SHA never sent; missing, non-dict or bad value gives None | pre-merge |
 
 ## Steps
 
-1. Add the tests to `tests/test_handback_send.py` and run them red. Then change `send.py`.
-   - `test_send_payload_carries_tested_sha_from_source`: write `context/source.json` with `source_sha` = 40 upper-case hex characters, and write `status.json` with `{"git_writer": {"commit_sha": "<another 40-hex>"}}`. Capture the payload with `sender_fn`, as `test_send_payload_carries_self_callback` (around line 78) does. Assert `payload["tested_sha"]` equals the lower-cased `source_sha` and is not the write-back SHA. Assert `findings/handback_request.json` has the same `tested_sha`.
-   - `test_tested_sha_is_none_when_unknown`, parametrised over no `source.json`, `source.json` without `source_sha`, and a 39-character value. `payload["tested_sha"] is None`.
-   - Extend or copy `test_default_sender_forwards_callback_fields` (around line 96): the POST body has `tested_sha`.
+1. Write the tests, run them red, then change `planner.py` and `send.py`.
+   - `tests/test_planner.py`, next to the drift tests (around line 1433, reuse their git helpers):
+     - `test_head_sha_records_git_head`: `_head_sha` of a git repo equals its `rev-parse HEAD`.
+     - `test_head_sha_none_outside_git`: a plain `tmp_path` gives `None`.
+     - `test_run_planner_records_tested_sha`: `status.json["tested_sha"]` equals HEAD after `run_planner` passes the block check. Stub what runs after it the way existing `run_planner` tests in this file do. If none do, patch `halt_if_services_declared` to return `True` so `run_planner` returns early, after the record.
+   - `tests/test_handback_send.py`:
+     - `test_send_payload_carries_tested_sha`: `status.json` = `{"tested_sha": "<40 upper-case hex>", "git_writer": {"commit_sha": "<another 40-hex>"}}`. Capture with `sender_fn`, as `test_send_payload_carries_self_callback` (around line 78) does. `payload["tested_sha"]` is the lower-cased value and is not the write-back SHA. `findings/handback_request.json` matches.
+     - `test_tested_sha_is_none_when_unknown`: parametrised over no `status.json`, no key, a 39-character value, `status.json` = `[]`, and a non-string value. The result is `None`.
+     - Extend `test_default_sender_forwards_callback_fields` (around line 96) to assert the POST body carries `tested_sha`. Extend it rather than copy it, so its existing PLC0415 and ARG001 are not duplicated.
 
    → verify by:
    ```bash
-   (cd apps/backend && PYTHONPATH=. /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_handback_send.py ../../tests/test_handback_283.py ../../tests/test_handback_loop.py ../../tests/test_handback_request.py ../../tests/test_handback_webhook.py -q)
-   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/backend/agents/handback/send.py tests/test_handback_send.py
-   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/backend/agents/handback/send.py tests/test_handback_send.py
+   (cd apps/backend && PYTHONPATH=. /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_planner.py ../../tests/test_handback_send.py ../../tests/test_handback_283.py ../../tests/test_handback_loop.py ../../tests/test_handback_request.py ../../tests/test_handback_webhook.py -q)
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check --config standards/ruff.toml apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py --statistics
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/backend/agents/planner.py apps/backend/agents/handback/send.py tests/test_planner.py tests/test_handback_send.py
    ```
    Deps: none
    Traps:
    - The worktree has no venv. Use `/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin`.
-   - `send_correction` posts only when `dry_run=False` and `confirm=True`. The capture tests must pass both.
-   - Look at how the existing tests in this file build `spec_dir` (`SOURCE` at line 16, `_request()` at line 33) and reuse them. `source.json` goes under `<spec>/context/`.
-   - `re` may not be imported in `send.py` yet.
-   - Check for a ruff config the repo uses for `tests/`, and run ruff the way CI does (`.github/workflows`), if that differs.
+   - CI's ratchet (`.github/workflows/ratchet.yml`) runs `ruff --config standards/ruff.toml` and `mypy --strict` on changed files and blocks net-new violations. Compare the `standards/ruff.toml` statistics with `git show origin/dev:<file>` and add none. Type the new helpers fully.
+   - `send_correction` posts only with `dry_run=False` and `confirm=True`.
+   - `re` and `subprocess` may not be imported yet in the files that need them.
+   - `_write_status_patch` merges keys (`agents/workspace_status.py:128`). Writing `None` clears an earlier run's value, on purpose.
 
 ## Tests
 
@@ -65,7 +76,9 @@ The step 1 commands. All pass.
 
 ## Post-merge
 
-1. Close #1744. AIFactory may now make `tested_sha` required (a separate AIFactory change, per #2178).
+1. Close #1744.
+2. File a TFactory issue: pin the snapshot (AIFactory handover) path, so it checks out `sha_at_handover` in its own worktree under the drift guard.
+3. File a TFactory issue: a rerun after an AIFactory fix never fetches the fixer's commits.
 
 ## Rollback
 
