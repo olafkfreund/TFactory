@@ -11,12 +11,12 @@
     "skip": "Passer la configuration",
     "features": {
       "aiPowered": {
-        "title": "Développement assisté par IA",
-        "description": "Générez du code et construisez des fonctionnalités avec les agents Claude Code"
+        "title": "Tests assistés par IA",
+        "description": "Générez et exécutez les tests de vos modifications avec les agents Claude Code"
       },
       "specDriven": {
         "title": "Workflow basé sur les specs",
-        "description": "Définissez des tâches avec des spécifications claires et laissez TFactory gérer l'implémentation"
+        "description": "Vérifiez vos modifications par rapport à la spécification et examinez les résultats des tests"
       },
       "memory": {
         "title": "Mémoire & Contexte",
@@ -40,7 +40,7 @@
   },
   "completion": {
     "title": "Vous êtes prêt !",
-    "subtitle": "TFactory est prêt à vous aider à construire des logiciels incroyables",
+    "subtitle": "TFactory est prêt à vous aider à tester vos modifications",
     "setupComplete": "Configuration terminée",
     "setupCompleteDescription": "Votre environnement est configuré et prêt. Vous pouvez commencer à créer des tâches immédiatement ou explorer l'application à votre rythme.",
     "whatsNext": "Et maintenant ?",
@@ -58,7 +58,7 @@
       "title": "Explorer la documentation",
       "description": "En savoir plus sur les fonctionnalités avancées, les bonnes pratiques et le dépannage."
     },
-    "finish": "Terminer et commencer à construire",
+    "finish": "Terminer et commencer à tester",
     "rerunHint": "Vous pouvez toujours relancer cet assistant depuis Paramètres → Application"
   },
   "importCredentials": {
