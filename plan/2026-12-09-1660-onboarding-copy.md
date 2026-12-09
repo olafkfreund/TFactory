@@ -205,3 +205,5 @@ None yet.
 - codex-plan r1 F2 [blocker] the JSON-parse and grep checks pass before any copy changes => fixed (step 1 check compares every keyed value and the whole file)
 - codex-plan r1 F3 [blocker] git diff --stat cannot see an unrelated edit inside an allowed file, and plain git diff shows nothing once committed => fixed (byte comparison against the merge base; git diff --name-only against the merge base)
 - manager addition: completion.finish "Finish & Start Building" changes with the subtitle (found by the PFactory review)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] the vitest pass is unverified: the reviewer's read-only sandbox could not write Vite's temp config (EROFS); step 1 check, scope, typecheck and lint confirmed => fixed (settled by the PR's CI frontend test job on the reviewed head; the manager's local run passed)
