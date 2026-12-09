@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1660
 spec: spec/2026-12-09-1660-onboarding-copy.md
 tiers:
