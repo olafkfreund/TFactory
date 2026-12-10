@@ -134,3 +134,8 @@ Revert the squash commit on `dev`. Handover specs created meanwhile keep their `
 - agy-plan r2 F2 update-ref exit status not checked => fixed (plan decision: non-zero exit returns a warning)
 - agy-plan r2 F3 copying the module-level SDK skip would skip the pure-git tests => fixed (plan step 1 trap)
 - agy-plan r2 F4 helper spans lines 531-632, not 531-630 => fixed (plan step 1)
+- claude-diff r1: 4 findings (run state denied_actions after the review text was written; worktree unchanged)
+- claude-diff r1 F1 the per-spec ref leaks when a later step fails and spec_dir is removed => deferred: #1768
+- claude-diff r1 F2 the O3 test runs the two handovers one after the other => rejected: O3 is isolation of two handovers on one clone; each has its own ref and worktree path, and git locks the worktree registry; the test proves isolation and an unmoved shared HEAD
+- claude-diff r1 F3 an annotated tag or SHA-256 repo fails the 40-hex check => rejected: AIFactory hands over branches of SHA-1 repos; both cases fail loudly, as O4 asks
+- claude-diff r1 F4 source.json read has no unwind around it => rejected: the snapshotter always writes source.json before returning (snapshotter.py:285)
