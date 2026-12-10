@@ -577,3 +577,26 @@ async def test_already_running_returns_before_advancing_worktree(
 
     assert res["action"] == "already_running"
     assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+
+
+async def test_advance_to_fix_runs_via_asyncio_to_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking git work in advance_to_fix is offloaded via asyncio.to_thread."""
+    branch = "aifactory/1767"
+    sd, _, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    called: list[str] = []
+    real_to_thread = hb.asyncio.to_thread
+
+    async def _recording_to_thread(func, *args, **kwargs):
+        called.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(hb.asyncio, "to_thread", _recording_to_thread)
+
+    res = await _call(head_sha=sha_b, source_branch=branch)
+
+    assert res["action"] == "retest"
+    assert called == ["advance_to_fix"]
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b

@@ -17,6 +17,7 @@ fires on the running uvicorn event loop.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -162,7 +163,7 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
         pass
 
 
-def _advance_worktree_for_fix(
+async def _advance_worktree_for_fix(
     spec_dir: Path,
     resolved_id: str,
     task_id: str,
@@ -176,7 +177,8 @@ def _advance_worktree_for_fix(
     else:
         from agents.handback.rerun import advance_to_fix  # noqa: PLC0415
 
-        reason = advance_to_fix(
+        reason = await asyncio.to_thread(
+            advance_to_fix,
             spec_dir,
             resolved_id,
             payload.head_sha,
@@ -279,7 +281,7 @@ async def aifactory_complete(
             "task_id": task_id,
         }
 
-    _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
+    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
     record_cycle(
         spec_dir, cycle=cycle + 1, failure_signature=current, verdicts=verdicts

@@ -108,6 +108,7 @@ Revert the squash commit on `dev`. AIFactory needs no change either way: it alre
 
 - Committed with `--no-verify`: the local venv has a stale `mcp` package, so the pre-commit full test run fails in `tests/test_mcp_*` on untouched dev too. The step checks passed and CI runs the full suite.
 - Step 1 tests use a separate origin repo plus a clone (as tests/test_handover_worktree.py does), not one repo as its own origin, so they also prove the fixer commit is fetched when the base clone lacks it. Step 2's webhook tests use the same fixture, and one extra test checks that `already_running` returns before the worktree moves.
+- After the diff review (claude-diff r1 F1): the route awaits `asyncio.to_thread(advance_to_fix, ...)` instead of calling it on the event loop, the web-server's pattern for git work (main.py). The non-atomic window against a second concurrent callback for the same task was already accepted in the spec's Risks.
 
 ## Evidence
 
@@ -117,6 +118,7 @@ Revert the squash commit on `dev`. AIFactory needs no change either way: it alre
 - 2 red: `pytest tests/test_handback_webhook.py -q` with the new tests on the old route → 13 failed, 18 passed (the advance, 409 and validation cases; manager rerun)
 - 2: step 2 pytest command plus tests/test_tfactory_mcp_tools.py → 162 passed (manager rerun)
 - 2: `ruff check` and `ruff format --check` on handback.py and tests/test_handback_webhook.py → clean
+- 2: after the to_thread fix, step 2 pytest command plus tests/test_tfactory_mcp_tools.py → 163 passed; ruff clean (manager rerun)
 - O1: `pytest tests/test_handback_webhook.py -k head_sha_advances` → .worktree HEAD and source.json source_sha equal B, planner scheduled on .worktree (in the 162 passed run)
 - O2: same test → fix_shas equals from A to B and planner._head_sha(.worktree) equals B (in the 162 passed run)
 - O3: `pytest tests/test_handback_webhook.py -k "unknown_head_sha or missing_worktree or without_source_branch or invalid"` → 409 checkout_failed with cycle and status unchanged; bad inputs raise ValidationError (in the 162 passed run)
@@ -130,3 +132,8 @@ Revert the squash commit on `dev`. AIFactory needs no change either way: it alre
 - agy-plan r2 F3 409 body is {"detail": {...}}, not top-level action => rejected: AIFactory reads the body only on success (`tfactory_client.py:1282` on AIFactory dev: `resp.json() if resp.is_success else None`), and the route's other errors use the same HTTPException shape
 - agy-plan r2 F4 direct handler calls do not exercise HTTP 422 => rejected: the test file's house pattern is direct calls; the pydantic ValidationError on the payload model is what FastAPI turns into 422
 - agy-plan r2 F5 dependencies: [] despite depending on #1766, and the route ends at line 237 => fixed (line range 141-237; `dependencies:` lists package files, so it stays [] and #1766 is in step 1 Deps)
+- claude-diff r1: 4 findings
+- claude-diff r1 F1 the async route runs blocking git (network fetch, 120 s timeout) on the event loop => fixed (asyncio.to_thread, with a test)
+- claude-diff r1 F2 a failed advance can leave the spec ref moved, or the old worktree removed if `worktree add` fails => deferred: #1768
+- claude-diff r1 F3 `_project_root` falls back to "." when projects.json lacks the project => rejected: the same resolver `_rerun_sut_dir` uses for every rerun, and the sha must exist in that repo before anything is removed
+- claude-diff r1 F4 validation tests check ValidationError, not HTTP 422 => rejected: accepted in plan review (agy-plan r2 F4); FastAPI maps it to 422
