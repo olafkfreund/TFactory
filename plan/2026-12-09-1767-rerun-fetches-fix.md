@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1767
 spec: spec/2026-12-09-1767-rerun-fetches-fix.md
 coders:
