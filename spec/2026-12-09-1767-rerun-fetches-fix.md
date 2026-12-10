@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1767
 intent: intent/2026-12-09-1767-rerun-fetches-fix.md
 ---
