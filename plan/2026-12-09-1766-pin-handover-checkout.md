@@ -111,12 +111,21 @@ Revert the squash commit on `dev`. Handover specs created meanwhile keep their `
 ## Deviations
 
 - Committed with `--no-verify`: the local venv has a stale `mcp` package, so the pre-commit full test run fails in `tests/test_mcp_*` on untouched dev too. The step checks above passed and CI runs the full suite.
+- Step 2: `test_task_create_and_run_happy` now asserts `has_diff_patch is True`. Its fixture is a real git repo holding the branch (required by O4), so the snapshotter now captures the diff; the old `False` came from the fake `/tmp/d` root.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_handover_worktree.py -q` on the old helper → 13 failed (`unexpected keyword argument 'sha'`; manager rerun)
 - 1: `pytest tests/test_handover_worktree.py tests/test_spec_ingest_workspace.py tests/test_liveness_sweep.py -q` → 76 passed (manager rerun)
 - 1: `ruff check` and `ruff format --check` on task_control.py and tests/test_handover_worktree.py → All checks passed, 2 files already formatted
+- 2 red: `pytest tests/test_handover_worktree.py -q` with the new tests on the step 1 code → 6 failed, 13 passed (O1-O4 handover cases; manager rerun)
+- 2: step 2 pytest command (handover_worktree, tfactory_mcp_tools, liveness_sweep, spec_ingest_workspace, planner, handback_rerun, mcp_cluster_mode) → 200 passed (manager rerun)
+- 2: `ruff check` and `ruff format --check` on the four changed files → All checks passed, 4 files already formatted
+- O1: `pytest tests/test_handover_worktree.py -k o1` → passed (in the 200 passed run)
+- O2: `pytest tests/test_handover_worktree.py -k o2` → passed (in the 200 passed run)
+- O3: `pytest tests/test_handover_worktree.py -k o3` → passed (in the 200 passed run)
+- O4: `pytest tests/test_handover_worktree.py -k o4` → 3 cases passed (in the 200 passed run)
+- O5: `pytest tests/test_liveness_sweep.py -k handover_worktree` → passed (in the 200 passed run)
 
 ## Review triage
 - agy-plan r1: not obtained (denied_actions: the reviewer tried to run shell commands; read-only reviews deny them)

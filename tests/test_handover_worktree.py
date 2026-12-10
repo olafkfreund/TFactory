@@ -7,18 +7,30 @@ Pure-git unit tests for ``_add_spec_worktree(..., sha=...)`` run without
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
+
+from tests.sdk_stub import SDK_INSTALLED
 
 _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
 from agents.tools_pkg.tools.task_control import _add_spec_worktree  # noqa: E402
+
+_requires_sdk = pytest.mark.skipif(
+    not SDK_INSTALLED,
+    reason=(
+        "claude_agent_sdk not installed in this venv — install with "
+        "'npm run install:backend' to exercise the MCP tool handover path."
+    ),
+)
 
 
 def _git_env() -> dict[str, str]:
@@ -273,3 +285,355 @@ def test_update_ref_failure_returns_warning(
     assert not wt.exists()
     monkeypatch.undo()
     assert _clone_state(base_clone) == before
+
+
+# ── Step 2: task_create_and_run handover worktree wiring (#1766) ─────────
+
+
+def _init_repo_with_branches(
+    repo: Path, branches: dict[str, tuple[str, str]]
+) -> dict[str, str]:
+    """Create a real git repo with a ``main`` base commit and one commit per
+    entry in ``branches`` (``{branch_name: (filename, content)}``).
+
+    Leaves HEAD on ``main`` and returns ``{ref_name: 40-char sha}`` including
+    ``"main"``.
+    """
+    repo.mkdir(parents=True, exist_ok=True)
+    assert _git(repo, "-c", "init.defaultBranch=main", "init", "-q").returncode == 0
+    assert _git(repo, "config", "user.email", "t@t").returncode == 0
+    assert _git(repo, "config", "user.name", "t").returncode == 0
+    (repo / "README.md").write_text("base\n")
+    assert _git(repo, "add", ".").returncode == 0
+    assert _git(repo, "commit", "-qm", "base").returncode == 0
+    shas: dict[str, str] = {"main": _git(repo, "rev-parse", "HEAD").stdout.strip()}
+
+    for branch, (filename, content) in branches.items():
+        assert _git(repo, "checkout", "-qb", branch, "main").returncode == 0
+        (repo / filename).write_text(content)
+        assert _git(repo, "add", ".").returncode == 0
+        assert _git(repo, "commit", "-qm", f"commit for {branch}").returncode == 0
+        shas[branch] = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    assert _git(repo, "checkout", "-q", "main").returncode == 0
+    return shas
+
+
+def _scaffold_aifactory_spec(root: Path, project_id: str, spec_id: str) -> Path:
+    spec_dir = root / "workspaces" / project_id / "specs" / spec_id
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    (spec_dir / "spec.md").write_text(f"# spec {spec_id}\n\nAcceptance criteria.\n")
+    (spec_dir / "implementation_plan.json").write_text('{"phases": []}')
+    return spec_dir
+
+
+def _tool_text(result: dict) -> str:
+    return result["content"][0]["text"]
+
+
+@pytest.fixture
+def handover_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Isolated workspace + AIFactory root + MCP tools + recorded planner calls."""
+    if isinstance(sys.modules.get("claude_agent_sdk"), MagicMock):
+        sys.modules.pop("claude_agent_sdk", None)
+        sys.modules.pop("claude_agent_sdk.types", None)
+        sys.modules.pop("agents.tools_pkg.tools.task_control", None)
+
+    workspace = tmp_path / "tfactory"
+    aifactory_root = tmp_path / "aifactory"
+    aifactory_root.mkdir()
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("TFACTORY_AIFACTORY_ROOT", str(aifactory_root))
+    monkeypatch.setenv("TFACTORY_PORTAL_PORT", "3102")
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
+    monkeypatch.setenv("TFACTORY_AUTO_GENERATE", "0")
+    monkeypatch.setenv("TFACTORY_AUTO_EVALUATE", "0")
+
+    planner_calls: list[dict[str, object]] = []
+
+    def fake_schedule_planner(
+        spec_dir: Path, project_dir: Path, mode: str = "initial", **kwargs: object
+    ) -> object:
+        planner_calls.append(
+            {
+                "spec_dir": spec_dir,
+                "project_dir": project_dir,
+                "mode": mode,
+                **kwargs,
+            }
+        )
+        return object()
+
+    monkeypatch.setattr("agents.planner.schedule_planner", fake_schedule_planner)
+
+    from agents.tools_pkg.tools.task_control import create_task_control_tools
+
+    raw = create_task_control_tools()
+    assert raw, "claude_agent_sdk did not produce tools"
+    tools = {t.name: t.handler for t in raw}
+    return {
+        "workspace": workspace,
+        "aifactory_root": aifactory_root,
+        "tools": tools,
+        "planner_calls": planner_calls,
+    }
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o1_worktree_source_json_planner_dir_and_drift(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    """O1: handover pins .worktree at sha_at_handover, stamps source_sha and
+    source_branch in source.json, passes .worktree to schedule_planner, and the
+    drift guard detects a moved worktree HEAD."""
+    from agents.planner import _checkout_drift
+
+    repo = tmp_path / "sut-repo"
+    shas = _init_repo_with_branches(repo, {"feature/o1": ("app.py", "v = 1\n")})
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-o1")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+    res = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-o1",
+            "branch": "feature/o1",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert not res.get("isError"), _tool_text(res)
+
+    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-o1"
+    worktree = spec_dir / ".worktree"
+    assert worktree.is_dir()
+    assert _git(worktree, "rev-parse", "HEAD").stdout.strip() == shas["feature/o1"]
+
+    src = json.loads((spec_dir / "context" / "source.json").read_text())
+    assert src["sha_at_handover"] == shas["feature/o1"]
+    assert src["source_sha"] == shas["feature/o1"]
+    assert src["source_branch"] == "feature/o1"
+
+    assert len(planner_calls) == 1
+    assert planner_calls[0]["spec_dir"] == spec_dir
+    assert planner_calls[0]["project_dir"] == worktree
+    assert _checkout_drift(spec_dir, worktree) is None
+
+    # Moving the worktree HEAD triggers the drift guard.
+    assert _git(worktree, "checkout", "--detach", shas["main"]).returncode == 0
+    assert _checkout_drift(spec_dir, worktree) is not None
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o2_head_sha_matches_sha_at_handover(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    """O2: planner._head_sha on the scheduled project_dir equals sha_at_handover."""
+    from agents.planner import _head_sha
+
+    repo = tmp_path / "sut-repo"
+    shas = _init_repo_with_branches(repo, {"feature/o2": ("mod.py", "ok = True\n")})
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-o2")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+    res = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-o2",
+            "branch": "feature/o2",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert not res.get("isError"), _tool_text(res)
+    assert len(planner_calls) == 1
+
+    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-o2"
+    src = json.loads((spec_dir / "context" / "source.json").read_text())
+    scheduled_dir = planner_calls[0]["project_dir"]
+    assert isinstance(scheduled_dir, Path)
+    assert _head_sha(scheduled_dir) == src["sha_at_handover"] == shas["feature/o2"]
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o3_concurrent_handovers_isolated_and_base_clone_untouched(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    """O3: two handovers on the same repo at different commits get isolated
+    worktrees and leave the base clone HEAD untouched."""
+    repo = tmp_path / "sut-repo"
+    shas = _init_repo_with_branches(
+        repo,
+        {
+            "feature/first": ("one.txt", "first\n"),
+            "feature/second": ("two.txt", "second\n"),
+        },
+    )
+    assert shas["feature/first"] != shas["feature/second"]
+    before = _clone_state(repo)
+
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-1")
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-2")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+
+    r1 = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-1",
+            "branch": "feature/first",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    r2 = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-2",
+            "branch": "feature/second",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert not r1.get("isError"), _tool_text(r1)
+    assert not r2.get("isError"), _tool_text(r2)
+
+    wt1 = workspace / "workspaces" / "demo" / "specs" / "spec-1" / ".worktree"
+    wt2 = workspace / "workspaces" / "demo" / "specs" / "spec-2" / ".worktree"
+    assert _git(wt1, "rev-parse", "HEAD").stdout.strip() == shas["feature/first"]
+    assert _git(wt2, "rev-parse", "HEAD").stdout.strip() == shas["feature/second"]
+    assert [c["project_dir"] for c in planner_calls] == [wt1, wt2]
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == shas["main"]
+    assert _clone_state(repo) == before
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o4_missing_branch_fails_and_unwinds(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    """O4: an unresolvable branch fails the task before planning, unwinds
+    spec_dir, and does not schedule the planner."""
+    repo = tmp_path / "sut-repo"
+    _init_repo_with_branches(repo, {})
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-missing-branch")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+    res = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-missing-branch",
+            "branch": "feature/no-such-branch",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert res.get("isError") is True
+    assert "feature/no-such-branch" in _tool_text(res)
+    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-missing-branch"
+    assert not spec_dir.exists()
+    assert planner_calls == []
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o4_worktree_warning_fails_and_unwinds(
+    tmp_path: Path, handover_env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O4: a warning from _add_spec_worktree fails the task with no fallback,
+    unwinds spec_dir, and does not schedule the planner."""
+    repo = tmp_path / "sut-repo"
+    _init_repo_with_branches(repo, {"feature/wt-err": ("x.py", "x = 1\n")})
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    monkeypatch.setattr(
+        "agents.tools_pkg.tools.task_control._add_spec_worktree",
+        lambda *a, **kw: ("simulated worktree failure", ""),
+    )
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-wt-err")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+    res = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-wt-err",
+            "branch": "feature/wt-err",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert res.get("isError") is True
+    assert "simulated worktree failure" in _tool_text(res)
+    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-wt-err"
+    assert not spec_dir.exists()
+    assert planner_calls == []
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+async def test_handover_o4_unimportable_snapshotter_fails_and_unwinds(
+    tmp_path: Path, handover_env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O4: when snapshot_aifactory_spec is None, no sha_at_handover exists so
+    the task fails, unwinds spec_dir, and does not schedule the planner."""
+    repo = tmp_path / "sut-repo"
+    _init_repo_with_branches(repo, {"feature/no-snap": ("x.py", "x = 1\n")})
+    tools = handover_env["tools"]
+    workspace = handover_env["workspace"]
+    aifactory_root = handover_env["aifactory_root"]
+    planner_calls = handover_env["planner_calls"]
+
+    monkeypatch.setattr(
+        "agents.tools_pkg.tools.task_control.snapshot_aifactory_spec",
+        None,
+    )
+
+    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-no-snap")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+    res = await tools["task_create_and_run"](
+        {
+            "project_id": "demo",
+            "spec_id": "spec-no-snap",
+            "branch": "feature/no-snap",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    assert res.get("isError") is True
+    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-no-snap"
+    assert not spec_dir.exists()
+    assert planner_calls == []

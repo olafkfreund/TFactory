@@ -1213,27 +1213,51 @@ def create_task_control_tools() -> list:
         # we just created so a retry isn't blocked by the "already exists"
         # guard above.
         snapshot_warnings: list[str] = []
-        if snapshot_aifactory_spec is not None:
-            try:
-                snap = snapshot_aifactory_spec(
-                    project_id=project_id,
-                    spec_id=spec_id,
-                    branch=branch,
-                    base_ref=base_ref,
-                    project_root_path=project_entry.get("root_path"),
-                    dest_spec_dir=spec_dir,
-                )
-                snapshot_warnings = list(snap.warnings)
-            except SnapshotError as exc:
-                # Roll back the partial workspace so the user can fix and retry.
-                import shutil as _shutil
-
-                _shutil.rmtree(spec_dir, ignore_errors=True)
-                return _format_error(str(exc))
-        else:
-            snapshot_warnings.append(
-                "snapshotter not importable in this environment — context/ left empty"
+        if snapshot_aifactory_spec is None:
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            return _format_error(
+                f"snapshotter not importable in this environment — cannot resolve "
+                f"commit for branch {branch!r}"
             )
+        try:
+            snap = snapshot_aifactory_spec(
+                project_id=project_id,
+                spec_id=spec_id,
+                branch=branch,
+                base_ref=base_ref,
+                project_root_path=project_entry.get("root_path"),
+                dest_spec_dir=spec_dir,
+            )
+            snapshot_warnings = list(snap.warnings)
+        except SnapshotError as exc:
+            # Roll back the partial workspace so the user can fix and retry.
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            return _format_error(str(exc))
+
+        if not snap.sha_at_handover:
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            return _format_error(
+                f"could not resolve commit sha_at_handover for branch {branch!r}"
+            )
+
+        worktree = spec_dir / ".worktree"
+        base_clone = Path(project_entry.get("root_path", ".")).expanduser()
+        wt_warning, _wt_sha = _add_spec_worktree(
+            base_clone,
+            worktree,
+            branch,
+            spec_id,
+            sha=snap.sha_at_handover,
+        )
+        if wt_warning is not None:
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            return _format_error(wt_warning)
+
+        source_path = spec_dir / "context" / "source.json"
+        source_data = json.loads(source_path.read_text(encoding="utf-8"))
+        source_data["source_sha"] = snap.sha_at_handover
+        source_data["source_branch"] = branch
+        source_path.write_text(json.dumps(source_data, indent=2), encoding="utf-8")
 
         # task.md — agent-readable handover payload
         (spec_dir / "task.md").write_text(
@@ -1280,10 +1304,9 @@ def create_task_control_tools() -> list:
         try:
             from agents.planner import schedule_planner
 
-            project_root = project_entry.get("root_path", ".")
             task = schedule_planner(
                 spec_dir=spec_dir,
-                project_dir=Path(project_root).expanduser(),
+                project_dir=worktree,
                 mode="initial",
             )
             planner_scheduled = task is not None
