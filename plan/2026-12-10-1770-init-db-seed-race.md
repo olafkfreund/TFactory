@@ -78,8 +78,8 @@ Revert the commit.
 - 1 red: `pytest ../../tests/test_init_db_default_user.py -q` on the unchanged engine → 1 failed (test_default_user_race, IntegrityError), 3 passed
 - 1: `pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q` → 7 passed
 - 1: `ruff check` and `ruff format --check` on engine.py and the new test → All checks passed, 2 files already formatted
-- O1: `pytest ../../tests/test_init_db_default_user.py -q -k "race or email"` → race passes with one default row; email guard still raises IntegrityError
-- O2: `pytest ../../tests/test_init_db_default_user.py -q -k "creates or keeps"` → both pass
+- O1: `pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q` (7 passed) → race passes with one default row; email guard still raises IntegrityError
+- O2: same run → test_creates_default_user and test_keeps_existing_default_user pass
 
 ## Review triage
 
