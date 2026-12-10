@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1770
 intent: intent/2026-12-10-1770-init-db-seed-race.md
 ---
