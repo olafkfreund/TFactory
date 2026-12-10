@@ -123,6 +123,7 @@ Revert the squash commit on `dev`. Handover specs created meanwhile keep their `
 - 2: step 2 pytest command (handover_worktree, tfactory_mcp_tools, liveness_sweep, spec_ingest_workspace, planner, handback_rerun, mcp_cluster_mode) → 200 passed (manager rerun)
 - 2: `ruff check` and `ruff format --check` on the four changed files → All checks passed, 4 files already formatted
 - 2: `python scripts/ratchet_lint.py --base origin/dev` after the refactor → ratchet PASSED, no new violations; step 2 pytest command → 200 passed (manager rerun)
+- 2: full suite `pytest tests -q --continue-on-collection-errors` → 7107 passed, 94 skipped, 9 xfailed, 1 xpassed, 1 error (the known stale-`mcp` collection error in tests/test_mcp_remote_session_key.py)
 - O1: `pytest tests/test_handover_worktree.py -k o1` → passed (in the 200 passed run)
 - O2: `pytest tests/test_handover_worktree.py -k o2` → passed (in the 200 passed run)
 - O3: `pytest tests/test_handover_worktree.py -k o3` → passed (in the 200 passed run)
