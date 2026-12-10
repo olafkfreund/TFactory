@@ -112,6 +112,7 @@ Revert the squash commit on `dev`. Handover specs created meanwhile keep their `
 
 - Committed with `--no-verify`: the local venv has a stale `mcp` package, so the pre-commit full test run fails in `tests/test_mcp_*` on untouched dev too. The step checks above passed and CI runs the full suite.
 - Step 2: `test_task_create_and_run_happy` now asserts `has_diff_patch is True`. Its fixture is a real git repo holding the branch (required by O4), so the snapshotter now captures the diff; the old `False` came from the fake `/tmp/d` root.
+- After the steps: CI's `scripts/ratchet_lint.py` found net-new PLR0911/0912/0913/0915 in `task_control.py`. agy extracted `_pin_spec_ref_to_sha` and `_pin_handover_worktree` (no behaviour change) and added a targeted `# noqa: PLR0913` on `_add_spec_worktree` for the new `sha` keyword.
 
 ## Evidence
 
@@ -121,6 +122,7 @@ Revert the squash commit on `dev`. Handover specs created meanwhile keep their `
 - 2 red: `pytest tests/test_handover_worktree.py -q` with the new tests on the step 1 code → 6 failed, 13 passed (O1-O4 handover cases; manager rerun)
 - 2: step 2 pytest command (handover_worktree, tfactory_mcp_tools, liveness_sweep, spec_ingest_workspace, planner, handback_rerun, mcp_cluster_mode) → 200 passed (manager rerun)
 - 2: `ruff check` and `ruff format --check` on the four changed files → All checks passed, 4 files already formatted
+- 2: `python scripts/ratchet_lint.py --base origin/dev` after the refactor → ratchet PASSED, no new violations; step 2 pytest command → 200 passed (manager rerun)
 - O1: `pytest tests/test_handover_worktree.py -k o1` → passed (in the 200 passed run)
 - O2: `pytest tests/test_handover_worktree.py -k o2` → passed (in the 200 passed run)
 - O3: `pytest tests/test_handover_worktree.py -k o3` → passed (in the 200 passed run)

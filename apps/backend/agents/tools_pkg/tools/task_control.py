@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -530,7 +531,33 @@ _REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./@+-]*")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def _add_spec_worktree(
+def _pin_spec_ref_to_sha(
+    git: Callable[..., subprocess.CompletedProcess[str]],
+    sha: str,
+    branch: str,
+    spec_ref: str,
+    base_clone: Path,
+) -> tuple[str | None, str]:
+    """Verify ``sha`` exists in ``base_clone`` (fetching if absent) and pin ref."""
+    has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
+    if has_commit.returncode != 0:
+        git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
+        has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
+    if has_commit.returncode != 0:
+        return (
+            f"commit {sha[:12]} for ref {branch!r} not found in {base_clone}",
+            "",
+        )
+    upd = git("update-ref", spec_ref, sha)
+    if upd.returncode != 0:
+        return (
+            f"git update-ref for {sha[:12]} failed: {upd.stderr.strip()[:200]}",
+            "",
+        )
+    return None, sha
+
+
+def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
     base_clone: Path,
     worktree: Path,
     branch: str,
@@ -600,23 +627,11 @@ def _add_spec_worktree(
             )
         # Scope the ref to THIS spec, so no two specs share FETCH_HEAD.
         spec_ref = f"refs/tfactory/specs/{spec_id}"
+        warn: str | None = None
         if sha is not None:
-            has_commit = _git("cat-file", "-e", f"{sha}^{{commit}}")
-            if has_commit.returncode != 0:
-                _git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
-                has_commit = _git("cat-file", "-e", f"{sha}^{{commit}}")
-            if has_commit.returncode != 0:
-                return (
-                    f"commit {sha[:12]} for ref {branch!r} not found in {base_clone}",
-                    "",
-                )
-            upd = _git("update-ref", spec_ref, sha)
-            if upd.returncode != 0:
-                return (
-                    f"git update-ref for {sha[:12]} failed: {upd.stderr.strip()[:200]}",
-                    "",
-                )
-            target_sha = sha
+            warn, target_sha = _pin_spec_ref_to_sha(
+                _git, sha, branch, spec_ref, base_clone
+            )
         else:
             # Fetch the build branch into a ref scoped to THIS spec, so no two specs
             # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
@@ -632,8 +647,12 @@ def _add_spec_worktree(
             )
             if fetch.returncode != 0 or rp.returncode != 0:
                 err = (fetch if fetch.returncode != 0 else rp).stderr.strip()[:200]
-                return f"git fetch/resolve of {branch} failed: {err}", ""
-            target_sha = rp.stdout.strip()
+                warn = f"git fetch/resolve of {branch} failed: {err}"
+                target_sha = ""
+            else:
+                target_sha = rp.stdout.strip()
+        if warn is not None:
+            return warn, ""
 
         # Reap worktree registry entries whose dirs are gone (crash leaks), then
         # clear any stale worktree already at this path (rerun / retry).
@@ -655,13 +674,15 @@ def _add_spec_worktree(
         head_sha = head.stdout.strip()
         # The worktree must sit exactly on the commit we pinned; anything else
         # means the add didn't land what we fetched — refuse it.
-        if head.returncode != 0 or head_sha != target_sha:
-            return (
+        return (
+            (None, head_sha)
+            if head.returncode == 0 and head_sha == target_sha
+            else (
                 f"ref {branch!r} worktree not verified: HEAD "
                 f"{head_sha[:12] or '?'} != fetched {target_sha[:12] or '?'} (#742)",
                 "",
             )
-        return None, head_sha
+        )
     except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
         return f"ref {branch!r} worktree error: {exc}", ""
 
@@ -1071,6 +1092,38 @@ def create_spec_ingest_workspace(
     }
 
 
+def _pin_handover_worktree(
+    spec_dir: Path,
+    project_entry: dict[str, Any],
+    branch: str,
+    spec_id: str,
+    sha_at_handover: str | None,
+) -> tuple[str | None, Path]:
+    """Pin the handover worktree to ``sha_at_handover`` and update ``source.json``."""
+    worktree = spec_dir / ".worktree"
+    if not sha_at_handover:
+        return (
+            f"could not resolve commit sha_at_handover for branch {branch!r}",
+            worktree,
+        )
+    base_clone = Path(project_entry.get("root_path", ".")).expanduser()
+    wt_warning, _wt_sha = _add_spec_worktree(
+        base_clone,
+        worktree,
+        branch,
+        spec_id,
+        sha=sha_at_handover,
+    )
+    if wt_warning is not None:
+        return wt_warning, worktree
+    source_path = spec_dir / "context" / "source.json"
+    source_data = json.loads(source_path.read_text(encoding="utf-8"))
+    source_data["source_sha"] = sha_at_handover
+    source_data["source_branch"] = branch
+    source_path.write_text(json.dumps(source_data, indent=2), encoding="utf-8")
+    return None, worktree
+
+
 # ---------------------------------------------------------------------------
 # Tool factory
 # ---------------------------------------------------------------------------
@@ -1213,51 +1266,38 @@ def create_task_control_tools() -> list:
         # we just created so a retry isn't blocked by the "already exists"
         # guard above.
         snapshot_warnings: list[str] = []
+        setup_err: str | None = None
+        worktree = spec_dir / ".worktree"
         if snapshot_aifactory_spec is None:
-            shutil.rmtree(spec_dir, ignore_errors=True)
-            return _format_error(
+            setup_err = (
                 f"snapshotter not importable in this environment — cannot resolve "
                 f"commit for branch {branch!r}"
             )
-        try:
-            snap = snapshot_aifactory_spec(
-                project_id=project_id,
-                spec_id=spec_id,
-                branch=branch,
-                base_ref=base_ref,
-                project_root_path=project_entry.get("root_path"),
-                dest_spec_dir=spec_dir,
-            )
-            snapshot_warnings = list(snap.warnings)
-        except SnapshotError as exc:
+        else:
+            try:
+                snap = snapshot_aifactory_spec(
+                    project_id=project_id,
+                    spec_id=spec_id,
+                    branch=branch,
+                    base_ref=base_ref,
+                    project_root_path=project_entry.get("root_path"),
+                    dest_spec_dir=spec_dir,
+                )
+                snapshot_warnings = list(snap.warnings)
+                setup_err, worktree = _pin_handover_worktree(
+                    spec_dir,
+                    project_entry,
+                    branch,
+                    spec_id,
+                    snap.sha_at_handover,
+                )
+            except SnapshotError as exc:
+                setup_err = str(exc)
+
+        if setup_err is not None:
             # Roll back the partial workspace so the user can fix and retry.
             shutil.rmtree(spec_dir, ignore_errors=True)
-            return _format_error(str(exc))
-
-        if not snap.sha_at_handover:
-            shutil.rmtree(spec_dir, ignore_errors=True)
-            return _format_error(
-                f"could not resolve commit sha_at_handover for branch {branch!r}"
-            )
-
-        worktree = spec_dir / ".worktree"
-        base_clone = Path(project_entry.get("root_path", ".")).expanduser()
-        wt_warning, _wt_sha = _add_spec_worktree(
-            base_clone,
-            worktree,
-            branch,
-            spec_id,
-            sha=snap.sha_at_handover,
-        )
-        if wt_warning is not None:
-            shutil.rmtree(spec_dir, ignore_errors=True)
-            return _format_error(wt_warning)
-
-        source_path = spec_dir / "context" / "source.json"
-        source_data = json.loads(source_path.read_text(encoding="utf-8"))
-        source_data["source_sha"] = snap.sha_at_handover
-        source_data["source_branch"] = branch
-        source_path.write_text(json.dumps(source_data, indent=2), encoding="utf-8")
+            return _format_error(setup_err)
 
         # task.md — agent-readable handover payload
         (spec_dir / "task.md").write_text(
