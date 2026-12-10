@@ -27,7 +27,7 @@ TFactory, branch `fix/1766-pin-handover-checkout`, base `dev` (950b794a). Both s
 ## Decisions carried from the spec
 
 - **`_add_spec_worktree` takes a known commit** (`apps/backend/agents/tools_pkg/tools/task_control.py:531`). New keyword-only `sha: str | None = None`; when given it must be 40 lower-case hex characters, otherwise return a warning.
-  - With `sha`: if `git cat-file -e <sha>^{commit}` fails in the base clone, run the existing fetch of `branch` into `refs/tfactory/specs/<spec_id>` and ignore its failure. Then require `cat-file -e` to pass (else return a warning naming the short sha). Then `git update-ref refs/tfactory/specs/<spec_id> <sha>`, and add the worktree from that ref as today. `target_sha` is `sha`, so the existing HEAD check verifies it.
+  - With `sha`: if `git cat-file -e <sha>^{commit}` fails in the base clone, run the existing fetch of `branch` into `refs/tfactory/specs/<spec_id>` and ignore its failure. Then require `cat-file -e` to pass (else return a warning naming the short sha). Then `git update-ref refs/tfactory/specs/<spec_id> <sha>` (a non-zero exit returns a warning), and add the worktree from that ref as today. `target_sha` is `sha`, so the existing HEAD check verifies it.
   - With `sha=None`: behaviour is unchanged, byte for byte.
 - **Handover path** (`task_create_and_run`, lines 1122-1290):
   - After the snapshot, if `snap.sha_at_handover` is None, unwind (`shutil.rmtree(spec_dir, ignore_errors=True)`, as the `SnapshotError` branch does) and return `_format_error(...)` naming the branch.
@@ -51,10 +51,11 @@ TFactory, branch `fix/1766-pin-handover-checkout`, base `dev` (950b794a). Both s
 
 ## Steps
 
-1. `apps/backend/agents/tools_pkg/tools/task_control.py:531-630`: add `sha=` to `_add_spec_worktree` as decided above. Tests in a new `tests/test_handover_worktree.py`, using a temporary git repo (init, two commits on a branch; the repo is its own `origin` via `git remote add origin <path>` so the fetch path works):
+1. `apps/backend/agents/tools_pkg/tools/task_control.py:531-632`: add `sha=` to `_add_spec_worktree` as decided above. Tests in a new `tests/test_handover_worktree.py`, using a temporary origin repo and a `git clone` of it as the base clone, as `_origin_with_build` in `tests/test_spec_ingest_workspace.py` does:
    - `sha` = the older commit while the branch points at the newer one → the worktree HEAD is the older commit, and `refs/tfactory/specs/<id>` points at it.
    - `sha` not in the clone and not on the remote → returns a warning, no worktree.
    - `sha` not 40 lower-case hex → returns a warning, git not called for the add.
+   - `sha` = a commit made on the origin's branch after the clone (so absent from the base clone) → fetched, and the worktree HEAD is that commit.
    - `sha=None` → the existing behaviour (branch tip).
    - The base clone's own `HEAD` is unchanged after every case.
 
@@ -70,6 +71,7 @@ TFactory, branch `fix/1766-pin-handover-checkout`, base `dev` (950b794a). Both s
    - Run git through the helper's own `_git` (hermetic env, explicit cwd). Never pass `sha` or `branch` through a shell.
    - Keep the docstring's #742 contract: the worktree is added from the per-spec ref, never from `FETCH_HEAD`.
    - The worktree has no venv. Use `/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin`. Check how the existing tests in `tests/test_spec_ingest_workspace.py` import `task_control` and set up git (author env, `init.defaultBranch`), and copy that.
+   - These pure-git tests must not depend on `claude_agent_sdk`: `tests/test_tfactory_mcp_tools.py` skips its whole module when the SDK is absent. Keep the step 2 tool-driven tests behind the same check (`pytest.importorskip` or a skip mark on those tests only), not the whole file.
 
 2. `task_control.py` handover path (lines 1178-1260): wire the worktree as decided above. Tests:
    - In `tests/test_handover_worktree.py`, drive `create_task_control_tools()`'s `task_create_and_run` (same fixtures as `tests/test_tfactory_mcp_tools.py`: `TFACTORY_WORKSPACE_ROOT`, `TFACTORY_AIFACTORY_ROOT`, a scaffolded AIFactory spec) with `root_path` = a temporary git repo holding `branch`, and `TFACTORY_AUTO_PLAN=1` with `agents.planner.schedule_planner` monkeypatched to record its arguments:
@@ -113,3 +115,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+- agy-plan r1: not obtained (denied_actions: the reviewer tried to run shell commands; read-only reviews deny them)
+- agy-plan r2: 4 findings
+- agy-plan r2 F1 no test of the fetch branch (commit absent from the base clone) => fixed (plan step 1: separate origin + clone, new case)
+- agy-plan r2 F2 update-ref exit status not checked => fixed (plan decision: non-zero exit returns a warning)
+- agy-plan r2 F3 copying the module-level SDK skip would skip the pure-git tests => fixed (plan step 1 trap)
+- agy-plan r2 F4 helper spans lines 531-632, not 531-630 => fixed (plan step 1)
