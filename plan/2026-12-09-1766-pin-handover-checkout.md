@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1766
 spec: spec/2026-12-09-1766-pin-handover-checkout.md
 coders:
