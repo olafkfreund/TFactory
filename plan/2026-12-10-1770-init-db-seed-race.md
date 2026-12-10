@@ -89,3 +89,4 @@ Revert the commit.
 - codex-plan r2 F2 O1 lacked the real two-process postgres check => fixed (56d75914: CI postgres-acceptance result recorded as O1 evidence)
 - codex-plan r2 F3 tests need a subprocess per database, the engine binds at import => fixed (56d75914: subprocess pattern from test_migration_lock.py)
 - codex-plan r2 F4 cd before ruff breaks repo-relative paths => fixed (56d75914: pytest in a subshell)
+- agy-diff r1: 0 findings
