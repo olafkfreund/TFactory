@@ -541,7 +541,7 @@ def _pin_spec_ref_to_sha(
     """Verify ``sha`` exists in ``base_clone`` (fetching if absent) and pin ref."""
     has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
-        git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
+        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
         has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
         return (
@@ -609,7 +609,7 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
     }
     _git_env.update(git_env or {})
 
-    def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["git", "-C", str(cwd or base_clone), *args],
             capture_output=True,
@@ -618,6 +618,20 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
             cwd=str(cwd or base_clone),
             env=_git_env,
         )
+
+    wrote_ref = False
+
+    def _failure(warning: str) -> tuple[str, str]:
+        if wrote_ref:
+            try:
+                delete = _git("update-ref", "-d", spec_ref)
+                if delete.returncode != 0:
+                    warning += (
+                        f"; per-spec ref not removed: {delete.stderr.strip()[:200]}"
+                    )
+            except Exception as exc:  # noqa: BLE001 — cleanup must preserve the failure warning
+                warning += f"; per-spec ref not removed: {str(exc)[:200]}"
+        return warning, ""
 
     try:
         if not (base_clone / ".git").exists():
@@ -632,6 +646,7 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
             warn, target_sha = _pin_spec_ref_to_sha(
                 _git, sha, branch, spec_ref, base_clone
             )
+            wrote_ref = warn is None
         else:
             # Fetch the build branch into a ref scoped to THIS spec, so no two specs
             # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
@@ -639,20 +654,17 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
             fetch = _git(
                 "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
             )
+            wrote_ref = fetch.returncode == 0
             # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
-            rp = (
-                _git("rev-parse", f"{spec_ref}^{{commit}}")
-                if fetch.returncode == 0
-                else fetch
-            )
-            if fetch.returncode != 0 or rp.returncode != 0:
-                err = (fetch if fetch.returncode != 0 else rp).stderr.strip()[:200]
+            rp = _git("rev-parse", f"{spec_ref}^{{commit}}") if wrote_ref else fetch
+            if rp.returncode != 0:
+                err = rp.stderr.strip()[:200]
                 warn = f"git fetch/resolve of {branch} failed: {err}"
                 target_sha = ""
             else:
                 target_sha = rp.stdout.strip()
         if warn is not None:
-            return warn, ""
+            return _failure(warn)
 
         # Reap worktree registry entries whose dirs are gone (crash leaks), then
         # clear any stale worktree already at this path (rerun / retry).
@@ -665,9 +677,8 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
 
         add = _git("worktree", "add", "--detach", "--force", str(worktree), spec_ref)
         if add.returncode != 0:
-            return (
-                f"git worktree add for {branch} failed: {add.stderr.strip()[:200]}",
-                "",
+            return _failure(
+                f"git worktree add for {branch} failed: {add.stderr.strip()[:200]}"
             )
 
         head = _git("rev-parse", "HEAD", cwd=worktree)
@@ -677,14 +688,13 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
         return (
             (None, head_sha)
             if head.returncode == 0 and head_sha == target_sha
-            else (
+            else _failure(
                 f"ref {branch!r} worktree not verified: HEAD "
-                f"{head_sha[:12] or '?'} != fetched {target_sha[:12] or '?'} (#742)",
-                "",
+                f"{head_sha[:12] or '?'} != fetched {target_sha[:12] or '?'} (#742)"
             )
         )
     except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
-        return f"ref {branch!r} worktree error: {exc}", ""
+        return _failure(f"ref {branch!r} worktree error: {exc}")
 
 
 def _default_branch(

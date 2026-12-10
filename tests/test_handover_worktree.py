@@ -134,7 +134,7 @@ def test_sha_pins_older_commit_while_branch_at_newer(tmp_path: Path) -> None:
 
 def test_sha_missing_locally_and_on_remote_returns_warning(tmp_path: Path) -> None:
     """A commit absent from both the base clone and origin fails with a warning
-    naming the short sha and creates no worktree."""
+    naming the short sha and creates neither a worktree nor a per-spec ref."""
     _, base_clone, _, _, _ = _origin_and_clone(tmp_path)
     before = _clone_state(base_clone)
 
@@ -148,7 +148,36 @@ def test_sha_missing_locally_and_on_remote_returns_warning(tmp_path: Path) -> No
     assert missing_sha[:12] in warning
     assert returned_sha == ""
     assert not wt.exists()
+    assert (
+        _git(
+            base_clone,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/tfactory/specs/spec-missing",
+        ).returncode
+        != 0
+    )
     assert _clone_state(base_clone) == before
+
+
+def test_missing_sha_preserves_older_pin(tmp_path: Path) -> None:
+    _, base_clone, _, older_sha, newer_sha = _origin_and_clone(tmp_path)
+    assert older_sha != newer_sha
+    wt = tmp_path / "spec-retry" / ".worktree"
+    spec_ref = "refs/tfactory/specs/spec-retry"
+    assert _add_spec_worktree(
+        base_clone, wt, "aifactory/1766", "spec-retry", sha=older_sha
+    ) == (None, older_sha)
+
+    missing_sha = "a" * 40
+    warning, returned_sha = _add_spec_worktree(
+        base_clone, wt, "aifactory/1766", "spec-retry", sha=missing_sha
+    )
+
+    assert warning is not None and missing_sha[:12] in warning
+    assert returned_sha == ""
+    assert _git(base_clone, "rev-parse", spec_ref).stdout.strip() == older_sha
 
 
 @pytest.mark.parametrize(
@@ -285,6 +314,112 @@ def test_update_ref_failure_returns_warning(
     assert not wt.exists()
     monkeypatch.undo()
     assert _clone_state(base_clone) == before
+
+
+@pytest.mark.parametrize(
+    ("operation", "pin_sha", "fail_delete", "expected_warning"),
+    [
+        pytest.param(
+            ("worktree", "add"), True, False, "git worktree add", id="sha-add"
+        ),
+        pytest.param(
+            ("worktree", "add"), False, False, "git worktree add", id="branch-add"
+        ),
+        pytest.param(
+            ("rev-parse", "refs/tfactory/specs/spec-failed^{commit}"),
+            False,
+            False,
+            "git fetch/resolve",
+            id="branch-resolve",
+        ),
+        pytest.param(
+            ("rev-parse", "HEAD"),
+            True,
+            False,
+            "worktree not verified",
+            id="head-mismatch",
+        ),
+        pytest.param(
+            ("worktree", "add"), True, True, "git worktree add", id="delete-failed"
+        ),
+    ],
+)
+def test_git_failure_after_writing_ref(
+    tmp_path: Path,
+    operation: tuple[str, str],
+    pin_sha: bool,
+    fail_delete: bool,
+    expected_warning: str,
+) -> None:
+    _, base_clone, _, older_sha, newer_sha = _origin_and_clone(tmp_path)
+    wt = tmp_path / "spec-failed" / ".worktree"
+    spec_ref = "refs/tfactory/specs/spec-failed"
+    real_run = subprocess.run
+    refs_before_failure: list[str] = []
+
+    def intercept_run(cmd: list[str], *args: object, **kwargs: object):
+        if cmd[:2] == ["git", "-C"] and tuple(cmd[3:5]) == operation:
+            refs_before_failure.append(
+                _git(base_clone, "rev-parse", spec_ref).stdout.strip()
+            )
+            if operation == ("rev-parse", "HEAD"):
+                assert cmd[2] == str(wt)
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{newer_sha}\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="injected git failure"
+            )
+        if fail_delete and cmd[3:] == ["update-ref", "-d", spec_ref]:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="injected delete failure"
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(subprocess, "run", intercept_run)
+        warning, returned_sha = _add_spec_worktree(
+            base_clone,
+            wt,
+            "aifactory/1766",
+            "spec-failed",
+            sha=older_sha if pin_sha else None,
+        )
+
+    assert refs_before_failure == [older_sha if pin_sha else newer_sha]
+    assert warning is not None and expected_warning in warning
+    assert returned_sha == ""
+    if operation != ("rev-parse", "HEAD"):
+        assert "injected git failure" in warning
+    if fail_delete:
+        assert warning.endswith("; per-spec ref not removed: injected delete failure")
+        assert _git(base_clone, "rev-parse", spec_ref).stdout.strip() == older_sha
+    else:
+        assert (
+            _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode
+            != 0
+        )
+
+
+def test_mkdir_error_after_pinning_removes_ref(tmp_path: Path) -> None:
+    _, base_clone, _, older_sha, _ = _origin_and_clone(tmp_path)
+    parent = tmp_path / "regular-file"
+    parent.touch()
+    spec_ref = "refs/tfactory/specs/spec-mkdir-error"
+
+    warning, returned_sha = _add_spec_worktree(
+        base_clone,
+        parent / ".worktree",
+        "aifactory/1766",
+        "spec-mkdir-error",
+        sha=older_sha,
+    )
+
+    assert (
+        warning is not None and "worktree error" in warning and str(parent) in warning
+    )
+    assert returned_sha == ""
+    assert _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode != 0
 
 
 # ── Step 2: task_create_and_run handover worktree wiring (#1766) ─────────
