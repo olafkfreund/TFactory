@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1770
 spec: spec/2026-12-10-1770-init-db-seed-race.md
 coders:
