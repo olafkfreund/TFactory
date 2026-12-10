@@ -112,7 +112,7 @@ Revert the squash commit on `dev`. AIFactory needs no change either way: it alre
 ## Evidence
 
 - 1 red: `pytest tests/test_handback_rerun.py -q` with the new tests on the old module → collection error, `cannot import name 'advance_to_fix'` (manager rerun)
-- 1: `pytest tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_handback_webhook.py -q` → passed (manager rerun)
+- 1: `pytest tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_handback_webhook.py -q` → 43 passed; `scripts/ratchet_lint.py --base origin/dev` → PASSED (manager rerun)
 - 1: `ruff check` and `ruff format --check` on rerun.py and tests/test_handback_rerun.py → clean
 
 ## Review triage
