@@ -526,6 +526,8 @@ def _format_json(data: Any) -> dict[str, Any]:
 
 # A branch, tag or commit sha (#1404); no leading "-", no ":" or whitespace.
 _REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./@+-]*")
+# A full 40-character lower-case git commit SHA (#1766).
+_SHA40_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def _add_spec_worktree(
@@ -534,11 +536,13 @@ def _add_spec_worktree(
     branch: str,
     spec_id: str,
     *,
+    sha: str | None = None,
     git_env: dict[str, str] | None = None,
 ) -> tuple[str | None, str]:
-    """Materialize ``branch`` as this spec's OWN git worktree at ``worktree`` off
-    the shared ``base_clone`` — so concurrent specs each get an independent HEAD
-    instead of racing the one shared clone's checkout (#742).
+    """Materialize ``branch`` (or a known commit ``sha``) as this spec's OWN git
+    worktree at ``worktree`` off the shared ``base_clone`` — so concurrent specs
+    each get an independent HEAD instead of racing the one shared clone's
+    checkout (#742).
 
     Replaces the old in-place ``git checkout --force FETCH_HEAD``, which moved the
     single shared clone's HEAD for every spec on the project — whichever spec ran
@@ -549,13 +553,22 @@ def _add_spec_worktree(
 
     The build branch is fetched into a PER-SPEC ref (``refs/tfactory/specs/<id>``)
     and the worktree is added from that ref — never from the shared ``FETCH_HEAD``,
-    which a concurrent ingest's fetch would repoint. That makes the checkout
-    race-free by construction, not merely race-detected.
+    which a concurrent ingest's fetch would repoint. When ``sha`` is given (#1766),
+    the commit is verified locally (fetching ``branch`` first if absent), the
+    per-spec ref is pinned to ``sha`` via ``git update-ref``, and the worktree is
+    still added from that per-spec ref. That makes the checkout race-free by
+    construction, not merely race-detected.
 
     Returns ``(warning, sha)``: warning ``None`` on success or a short string on
     failure. A non-``None`` warning is terminal at the caller — a named build
     branch that can't be materialized fails the spec loudly rather than verifying
     whatever tree happens to be present (#96). sha is the worktree HEAD."""
+
+    if sha is not None and (not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha)):
+        return (
+            f"invalid commit sha {sha!r}: expected 40 lower-case hex characters",
+            "",
+        )
 
     # Run git hermetically: an explicit cwd (immune to a caller leaving the
     # process in a since-deleted directory) and a stripped env so an ambient
@@ -585,21 +598,42 @@ def _add_spec_worktree(
                 f"ref {branch!r} requested but {base_clone} is not a git repo",
                 "",
             )
-        # Fetch the build branch into a ref scoped to THIS spec, so no two specs
-        # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
-        # resolve it to the pinned sha the worktree will be added from.
+        # Scope the ref to THIS spec, so no two specs share FETCH_HEAD.
         spec_ref = f"refs/tfactory/specs/{spec_id}"
-        fetch = _git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
-        # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
-        rp = (
-            _git("rev-parse", f"{spec_ref}^{{commit}}")
-            if fetch.returncode == 0
-            else fetch
-        )
-        if fetch.returncode != 0 or rp.returncode != 0:
-            err = (fetch if fetch.returncode != 0 else rp).stderr.strip()[:200]
-            return f"git fetch/resolve of {branch} failed: {err}", ""
-        target_sha = rp.stdout.strip()
+        if sha is not None:
+            has_commit = _git("cat-file", "-e", f"{sha}^{{commit}}")
+            if has_commit.returncode != 0:
+                _git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
+                has_commit = _git("cat-file", "-e", f"{sha}^{{commit}}")
+            if has_commit.returncode != 0:
+                return (
+                    f"commit {sha[:12]} for ref {branch!r} not found in {base_clone}",
+                    "",
+                )
+            upd = _git("update-ref", spec_ref, sha)
+            if upd.returncode != 0:
+                return (
+                    f"git update-ref for {sha[:12]} failed: {upd.stderr.strip()[:200]}",
+                    "",
+                )
+            target_sha = sha
+        else:
+            # Fetch the build branch into a ref scoped to THIS spec, so no two specs
+            # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
+            # resolve it to the pinned sha the worktree will be added from.
+            fetch = _git(
+                "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+            )
+            # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
+            rp = (
+                _git("rev-parse", f"{spec_ref}^{{commit}}")
+                if fetch.returncode == 0
+                else fetch
+            )
+            if fetch.returncode != 0 or rp.returncode != 0:
+                err = (fetch if fetch.returncode != 0 else rp).stderr.strip()[:200]
+                return f"git fetch/resolve of {branch} failed: {err}", ""
+            target_sha = rp.stdout.strip()
 
         # Reap worktree registry entries whose dirs are gone (crash leaks), then
         # clear any stale worktree already at this path (rerun / retry).
