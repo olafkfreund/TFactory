@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,84 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     if worktree.is_dir():
         return worktree
     return _project_root(project_id, root)
+
+
+def _git_head(worktree: Path) -> str:
+    """Return the HEAD commit SHA of ``worktree``, or ``""`` if unreadable."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    try:
+        out = subprocess.run(  # noqa: S603
+            ["git", "-C", str(worktree), "rev-parse", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def _update_json_file(path: Path, updates: dict[str, Any]) -> None:
+    """Merge ``updates`` into a JSON object file, creating parent dirs if needed."""
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    data: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    data.update(updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def advance_to_fix(
+    spec_dir: Path,
+    project_id: str,
+    head_sha: str,
+    branch: str,
+    root: Path | None = None,
+) -> str | None:
+    """Move ``spec_dir/.worktree`` onto a fixer commit and update spec metadata.
+
+    Returns ``None`` on success or a short failure reason string. Never touches
+    the shared project clone's checkout; refuses immediately when the spec has
+    no per-spec ``.worktree`` directory.
+    """
+    worktree = spec_dir / ".worktree"
+    if not worktree.is_dir():
+        return "no per-spec worktree to move"
+
+    old = _git_head(worktree)
+    base_clone = _project_root(project_id, root)
+
+    from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
+        _add_spec_worktree,
+    )
+
+    warning, _ = _add_spec_worktree(
+        base_clone,
+        worktree,
+        branch,
+        spec_dir.name,
+        sha=head_sha,
+    )
+    if warning is not None:
+        return warning
+
+    _update_json_file(
+        spec_dir / "context" / "source.json",
+        {"source_sha": head_sha, "source_branch": branch},
+    )
+    _update_json_file(
+        spec_dir / "status.json",
+        {"fix_shas": {"from": old, "to": head_sha}},
+    )
+    return None
 
 
 def rerun_pipeline(
