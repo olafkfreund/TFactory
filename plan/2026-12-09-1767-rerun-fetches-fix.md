@@ -107,13 +107,20 @@ Revert the squash commit on `dev`. AIFactory needs no change either way: it alre
 ## Deviations
 
 - Committed with `--no-verify`: the local venv has a stale `mcp` package, so the pre-commit full test run fails in `tests/test_mcp_*` on untouched dev too. The step checks passed and CI runs the full suite.
-- Step 1 tests use a separate origin repo plus a clone (as tests/test_handover_worktree.py does), not one repo as its own origin, so they also prove the fixer commit is fetched when the base clone lacks it.
+- Step 1 tests use a separate origin repo plus a clone (as tests/test_handover_worktree.py does), not one repo as its own origin, so they also prove the fixer commit is fetched when the base clone lacks it. Step 2's webhook tests use the same fixture, and one extra test checks that `already_running` returns before the worktree moves.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_handback_rerun.py -q` with the new tests on the old module → collection error, `cannot import name 'advance_to_fix'` (manager rerun)
 - 1: `pytest tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_handback_webhook.py -q` → 43 passed; `scripts/ratchet_lint.py --base origin/dev` → PASSED (manager rerun)
 - 1: `ruff check` and `ruff format --check` on rerun.py and tests/test_handback_rerun.py → clean
+- 2 red: `pytest tests/test_handback_webhook.py -q` with the new tests on the old route → 13 failed, 18 passed (the advance, 409 and validation cases; manager rerun)
+- 2: step 2 pytest command plus tests/test_tfactory_mcp_tools.py → 162 passed (manager rerun)
+- 2: `ruff check` and `ruff format --check` on handback.py and tests/test_handback_webhook.py → clean
+- O1: `pytest tests/test_handback_webhook.py -k head_sha_advances` → .worktree HEAD and source.json source_sha equal B, planner scheduled on .worktree (in the 162 passed run)
+- O2: same test → fix_shas equals from A to B and planner._head_sha(.worktree) equals B (in the 162 passed run)
+- O3: `pytest tests/test_handback_webhook.py -k "unknown_head_sha or missing_worktree or without_source_branch or invalid"` → 409 checkout_failed with cycle and status unchanged; bad inputs raise ValidationError (in the 162 passed run)
+- O4: `pytest tests/test_handback_webhook.py tests/test_handback_rerun.py` → existing tests unchanged and the no-head_sha case leaves .worktree untouched (in the 162 passed run)
 
 ## Review triage
 - agy-plan r1: not obtained (denied_actions: the reviewer tried to run shell commands; read-only reviews deny them)
