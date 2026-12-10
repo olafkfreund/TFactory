@@ -23,35 +23,36 @@ TFactory, branch `fix/1770-init-db-seed-race` off `dev`.
 ## Decisions carried from the spec
 
 - In `init_db()` (`apps/web-server/server/database/engine.py`, the `if settings.DISABLE_AUTH:` block, about lines 246-267), keep the `select(User).where(User.id == "default")` check.
-- Wrap `session.add(User(...))` plus `await session.commit()` in `try/except IntegrityError` (`from sqlalchemy.exc import IntegrityError`). On it, `await session.rollback()` and `logger.info` that another worker created the default user. Do not catch anything else.
+- Wrap `session.add(User(...))` plus `await session.commit()` in `try/except IntegrityError` (`from sqlalchemy.exc import IntegrityError`). On it, `await session.rollback()`, then `select(User).where(User.id == "default")` again: if it exists, `logger.info` that another worker created it and continue; if not, re-raise the original error (bare `raise`). Do not catch anything else.
+- `users.email` is unique as well as `users.id` (`apps/web-server/server/database/models.py:60`), which is why the re-read decides, not the exception.
 - No `ON CONFLICT`, no lock, no schema change.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 Two racing init_db calls do not raise and leave exactly one default user | tests/test_init_db_default_user.py race case | pre-merge |
+| O1 Two racing init_db calls do not raise and leave exactly one default user | tests/test_init_db_default_user.py race and email-guard cases; CI postgres-acceptance test_concurrent_init_db_applies_migrations_once passing, not skipped | pre-merge |
 | O2 A single init_db creates a missing default user and leaves an existing one unchanged | tests/test_init_db_default_user.py create and keep cases | pre-merge |
 
 ## Steps
 
-1. `apps/web-server/server/database/engine.py`: apply the decision above. Add `tests/test_init_db_default_user.py` with three async tests against a temporary SQLite file database, with `DISABLE_AUTH` on and `MIGRATIONS_AUTO_APPLY` on:
-   - create: no default user → after `init_db()` one exists.
-   - keep: a default user with a changed `name` exists → after `init_db()` the name is unchanged.
-   - race: run `init_db()` once so the row exists, then make the existence check return nothing (for example monkeypatch so the `select` result's `scalar_one_or_none()` gives `None`) and run `init_db()` again → no exception, still exactly one `default` row.
-
-   Use the settings and engine fixtures the repo's other database tests use (see `tests/test_migration_lock.py`); reset any module-level engine so each test gets its own database.
+1. `apps/web-server/server/database/engine.py`: apply the decisions above. Add `tests/test_init_db_default_user.py` with four tests. Each runs `init_db()` in a fresh subprocess against its own temporary SQLite file, exactly as `tests/test_migration_lock.py::test_sqlite_init_db_does_not_use_advisory_lock` does (`sys.path.insert(0, 'apps/web-server')`, env `DATABASE_URL=sqlite+aiosqlite:///<tmp>`, `APP_MIGRATIONS_AUTO_APPLY=true`, `APP_DISABLE_AUTH=true`, `GRAPHITI_ENABLED=false`, `cwd` the repo root). The engine and `async_session_factory` are bound at import, so a subprocess per database is required. Read the result back with `sqlite3` in the test:
+   - create: fresh database → one `default` row.
+   - keep: run once, change the `default` row's `name` with `sqlite3`, run again → name unchanged.
+   - race: run once so the row exists; in the second subprocess, before `init_db()`, patch so only the first `default` lookup reports no row (for example wrap `AsyncSession.execute` to return an empty result once for that select) → exit 0, still exactly one `default` row.
+   - email guard: run once, then with `sqlite3` delete the `default` row and insert another user with id `other` and email `default@localhost`; run again → the subprocess exits non-zero with `IntegrityError` in stderr.
 
    → verify by:
    ```bash
-   cd apps/backend && PYTHONPATH=.:../web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q
+   (cd apps/backend && PYTHONPATH=. /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q)
    /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/web-server/server/database/engine.py tests/test_init_db_default_user.py
    /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/web-server/server/database/engine.py tests/test_init_db_default_user.py
    ```
    Red run: the race test before the engine change → fails with `IntegrityError`.
+   After the PR's CI runs, record the `postgres-acceptance` result for `test_concurrent_init_db_applies_migrations_once` (passed, not skipped) as O1 evidence.
    Deps: none
    Traps:
-   - Find how `tests/test_migration_lock.py` imports the web-server package and sets `PYTHONPATH`; copy that, do not guess.
+   - The subprocess must use the same interpreter as the test (`sys.executable`), as `test_migration_lock.py` does.
    - Use `/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin`; the worktree has no venv.
    - CI's `scripts/ratchet_lint.py --base origin/dev` fails net-new PLR0911/0912/0913/0915; keep `init_db` within them.
 
