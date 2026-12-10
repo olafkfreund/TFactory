@@ -75,3 +75,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (the prompt forbade shell commands, so Codex could not read any file)
+- codex-plan r2: 4 findings
+- codex-plan r2 F1 [blocker] users.email is also unique, so IntegrityError does not prove another worker made the default row => fixed (56d75914: re-read by id, re-raise when absent, email-guard test)
+- codex-plan r2 F2 O1 lacked the real two-process postgres check => fixed (56d75914: CI postgres-acceptance result recorded as O1 evidence)
+- codex-plan r2 F3 tests need a subprocess per database, the engine binds at import => fixed (56d75914: subprocess pattern from test_migration_lock.py)
+- codex-plan r2 F4 cd before ruff breaks repo-relative paths => fixed (56d75914: pytest in a subshell)
