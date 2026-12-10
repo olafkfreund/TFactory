@@ -1,0 +1,115 @@
+---
+status: draft
+issue: 1766
+spec: spec/2026-12-09-1766-pin-handover-checkout.md
+coders:
+  1: agy # owner rule (2026-11-20, 2026-12-09): agy or Codex implement; Codex out of quota until 2026-12-10 23:52
+  2: agy # same rule; sequential after step 1, same worktree
+tiers:
+  1: "heavy — git state on the shared clone that concurrent specs use"
+  2: "heavy — concurrency on the shared clone; changes the handover failure behaviour"
+reviewers:
+  - agy (plan) # agent-team: steps are heavy; Codex (default plan reviewer) out of quota
+  - claude (diff) # a provider other than the implementer (agy)
+files:
+  - apps/backend/agents/tools_pkg/tools/task_control.py
+  - tests/test_handover_worktree.py # new
+  - tests/test_tfactory_mcp_tools.py # fixtures need a real git repo now (O4)
+  - tests/test_liveness_sweep.py
+  - plan/2026-12-09-1766-pin-handover-checkout.md
+dependencies: []
+---
+
+# Plan: test the commit AIFactory handed over
+
+TFactory, branch `fix/1766-pin-handover-checkout`, base `dev` (950b794a). Both steps are handed to agy, one run at a time.
+
+## Decisions carried from the spec
+
+- **`_add_spec_worktree` takes a known commit** (`apps/backend/agents/tools_pkg/tools/task_control.py:531`). New keyword-only `sha: str | None = None`; when given it must be 40 lower-case hex characters, otherwise return a warning.
+  - With `sha`: if `git cat-file -e <sha>^{commit}` fails in the base clone, run the existing fetch of `branch` into `refs/tfactory/specs/<spec_id>` and ignore its failure. Then require `cat-file -e` to pass (else return a warning naming the short sha). Then `git update-ref refs/tfactory/specs/<spec_id> <sha>`, and add the worktree from that ref as today. `target_sha` is `sha`, so the existing HEAD check verifies it.
+  - With `sha=None`: behaviour is unchanged, byte for byte.
+- **Handover path** (`task_create_and_run`, lines 1122-1290):
+  - After the snapshot, if `snap.sha_at_handover` is None, unwind (`shutil.rmtree(spec_dir, ignore_errors=True)`, as the `SnapshotError` branch does) and return `_format_error(...)` naming the branch.
+  - Otherwise call `_add_spec_worktree(Path(root_path).expanduser(), spec_dir / ".worktree", branch, spec_id, sha=snap.sha_at_handover)`. A non-None warning unwinds the same way and returns it as the error. No fallback to the shared checkout.
+  - Then read `context/source.json` (written by the snapshotter), add `source_sha` (= `sha_at_handover`) and `source_branch` (= `branch`), and write it back.
+  - `schedule_planner(..., project_dir=spec_dir / ".worktree", ...)`. Later stages and `_rerun_sut_dir` already resolve to `.worktree`.
+  - If the snapshotter is not importable (`snapshot_aifactory_spec is None`), there is no `sha_at_handover`: this also fails the task (O4).
+- **Cleanup:** no new code. `liveness_sweep.gc_terminal_worktrees` already removes `.worktree` and the spec ref of terminal specs.
+- Cluster mode (`_cluster_create`) is untouched.
+- Never check out, reset or move the shared clone's HEAD.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 A handover task's planner and later stages run in the spec's own worktree at sha_at_handover, and the drift guard pins it | tests/test_handover_worktree.py worktree, source.json, planner-dir and drift cases | pre-merge |
+| O2 The handback's tested_sha equals sha_at_handover on a clean run | tests/test_handover_worktree.py asserts planner._head_sha on the scheduled project_dir | pre-merge |
+| O3 Two handovers for different commits of one project run without affecting each other's checkout | tests/test_handover_worktree.py two-handover case, shared clone HEAD unchanged | pre-merge |
+| O4 A missing or un-checkoutable sha_at_handover fails the task before planning with no fallback | tests/test_handover_worktree.py unresolvable-branch and missing-commit cases | pre-merge |
+| O5 Handover worktrees are cleaned up like spec-ingest worktrees | new case in tests/test_liveness_sweep.py | pre-merge |
+
+## Steps
+
+1. `apps/backend/agents/tools_pkg/tools/task_control.py:531-630`: add `sha=` to `_add_spec_worktree` as decided above. Tests in a new `tests/test_handover_worktree.py`, using a temporary git repo (init, two commits on a branch; the repo is its own `origin` via `git remote add origin <path>` so the fetch path works):
+   - `sha` = the older commit while the branch points at the newer one → the worktree HEAD is the older commit, and `refs/tfactory/specs/<id>` points at it.
+   - `sha` not in the clone and not on the remote → returns a warning, no worktree.
+   - `sha` not 40 lower-case hex → returns a warning, git not called for the add.
+   - `sha=None` → the existing behaviour (branch tip).
+   - The base clone's own `HEAD` is unchanged after every case.
+
+   → verify by:
+   ```bash
+   (cd apps/backend && PYTHONPATH=. /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_handover_worktree.py ../../tests/test_spec_ingest_workspace.py -q)
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handover_worktree.py
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handover_worktree.py
+   ```
+   Red run: the new test file before the change → fails (`unexpected keyword argument 'sha'`).
+   Deps: none
+   Traps:
+   - Run git through the helper's own `_git` (hermetic env, explicit cwd). Never pass `sha` or `branch` through a shell.
+   - Keep the docstring's #742 contract: the worktree is added from the per-spec ref, never from `FETCH_HEAD`.
+   - The worktree has no venv. Use `/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin`. Check how the existing tests in `tests/test_spec_ingest_workspace.py` import `task_control` and set up git (author env, `init.defaultBranch`), and copy that.
+
+2. `task_control.py` handover path (lines 1178-1260): wire the worktree as decided above. Tests:
+   - In `tests/test_handover_worktree.py`, drive `create_task_control_tools()`'s `task_create_and_run` (same fixtures as `tests/test_tfactory_mcp_tools.py`: `TFACTORY_WORKSPACE_ROOT`, `TFACTORY_AIFACTORY_ROOT`, a scaffolded AIFactory spec) with `root_path` = a temporary git repo holding `branch`, and `TFACTORY_AUTO_PLAN=1` with `agents.planner.schedule_planner` monkeypatched to record its arguments:
+     - O1: `.worktree` HEAD == `sha_at_handover`; `source.json` `source_sha` == it and `source_branch` == branch; `schedule_planner` got `project_dir == spec_dir / ".worktree"`. Then move the worktree HEAD (`git -C .worktree checkout --detach <other>`) and assert `agents.planner._checkout_drift(spec_dir, worktree)` is not None.
+     - O2: `agents.planner._head_sha(recorded project_dir) == sha_at_handover`.
+     - O3: two specs on the same repo, branches at different commits: each `.worktree` HEAD is its own commit, and the repo's own `git rev-parse HEAD` is unchanged.
+     - O4: branch missing from the repo → `isError`, `spec_dir` does not exist, `schedule_planner` not called. Same for `_add_spec_worktree` returning a warning (monkeypatch it).
+   - In `tests/test_liveness_sweep.py`, O5: a terminal spec whose `.worktree` was made by the handover path (or by `_add_spec_worktree(..., sha=)`) is reclaimed by `gc_terminal_worktrees`, and its spec ref is deleted.
+   - `tests/test_tfactory_mcp_tools.py`: the existing local tests use `root_path="/tmp/d"`, not a git repo, so after this change they hit O4. Give them a fixture that makes a temporary git repo with the branch they name and use it as `root_path`. Keep every existing assertion except ones that contradict the approved O4 (for example `has_diff_patch is False` because the branch was missing); change those to match the new fixture and note each one in the report.
+
+   → verify by:
+   ```bash
+   (cd apps/backend && PYTHONPATH=. /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/pytest ../../tests/test_handover_worktree.py ../../tests/test_tfactory_mcp_tools.py ../../tests/test_liveness_sweep.py ../../tests/test_spec_ingest_workspace.py ../../tests/test_planner.py ../../tests/test_handback_rerun.py ../../tests/test_mcp_cluster_mode.py -q)
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handover_worktree.py tests/test_tfactory_mcp_tools.py tests/test_liveness_sweep.py
+   /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handover_worktree.py tests/test_tfactory_mcp_tools.py tests/test_liveness_sweep.py
+   ```
+   Red run: the O1 and O4 tests before the wiring → fail (no `.worktree`; the task is created with no sha).
+   Deps: 1
+   Traps:
+   - `snapshot_aifactory_spec` writes `source.json` whole from `SnapshotResult.to_dict()`. Add the two keys after it returns; do not change the snapshotter.
+   - The unwind must happen before `task.md` and `status.json` are written, so a retry is not blocked by the "spec_dir already exists" guard.
+   - `project_entry.get("root_path", ".")` is the base clone. Use `Path(...).expanduser()` as the planner call does today.
+   - Do not touch `_cluster_create`, `rerun_pipeline` or the spec-ingest path.
+
+## Tests
+
+The step 2 commands (they include step 1's). Then the full suite once, `(cd apps/backend && PYTHONPATH=. <venv>/pytest ../../tests -q -x -p no:cacheprovider)`; failures that also happen on untouched `dev` (the stale `mcp` package) are recorded, not fixed.
+
+## Post-merge
+
+1. None. The next release picks it up. A live handover after the release shows `source_sha` in the spec's `context/source.json` and a `.worktree` on that commit.
+
+## Rollback
+
+Revert the squash commit on `dev`. Handover specs created meanwhile keep their `.worktree`; the sweep removes them when they end.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
