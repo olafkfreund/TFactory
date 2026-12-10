@@ -79,6 +79,7 @@ Revert the commit.
 - 1: `pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q` → 7 passed
 - 1: `ruff check` and `ruff format --check` on engine.py and the new test → All checks passed, 2 files already formatted
 - O1: `pytest ../../tests/test_init_db_default_user.py ../../tests/test_migration_lock.py -q` (7 passed) → race passes with one default row; email guard still raises IntegrityError
+- O1: CI run 48552449393 (PR #1772) `postgres (P1 acceptance, PG 15)` and `(PG 16)` → tests/postgres/test_p1_alembic.py::test_concurrent_init_db_applies_migrations_once PASSED on both, not skipped
 - O2: same run → test_creates_default_user and test_keeps_existing_default_user pass
 
 ## Review triage
