@@ -36,7 +36,7 @@ TFactory, branch `fix/1767-rerun-fetches-fix`. **Starts only after #1766 is merg
   - `base_clone = _project_root(project_id, root)`.
   - `warning, _ = _add_spec_worktree(base_clone, spec_dir / ".worktree", branch, spec_dir.name, sha=head_sha)`. A warning is returned as the failure reason.
   - On success: read `context/source.json`, set `source_sha = head_sha` and `source_branch = branch`, write it back; read `status.json`, set `fix_shas = {"from": old, "to": head_sha}`, write it back. Return `None`.
-- **Route order** (`aifactory_complete`, lines 141-238): unchanged up to and including the `already_running` return. Then, only when `payload.head_sha` is set:
+- **Route order** (`aifactory_complete`, lines 141-237): unchanged up to and including the `already_running` return. Then, only when `payload.head_sha` is set:
   - `payload.source_branch` missing → it is a failure too, reason `"head_sha without source_branch"` (the fetch needs a branch).
   - Call `advance_to_fix(spec_dir, resolved_id, payload.head_sha, payload.source_branch, root=_resolve_workspace_root())`.
   - On a failure reason: `raise HTTPException(status_code=409, detail={"action": "checkout_failed", "reason": reason, "task_id": task_id})`, before `record_cycle`, so no loop cycle is used and the status is not changed. (The house pattern for every other error in this route is `HTTPException`; the body is FastAPI's `{"detail": {...}}`.)
@@ -73,7 +73,7 @@ TFactory, branch `fix/1767-rerun-fetches-fix`. **Starts only after #1766 is merg
    - If the unknown-sha case shows `_add_spec_worktree` removes the old worktree before failing, do not change #1766's helper in this task: stop and report it.
    - Use `/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin`; the worktree has no venv.
 
-2. `apps/web-server/server/routes/handback.py`: add the two payload fields and the route call as decided above. Tests in `tests/test_handback_webhook.py`, calling the handler directly (the file's house pattern), with a real git repo and `.worktree` as in step 1, `projects.json` written, and `agents.handback.rerun.rerun_pipeline` or `agents.planner.schedule_planner` monkeypatched to record its `project_dir`:
+2. `apps/web-server/server/routes/handback.py`: add the two payload fields and the route call as decided above. Tests in `tests/test_handback_webhook.py`, calling the handler directly (the file's house pattern), with a real git repo and `.worktree` as in step 1, `projects.json` written, `TFACTORY_AUTO_PLAN=1` and `agents.planner.schedule_planner` monkeypatched to record its `project_dir` (`rerun_pipeline` itself stays real: it takes no `project_dir` and resets `status.json`):
    - O1/O2: `head_sha=B`, `source_branch=branch` → `action == "retest"`; `.worktree` HEAD == B; `source.json` `source_sha` == B; `fix_shas` == {A → B}; `agents.planner._head_sha(.worktree) == B`; the recorded `project_dir` is `.worktree`.
    - O3: unknown sha → `HTTPException` 409 with `detail["action"] == "checkout_failed"`; no `.worktree` → 409; `head_sha` without `source_branch` → 409; in each, `read_loop_state(spec_dir)` cycle and `status.json` `status` are unchanged. A bad `source_branch` (`"-x"`, `"a..b"`, `"a b"`) and a bad `head_sha` (39 chars, non-hex) → `pydantic.ValidationError` when building `AIFactoryCompletePayload`.
    - O4: no `head_sha` → `.worktree` HEAD still A and `source.json` unchanged; all existing tests pass unchanged.
@@ -111,3 +111,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+- agy-plan r1: not obtained (denied_actions: the reviewer tried to run shell commands; read-only reviews deny them)
+- agy-plan r2: 5 findings
+- agy-plan r2 F1 [blocker] the backend venv may lack fastapi, so the webhook tests would be skipped and the check would be a false green => rejected: `python -c "import fastapi"` in that venv → 0.136.3, and `pytest tests/test_handback_webhook.py` → 16 passed
+- agy-plan r2 F2 rerun_pipeline takes no project_dir, so monkeypatching it cannot record one => fixed (plan step 2: patch schedule_planner only)
+- agy-plan r2 F3 409 body is {"detail": {...}}, not top-level action => rejected: AIFactory reads the body only on success (`tfactory_client.py:1282` on AIFactory dev: `resp.json() if resp.is_success else None`), and the route's other errors use the same HTTPException shape
+- agy-plan r2 F4 direct handler calls do not exercise HTTP 422 => rejected: the test file's house pattern is direct calls; the pydantic ValidationError on the payload model is what FastAPI turns into 422
+- agy-plan r2 F5 dependencies: [] despite depending on #1766, and the route ends at line 237 => fixed (line range 141-237; `dependencies:` lists package files, so it stays [] and #1766 is in step 1 Deps)
