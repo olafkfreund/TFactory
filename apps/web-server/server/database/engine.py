@@ -25,7 +25,7 @@ from sqlalchemy.pool import NullPool
 from server.db_pool import pool_kwargs
 
 from ..paths import get_data_dir
-from .models import Base as Base
+from .models import Base  # noqa: F401  -- keeps the models import that registers the tables
 
 logger = logging.getLogger(__name__)
 
