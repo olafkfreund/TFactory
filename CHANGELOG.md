@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.14.14 - 2026-12-11
+
+### Added
+
+- An opt-in, isolated acceptance designer writes independent pytest tests from an approved spec and its base snapshot. (#1729, Factory#3882)
+- The review lane prepends the Factory reviewer contract and records the verdict, what was checked, what was left unchecked and the cause of each finding. (#1727, #1721)
+- After the first AIFactory review round, only existing failures, regressions from the fix, findings tied to an acceptance criterion and security findings trigger another repair; the rest become notes. (#1752, #1648)
+
+### Changed
+
+- Portal captions and body text are larger, and the pipeline strip wraps on narrow screens. (#1762, Factory#4015)
+- The welcome screen and onboarding describe generating, running and triaging tests. (#1745, #1759, #1660)
+- i18next 26, react-i18next 16.6.6 and newer baked Claude Code, Gemini CLI and Codex versions. (#1756, #1655)
+
+### Fixed
+
+- A failed spec worktree removes the Git ref it wrote. (#1773, #1768)
+- Concurrent database initialisation no longer fails on the default user. (#1772, #1770)
+- A rerun after an AIFactory fix tests the fixed commit, and verification tests the exact commit AIFactory handed over. (#1771, #1767, #1769, #1766)
+- A repair request sent back to AIFactory names the commit the failing run tested. (#1765, #1744)
+- The QA reviewer and fixer prompts are restored. (#1764, #1728)
+- Onboarding progress announces each step to screen readers. (#1761, #1760)
+- The runtime base builds again on Python 3.14, and the root Dockerfile may not touch the package index. (#1753, #1754, #1757, Factory#3880)
+- The evaluator quotes the failing run output beside the judge's rationale. (#1751, #1610)
+- An all-reject triage is shown and scored as failed. (#1750, #1706)
+- Regenerated tests count toward their original acceptance criterion. (#1747, #1707)
+- Reconciliation preserves a terminal verdict. (#1743)
+- Kubernetes Jobs no longer inherit service-link environment variables. (#1740, Factory#3855)
+
+### Security
+
+- The metered acceptance designer requires an explicit Claude Console API key and refuses missing or mixed credentials. (#1737, #1736, #1732, #1731)
+- Updated React Router, cross-spawn, minimatch, npm's tar and OpenSSL for security advisories. (#1734, #1733, #1755, #1739)
+
 ## 0.14.13 - 2026-11-29
 
 ### Fixed

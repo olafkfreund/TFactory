@@ -521,10 +521,12 @@ def _job_runs(
 
 def _restore(data_root: Path, uri: str, **kw: Any) -> bool | None:
     spec = data_root / _SPEC_REL
+    job_id = kw.pop("job_id", "job-1")
     return vw.restore_spec_from_workspace(
+        expected_ref=_worker_ref(data_root, uri, job_id),
         spec_dir=spec,
         project_dir=spec / ".worktree",
-        job_id=kw.pop("job_id", "job-1"),
+        job_id=job_id,
         uri=uri,
         data_root=str(data_root),
         **kw,
@@ -1104,3 +1106,41 @@ def test_a_malformed_attempt_limit_does_not_stop_restores(
     assert (data_root / _SPEC_REL / "status.json").read_text() == (
         '{"status": "triaged"}\n'
     )
+
+
+@pytest.mark.parametrize("drift", ["owner", "retry"])
+def test_restore_rechecks_after_fetch(
+    fake_s3, data_root, tmp_path, packed_completion, monkeypatch, drift
+):
+    import fcntl
+    from uuid import NAMESPACE_URL, uuid5
+
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    ref = _worker_ref(data_root, uri)
+    spec = data_root / _SPEC_REL
+    original = (spec / "status.json").read_bytes()
+    inode = (spec / ".worker_ref.lock").stat().st_ino
+    fetch = fake_s3.get_object
+    locks = []
+
+    def during_fetch(**kwargs):
+        with (spec / ".worker_ref.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.append(True)
+        if drift == "owner":
+            vd._record_spec_worker_ref(spec, dict(ref, dispatch_id="new"))
+        else:
+            event = uuid5(NAMESPACE_URL, "/tfactory/verify-jobs/job-1")
+            _write(
+                data_root / vd._PACKED_COMPLETIONS / _SPEC_REL / f"{event}.json", "{}"
+            )
+        return fetch(**kwargs)
+
+    monkeypatch.setattr(fake_s3, "get_object", during_fetch)
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
+    assert locks == [True]
+    assert (spec / ".worker_ref.lock").stat().st_ino == inode
+    assert (spec / "status.json").read_bytes() == original
+    assert _sentinel(data_root) is None
+    assert ob.pending(packed_completion) == []

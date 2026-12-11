@@ -29,6 +29,7 @@ for var in (
 
 from agents.planner import schedule_planner
 from agents.tools_pkg.tools import task_control as TC
+from agents.triager import _completion_evidence, _status_verdict  # noqa: E402
 from workspaces import snapshot_aifactory_spec  # type: ignore
 
 MODEL = os.environ["TF_MODEL"]
@@ -50,7 +51,7 @@ TERMINAL = {
 }
 
 
-def log(*a):
+def log(*a: object) -> None:
     print(f"[{LABEL} {time.strftime('%H:%M:%S')}]", *a, flush=True)
 
 
@@ -126,7 +127,8 @@ async def main() -> int:
             break
 
     # Report
-    final = json.loads(status_path.read_text()).get("status")
+    final_doc = json.loads(status_path.read_text())
+    final = final_doc.get("status")
     plan_p = spec_dir / "test_plan.json"
     n_sub = 0
     if plan_p.exists():
@@ -154,8 +156,16 @@ async def main() -> int:
         f"subtasks={n_sub} verdicts={n_verdicts} mix={mix} "
         f"triage_report={'yes' if triage_md.exists() else 'no'}"
     )
-    reached = final in {"triaged", "triaged_empty"}
-    log("RESULT:", "PASS" if reached else "FAIL", f"| final_status={final}")
+    # The envelope's own rule (#1706): an all-reject triage is not a pass.
+    outcome, halt_reason = _status_verdict(
+        final, _completion_evidence(final_doc), final_doc
+    )
+    reached = final in {"triaged", "triaged_empty"} and outcome != "failure"
+    log(
+        "RESULT:",
+        "PASS" if reached else "FAIL",
+        f"| final_status={final} outcome={outcome} halt_reason={halt_reason}",
+    )
     return 0 if reached else 1
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -367,6 +368,73 @@ def test_gc_keeps_active_and_worktreeless(tmp_path: Path) -> None:
 
     assert reclaimed == []
     assert wt_gen.exists() and wt_eval.exists()
+
+
+def test_gc_removes_handover_worktree_and_deletes_spec_ref(tmp_path: Path) -> None:
+    """O5 (#1766): a terminal spec whose .worktree was created via
+    _add_spec_worktree(..., sha=...) is reclaimed and its per-spec ref deleted."""
+    from agents.liveness_sweep import gc_terminal_worktrees
+    from agents.tools_pkg.tools.task_control import _add_spec_worktree
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+    )
+
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    base_clone = tmp_path / "base-clone"
+    base_clone.mkdir()
+    assert (
+        _git(base_clone, "-c", "init.defaultBranch=main", "init", "-q").returncode == 0
+    )
+    assert _git(base_clone, "config", "user.email", "t@t").returncode == 0
+    assert _git(base_clone, "config", "user.name", "t").returncode == 0
+    (base_clone / "README.md").write_text("base\n")
+    assert _git(base_clone, "add", ".").returncode == 0
+    assert _git(base_clone, "commit", "-qm", "base").returncode == 0
+    assert _git(base_clone, "checkout", "-qb", "aifactory/1766").returncode == 0
+    (base_clone / "feature.txt").write_text("handover\n")
+    assert _git(base_clone, "add", ".").returncode == 0
+    assert _git(base_clone, "commit", "-qm", "handover").returncode == 0
+    handover_sha = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
+    assert _git(base_clone, "checkout", "-q", "main").returncode == 0
+
+    ws_root = tmp_path / "tfactory"
+    spec_dir = _spec(
+        ws_root, "p1", "handover-1766", status="triaged", updated_at=_iso(_NOW)
+    )
+    worktree = spec_dir / ".worktree"
+    warning, returned_sha = _add_spec_worktree(
+        base_clone, worktree, "aifactory/1766", "handover-1766", sha=handover_sha
+    )
+    assert warning is None
+    assert returned_sha == handover_sha
+    assert worktree.is_dir()
+    spec_ref = "refs/tfactory/specs/handover-1766"
+    assert _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode == 0
+
+    reclaimed = gc_terminal_worktrees(ws_root)
+
+    assert reclaimed == [spec_dir]
+    assert not worktree.exists()
+    assert (spec_dir / "status.json").exists()
+    assert _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode != 0
 
 
 def test_unregistered_process_stamps_no_owner(

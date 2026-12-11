@@ -21,9 +21,11 @@ Covered:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -302,3 +304,103 @@ def test_no_color_disables_ansi(state_dir: Path) -> None:
     proc = _run("--list", env_extra={"TFACTORY_E2E_STATE_DIR": str(state_dir)})
     # \033[ — escape char ESC followed by [ — would indicate colour
     assert "\x1b[" not in proc.stdout
+
+
+# ─── All-reject is not a pass (#1706) ───────────────────────────────────
+
+
+def _shell_function(name: str) -> str:
+    """The text of one function, from its ``name() {`` line to the closing ``}``."""
+    lines = SCRIPT.read_text().splitlines()
+    start = lines.index(f"{name}() {{")
+    return "\n".join(lines[start : lines.index("}", start) + 1])
+
+
+@pytest.mark.parametrize(
+    ("counts", "passes"),
+    [
+        ({"rejected_count": 2, "accepted_count": 0, "flagged_count": 0}, False),
+        ({"rejected_count": 1, "accepted_count": 1, "flagged_count": 0}, True),
+        ({"rejected_count": 2, "accepted_count": 0, "flagged_count": 1}, True),
+    ],
+)
+def test_assert_not_all_rejected(
+    tmp_path: Path, counts: dict[str, int], passes: bool
+) -> None:
+    status_path = tmp_path / "status.json"
+    status_path.write_text(json.dumps({"status": "triaged", **counts}))
+    # The script runs its main section at load, so it cannot be sourced.
+    code = (
+        "log_dim() { :; }; log_fail() { :; }\n"
+        + _shell_function("assert_not_all_rejected")
+        + '\nassert_not_all_rejected "$1"'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code, "bash", str(status_path)],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHON_BIN": sys.executable},
+        timeout=30,
+    )
+    assert (result.returncode == 0) is passes, result.stderr
+
+
+def test_scenario_3_checks_for_an_all_reject_run() -> None:
+    body = _shell_function("scenario_3_handover_progression")
+    status_check = body.index('assert_status_eq "$spec_dir/status.json"')
+    assert (
+        'assert_not_all_rejected "$spec_dir/status.json" || return 1'
+        in body[status_check:]
+    )
+
+
+def test_demo_pass_uses_the_envelope_verdict() -> None:
+    """Static only: the demo runs the pipeline at import, so it is not imported."""
+    tree = ast.parse((REPO_ROOT / "scripts" / "demo" / "full-pipeline.py").read_text())
+
+    def is_name(node: ast.AST, name: str) -> bool:
+        return isinstance(node, ast.Name) and node.id == name
+
+    def judges_final_doc(node: ast.AST) -> bool:
+        if not (isinstance(node, ast.Call) and is_name(node.func, "_status_verdict")):
+            return False
+        if len(node.args) != 3 or not is_name(node.args[2], "final_doc"):
+            return False
+        evidence = node.args[1]
+        return (
+            isinstance(evidence, ast.Call)
+            and is_name(evidence.func, "_completion_evidence")
+            and len(evidence.args) == 1
+            and is_name(evidence.args[0], "final_doc")
+        )
+
+    def compares_outcome(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Compare)
+            and is_name(node.left, "outcome")
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.NotEq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value == "failure"
+        )
+
+    assert any(judges_final_doc(n) for n in ast.walk(tree))
+    reached = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign) and is_name(n.targets[0], "reached")
+    ]
+    assert len(reached) == 1
+    # The outcome must be a required conjunct, and a miss must exit 1.
+    value = reached[0].value
+    assert isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And)
+    assert any(compares_outcome(n) for n in value.values)
+    assert any(
+        isinstance(n, ast.Return)
+        and isinstance(n.value, ast.IfExp)
+        and is_name(n.value.test, "reached")
+        and ast.literal_eval(n.value.body) == 0
+        and ast.literal_eval(n.value.orelse) == 1
+        for n in ast.walk(tree)
+    )
