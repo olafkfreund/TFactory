@@ -96,3 +96,30 @@ async def test_cancellation_is_not_a_failure(tmp_path: Path) -> None:
     # A cancelled task (loop shutdown) must NOT be recorded as a stage failure.
     assert read_status(spec_dir)["status"] == "evaluating"
     assert task not in anchor
+
+
+def test_workspace_lock_permissions_and_denied_write(tmp_path, monkeypatch):
+    import fcntl
+    import os
+
+    from agents.workspace_status import write_status_patch
+
+    _write_initial_status(tmp_path, "triaged")
+    write_status_patch(tmp_path, "test", first=True)
+    lock = tmp_path / ".worker_ref.lock"
+    st = lock.stat()
+    assert st.st_uid == os.geteuid()
+    assert st.st_mode & 0o777 == 0o600
+    lock.chmod(0o660)
+    write_status_patch(tmp_path, "test", second=True)
+    assert lock.stat().st_mode & 0o777 == 0o600
+    original = (tmp_path / "status.json").read_bytes()
+
+    def denied(*_):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(fcntl, "flock", denied)
+    with pytest.raises(OSError, match=r"cannot lock .*\.worker_ref\.lock"):
+        write_status_patch(tmp_path, "test", status="failed")
+    assert lock.stat().st_ino == st.st_ino
+    assert (tmp_path / "status.json").read_bytes() == original

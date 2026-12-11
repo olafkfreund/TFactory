@@ -38,6 +38,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from types import EllipsisType
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
@@ -179,7 +180,11 @@ class DbJobStateStore:
 
     async def _locked_row(self, job_id: str) -> JobState | None:
         """Fetch a row for update. ``FOR UPDATE`` only on Postgres (SQLite n/a)."""
-        stmt = select(JobState).where(JobState.job_id == job_id)
+        stmt = (
+            select(JobState)
+            .where(JobState.job_id == job_id)
+            .execution_options(populate_existing=True)
+        )
         if self._is_postgres:
             stmt = stmt.with_for_update()
         result = await self._session.execute(stmt)
@@ -385,6 +390,7 @@ class DbJobStateStore:
         error: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         worker_ref: dict[str, Any] | None = None,
+        expected_worker_ref: dict[str, Any] | None | EllipsisType = ...,
     ) -> dict[str, Any]:
         """Advance a job from its raw service status — locked + transactional.
 
@@ -397,6 +403,13 @@ class DbJobStateStore:
         row = await self._locked_row(job_id)
         if row is None:
             raise KeyError(f"job_id {job_id!r} not found")
+
+        if (
+            expected_worker_ref is not ...
+            and _loads(row.worker_ref_json) != expected_worker_ref
+        ):
+            await self._session.commit()
+            raise ValueError("verify worker ownership changed during registration")
 
         if service_status is not None:
             row.service_status = service_status
@@ -453,18 +466,51 @@ class DbJobStateStore:
         await self._session.refresh(row)
         return row_to_record(row)
 
-    async def mark_stuck(self, job_id: str, error: str) -> dict[str, Any]:
-        """Reaper hook: mark a no-verdict / orphaned job ``stuck`` with a reason."""
+    async def mark_stuck(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        expected_worker_ref: dict[str, Any] | None | EllipsisType = ...,
+        prior_terminal: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Close an owned active row, or an exact pre-pack terminal rerun snapshot."""
         row = await self._locked_row(job_id)
+        if prior_terminal is not None:
+            matches = (
+                row is not None
+                and (
+                    st.is_terminal(row.lifecycle_state)
+                    or row.lifecycle_state == st.STUCK
+                )
+                and row_to_record(row) == prior_terminal
+                and _loads(row.worker_ref_json) == expected_worker_ref
+            )
+        else:
+            matches = expected_worker_ref is ... or (
+                row is not None
+                and row.lifecycle_state in _ACTIVE_STATES
+                and _loads(row.worker_ref_json) == expected_worker_ref
+            )
+        if not matches:
+            await self._session.commit()  # Release the row lock on refusal too.
+            return None
         if row is None:
             raise KeyError(f"job_id {job_id!r} not found")
+        if prior_terminal is not None:
+            row.result_json = None
+            row.service_status = "queued"
+            row.ended_at = None
         row.lifecycle_state = st.STUCK
         row.error = error
         if row.ended_at is None:
             row.ended_at = _now_naive()
-        await self._session.commit()
+        await self._session.flush()
         await self._session.refresh(row)
-        return row_to_record(row)
+        # The caller must see this transition even if a redispatch follows commit.
+        record = row_to_record(row)
+        await self._session.commit()
+        return record
 
 
 def get_job_state_store(session: AsyncSession) -> DbJobStateStore:

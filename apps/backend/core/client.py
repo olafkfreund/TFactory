@@ -530,6 +530,8 @@ def create_client(
     fast_mode: bool = False,
     thinking_level: str | None = None,
     remote_control_session: str | None = None,
+    acceptance_design_system_prompt: str | None = None,
+    acceptance_design_max_budget_usd: float | None = None,
 ) -> ClaudeSDKClient:
     """
     Create a Claude Agent SDK client with multi-layered security.
@@ -572,6 +574,8 @@ def create_client(
                        enables {"type": "adaptive"}; on other models it maps
                        to {"type": "enabled", "budget_tokens": N}.
                        Falls back to max_thinking_tokens path when None.
+        acceptance_design_system_prompt: Prompt for the isolated campaign profile.
+        acceptance_design_max_budget_usd: Required SDK budget for acceptance design.
 
     Returns:
         Configured ClaudeSDKClient
@@ -586,6 +590,36 @@ def create_client(
        (see security.py for ALLOWED_COMMANDS)
     4. Tool filtering - Each agent type only sees relevant tools (prevents misuse)
     """
+    if agent_type == "acceptance_design":
+        # This campaign subprocess runs with an isolated environment and cwd.
+        # Skip project discovery, credential brokering and normal agent hooks.
+        if acceptance_design_max_budget_usd is None:
+            raise ValueError("acceptance design requires max_budget_usd")
+        return ClaudeSDKClient(
+            options=ClaudeAgentOptions(
+                cwd=project_dir,
+                model=model,
+                system_prompt=acceptance_design_system_prompt,
+                tools=[],
+                allowed_tools=[],
+                setting_sources=[],
+                mcp_servers={},
+                strict_mcp_config=True,
+                max_turns=1,
+                max_budget_usd=acceptance_design_max_budget_usd,
+                max_buffer_size=256 * 1024,
+                extra_args={"no-session-persistence": None},
+                env={
+                    "ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"],
+                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+                    "CLAUDE_CODE_DISABLE_FAST_MODE": "1",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                },
+                stderr=lambda _line: None,
+            )
+        )
+
     oauth_token = require_auth_token()
     # Ensure SDK can access it via its expected env var
     os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token

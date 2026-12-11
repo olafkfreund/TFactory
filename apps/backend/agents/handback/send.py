@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -80,6 +81,20 @@ class SendResult:
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _tested_sha(spec: Path) -> str | None:
+    """Return the lower-cased 40-hex ``tested_sha`` from ``status.json``, or ``None``."""
+    try:
+        data = json.loads((spec / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sha = data.get("tested_sha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return None
+    return sha.lower()
 
 
 def _correlation_key_for(spec_dir: Path) -> str | None:
@@ -193,6 +208,8 @@ def default_sender(payload: dict) -> dict:
             "correlation_key": payload.get("correlation_key"),
             "triage": payload.get("triage"),
             "manifest_hash": payload.get("manifest_hash"),
+            # AIFactory rejects a stale commit; null means unknown (AIFactory#2178).
+            "tested_sha": payload.get("tested_sha"),
         }
     ).encode()
     headers = {"Content-Type": "application/json", **_auth_headers(api_url)}
@@ -234,6 +251,7 @@ def send_correction(
     # RFC-0001 shared key so AIFactory reconciles the hand-back with the same
     # correlation as the completion event (#249).
     correlation_key = _correlation_key_for(spec)
+    tested_sha = _tested_sha(spec)
 
     # Assertion pinning (#283): pin the suite that just failed as the bar for
     # this spec (idempotent — later cycles reuse the same manifest), and ride
@@ -265,6 +283,7 @@ def send_correction(
         "fix_request_md_path": "findings/handback_request.md",
         "correlation_key": correlation_key,
         "manifest_hash": manifest_hash,
+        "tested_sha": tested_sha,
     }
     json_path = findings / "handback_request.json"
     json_path.write_text(json.dumps(json_doc, indent=2))
@@ -296,6 +315,7 @@ def send_correction(
         # Typed handback triage contract + assertion-manifest hash (#283).
         "triage": triage,
         "manifest_hash": manifest_hash,
+        "tested_sha": tested_sha,
     }
     try:
         result.response = (sender_fn or default_sender)(payload)

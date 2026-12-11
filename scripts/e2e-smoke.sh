@@ -232,6 +232,24 @@ assert_status_eq() {
     fi
 }
 
+assert_not_all_rejected() {
+    # assert_not_all_rejected <status.json path>
+    # Same arithmetic as agents.triager._status_verdict (#1706).
+    if "$PYTHON_BIN" -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = int(d.get("rejected_count") or 0)
+a = int(d.get("accepted_count") or d.get("committed_count") or 0) - int(d.get("source_suites_passed") or 0)
+f = int(d.get("flagged_count") or 0)
+sys.exit(1 if r > 0 and a + f == 0 else 0)
+' "$1"; then
+        log_dim "  ✓ not all tests rejected"
+    else
+        log_fail "  triaged, but every generated test was rejected (product_failed)"
+        return 1
+    fi
+}
+
 run_or_say() {
     # run_or_say <description> <command...>
     # In dry-run mode just prints what would run.
@@ -319,6 +337,7 @@ scenario_3_handover_progression() {
         return 0
     fi
     assert_status_eq "$spec_dir/status.json" "triaged" || return 1
+    assert_not_all_rejected "$spec_dir/status.json" || return 1
     log_pass "pipeline reached status=triaged"
 }
 

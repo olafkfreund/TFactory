@@ -50,14 +50,16 @@ interface Props {
  * Used to colour the badge in each row.
  *
  * Buckets:
- *   - success: evaluated, triaged
+ *   - success: evaluated, triaged (unless the outcome is failure)
  *   - active:  planning, generating, evaluating, triaging, in-flight
- *   - error:   *_failed, stuck, stalled, replan_needed
+ *   - error:   *_failed, stuck, stalled, replan_needed, triaged with outcome failure
  *   - empty:   *_empty
  *   - default: pending / unknown → gray
  */
-export function statusColor(status: string | null): string {
+export function statusColor(status: string | null, outcome?: string | null): string {
   if (!status) return 'gray';
+  // all-reject and other failed triages: the envelope says failure (#1706)
+  if (status === 'triaged' && outcome === 'failure') return 'red';
   if (status === 'triaged' || status === 'evaluated') return 'green';
   if (
     status.endsWith('_failed') ||
@@ -92,8 +94,8 @@ const ACCENT_CLASSES: Record<string, string> = {
   yellow: 'bg-warning', gray: 'bg-border',
 };
 
-function StatusBadge({ status }: { status: string | null }) {
-  const color = statusColor(status);
+function StatusBadge({ status, outcome }: { status: string | null; outcome?: string | null }) {
+  const color = statusColor(status, outcome);
   const cls = BADGE_CLASSES[color] || BADGE_CLASSES.gray;
   const live = color === 'blue'; // in-flight → breathing dot
   return (
@@ -200,7 +202,7 @@ export function TFactoryTaskList({ onSelectTask, fetchFn, pollMs = 5000 }: Props
       </div>
 
       {tasks.map((task) => {
-        const color = statusColor(task.status);
+        const color = statusColor(task.status, task.outcome);
         const rel = formatRelativeTime(task.updated_at);
         return (
           <button
@@ -230,7 +232,7 @@ export function TFactoryTaskList({ onSelectTask, fetchFn, pollMs = 5000 }: Props
             </span>
             {/* status */}
             <span className="w-[120px] shrink-0">
-              <StatusBadge status={task.status} />
+              <StatusBadge status={task.status} outcome={task.outcome} />
             </span>
             {/* phase — mono chip, the data plane */}
             <span className="hidden w-[200px] shrink-0 md:block">

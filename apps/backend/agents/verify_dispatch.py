@@ -65,16 +65,22 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from time import time as _wall_time
+from types import EllipsisType
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from agents import completion_outbox
-from agents.workspace_status import TERMINAL_STATUSES, read_status, write_status_patch
+from agents.workspace_status import (
+    TERMINAL_STATUSES,
+    worker_ref_lock,
+    write_status_patch,
+)
 from core.file_utils import write_json_atomic
 from tools.runners import job_dispatch
 
@@ -98,6 +104,9 @@ RECONCILE_BY = job_dispatch.RECONCILE_BY
 
 _INPOD = "inpod"
 _KUBEJOB = "kubejob"
+_ATTEMPT_ANNOTATION = "factory.io/verify-attempt"
+_CREATE_REQUEST_SECONDS = 30
+_CREATE_GRACE_SECONDS = 60
 
 # Verify orchestration entrypoint the Job runs (see agents/verify_pipeline.py).
 _VERIFY_MODULE = "agents.verify_pipeline"
@@ -977,6 +986,14 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         )
         return None
 
+    try:
+        async with _store_for(store) as (s, _owned):
+            previous = await s.get(job_id)
+        baseline = await asyncio.to_thread(_pack_baseline, spec_dir)
+    except Exception as exc:
+        raise VerifyWorkspacePackError(
+            "verify ownership unreadable (failure_kind=environment)"
+        ) from exc
     workspace_uri = await asyncio.to_thread(
         _pack_workspace_for,
         job_id=job_id,
@@ -987,12 +1004,21 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
     )
     if workspace_uri is None:
         reason = "verify workspace pack failed (failure_kind=environment)"
-        await _fail_unpacked_dispatch(job_id, spec_dir, correlation_key, store, reason)
+        try:
+            await _fail_unpacked_dispatch(
+                job_id, spec_dir, correlation_key, store, reason, baseline, previous
+            )
+        except Exception as exc:
+            # An uncertain ownership check cannot authorize an in-pod fallback.
+            raise VerifyWorkspacePackError(reason) from exc
         raise VerifyWorkspacePackError(reason)
 
     namespace = getattr(sandbox, "namespace", "factory")
     name = verify_job_name(job_id)
+    create_pending_until = _wall_time() + _CREATE_GRACE_SECONDS
     worker_ref = {
+        "dispatch_id": uuid4().hex,
+        "create_pending_until": create_pending_until,
         "kind": "k8s-job",
         "namespace": namespace,
         "job_name": name,
@@ -1010,17 +1036,6 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         "workspace_uri": workspace_uri,
         "project_dir": str(project_dir),
     }
-
-    # Record the queued row + worker_ref BEFORE applying the Job, so a reaper can
-    # find an orphan even if the apply is interrupted (the row, not the cluster,
-    # is the source of truth — concurrency-conventions.md §3).
-    await _record_dispatch(
-        job_id,
-        correlation_key=correlation_key,
-        worker_ref=worker_ref,
-        store=store,
-    )
-    await asyncio.to_thread(_record_spec_worker_ref, spec_dir, worker_ref)
 
     # Build the verify-orchestration manifest from the sandbox coordinates and
     # apply it. The manifest carries the dedicated SA + JOB_ID/CORRELATION_KEY/
@@ -1053,11 +1068,35 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         spec_subpath,
         project_subpath,
     )
-    _mark_spec_verifying(spec_dir)
+    manifest["metadata"]["annotations"][_ATTEMPT_ANNOTATION] = worker_ref["dispatch_id"]
     try:
-        await _apply_verify_job(manifest, namespace, apply_fn=apply_fn)
+        await _record_dispatch(
+            job_id,
+            spec_dir=spec_dir,
+            correlation_key=correlation_key,
+            worker_ref=worker_ref,
+            previous=previous,
+            previous_workspace=baseline[0],
+            store=store,
+        )
+        await asyncio.to_thread(_mark_spec_verifying, spec_dir, worker_ref)
+    except Exception as exc:
+        raise VerifyWorkspacePackError(
+            "verify ownership registration failed (failure_kind=environment)"
+        ) from exc
+    if _wall_time() + _CREATE_REQUEST_SECONDS >= create_pending_until:
+        raise VerifyWorkspacePackError(
+            "verify ownership registration exhausted the Job create window"
+        )
+    try:
+        async with asyncio.timeout(_CREATE_REQUEST_SECONDS):
+            await _apply_verify_job(manifest, namespace, apply_fn=apply_fn)
+    except TimeoutError:
+        # Kubernetes may have accepted the create without returning a response.
+        # Let the reconciler observe this attempt before it can start another.
+        _log.warning("[verify-dispatch] create outcome unknown for Job %s", name)
     except Exception:  # noqa: BLE001 — apply gap must not strand: fall back in-pod
-        _unmark_spec_verifying(spec_dir)
+        await asyncio.to_thread(_unmark_spec_verifying, spec_dir, worker_ref)
         _log.warning(
             "[verify-dispatch] apply of verify Job %s failed; caller should fall "
             "back to in-pod (the queued row will advance with the same job_id)",
@@ -1251,55 +1290,95 @@ def _import_sqlalchemy_async() -> Any:
     return importlib.import_module("sqlalchemy.ext.asyncio")
 
 
-async def _record_dispatch(
+async def _record_dispatch(  # noqa: PLR0913 - dispatch coordinates and pre-pack ownership
     job_id: str,
     *,
+    spec_dir: Path,
     correlation_key: str | int | None,
     worker_ref: dict[str, Any],
+    previous: dict[str, Any] | None,
+    previous_workspace: dict[str, Any] | None,
     store: Any = None,
 ) -> None:
-    """Write the queued row + Job worker_ref. Best-effort (never breaks dispatch)."""
-    try:
-        async with _store_for(store) as (s, _owned):
-            await s.enqueue(job_id, correlation_key=correlation_key)
-            await s.update_status(
-                job_id,
-                service_status="queued",
-                has_verdict=False,
-                worker_ref=worker_ref,
-            )
-    except Exception:  # noqa: BLE001 — durable tracking must never break dispatch
-        _log.warning(
-            "[verify-dispatch] failed to record dispatch for job_id=%s (continuing)",
+    """Register each owner conditionally and verify both receipts before apply."""
+    ref_path = spec_dir / SPEC_WORKER_REF_FILE
+    async with _store_for(store) as (s, _owned):
+        await s.enqueue(job_id, correlation_key=correlation_key)
+        await s.update_status(
             job_id,
-            exc_info=True,
+            service_status="queued",
+            has_verdict=False,
+            worker_ref=worker_ref,
+            expected_worker_ref=previous["worker_ref"] if previous else None,
         )
+        try:
+            await asyncio.to_thread(
+                _record_spec_worker_ref,
+                spec_dir,
+                worker_ref,
+                expected=previous_workspace,
+            )
+            workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
+            queued = await s.get(job_id)
+            if (
+                workspace != worker_ref
+                or not queued
+                or queued["worker_ref"] != worker_ref
+                or queued["lifecycle_state"] != "queued"
+            ):
+                raise ValueError("verify ownership superseded")
+        except Exception:
+            reason = "verify ownership registration failed (failure_kind=environment)"
+            if previous_workspace is None and (
+                previous is None or previous["worker_ref"] is None
+            ):
+                pending = await _stage_publication(
+                    job_id, worker_ref, reason, registration_failure=True
+                )
+                await _finish_orphan_retry(s, pending)
+            else:
+                await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
+            raise
 
 
-async def _fail_unpacked_dispatch(
+async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and ownership snapshot
     job_id: str,
     spec_dir: Path,
     correlation_key: str | int | None,
     store: Any,
     reason: str,
+    baseline: tuple[dict[str, Any] | None, dict[str, Any] | None],
+    previous: dict[str, Any] | None,
 ) -> None:
-    """Record an unstaged verify as an environment failure without applying a Job."""
+    """Record a pack failure only for the original workspace and durable owner."""
+    ref, status = baseline
+    expected_ref = ref if ref and ref.get("job_id") == job_id else None
+    if (
+        not isinstance(status, dict)
+        or not isinstance(status.get("status"), str)
+        or not status["status"]
+        or status["status"] in _SPEC_TERMINAL_STATUSES
+        or (ref is not None and not _valid_workspace_ref(ref))
+        or (previous["worker_ref"] if previous else None) != expected_ref
+        or await asyncio.to_thread(_pack_baseline, spec_dir) != baseline
+    ):
+        return
     record = {"worker_ref": {"spec_dir": str(spec_dir)}}
-    try:
-        async with _store_for(store) as (s, _owned):
-            await s.enqueue(job_id, correlation_key=correlation_key)
-            await s.update_status(job_id, service_status="queued", has_verdict=False)
-            await s.mark_stuck(job_id, reason)
-    except Exception:  # noqa: BLE001 - still fail the spec when the store is down
-        _log.warning(
-            "[verify-dispatch] could not record pack failure for job_id=%s",
+    async with _store_for(store) as (s, _owned):
+        await s.enqueue(job_id, correlation_key=correlation_key)
+        rec = await s.mark_stuck(
             job_id,
-            exc_info=True,
+            reason,
+            expected_worker_ref=expected_ref,
+            prior_terminal=previous if is_terminal_record(previous) else None,
         )
+        if rec is None:
+            return  # The original row became terminal or changed owner.
     await asyncio.to_thread(
         _mark_spec_reaped,
         record,
         reason,
+        pack_baseline=baseline,
         phase="verify_workspace_pack_failed",
         verify="not_run",
         failure_kind="environment",
@@ -1313,70 +1392,68 @@ SPEC_WORKER_REF_FILE = "worker_ref.json"
 _PACKED_COMPLETIONS = ".packed-verify-completions"
 
 
-@contextmanager
-def _worker_ref_lock(spec_dir: Path) -> Iterator[None]:
-    import fcntl  # noqa: PLC0415 - Linux control-plane path only
+def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
+    def may_mark(status: dict[str, Any]) -> bool:
+        if _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE) != ref:
+            raise ValueError("verify ownership changed before Job creation")
+        return status.get("status") == "generated"
 
-    with (spec_dir / ".worker_ref.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    write_status_patch(
+        spec_dir,
+        "verify_dispatch",
+        condition=may_mark,
+        status="evaluating",
+        phase="verify_job_running",
+    )
 
 
-def _mark_spec_verifying(spec_dir: Path) -> None:
-    """Expose an in-flight verify Job to status readers before applying it."""
+def _unmark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
+    write_status_patch(
+        spec_dir,
+        "verify_dispatch",
+        condition=lambda status: (
+            status.get("phase") == "verify_job_running"
+            and status.get("status") == "evaluating"
+            and _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE) == ref
+        ),
+        status="generated",
+        phase="gen_functional_complete",
+    )
+
+
+def _read_spec_worker_ref(path: Path) -> dict[str, Any] | None:
     try:
-        # shortcut: read-then-write, not atomic; a reaper write in that window
-        # is the same hazard every status writer has, accepted (see spec 1631).
-        if read_status(spec_dir).get("status") == "generated":
-            write_status_patch(
-                spec_dir,
-                "verify_dispatch",
-                status="evaluating",
-                phase="verify_job_running",
-            )
-    except (OSError, ValueError):
-        _log.warning(
-            "[verify-dispatch] could not mark %s verifying", spec_dir, exc_info=True
-        )
+        ref = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(ref, dict):
+        raise ValueError("invalid workspace worker reference")
+    return ref
 
 
-def _unmark_spec_verifying(spec_dir: Path) -> None:
-    """Restore the in-pod starting state after a failed Job apply."""
-    try:
-        if read_status(spec_dir).get("phase") == "verify_job_running":
-            write_status_patch(
-                spec_dir,
-                "verify_dispatch",
-                status="generated",
-                phase="gen_functional_complete",
-            )
-    except (OSError, ValueError):
-        _log.warning("[verify-dispatch] could not restore %s", spec_dir, exc_info=True)
+def _pack_baseline(
+    spec_dir: Path,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    with worker_ref_lock(spec_dir):
+        ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
+        try:
+            status = json.loads((spec_dir / "status.json").read_text())
+        except FileNotFoundError:
+            status = None
+        return ref, status
 
 
-def _record_spec_worker_ref(spec_dir: Path, worker_ref: dict[str, Any]) -> None:
-    """Echo the Job coordinates into the spec workspace for the #95 watchdog (#1173).
-
-    The liveness sweep is a plain filesystem walk: it is handed a spec dir with no
-    store handle, no event loop and no job_id, which is exactly why the
-    ``job_active`` corroboration added for #1173 stayed inert after it landed --
-    the sweep had no way to NAME the Job it was supposed to ask about, so it kept
-    calling ``check_and_mark`` with the parameter defaulted to ``None`` and spec
-    170 was false-stalled all over again. Dispatch is the one moment where the
-    spec dir and the Job name are both in hand, so it writes the pair down.
-
-    Best-effort by design: a workspace we cannot write simply leaves the sweep on
-    its old timestamp-only verdict, and must never break the dispatch itself.
-    """
-    try:
-        with _worker_ref_lock(spec_dir):
-            write_json_atomic(spec_dir / SPEC_WORKER_REF_FILE, worker_ref)
-    except OSError:
-        _log.warning(
-            "[verify-dispatch] could not record worker_ref in %s (continuing)",
-            spec_dir,
-            exc_info=True,
-        )
+def _record_spec_worker_ref(
+    spec_dir: Path,
+    worker_ref: dict[str, Any],
+    *,
+    expected: dict[str, Any] | None | EllipsisType = ...,
+) -> None:
+    path = spec_dir / SPEC_WORKER_REF_FILE
+    with worker_ref_lock(spec_dir):
+        if expected is not ... and _read_spec_worker_ref(path) != expected:
+            raise ValueError("workspace ownership changed during registration")
+        write_json_atomic(path, worker_ref)
 
 
 # ── Reconcile + reap (control plane, by polling Postgres) ────────────────────
@@ -1418,13 +1495,15 @@ def is_terminal_record(record: dict[str, Any] | None) -> bool:
     return record.get("lifecycle_state") in TERMINAL_STATES
 
 
-async def reap_if_orphaned(
+async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
     job_id: str,
     *,
+    expected_worker_ref: dict[str, Any],
     job_exists: bool,
     job_active: bool,
     job_succeeded: bool = False,
     store: Any = None,
+    data_root: str | None = None,
 ) -> dict[str, Any] | None:
     """Reaper: mark a vanished / deadline-exceeded verify Job ``stuck`` (#464).
 
@@ -1440,11 +1519,6 @@ async def reap_if_orphaned(
     wins). Returns the updated record, or ``None`` when no reap was needed / the
     store is unavailable.
     """
-    record = await reconcile_verify_job(job_id, store=store)
-    if record is None:
-        return None
-    if is_terminal_record(record):
-        return None  # the Job (or a prior reap) already wrote a terminal state
     if job_exists and job_active:
         return None  # still running — nothing to reap
 
@@ -1471,59 +1545,139 @@ async def reap_if_orphaned(
             "lanes pending, no verdict (#464)"
         )
     try:
+        pending = None
+        if not job_succeeded and expected_worker_ref.get("spec_dir"):
+            pending = await _stage_publication(
+                job_id, expected_worker_ref, reason, data_root=data_root
+            )
         async with _store_for(store) as (s, _owned):
-            rec: dict[str, Any] | None = await s.mark_stuck(job_id, reason)
-    except Exception:  # noqa: BLE001
+            rec: dict[str, Any] | None = await s.mark_stuck(
+                job_id, reason, expected_worker_ref=expected_worker_ref
+            )
+            if pending is not None:
+                await _finish_orphan_retry(s, pending)
+            return rec
+    except Exception:  # noqa: BLE001 - keep the reconcile loop running
         _log.warning(
             "[verify-dispatch] reap failed for job_id=%s", job_id, exc_info=True
         )
         return None
-    # Marking the row is not enough: every reader that asks "is this spec done?"
-    # reads status.json, so a reaped row with an untouched workspace still looks
-    # busy forever (#767). Observed on spec 008: row reapable, status.json stuck
-    # on `evaluating` 87 minutes after the Job was killed at its deadline and
-    # GC'd. Best-effort — a workspace we cannot write must never break the reap.
-    # #1014: only a Job that DIED speaks for the spec. One that exited 0 has
-    # handed off, so writing `failed` into the shared status.json would fail a
-    # run that is still going — the row is per-Job, the spec is per-run.
-    if not job_succeeded:
-        # Off the loop: the completion notify inside is a blocking POST (#1366).
-        await asyncio.to_thread(_mark_spec_reaped, record, reason)
-    return rec
+
+
+_ORPHAN_RETRIES = ".orphan-verify-publications"
+
+
+async def _stage_publication(
+    job_id: str,
+    ref: dict[str, Any],
+    reason: str,
+    *,
+    data_root: str | None = None,
+    registration_failure: bool = False,
+) -> Path:
+    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason}
+    if registration_failure:
+        receipt["registration_failure"] = True
+    key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
+    path = (
+        Path(data_root or _control_plane_data_root()) / _ORPHAN_RETRIES / f"{key}.json"
+    )
+    await asyncio.to_thread(_stage_orphan_retry, path, receipt)
+    return path
+
+
+def _stage_orphan_retry(path: Path, receipt: dict[str, Any]) -> None:
+    """Persist the receipt and its directory entries before the SQL commit."""
+    write_json_atomic(path, receipt)
+    for entry in (path, path.parent, path.parent.parent):
+        fd = os.open(entry, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+async def _finish_orphan_retry(store: Any, path: Path) -> None:
+    try:
+        pending = json.loads(await asyncio.to_thread(path.read_text))
+        rec = await store.get(pending["job_id"])
+        if rec and rec["worker_ref"] == pending["worker_ref"]:
+            state = rec["lifecycle_state"]
+            registration = pending.get("registration_failure") is True
+            if state not in TERMINAL_STATES:
+                if not registration:
+                    return  # The staging replica may still be awaiting its SQL CAS.
+                rec = await store.mark_stuck(
+                    pending["job_id"],
+                    pending["reason"],
+                    expected_worker_ref=pending["worker_ref"],
+                )
+                if rec is None:
+                    return  # Re-read the winning transition on the next sweep.
+                state = rec["lifecycle_state"]
+            if state == "stuck" and rec["error"] == pending["reason"]:
+                await asyncio.to_thread(
+                    _mark_spec_reaped,
+                    rec,
+                    pending["reason"],
+                    allow_absent=registration,
+                )
+        await asyncio.to_thread(path.unlink, missing_ok=True)
+    except Exception:  # noqa: BLE001 - retain the receipt on store failures
+        _log.warning(
+            "[verify-dispatch] orphan publication pending at %s", path, exc_info=True
+        )
+
+
+def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
+    fields = ["job_name", "namespace", "job_id", "spec_dir"]
+    if "dispatch_id" in ref:
+        fields.append("dispatch_id")
+    return ref.get("kind") == "k8s-job" and all(
+        isinstance(ref.get(key), str) and ref[key].strip() for key in fields
+    )
 
 
 def _mark_spec_reaped(
     record: dict[str, Any],
     reason: str,
     *,
+    pack_baseline: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
+    allow_absent: bool = False,
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
-    """Write a terminal status into the reaped Job's workspace, if we can find it."""
-    ref = record.get("worker_ref") or {}
-    spec_dir = ref.get("spec_dir") if isinstance(ref, dict) else None
-    if not spec_dir:
-        return  # pre-#767 row: no workspace recorded, nothing to write
-    path = Path(spec_dir) / "status.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        if data.get("status") in _SPEC_TERMINAL_STATUSES:
-            return  # the Job wrote its own verdict first — never overwrite it
-        data["status"] = "failed"
-        data["phase"] = phase
-        data["reaped_reason"] = reason
-        data.update(extra)
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        _log.warning("[verify-dispatch] reaped spec %s: %s", spec_dir, reason)
-        from agents.workspace_status import notify_terminal  # noqa: PLC0415
+    from agents.workspace_status import notify_terminal  # noqa: PLC0415 - event seam
 
-        notify_terminal(Path(spec_dir))
-    except (OSError, ValueError):
-        _log.warning(
-            "[verify-dispatch] could not mark spec %s reaped", spec_dir, exc_info=True
-        )
+    ref = record["worker_ref"]
+    spec_dir = Path(ref["spec_dir"])
+    with worker_ref_lock(spec_dir):
+        current = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
+        if pack_baseline is not None:
+            if current != pack_baseline[0]:
+                return
+        elif not (allow_absent and current is None):
+            if current is None or not _valid_workspace_ref(current):
+                raise ValueError(
+                    "missing or ambiguous workspace ownership for orphan publication"
+                )
+            if current != ref or ref["job_id"] != record.get("job_id"):
+                return
+        path = spec_dir / "status.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("status"), str)
+            or not data["status"]
+        ):
+            raise ValueError("invalid workspace status for orphan publication")
+        if pack_baseline is not None and data != pack_baseline[1]:
+            return
+        if data["status"] in _SPEC_TERMINAL_STATUSES:
+            return
+        data.update(status="failed", phase=phase, reaped_reason=reason, **extra)
+        write_json_atomic(path, data)
+    notify_terminal(spec_dir, data)
 
 
 # ── Control-plane reconcile + reap loop (wired into the app lifespan) ──────────
@@ -1552,6 +1706,7 @@ async def _probe_job(
     *,
     probe_fn: Any = None,
     expected_job_id: str | None = None,
+    expected_dispatch_id: str | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return ``(job_exists, job_active, job_succeeded)``. Fail-safe.
 
@@ -1612,7 +1767,11 @@ async def _probe_job(
             exc_info=True,
         )
         return True, True, False
-    if expected_job_id is not None and job_dispatch.job_owner(job) != expected_job_id:
+    annotations = getattr(getattr(job, "metadata", None), "annotations", None) or {}
+    if expected_job_id is not None and (
+        job_dispatch.job_owner(job) != expected_job_id
+        or annotations.get(_ATTEMPT_ANNOTATION) != expected_dispatch_id
+    ):
         _log.warning(
             "[verify-dispatch] job ownership mismatch for suffix %s (leaving row active)",
             _short(expected_job_id),
@@ -1663,7 +1822,9 @@ async def restore_packed_workspaces_once(
             durable_ref = record.get("worker_ref")
             if (
                 not isinstance(durable_ref, dict)
-                or not ref.get("spec_dir")
+                or ("dispatch_id" in ref and durable_ref != ref)
+                or durable_ref.get("dispatch_id") != ref.get("dispatch_id")
+                or ref.get("spec_dir") != str(spec_dir)
                 or durable_ref.get("spec_dir") != ref["spec_dir"]
                 or durable_ref.get("workspace_uri") != ref["workspace_uri"]
             ):
@@ -1702,85 +1863,99 @@ def _restore_current_packed_spec(
 ) -> bool | None:
     from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
-    with _worker_ref_lock(spec_dir):
-        # The filesystem walk and durable lookup may predate a redispatch.
-        current = json.loads((spec_dir / SPEC_WORKER_REF_FILE).read_text())
-        if current != ref:
-            return False
-        job_id = ref["job_id"]
-        event_id = str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))
-        root = Path(data_root)
-        retry = (
-            root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{event_id}.json"
-        )
-        if retry.exists():
-            return None  # evidence was copied; the publication sweep owns the retry
-        return vw.restore_spec_from_workspace(
-            spec_dir=spec_dir,
-            project_dir=Path(ref.get("project_dir") or spec_dir / ".worktree"),
+    job_id = ref["job_id"]
+    event_id = str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))
+    root = Path(data_root)
+    retry = root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{event_id}.json"
+    if retry.exists():
+        return None  # evidence was copied; the publication sweep owns the retry
+    return vw.restore_spec_from_workspace(
+        spec_dir=spec_dir,
+        project_dir=Path(ref.get("project_dir") or spec_dir / ".worktree"),
+        job_id=job_id,
+        uri=ref["workspace_uri"],
+        data_root=data_root,
+        expected_ref=ref,
+        retry=retry,
+        stage_completion=partial(
+            _stage_packed_completion,
+            retry=retry,
+            ref=ref,
             job_id=job_id,
-            uri=ref["workspace_uri"],
-            data_root=data_root,
-            enqueue_completion=partial(
-                _enqueue_packed_completion,
-                retry=retry,
-                job_id=job_id,
-                job_succeeded=job_succeeded,
-            )
-            if publish
-            else None,
+            job_succeeded=job_succeeded,
         )
+        if publish
+        else None,
+    )
 
 
-def _enqueue_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordinates
+def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordinates
     src: Path,
     status: dict[str, Any],
     copied: int,
     *,
     retry: Path,
+    ref: dict[str, Any],
     job_id: str,
     job_succeeded: bool,
-) -> None:
+) -> Callable[[], bool] | None:
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
         src, status, event_id=retry.stem, job_succeeded=job_succeeded
     )
     if envelope is None:
-        return
+        return None
+    pending = {"job_id": job_id, "worker_ref": ref, "files": copied, "event": envelope}
+    write_json_atomic(retry, pending)
+    return partial(_deliver_packed_completion, retry, Path(ref["spec_dir"]), pending)
+
+
+def _deliver_packed_completion(
+    path: Path, spec_dir: Path, pending: dict[str, Any]
+) -> bool:
+    from agents import verify_workspace as vw  # noqa: PLC0415 - packed only
+
+    completion_outbox.enqueue(pending["event"], if_absent=True)
+    job_id = pending["job_id"]
+    restored = False
     try:
-        completion_outbox.enqueue(dict(envelope), if_absent=True)
-    except OSError:
-        # A new Job can replace worker_ref before the outbox is writable again.
-        write_json_atomic(retry, {"job_id": job_id, "files": copied, "event": envelope})
-        raise
+        with worker_ref_lock(spec_dir):
+            if json.loads(path.read_text()) != pending:
+                return False
+            ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
+            if (
+                ref is not None
+                and ref == pending.get("worker_ref")
+                and ref.get("job_id") == job_id
+                and vw.restore_outcome(spec_dir, job_id) is None
+            ):
+                vw._write_sentinel(
+                    spec_dir, job_id=job_id, restored=True, files=pending["files"]
+                )
+                restored = True
+            path.unlink()
+    except FileNotFoundError:
+        if (
+            not spec_dir.exists()
+            and path.exists()
+            and json.loads(path.read_text()) == pending
+        ):
+            path.unlink(missing_ok=True)
+    return restored
 
 
 def _retry_packed_completions(data_root: Path) -> int:
-    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
-
     retry_root = data_root / _PACKED_COMPLETIONS
     restored = 0
     for path in retry_root.glob("workspaces/*/specs/*/*.json"):
         spec_dir = data_root / path.relative_to(retry_root).parent
         try:
-            try:
-                pending = json.loads(path.read_text())
-            except FileNotFoundError:
-                continue  # another sweep already queued it
-            job_id = pending["job_id"]
-            completion_outbox.enqueue(pending["event"], if_absent=True)
-            with suppress(FileNotFoundError), _worker_ref_lock(spec_dir):
-                ref = json.loads((spec_dir / SPEC_WORKER_REF_FILE).read_text())
-                if (
-                    ref.get("job_id") == job_id
-                    and vw.restore_outcome(spec_dir, job_id) is None
-                ):
-                    vw._write_sentinel(
-                        spec_dir, job_id=job_id, restored=True, files=pending["files"]
-                    )
-                    restored += 1
-            path.unlink(missing_ok=True)
+            restored += _deliver_packed_completion(
+                path, spec_dir, json.loads(path.read_text())
+            )
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError, KeyError):
             _log.warning(
                 "[verify-dispatch] completion retry failed for %s",
@@ -1841,6 +2016,10 @@ async def reconcile_and_reap_once(
     reaped = 0
     try:
         async with _store_for(store) as (s, _owned):
+            root = data_root or _control_plane_data_root()
+            retries = Path(root) / _ORPHAN_RETRIES
+            for path in await asyncio.to_thread(lambda: list(retries.glob("*.json"))):
+                await _finish_orphan_retry(s, path)
             rows = await s.recover_in_flight()
             for rec in rows:
                 if not _is_k8s_job_ref(rec):
@@ -1849,22 +2028,38 @@ async def reconcile_and_reap_once(
                 if not job_id:
                     continue
                 ref = rec.get("worker_ref") or {}
-                namespace = ref.get("namespace") or "factory"
-                job_name = ref.get("job_name") or verify_job_name(job_id)
+                namespace = ref.get("namespace")
+                job_name = ref.get("job_name")
+                if not job_name or ref.get("job_id", job_id) != job_id:
+                    continue
+                if not namespace and "dispatch_id" in ref:
+                    continue
                 # Reconcile first: a terminal row the Job already wrote wins.
                 if is_terminal_record(await reconcile_verify_job(job_id, store=s)):
                     continue
                 exists, active, succeeded = await _probe_job(
-                    namespace,
+                    namespace or "factory",
                     job_name,
                     probe_fn=probe_fn,
                     expected_job_id=job_id,
+                    expected_dispatch_id=ref.get("dispatch_id"),
                 )
+                if not exists and not namespace:
+                    continue  # A default-namespace 404 cannot locate a legacy Job.
+                pending_until = ref.get("create_pending_until")
+                if (
+                    not exists
+                    and isinstance(pending_until, (int, float))
+                    and _wall_time() < pending_until
+                ):
+                    continue
                 reaped_rec = await reap_if_orphaned(
                     job_id,
+                    expected_worker_ref=ref,
                     job_exists=exists,
                     job_active=active,
                     job_succeeded=succeeded,
+                    data_root=root,
                     store=s,
                 )
                 if reaped_rec is not None:
@@ -1872,7 +2067,7 @@ async def reconcile_and_reap_once(
             # After reconcile/reap, so a Job reaped `stuck` this tick is terminal.
             await restore_packed_workspaces_once(
                 s,
-                data_root or _control_plane_data_root(),
+                root,
                 publish_completion=publish_completion,
             )
     except Exception:  # noqa: BLE001 - a bad tick must not crash the loop
