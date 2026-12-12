@@ -140,6 +140,11 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - Step 1: the tests also replace `prompts_pkg.prompts.get_tfactory_planner_prompt` with a constant, so the fixture needs no prompt files; everything else in `run_planner` is real.
 - Step 1: the red run failed on the route's signature (`TypeError`), not on 404, because the tests call the route with the new `request` argument. The 404 itself was reproduced before the plan with a one-argument call on `origin/dev` (see the intent).
 - Step 2: the move is `spec_dir.rename(...)`, not `os.rename(...)` (ruff PTH104); it is the same single rename call, and the lost-race test replaces `Path.rename`.
+- Diff review F-a (D1 step 3): `stop_planner` answers `None` only when the task ended without an exception AND the status is past planning (not `pending`, `planning`, `planner_failed` or `failed`). A planner that ends unfinished after the cancel, by another error or by swallowing it, gets the stopped status and the answer `"stopped"`. The step 1 test for a swallowed cancel now expects a stop.
+- Diff review F-b (D3): a `stop_state` mark refuses the re-ingest only while a planner task for that spec is alive in this process (`planner.live_planner`); a mark left by a dead process is ignored.
+- Diff review F-c (D3): after the rename the moved-aside workspace's status is read again; if it is no longer a stopped attempt it is renamed back and the re-ingest answers 409. The rename alone decides only within one process.
+- `origin/dev` was merged in (a11acccb) after TFactory#1788 changed `task_control.py`; the diff against `dev` in that file is still two hunks, both in `create_spec_ingest_workspace`.
+- `intent/` is not added to `files:`: TFactory has no scope check among the PR's checks or workflows, and the merged #1787 plan lists none either.
 
 ## Evidence
 
@@ -148,6 +153,8 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - 2 red: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py` before the code change: 4 failed (three with `FileExistsError: spec_dir already exists`, `test_rerun_clears_stop_marks` on `'stopped_at' not in`), 49 passed.
 - 2: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py tests/test_stop_during_ingest.py`: 100 passed; `git diff origin/dev` on `task_control.py` shows two hunks, both inside `create_spec_ingest_workspace`.
 - PM2: checked pre-merge on CFactory dev 162d3b4 with a scratch test that reuses the fixtures of CFactory's `tests/test_card_stage_actions.py` and answers the stop path with 202 → outcome `stopped`, entry `stopped`, 1 passed. The relay confirms on any 2xx whose body does not say `success: false`, so a 202 counts as a 200; nothing stays `stopping`. Accepted as is, no CFactory change. The one cost: a resume while the planner is still unwinding gets 409 from TFactory.
+- r1 fixes red: `pytest tests/test_stop_during_ingest.py tests/test_spec_ingest_workspace.py` on ce2ddc60 with the new tests: 4 failed (`test_planner_that_swallows_the_cancel_is_stopped`, `test_cancel_that_surfaces_as_another_error_is_still_a_stop`, `test_reingest_ignores_a_pending_mark_left_by_a_dead_process`, `test_reingest_puts_back_a_workspace_that_moved_on_during_the_rename`).
+- r1 fixes: after merging `origin/dev`, the stop, ingest, rerun, planner, MCP authz and three other ingest test files: 248 passed; ratchet PASSED; `ruff format --check` clean.
 
 ## Review triage
 
@@ -159,3 +166,8 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - claude-plan r1 F5 the tests replaced run_planner whole => fixed (plan): only _run_session_with_retry is replaced, and a stand-in that catches CancelledError and returns covers D1 step 3
 - claude-plan r1 F6 hand-split task id and cockpit refresh => fixed (plan): one-line comment on why the split is safe; checked that the cockpit's pipeline view polls the task list, so no emit_task_status is added (D2)
 - claude-plan r1 F7 tiers => fixed (plan): no change, the tiers stand
+- claude-diff r1: 4 findings
+- claude-diff r1 F-a a cancel that ends as another error, or is swallowed, answered 404 and left the status at planning => fixed (6a1e8e28)
+- claude-diff r1 F-b stop_state cancel_pending survives a restart and blocks re-ingest for good => fixed (6a1e8e28)
+- claude-diff r1 F-c the rename cannot decide between processes => fixed (6a1e8e28)
+- claude-diff r1 F-d _clear_pending drops stop_state without the _is_stopped condition => rejected: the callback already passes condition=_is_stopped to write_status_patch; test_pending_mark_is_kept_when_the_status_moved_on, added in 6a1e8e28, passed before any code change
