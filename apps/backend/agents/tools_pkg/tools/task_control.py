@@ -812,14 +812,25 @@ def create_spec_ingest_workspace(
     if spec_dir.exists():
         from agents.workspace_status import read_status  # noqa: PLC0415
 
-        old = read_status(spec_dir)
-        # Only an attempt that IS stopped is replaced (#1785). stopped_at alone
-        # proves nothing: status writes merge keys, so it outlives a rerun.
-        replace_stopped = (
-            old.get("status") == "planner_failed"
-            and old.get("phase") == "stopped"
-            and not old.get("stop_state")
-        )
+        def _is_stopped(attempt: Path) -> bool:
+            # Only an attempt that IS stopped is replaced (#1785). stopped_at
+            # alone proves nothing: status writes merge keys, so it outlives a
+            # rerun.
+            old = read_status(attempt)
+            return (
+                old.get("status") == "planner_failed" and old.get("phase") == "stopped"
+            )
+
+        replace_stopped = _is_stopped(spec_dir)
+        if replace_stopped and read_status(spec_dir).get("stop_state"):
+            # cancel_pending counts only while that planner is alive in this
+            # process; after a restart the mark is stale and must not block.
+            try:
+                from agents.planner import live_planner  # noqa: PLC0415
+
+                replace_stopped = live_planner(spec_dir) is None
+            except ImportError:  # minimal venv: no planner can be running
+                pass
         if not replace_stopped:
             raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
@@ -892,8 +903,11 @@ def create_spec_ingest_workspace(
                 raise ValueError(f"task contract signature invalid: {codes}")
 
     if replace_stopped:
-        # One atomic rename decides between concurrent re-ingests; the target is
-        # outside specs/ so no listing sees a workspace that is being deleted.
+        # One rename, so two re-ingests in this process cannot both take the old
+        # workspace; the target is outside specs/ so no listing sees a workspace
+        # that is being deleted. Another process (a rerun) may have restarted
+        # the attempt since the check above, so the moved copy is checked again
+        # and put back if it is no longer a stopped one.
         import uuid  # noqa: PLC0415
 
         aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
@@ -902,6 +916,9 @@ def create_spec_ingest_workspace(
             spec_dir.rename(aside)
         except OSError as exc:
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
+        if not _is_stopped(aside):
+            aside.rename(spec_dir)
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
         shutil.rmtree(aside, ignore_errors=True)
 
     spec_dir.mkdir(parents=True, exist_ok=True)

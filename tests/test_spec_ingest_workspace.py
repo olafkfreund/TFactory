@@ -374,12 +374,64 @@ def test_reingest_refused_after_the_stopped_spec_moved_on(tmp_path: Path) -> Non
     assert marker.exists()
 
 
-def test_reingest_refused_while_cancel_is_pending(tmp_path: Path) -> None:
+def test_reingest_refused_while_the_cancelled_planner_still_runs(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from agents import planner
+
+    async def _run() -> None:
+        _ingest(tmp_path, _MARKDOWN)
+        marker = _mark(tmp_path, **_STOPPED, stop_state="cancel_pending")
+        live = asyncio.create_task(
+            asyncio.sleep(3600), name=f"planner:{_spec_dir(tmp_path)}"
+        )
+        planner._BG_PLANNER_TASKS.add(live)
+        try:
+            with pytest.raises(FileExistsError):
+                _ingest(tmp_path, _MARKDOWN)
+            assert marker.exists()
+        finally:
+            planner._BG_PLANNER_TASKS.discard(live)
+            live.cancel()
+
+    asyncio.run(_run())
+
+
+def test_reingest_ignores_a_pending_mark_left_by_a_dead_process(
+    tmp_path: Path,
+) -> None:
+    # After a restart no planner task exists; the mark must not block for good.
     _ingest(tmp_path, _MARKDOWN)
     marker = _mark(tmp_path, **_STOPPED, stop_state="cancel_pending")
+    _ingest(tmp_path, _MARKDOWN)
+    assert not marker.exists()
+
+
+def test_reingest_puts_back_a_workspace_that_moved_on_during_the_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another process restarted the attempt between the check and the rename.
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **_STOPPED)
+    real, calls = Path.rename, []
+
+    def _rename(self: Path, target: Path) -> Path:
+        moved = real(self, target)
+        if not calls:
+            status_file = Path(target) / "status.json"
+            status = json.loads(status_file.read_text())
+            status_file.write_text(json.dumps({**status, "status": "planning"}))
+        calls.append(target)
+        return moved
+
+    monkeypatch.setattr(Path, "rename", _rename)
     with pytest.raises(FileExistsError):
         _ingest(tmp_path, _MARKDOWN)
     assert marker.exists()
+    status = json.loads((_spec_dir(tmp_path) / "status.json").read_text())
+    assert status["status"] == "planning"
 
 
 def test_unusable_reingest_keeps_the_stopped_spec(tmp_path: Path) -> None:

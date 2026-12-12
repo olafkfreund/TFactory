@@ -166,7 +166,7 @@ async def test_planner_that_finished_first_is_not_stopped(
 
 
 @pytest.mark.asyncio
-async def test_planner_that_swallows_the_cancel_is_not_marked_stopped(
+async def test_planner_that_swallows_the_cancel_is_stopped(
     workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def _swallow(*_a: object, **_k: object) -> tuple[bool, object | None]:
@@ -179,11 +179,73 @@ async def test_planner_that_swallows_the_cancel_is_not_marked_stopped(
     spec_dir = workspace()
     task = await _start(monkeypatch, spec_dir, _swallow)
     try:
-        assert await planner.stop_planner(spec_dir) is None
+        # The planner ended without a plan because of the stop: it is stopped.
+        assert await planner.stop_planner(spec_dir) == "stopped"
         assert task.done() and not task.cancelled()
-        assert _status(spec_dir).get("phase") != "stopped"
+        assert _status(spec_dir)["phase"] == "stopped"
     finally:
         await _end(task)
+
+
+@pytest.mark.asyncio
+async def test_cancel_that_surfaces_as_another_error_is_still_a_stop(
+    workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SDK's cleanup can turn the cancel into a different exception.
+    async def _raises(*_a: object, **_k: object) -> tuple[bool, object | None]:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup failed") from None
+        return False, None
+
+    spec_dir = workspace()
+    task = await _start(monkeypatch, spec_dir, _raises)
+    answer = await execution.stop_task("proj:spec1", _REQUEST)
+    assert answer["message"] == "Planner stopped"
+    assert task.done() and not task.cancelled()
+    status = _status(spec_dir)
+    assert (status["status"], status["phase"]) == ("planner_failed", "stopped")
+
+
+@pytest.mark.asyncio
+async def test_planner_that_finished_its_plan_despite_the_cancel_is_not_stopped(
+    workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _plans(spec_dir: Path, *_a: object, **_k: object) -> tuple[bool, object]:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            planner._write_status_patch(spec_dir, status="planned", phase="done")
+        return False, None
+
+    spec_dir = workspace()
+    task = await _start(monkeypatch, spec_dir, _plans)
+    assert await planner.stop_planner(spec_dir) is None
+    assert task.done()
+    assert _status(spec_dir)["status"] == "planned"
+
+
+@pytest.mark.asyncio
+async def test_pending_mark_is_kept_when_the_status_moved_on(
+    workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _stubborn(*_a: object, **_k: object) -> tuple[bool, object | None]:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(3600)
+        return False, None
+
+    monkeypatch.setattr(planner, "_STOP_TIMEOUT_S", 0.05)
+    spec_dir = workspace()
+    task = await _start(monkeypatch, spec_dir, _stubborn)
+    await planner.stop_planner(spec_dir)
+    planner._write_status_patch(spec_dir, status="planning", phase="rerun")
+    await _end(task)
+    await asyncio.sleep(0)
+    # Not this stop's status any more: the callback leaves it alone.
+    assert _status(spec_dir)["stop_state"] == "cancel_pending"
 
 
 @pytest.mark.asyncio

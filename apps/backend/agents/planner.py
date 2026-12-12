@@ -1533,6 +1533,18 @@ def schedule_planner(
 _STOP_TIMEOUT_S = 30.0
 
 
+# Statuses a planner that did not produce a plan leaves behind.
+_UNFINISHED = frozenset({"pending", "planning", "planner_failed", "failed"})
+
+
+def live_planner(spec_dir: Path) -> asyncio.Task[Any] | None:
+    """The running background planner of ``spec_dir`` in THIS process, if any."""
+    name = f"planner:{spec_dir}"
+    return next(
+        (t for t in _BG_PLANNER_TASKS if t.get_name() == name and not t.done()), None
+    )
+
+
 def _is_stopped(status: dict[str, Any]) -> bool:
     return status.get("status") == "planner_failed" and status.get("phase") == "stopped"
 
@@ -1543,18 +1555,23 @@ async def stop_planner(spec_dir: Path) -> str | None:
     Returns ``"stopped"`` once the planner has unwound, ``"stopping"`` when it
     has not ended within ``_STOP_TIMEOUT_S`` (the status then carries
     ``stop_state: cancel_pending`` until it does), and ``None`` when no planner
-    is running for this spec or it ended on its own: the status is then the
-    planner's and nothing is written.
+    is running for this spec or it finished its plan before the cancel landed:
+    the status is then the planner's and nothing is written.
     """
-    name = f"planner:{spec_dir}"
-    task = next(
-        (t for t in _BG_PLANNER_TASKS if t.get_name() == name and not t.done()), None
-    )
+    task = live_planner(spec_dir)
     if task is None:
         return None
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)
-    if done and not task.cancelled():
+    # Only a planner that ended cleanly WITH a plan outran the stop. The agent
+    # session's cleanup can turn the cancel into another error, or swallow it;
+    # the spec is then left unfinished, and that is this stop's doing.
+    if (
+        done
+        and not task.cancelled()
+        and task.exception() is None
+        and _read_status(spec_dir).get("status") not in _UNFINISHED
+    ):
         return None
     _write_status_patch(
         spec_dir,
