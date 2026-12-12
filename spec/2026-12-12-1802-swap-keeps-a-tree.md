@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1802
 intent: intent/2026-12-12-1802-swap-keeps-a-tree.md
 ---
