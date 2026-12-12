@@ -106,6 +106,8 @@ class TriageReport:
     regenerated: tuple[dict[str, Any], ...] = ()
 
     source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    # #1647: files the correction declared as test changes.
+    test_changes: tuple[dict[str, Any], ...] = ()
 
     @property
     def accepted_count(self) -> int:
@@ -186,6 +188,7 @@ def build_report(
     delivery_error: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
+    test_changes: Sequence[dict[str, Any]] = (),
 ) -> TriageReport:
     """Construct a TriageReport from the Triager's commit-5 working set.
 
@@ -230,6 +233,7 @@ def build_report(
         delivery_error=delivery_error,
         regenerated=tuple(regenerated),
         source_suites=tuple(source_suites),
+        test_changes=tuple(test_changes),
     )
 
 
@@ -358,10 +362,17 @@ def render_json(report: TriageReport) -> str:
     }
     if report.source_suites:
         doc["source_suites"] = list(report.source_suites)
+    if report.test_changes:
+        doc["test_changes"] = list(report.test_changes)
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
 # ─── Markdown renderer ──────────────────────────────────────────────────
+
+
+def _md_text(value: Any, limit: int) -> str:
+    """Untrusted text on one Markdown line: no newlines or backticks, truncated."""
+    return " ".join(str(value or "").replace("`", " ").split())[:limit]
 
 
 def _signal_summary_line(c: TriageCandidate) -> str:
@@ -386,7 +397,21 @@ def _signal_summary_line(c: TriageCandidate) -> str:
     conf = summary.get("confidence")
     if isinstance(conf, (int, float)) and not isinstance(conf, bool):
         line += f", confidence={float(conf):.2f}"
+    line += _red_proof_suffix(c.verdict.get("red_proof"))
     return line
+
+
+def _red_proof_suffix(rp: Any) -> str:
+    """``, red_proof=...`` for a verdict stamped by the red-proof check (#1647)."""
+    if not isinstance(rp, dict):
+        return ""
+    label = rp.get("label", "?")
+    out = f", red_proof={label} (base {rp.get('base', '?')}, candidate {rp.get('candidate', '?')})"
+    if label == "passes_on_nothing":
+        out += " PROVES NOTHING"
+    elif label == "could_not_compare" and rp.get("reason"):
+        out += f": {rp['reason']}"
+    return out
 
 
 def _intent_label(decisions: dict, test_id: str) -> str:
@@ -561,6 +586,11 @@ def render_markdown(report: TriageReport) -> str:
             f"`{replacement}` ({row['outcome']})"
         )
         regenerated_lines.append(f"{line} — {reason}" if reason else line)
+    test_change_lines = [
+        f"- `{_md_text(t.get('file'), 200)}` — {_md_text(t.get('why'), 200)}"
+        for t in report.test_changes
+        if isinstance(t, dict)
+    ]
     collisions_body = "\n".join(
         f"- **{coll.kind}**: kept `{coll.representative.test_id}`, "
         f"dropped {', '.join(f'`{d.test_id}`' for d in coll.dropped)}"
@@ -612,6 +642,11 @@ def render_markdown(report: TriageReport) -> str:
         *(
             [_section("Discarded (test contradicts spec)", "\n".join(discarded_lines))]
             if discarded_lines
+            else []
+        ),
+        *(
+            [_section("Tests changed by the correction", "\n".join(test_change_lines))]
+            if test_change_lines
             else []
         ),
         _section("Regenerated tests", "\n".join(regenerated_lines)),

@@ -1455,6 +1455,7 @@ def _render_and_write_report(
     delivery_error: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
+    test_changes: Sequence[dict[str, Any]] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1489,6 +1490,7 @@ def _render_and_write_report(
         delivery_error=delivery_error,
         regenerated=regenerated,
         source_suites=source_suites,
+        test_changes=test_changes,
     )
     findings_dir = spec_dir / "findings"
     findings_dir.mkdir(parents=True, exist_ok=True)
@@ -1904,6 +1906,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             return False
         verdicts = verdicts_doc.get("verdicts") or []
         regenerated = _regenerated_entries(verdicts_doc)
+        raw_changes = verdicts_doc.get("test_changes")
+        test_changes = (
+            [t for t in raw_changes if isinstance(t, dict)]
+            if isinstance(raw_changes, list)
+            else []
+        )
         # RFC-0006 #75 VAL-3 lane + #650 dependency review (6th verdict
         # signal) — both best-effort side-effects recorded to findings/ before
         # the verification block / completion envelope are read.
@@ -1973,6 +1981,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             delivery_error=delivery_error,
             regenerated=regenerated,
             source_suites=source_suites,
+            test_changes=test_changes,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).

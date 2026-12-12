@@ -193,3 +193,20 @@ def test_record_cycle_mixed_numeric_and_string_ids(tmp_path) -> None:
     data = _source(tmp_path)
     assert data["last_failure_signature"] == [123, "t_bad"]
     assert data["round1_ledger"]["failing"] == ["123", "t_bad"]
+
+
+def test_record_cycle_clears_handback_and_guard_base_sha(tmp_path) -> None:
+    """F2 (#1647 r4): advancing a cycle clears both handback_sha and guard_base_sha."""
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    _seed_source(
+        tmp_path,
+        source_sha=sha_b,
+        handback_sha=sha_a,
+        guard_base_sha=sha_a,
+    )
+    record_cycle(tmp_path, cycle=1, failure_signature={"t_bad"})
+    data = _source(tmp_path)
+    assert data["source_sha"] == sha_b
+    assert "handback_sha" not in data
+    assert "guard_base_sha" not in data
