@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1797
 spec: spec/2026-12-12-1797-handback-git-auth.md
 tiers:
