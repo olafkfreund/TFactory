@@ -1931,11 +1931,13 @@ def create_task_control_tools() -> list:
         # Reset the lane + status and re-fire the pipeline via the shared core
         # (also used by the inbound AIFactory completion webhook, epic #182).
         try:
-            from agents.handback.rerun import rerun_pipeline
+            from agents.handback.rerun import NoBaseCloneError, rerun_pipeline
 
             result = rerun_pipeline(project_id, spec_id, lane=lane)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
+        except NoBaseCloneError as exc:
+            return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract
         result["note"] = (

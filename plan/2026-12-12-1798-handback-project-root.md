@@ -25,7 +25,7 @@ dependencies: []
 
 # Plan: a handback or rerun without a known base clone is refused, not run in the server's directory
 
-TFactory, branch `fix/1798-handback-project-root` off `dev` (`9e115658`). The PR says `Closes #1798`. The team lead implements the step itself, so there is no `coders:` entry.
+TFactory, branch `fix/1798-handback-project-root` off `dev` (`9e115658`, rebased onto `42c8a106`). The PR says `Closes #1798`. The team lead implements the step itself, so there is no `coders:` entry.
 
 ## Decisions carried from the spec
 
@@ -102,9 +102,21 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- Step 1, test (f): the `task_rerun` test lists the project without a path instead of removing it. The tool's own task lookup answers "unknown task_id" for an unlisted project before it reaches the rerun. No patch of `_project_root` was needed.
+- Step 1, red run: `NoBaseCloneError` and `_no_base_clone` (D2) were added before the red run, because the new test module imports the error class and would otherwise fail at collection, not per test. D2 alone changes no behaviour.
+- Step 1, test (e): the handback route tests are two test functions (with and without `head_sha`), each over the three cases.
+- Rebased onto `origin/dev` `42c8a106` after #1792 merged (it changes `_add_spec_worktree` and adds tests to `tests/test_handback_rerun.py`); no conflict. Both verify commands and the ratchet were run again on the rebased branch.
 
 ## Evidence
+
+- 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_project_root.py apps/web-server/tests/test_tfactory_tasks_scope.py tests/test_tfactory_mcp_tools.py -k "base_clone or project_root or registry or refused"` → 17 failed, 1 passed (the passing one is the worktree case (d)), with only D2 applied.
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_project_root.py tests/test_handback_rerun.py tests/test_handback_webhook.py tests/test_tfactory_mcp_tools.py apps/web-server/tests/test_tfactory_tasks_scope.py` → 123 passed.
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider $(git grep -l -E 'rerun_pipeline|advance_to_fix|_rerun_sut_dir|handback|task_rerun|/rerun' -- tests apps/web-server/tests)` → 672 passed.
+- 1: `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- O1: tests/test_handback_project_root.py
+- O2: tests/test_handback_project_root.py
+- O3: tests/test_handback_project_root.py, apps/web-server/tests/test_tfactory_tasks_scope.py, tests/test_tfactory_mcp_tools.py
+- O4: tests/test_handback_project_root.py, tests/test_handback_rerun.py
 
 ## Review triage
 

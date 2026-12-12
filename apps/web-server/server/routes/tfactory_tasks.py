@@ -1291,7 +1291,10 @@ async def _rerun_route(
 ) -> dict[str, Any]:
     visible = await _authorize_spec_request(request, spec_id, "member", project_id)
     spec_dir = _spec_dir_or_404(spec_id, visible)
-    from agents.handback.rerun import rerun_pipeline  # noqa: PLC0415
+    from agents.handback.rerun import (  # noqa: PLC0415
+        NoBaseCloneError,
+        rerun_pipeline,
+    )
 
     # Lock the check and the status reset as one operation across workers.
     with (spec_dir / "status.json.lock").open("a+b") as lock:
@@ -1328,9 +1331,12 @@ async def _rerun_route(
             terminal or (current.get("dismissed") and isinstance(run_status, str))
         ):
             raise HTTPException(409, "Task is already active")
-        return rerun_pipeline(
-            spec_dir.parent.parent.name, spec_id, root=_resolve_workspace_root()
-        )
+        try:
+            return rerun_pipeline(
+                spec_dir.parent.parent.name, spec_id, root=_resolve_workspace_root()
+            )
+        except NoBaseCloneError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────
