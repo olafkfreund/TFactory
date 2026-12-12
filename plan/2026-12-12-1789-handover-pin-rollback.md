@@ -87,10 +87,25 @@ Revert the merge commit. No schema, config or data change.
 
 ## Deviations
 
+- Step 1 (D1): one clause `except (SnapshotError, OSError, ValueError, TypeError) as exc: setup_err = _setup_error(exc)` instead of two. The new `_setup_error` returns `str(exc)` for a `SnapshotError` (message unchanged) and `handover setup failed: <Type>: <msg>` otherwise. A second clause added a statement to `task_create_and_run` and the ratchet refused it (PLR0915).
+- Step 1 (D2, D3): the helper is `_rollback_handover(spec_dir, root_path, spec_id)`, not `_unwind_spec_worktree(base_clone, worktree, spec_id)`. It takes the project's `root_path` string, does the worktree and ref cleanup under the same `.git` guard, and also does the `shutil.rmtree(spec_dir)`; the rollback in `task_create_and_run` is now that one call. Building the path and adding a call inside the async tool raised ASYNC240 and PLR0915.
+- Step 1: the two `git` calls carry `# noqa: S603` and `# noqa: S607` with reasons, as `liveness_sweep._delete_spec_ref` does.
+- Step 1: TFactory PR #1792 was still open at implementation time, so `worktree remove --force` stays (plan review F2).
+- Step 1: `tests/test_mcp_task_control.py` holds one test and it is skipped (quarantined in the file itself); it proves nothing for O3. The O3 evidence is `tests/test_handover_worktree.py`.
+
 ## Evidence
+
+- 1: `pytest tests/test_handover_worktree.py tests/test_mcp_task_control.py` → 28 passed, 1 skipped (the quarantined test_mcp_task_control test)
+- 1: `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none
+- 1: `pytest tests/test_handover_worktree.py -k unreadable_source_json` (before the fix) → 2 failed: escaped JSONDecodeError and FileNotFoundError
+- 1: `pytest tests/test_handover_worktree.py -k unreadable_source_json` (with the catch only) → 2 failed: the worktree is still registered (prunable)
+- O1: `pytest tests/test_handover_worktree.py -k unreadable_source_json` → 2 passed: isError with 'handover setup failed', nothing raised
+- O2: `pytest tests/test_handover_worktree.py -k unreadable_source_json` → 2 passed: no spec dir, no registered worktree, no per-spec ref, retry succeeds
+- O3: `pytest tests/test_handover_worktree.py` → 28 passed, the three o4 unwind tests and test_missing_sha_preserves_older_pin included
 
 ## Review triage
 
+- claude-diff r1: not obtained (pending the manager's diff review of this PR)
 - claude-plan r1: 4 findings
 - claude-plan r1 F1 'no coordination needed' is wrong: PR #1792 adds import fcntl where this plan adds import contextlib => fixed (plan)
 - claude-plan r1 F2 reuse _clear_worktree_path from #1792 for the worktree half if it is on dev at implementation time => fixed (plan)
