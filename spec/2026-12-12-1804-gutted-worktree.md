@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1804
 intent: intent/2026-12-12-1804-gutted-worktree.md
 ---
