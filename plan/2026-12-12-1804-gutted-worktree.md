@@ -92,7 +92,17 @@ Revert the merge commit. No schema, config or data change; a `residue-*` directo
 
 ## Deviations
 
+- Branch base: the branch was rebased onto `origin/dev` at `4ca88df2` before implementation (the plan header names `42c8a106`). Neither #1805 nor #1796 was on `dev`, and the rebase changed none of this plan's files.
+- Step 1: the symlink trap did not apply: renaming the directory onto a symlinked `.worktree.stale` raises `OSError`, the guard re-raises it, and the unit test asserts exactly that.
+
 ## Evidence
+
+- 1: `pytest tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_verify_artifacts_side_paths.py` → 43 passed
+- 1: `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none
+- 1: `pytest tests/test_handback_rerun.py` (before the fix) → 2 failed, 14 passed: 'old worktree for aifactory/1767 could not be removed: [Errno 39] Directory not empty'
+- O1: `pytest tests/test_handback_rerun.py -k occupied_stale` → passed: advance returns None and .worktree is on the fix commit
+- O2: `pytest tests/test_handback_rerun.py -k "occupied_stale or symlinked_stale"` → passed: no .worktree.next, worktree count 2, one residue-* directory under .worktree.stale, clean retry removes it; a symlinked .worktree.stale is not followed
+- O3: `pytest tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_verify_artifacts_side_paths.py` → 43 passed, the existing swap, lock and partial-delete tests unchanged
 
 ## Review triage
 
@@ -101,3 +111,4 @@ Revert the merge commit. No schema, config or data change; a `residue-*` directo
 - claude-plan r1 F2 guard the mkdtemp rename with stale.is_dir() and not stale.is_symlink(), so a symlinked .worktree.stale cannot move the tree outside the spec dir => fixed (plan)
 - claude-plan r1 F3 complete the accepted-limit text: unwritable spec dir, EBUSY on a mount point, .worktree.stale missing at mkdtemp => fixed (plan)
 - claude-plan r1 F4 the test seed is an intact tree, not a truly gutted one => rejected: same simulation as the existing partial-delete test; the swap logic does not depend on how much of the tree is left
+- claude-diff r1: not obtained (pending the manager's diff review of this PR)
