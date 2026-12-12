@@ -105,7 +105,9 @@ Revert the merge commit. No schema, config or data change.
 
 ## Review triage
 
-- claude-diff r1: not obtained (pending the manager's diff review of this PR)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 TypeError in the except tuple also turns a programming error into an error result instead of a traceback => rejected: the message names the type and the workspace unwinds cleanly; accepted trade-off of the plan-review finding
+- claude-diff r1 F2 files: omits the intent and spec files that are in the diff => rejected: workflow artifacts, which the artifact gate counts outside files:
 - claude-plan r1: 4 findings
 - claude-plan r1 F1 'no coordination needed' is wrong: PR #1792 adds import fcntl where this plan adds import contextlib => fixed (plan)
 - claude-plan r1 F2 reuse _clear_worktree_path from #1792 for the worktree half if it is on dev at implementation time => fixed (plan)
