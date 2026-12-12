@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1795
 intent: intent/2026-12-12-1795-handback-rebuilds-worktree.md
 ---
