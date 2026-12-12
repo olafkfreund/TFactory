@@ -39,6 +39,7 @@ shouldn't be able to drive itself recursively.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import logging
@@ -1102,6 +1103,30 @@ def create_spec_ingest_workspace(
     }
 
 
+def _unwind_spec_worktree(base_clone: Path, worktree: Path, spec_id: str) -> None:
+    """Unregister a worktree this handover added and delete its per-spec ref (#1789). Best-effort."""
+    if not (worktree / ".git").exists():
+        return
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    for args in (
+        ("worktree", "remove", "--force", str(worktree)),
+        ("update-ref", "-d", f"refs/tfactory/specs/{spec_id}"),
+    ):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["git", "-C", str(base_clone), *args],
+                check=False,
+                capture_output=True,
+                timeout=60,
+                cwd=str(base_clone),
+                env=env,
+            )
+
+
 def _pin_handover_worktree(
     spec_dir: Path,
     project_entry: dict[str, Any],
@@ -1303,9 +1328,16 @@ def create_task_control_tools() -> list:
                 )
             except SnapshotError as exc:
                 setup_err = str(exc)
+            except (OSError, ValueError, TypeError) as exc:
+                setup_err = f"handover setup failed: {type(exc).__name__}: {exc}"
 
         if setup_err is not None:
             # Roll back the partial workspace so the user can fix and retry.
+            _unwind_spec_worktree(
+                Path(project_entry.get("root_path", ".")).expanduser(),
+                worktree,
+                spec_id,
+            )
             shutil.rmtree(spec_dir, ignore_errors=True)
             return _format_error(setup_err)
 
