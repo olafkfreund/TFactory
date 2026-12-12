@@ -90,12 +90,14 @@ Revert the merge commit. Side paths the sweep already removed are not needed by 
 ## Deviations
 
 - The per-spec removal is in a helper `_reclaim_spec_paths` (the plan allowed this for the ratchet), and the stripped git environment is `_hermetic_git_env`.
+- The branch was cut from the #1792 branch and rebased onto `dev` after #1792 was squash-merged; the step 1 commit is 9669a0a2 (was fd73163a).
 - The red and first green runs used `-k gc` on `tests/test_liveness_sweep.py` (the loaded machine); the full four-file list ran once after the change.
 
 ## Evidence
 
 - 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_liveness_sweep.py -k gc` → 4 failed, 4 passed, 23 deselected in 1.15s (before the change: tests (a), (b), (c) and (e) fail; (d) passes)
-- 1: fd73163a
+- 1: 9669a0a2
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_liveness_sweep.py tests/test_handback_rerun.py tests/test_spec_ingest_workspace.py tests/test_handover_worktree.py` → 109 passed in 86.46s (after the rebase onto dev with #1792 merged; ratchet PASSED, format clean)
 - 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_liveness_sweep.py tests/test_handback_rerun.py tests/test_spec_ingest_workspace.py tests/test_handover_worktree.py` → 109 passed in 98.65s
 - 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
 - 1: `ruff format --check apps/backend apps/web-server scripts tests` → 1323 files already formatted
