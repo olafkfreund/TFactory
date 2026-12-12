@@ -3,7 +3,7 @@ status: draft
 issue: 1788
 spec: spec/2026-12-12-1788-handback-advance-keeps-worktree.md
 tiers:
-  1: "heavy — changes how a spec's git worktree is replaced and recovered after a failure"
+  1: "heavy — changes how a spec's git worktree is replaced and recovered after a failure, with a lock"
 reviewers:
   - claude (plan) # batch rule: the manager session reviews the plan; the step is heavy
   - claude (diff) # manager decision (2026-12-12): Opus reviews the diff; the implementer is Fable
@@ -12,7 +12,9 @@ files:
   - spec/2026-12-12-1788-handback-advance-keeps-worktree.md
   - plan/2026-12-12-1788-handback-advance-keeps-worktree.md
   - apps/backend/agents/tools_pkg/tools/task_control.py
+  - apps/backend/agents/verify_artifacts.py # D9: the jUnit sweep skips the side paths
   - tests/test_handback_rerun.py
+  - tests/test_verify_artifacts_side_paths.py # D9 test
 dependencies: []
 ---
 
@@ -20,59 +22,70 @@ dependencies: []
 
 ## Decisions carried from the spec
 
-Today `_add_spec_worktree` (`apps/backend/agents/tools_pkg/tools/task_control.py`, about lines 560-697) removes an existing `<spec_dir>/.worktree` (lines 669-676) before `git worktree add` (line 678). A failed add leaves the spec with no worktree: every handback retry then returns 409 `no per-spec worktree to move`, and a rerun verifies the shared clone. The fix is only in that function. `advance_to_fix` and `apps/backend/agents/handback/rerun.py` do not change.
+Today `_add_spec_worktree` (`apps/backend/agents/tools_pkg/tools/task_control.py`, about lines 560-697) removes an existing `<spec_dir>/.worktree` (lines 669-676) before `git worktree add` (line 678). A failed add leaves the spec with no worktree: every handback retry then returns 409 `no per-spec worktree to move`, and a rerun verifies the shared clone. `advance_to_fix` and `apps/backend/agents/handback/rerun.py` do not change (re-checked after #1784 merged: the call at rerun.py:139 is the same).
 
-- **D1** When `worktree` exists, add the new worktree at a staging path, `staged = worktree.with_name(worktree.name + ".next")`, from the per-spec ref with the same `git worktree add --detach --force`. Run the HEAD check against `target_sha` on the path that was added. When `worktree` does not exist, add straight to `worktree` as today.
-- **D2** Only after the HEAD check passes on the staging path, with `aside = worktree.with_name(worktree.name + ".prev")`:
-  1. `git worktree move <worktree> <aside>`. If it returns non-zero (the directory is not a registered worktree, or git will not move it), clear `worktree` with the existing code (`git worktree remove --force`, then `shutil.rmtree(..., ignore_errors=True)` if it is still there).
-  2. `git worktree move <staged> <worktree>`.
-  3. If step 2 returns non-zero: when `aside` exists, `git worktree move <aside> <worktree>`; clear the staging path; return `_failure("git worktree move for <branch> failed: <stderr 200 chars>")`. If the move back also fails, append `; old worktree left at <aside>: <stderr 200 chars>` to the warning.
-  4. On success, clear `aside`.
-- **D3** On a failed add or a failed HEAD check while staging, clear the staging path the same way and return the warning as today. Do not touch `worktree`.
-- **D4** Before the add, clear stale `staged` and `aside` paths (left by a killed process) the same way. `git worktree prune` stays first.
-- **D5** `_failure` is unchanged: it still deletes `refs/tfactory/specs/<id>` when this call wrote it.
-- Keep: the returned `(warning, sha)` contract, the per-spec ref, the HEAD check (#742), the sha pin (#1766), the hermetic `_git` helper, and the `except Exception` that turns any error into a warning. The `except` path must also clear the staging path.
-- Suggested shape: one inner helper `_clear(path)` (remove --force, then rmtree if the path still exists) used for the old tree, the stale side paths and the failure cleanup; `target = staged if worktree.exists() else worktree`. If the ratchet objects to the function's size, move the swap (D2) into a module-level helper that takes `_git` and returns a warning or `None`.
-- Checked with git 2.56 in a scratch repo: aside, restore and swap leave one spec worktree registered; git refuses to move a directory that is not a registered worktree (exit 128).
+With `staged = worktree.with_name(worktree.name + ".next")` and `stale = worktree.with_name(worktree.name + ".stale")`:
+
+- **D1** When `worktree` exists, add the new worktree at `staged` from the per-spec ref with the same `git worktree add --detach --force`. Run the HEAD check against `target_sha` on the path that was added. When `worktree` does not exist, add straight to `worktree` as today. Read `worktree.exists()` once, before the add.
+- **D2** Only after the HEAD check passes on `staged`:
+  1. Clear `worktree` (D6).
+  2. If `worktree` still exists, `os.rename(worktree, stale)` and run `git worktree prune`. If the rename raises, clear `staged` and return `_failure("old worktree for <branch> could not be removed: <error 200 chars>")`.
+  3. `git worktree move <staged> <worktree>`. Non-zero: clear `staged` and return `_failure("git worktree move for <branch> failed: <stderr 200 chars>")`.
+- **D3** On a failed add or a failed HEAD check while staging, clear `staged` (D6) and return the warning as today. Do not touch `worktree`. The `except Exception` path clears `staged` too.
+- **D4** Before the add, clear `staged` and `stale` (D6). `git worktree prune` stays first.
+- **D5** Before the ref is fetched or pinned, read the old tree's HEAD (`rev-parse HEAD` in `worktree`, empty when there is none). In `_failure`, when this call wrote the ref: if that HEAD is known and `worktree` is still a directory, `git update-ref <spec_ref> <old head>`; otherwise `update-ref -d` as today. Keep the "per-spec ref not removed" suffix for a failed delete.
+- **D6** `_clear(path)`: `git worktree unlock <path>`, `git worktree remove -f -f <path>`, then `shutil.rmtree(path, ignore_errors=True)` if it still exists. Return codes of the two git commands are ignored. Use it for the old tree, `staged` and `stale`.
+- **D7** Hold `fcntl.flock(fh, fcntl.LOCK_EX)` on `worktree.parent / (worktree.name + ".lock")` from before the ref work until the function returns (open the file with `"w"` inside a `with`; closing releases it). Create `worktree.parent` first. Blocking, no timeout. The base-clone check and the sha format check stay outside the lock.
+- **D8** `base_clone = base_clone.resolve()` and `worktree = worktree.resolve()` at the top of the function.
+- **D9** `apps/backend/agents/verify_artifacts.py`, the `spec_dir.rglob("*.xml")` loop (about line 101): take the list from a new module-level helper `_junit_reports(spec_dir: Path) -> list[Path]` that returns the sorted `*.xml` files whose first path part relative to `spec_dir` is not `.worktree.next` or `.worktree.stale`. Files under `.worktree` stay in: the Go lane writes its jUnit report there (`nix_env.py`, `_GOTEST_STAGE`).
+- Keep: the returned `(warning, sha)` contract, the per-spec ref, the HEAD check (#742), the sha pin (#1766), the hermetic `_git` helper, and the `except Exception` that turns any error into a warning.
+- Accepted risk from the spec: a failed move after the old tree was removed leaves no `.worktree`. No move-aside, no recovery in `rerun.py`.
+- Suggested shape: move the body under the lock into a module-level helper (for example `_replace_spec_worktree`) if the ratchet objects to the function's size.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 When the checkout of the fix commit fails, .worktree still exists on its old commit and a rerun still resolves to it | tests (a) and (b): after the injected add failure or move failure, .worktree is on commit A and _rerun_sut_dir returns it | pre-merge |
-| O2 A retry of the same move after a transient failure succeeds and puts .worktree on the fix commit | tests (a) and (b): the second advance_to_fix returns None and .worktree is on commit B | pre-merge |
-| O3 After a move, successful or failed, the spec has one worktree, with no leftover staging directory or extra worktree list entry | tests (a), (b) and (c): no .worktree.next or .worktree.prev, two entries in git worktree list | pre-merge |
+| O1 When the checkout of the fix commit fails, .worktree still exists on its old commit and a rerun still resolves to it | test (a): after the injected add failure, .worktree is on commit A and _rerun_sut_dir returns it | pre-merge |
+| O2 A retry of the same move after a transient failure succeeds and puts .worktree on the fix commit | test (a): the second advance_to_fix returns None and .worktree is on commit B | pre-merge |
+| O3 After a move, successful or failed, the spec has one worktree, with no leftover staging directory or extra worktree list entry | tests (a) to (f): no .worktree.next, the expected git worktree list count, residue only at .worktree.stale until the next call | pre-merge |
 
 ## Steps
 
 1. Tests first, then the fix.
-   - `tests/test_handback_rerun.py`, after `test_advance_to_fix_unknown_sha_preserves_worktree_and_files` (about line 241), using the file's `_seed_fix_repo` and `_git` helpers:
-     - (a) `test_advance_to_fix_failed_add_keeps_worktree_and_retry_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None`. Monkeypatch `agents.tools_pkg.tools.task_control.subprocess.run` with a wrapper that returns `subprocess.CompletedProcess(cmd, 128, "", "fatal: unable to write new index file")` for the first command containing both `"worktree"` and `"add"`, and calls the real `subprocess.run` otherwise. Source: `/tmp/claude-1000/s/923992629301/scratchpad/hunt/t/test_tf1771_failed_advance.py` (drop its `importlib` loading and prints). Assert:
+   - `tests/test_handback_rerun.py`, after `test_advance_to_fix_unknown_sha_preserves_worktree_and_files`, using the file's `_seed_fix_repo` and `_git` helpers. One small helper in the test file builds the fault wrapper for `agents.tools_pkg.tools.task_control.subprocess.run`; it passes every other call to the real function. A second helper returns the number of `worktree ` lines of `git worktree list --porcelain` in `base_clone`.
+     - (a) `test_advance_to_fix_failed_add_keeps_worktree_and_retry_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None`. For the first command with `"worktree"` and `"add"`, the wrapper runs the real command and then returns `subprocess.CompletedProcess(cmd, 128, "", "fatal: unable to write new index file")`. Source: `/tmp/claude-1000/s/923992629301/scratchpad/hunt/t/test_tf1771_failed_advance.py`. Assert:
        - the first `advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)` returns a string containing `worktree add`;
        - `sd / ".worktree"` is a directory, its HEAD is `sha_a`, `app.txt` reads `build A\n`;
-       - `_rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"` (import it from `agents.handback.rerun`);
+       - `_rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"`;
        - `source.json` and `status.json` are byte-identical to before the call;
-       - `sd / ".worktree.next"` and `sd / ".worktree.prev"` do not exist, and `git worktree list --porcelain` in `base_clone` has exactly two `worktree ` lines;
+       - `refs/tfactory/specs/<sd.name>` in `base_clone` resolves to `sha_a` (D5);
+       - `.worktree.next` and `.worktree.stale` do not exist, and the worktree count is 2;
        - the second call returns `None`, HEAD is `sha_b`, `app.txt` reads `fix B\n`, and the leftover assertions hold again.
-     - (b) `test_advance_to_fix_failed_move_restores_worktree_and_retry_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None`. The same wrapper, but it fails the first command that contains `"worktree"` and `"move"` and whose source argument (`cmd[cmd.index("move") + 1]`) ends with `.worktree.next`. The move aside and the move back must run for real. Assert the first call returns a string containing `worktree move`, then the same assertions as (a). Share the wrapper and the assertions between (a) and (b) with one small helper in the test file.
-     - (c) `test_advance_to_fix_clears_stale_side_dirs(tmp_path: Path) -> None`: create `sd / ".worktree.next"` and `sd / ".worktree.prev"`, each with a file in it, call `advance_to_fix`, assert `None`, HEAD `sha_b`, and that both are gone.
-   - Run the tests before the fix and keep the output for the `1 red:` Evidence line: (a) must fail on the `.worktree` assertion. (b) cannot inject its fault before the fix (no move exists yet), so it fails on its first assertion; (c) fails on the leftover directories.
-   - `apps/backend/agents/tools_pkg/tools/task_control.py`, lines 669-695 of `_add_spec_worktree`: apply D1-D4. Update the docstring with two sentences on the staged add and swap (#1788).
+     - (b) `test_advance_to_fix_failed_move_leaves_no_staging_tree`: the wrapper returns 128 for the first `worktree move` without running it. Assert the result contains `worktree move`, `.worktree.next` and `.worktree.stale` do not exist, and the worktree count is 1 (the accepted window: `.worktree` is gone).
+     - (c) `test_advance_to_fix_partial_delete_parks_residue`: the wrapper returns 128 for `worktree remove` of the `.worktree` path without running it, and `task_control.shutil.rmtree` is patched to skip that same path (real `rmtree` otherwise). Assert `advance_to_fix` returns `None`, `.worktree` HEAD is `sha_b`, `.worktree.stale/app.txt` reads `build A\n`, and the worktree count is 2. Then `monkeypatch.undo()`, call `advance_to_fix` again, and assert `.worktree.stale` is gone.
+     - (d) `test_advance_to_fix_clears_locked_staging_and_stale_dirs`: with the test's `_git`, `worktree add --detach <sd/.worktree.next> <sha_a>` and `worktree lock --reason initializing <sd/.worktree.next>` in `base_clone`; create `sd / ".worktree.stale"` with a file. Assert `advance_to_fix` returns `None`, HEAD is `sha_b`, both side paths are gone, and the worktree count is 2.
+     - (e) `test_advance_to_fix_waits_for_the_spec_lock`: the test holds `fcntl.flock(LOCK_EX)` on `sd / ".worktree.lock"`, starts `advance_to_fix` in a `threading.Thread`, joins with a 1 second timeout and asserts the thread is alive and `.worktree` HEAD is still `sha_a`. It releases the lock, joins (30 second timeout), and asserts the result is `None` and HEAD is `sha_b`.
+     - (f) `test_advance_to_fix_two_concurrent_calls_leave_one_tree`: two threads call `advance_to_fix` with the same arguments. Both return `None`, HEAD is `sha_b`, no side paths, worktree count 2.
+   - `tests/test_verify_artifacts_side_paths.py` (new): (g) `_junit_reports(spec_dir)` over a tmp spec dir with `findings/junit.xml`, `.worktree/.tf-gotest/junit.xml`, `.worktree.next/pom.xml` and `.worktree.stale/pom.xml` returns the first two only.
+   - Run the tests before the fix and keep the output for the `1 red:` Evidence line. Expected red: (a) on the `.worktree` assertion, (b) on the warning text, (c) and (d) on the side paths, (e) because the call does not wait, (g) on the missing helper. (f) may pass before the fix; it is a regression guard, (e) is the red proof of the lock.
+   - `apps/backend/agents/tools_pkg/tools/task_control.py`, `_add_spec_worktree`: apply D1-D8. Update the docstring with a short paragraph on the staged add, the swap and the lock (#1788).
+   - `apps/backend/agents/verify_artifacts.py`: apply D9.
    - Verify by:
      ```
      V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
-     env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_handback_webhook.py tests/test_liveness_sweep.py tests/test_spec_ingest_workspace.py tests/test_worktree_repair.py tests/test_verify_workspace.py
+     env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_verify_artifacts_side_paths.py tests/test_handover_worktree.py tests/test_handback_webhook.py tests/test_liveness_sweep.py tests/test_spec_ingest_workspace.py tests/test_worktree_repair.py tests/test_verify_workspace.py tests/test_nix_junit_artifacts.py
      PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
      ```
      All pass; the ratchet says PASSED.
 
    Deps: none
    Traps:
-   - TFactory PR #1784 (#1647) is open and touches `apps/backend/agents/handback/rerun.py` and the handback route. This plan edits neither. If it merges first, rebase on `origin/dev` and rerun the checks.
-   - The ratchet must not report new PLR0912/PLR0915 for `_add_spec_worktree`; the function already carries `noqa: PLR0913`. Keep the added branches inside the `_clear` helper.
+   - The ratchet must not report new PLR0912/PLR0915 for `_add_spec_worktree`; the function already carries `noqa: PLR0913`. Split the body if needed.
    - New test functions need `-> None` and typed arguments (mypy strict).
-   - The test patches `subprocess.run` on the `task_control` module object, which is the global `subprocess` module: `monkeypatch` restores it, and the wrapper must pass every other call to the real function, including the test's own `_git` helper.
-   - `worktree.exists()` must be read once, before the add, to choose the target. Do not re-read it after the add.
+   - The tests patch `subprocess.run` and `shutil.rmtree` through the `task_control` module, which are the global modules: `monkeypatch` restores them, and each fake must pass every other call to the real function, including the test's own `_git` helper.
+   - `fcntl` is POSIX only; the backend already runs only on Linux. `flock` locks are per open file description, so the test's holder and the function's own `open` conflict even inside one process.
+   - The lock file `.worktree.lock` stays in the spec dir. It is not `*.xml` and nothing sweeps it.
    - Use `TMPDIR=/tmp/claude-1000/s/923992629301/scratchpad` if pytest reports no tmp space.
 
 ## Post-merge
@@ -85,7 +98,7 @@ The step 1 commands: all pass, ratchet PASSED. Before the fix, test (a) fails wi
 
 ## Rollback
 
-Revert the merge commit. A `.worktree.next` or `.worktree.prev` directory left by a killed process is harmless and can be deleted by hand, followed by `git worktree prune` in the base clone.
+Revert the merge commit. `.worktree.next`, `.worktree.stale` and `.worktree.lock` left in a spec dir are harmless and can be deleted by hand, followed by `git worktree prune` in the base clone.
 
 ## Deviations
 
@@ -94,3 +107,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 6 findings
+- claude-plan r1 F1 the mocked add creates nothing, so the leftover check cannot fail; the failed-move and cleanup branches are untested => fixed (plan)
+- claude-plan r1 F2 a failed move after the old tree was removed, or a partial delete, leaves no usable .worktree; move-aside variant offered => fixed (plan)
+- claude-plan r1 F3 a kill during worktree add leaves a locked entry that remove --force and prune do not clear => fixed (plan)
+- claude-plan r1 F4 no per-spec lock; a second call can delete the first call's staging tree => fixed (plan)
+- claude-plan r1 F5 the jUnit rglob would upload XML from a stale .worktree.next => fixed (plan)
+- claude-plan r1 F6 the failure deletes the per-spec ref while the kept tree is on the old commit; relative paths resolve against the base clone => fixed (plan)
