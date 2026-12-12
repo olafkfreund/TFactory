@@ -280,3 +280,8 @@ Implementer, 2026-12-05, in the team worktree:
 - codex-diff r1 F2 [blocker] ints above 2**53 credited through float rounding => fixed (`test_int_beyond_float_precision_is_not_folded`)
 - codex-diff r2: 1 finding
 - codex-diff r2 F1 exact criterion matching for values beyond float precision (`101.00000000000000000000000001`) needs a rule shared by the gate and the two-step lock => deferred: #1780
+- codex-diff r3: 4 findings (2026-12-12; NOT READY, returned to the owner under the batch rules)
+- codex-diff r3 F1 [blocker] Decimal folding over float operands can credit an exact integer criterion that Python's float result does not equal (`(1000000000000.01 - 1000000000000.0) * 10000` credited as 100) => deferred: #1619
+- codex-diff r3 F2 a constant replaced by `patch.object`/monkeypatch is still folded => deferred: #1619
+- codex-diff r3 F3 class-private name mangling (`__N` inside `TestX`) folds the wrong binding => deferred: #1619
+- codex-diff r3 F4 `from x import LIMIT as DEFAULT_LIMIT` counts both names, so a valid later `LIMIT = 100` is rejected => deferred: #1619
