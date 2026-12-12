@@ -112,14 +112,19 @@ def _update_json_file(path: Path, updates: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def advance_to_fix(
+def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     spec_dir: Path,
     project_id: str,
     head_sha: str,
     branch: str,
     root: Path | None = None,
+    *,
+    git_env: dict[str, str] | None = None,
 ) -> str | None:
     """Move ``spec_dir/.worktree`` onto a fixer commit and update spec metadata.
+
+    ``git_env`` is extra environment for the git subprocesses only: the caller's
+    credential for fetching the commit from a private repository (#1797).
 
     Returns ``None`` on success or a short failure reason string. Never touches
     the shared project clone's checkout; refuses immediately when the spec has
@@ -142,6 +147,7 @@ def advance_to_fix(
         branch,
         spec_dir.name,
         sha=head_sha,
+        git_env=git_env,
     )
     if warning is not None:
         return warning

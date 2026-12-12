@@ -445,6 +445,31 @@ def test_advance_to_fix_two_concurrent_calls_leave_one_tree(tmp_path: Path) -> N
     assert _worktree_count(base_clone) == 2
 
 
+def test_advance_to_fix_passes_git_env_to_the_fetch(tmp_path: Path) -> None:
+    """The fix commit is only fetchable with the environment the caller passes
+    (#1797): without it the move fails and .worktree stays on A."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    private = "file:///nonexistent-1797/o/r.git"
+    assert _git(base_clone, "remote", "set-url", "origin", private).returncode == 0
+    git_env = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'origin'}.insteadOf",
+        "GIT_CONFIG_VALUE_0": private,
+    }
+
+    without = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert without is not None
+    assert _head(sd / ".worktree") == sha_a
+
+    with_env = advance_to_fix(
+        sd, "proj", sha_b, _BRANCH, root=tmp_path, git_env=git_env
+    )
+
+    assert with_env is None
+    assert _head(sd / ".worktree") == sha_b
+
+
 def test_advance_to_fix_no_worktree_returns_reason_without_writing(
     tmp_path: Path,
 ) -> None:
