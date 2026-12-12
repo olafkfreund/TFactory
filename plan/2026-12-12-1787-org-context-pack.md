@@ -135,6 +135,8 @@ Revert the merge commit. The old pin and module set come back together.
 ## Deviations
 
 - **Step 1: the pin is `b9936d513da67b65461488a0aa95e9e922545f44`,** hub `main` when the step ran (plan review r1 F6). The spec names `46b35a7f1f8c76a60fc3d0ef20aa70b1775b5df5`, hub `main` when it was written. `org_context.py` is identical at both, and between the old pin and this one the only change under the hub's `factory_common/` is that file.
+- **Step 2: the lazy import has no `type: ignore`.** The ratchet's mypy run puts sibling packages on its path, so `factory_common` resolves and the ignore was reported as unused (+1 error). Removed, as the step's trap says.
+- **Step 2: eight tests, not seven.** The plan review's F5 case (flag off, `USE_CLAUDE_MD=true`, no `CLAUDE.md`) is its own test.
 
 ## Evidence
 
@@ -142,6 +144,16 @@ Revert the merge commit. The old pin and module set come back together.
 - 1: `git -C $HUB merge-base --is-ancestor $(cat apps/web-server/factory_common/.hub-sha) origin/main` → exit 0
 - 1: `grep -c '^- .factory_common\.' apps/web-server/factory_common/README.md` → 5
 - 1: `PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- 2: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py tests/test_cache_blocks.py` → 36 passed
+- 2: `PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- 2: `$V/ruff format --check apps/backend/core/client.py tests/test_org_context_prompt.py` → 2 files already formatted
+- 2 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py` (before the client.py change) → 8 failed: AttributeError: module 'core.client' has no attribute '_system_prompt'
+- O1: `pytest tests/test_org_context_prompt.py -q -k flag_off` → 3 passed
+- O2: `pytest tests/test_org_context_prompt.py -q -k includes_pack_before_base` → 1 passed
+- O3: `pytest tests/test_org_context_prompt.py -q -k "claude_md_once or caps_claude_md"` → 2 passed
+- O4: `pytest tests/test_org_context_prompt.py -q -k empty_repo` → 1 passed
+- O5: `git -C $HUB show $(cat apps/web-server/factory_common/.hub-sha):shared/factory-common/factory_common/org_context.py | cmp - apps/web-server/factory_common/org_context.py` → no output, exit 0; the pin b9936d513da67b65461488a0aa95e9e922545f44 is an ancestor of hub origin/main
+- O6: `pytest tests/test_org_context_prompt.py -q -k unimportable_builder` → 1 passed
 
 ## Review triage
 
