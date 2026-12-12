@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import re
 from typing import Any
 
@@ -30,7 +29,9 @@ from server.database.models import OrgMember
 from server.error_ref import InputRejectedError, client_error
 from server.services.project_workspace_service import (
     GitOperationError,
+    _bound_prompt_host,
     _git_askpass_env,
+    pod_github_credential,
 )
 
 from ._specpath import safe_component
@@ -240,7 +241,6 @@ async def _clone_and_register_project(  # noqa: PLR0913
     ``/api/projects`` uses. Private repos authenticate via ``GITHUB_TOKEN`` when set.
     Idempotent: an existing registration of the cloned path is reused.
     """
-    import os
     from datetime import datetime
     from pathlib import Path
     from uuid import uuid4
@@ -267,10 +267,8 @@ async def _clone_and_register_project(  # noqa: PLR0913
             ):
                 raise HTTPException(404, "Project not found")
 
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    credential = ("x-access-token", token) if token else None
     cloned = await clone_or_update(
-        git_url=git_url, branch=branch, credential=credential
+        git_url=git_url, branch=branch, credential=pod_github_credential(git_url)
     )
     path = str(Path(cloned).resolve())
 
@@ -337,7 +335,6 @@ async def _ensure_project_clone(
 
     Returns the resolved (possibly re-created) project path.
     """
-    import os
     from pathlib import Path
 
     from ..services.project_workspace_service import clone_or_update
@@ -360,10 +357,8 @@ async def _ensure_project_clone(
         )
 
     branch = entry.get("clonedBranch") or source_branch
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    credential = ("x-access-token", token) if token else None
     cloned = await clone_or_update(
-        git_url=git_url, branch=branch, credential=credential
+        git_url=git_url, branch=branch, credential=pod_github_credential(git_url)
     )
     path = str(Path(cloned).resolve())
 
@@ -414,13 +409,22 @@ async def _clone_named_repo(git_url: str) -> str:
         clone_or_update,
     )
 
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     cloned = await clone_or_update(
         git_url=git_url,
         branch=None,
-        credential=("x-access-token", token) if token else None,
+        credential=pod_github_credential(git_url),
     )
     return str(cloned.resolve())
+
+
+def _pod_git_auth(
+    git_url: str | None,
+) -> contextlib.AbstractContextManager[dict[str, str]]:
+    url = git_url or ""
+    cred = pod_github_credential(url)
+    if cred is None:
+        return contextlib.nullcontext({})
+    return _git_askpass_env(*cred, host=_bound_prompt_host(url, cred[0]))
 
 
 @router.post(
@@ -548,14 +552,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     # Only a checkout whose origin we just set from the validated URL may get the
     # token: a registered project's own directory has an origin we did not check.
     cluster_clone = bool(repo_slug or self_registered)
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     # The per-spec fetch runs after clone_or_update dropped its askpass helper;
     # give it the same credential, via env only (never argv or git config).
-    git_auth: contextlib.AbstractContextManager[dict[str, str]] = (
-        _git_askpass_env("x-access-token", token)
-        if cluster_clone and token
-        else contextlib.nullcontext({})
-    )
+    git_auth = _pod_git_auth(git_url) if cluster_clone else contextlib.nullcontext({})
 
     # Both ids become path segments under workspaces/<project_id>/specs/<spec_id>
     # inside create_spec_ingest_workspace; they originate from the request body,
