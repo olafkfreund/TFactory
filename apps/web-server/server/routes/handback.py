@@ -26,8 +26,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException
-from fastapi import status as http_status
+from fastapi import APIRouter, Header, HTTPException, status as http_status
 from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
@@ -263,6 +262,10 @@ async def _complete_task(
 async def _complete_task_locked(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
+        check_correction,
+        resolve_base_sha,
+    )
     from agents.handback.loop import (
         decide_loop,
         failure_signature,
@@ -271,10 +274,6 @@ async def _complete_task_locked(
         record_cycle,
     )
     from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
-    from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
-        check_correction,
-        resolve_base_sha,
-    )
 
     status = _read_json(spec_dir / "status.json") or {}
     if status.get("status") in _ACTIVE_STATUSES:
