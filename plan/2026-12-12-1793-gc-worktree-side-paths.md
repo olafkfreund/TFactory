@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1793
 spec: spec/2026-12-12-1793-gc-worktree-side-paths.md
 tiers:
