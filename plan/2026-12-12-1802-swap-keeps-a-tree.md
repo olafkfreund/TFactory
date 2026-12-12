@@ -102,3 +102,4 @@ Revert the merge commit. No data or schema changes.
 - claude-plan r1 F2 the prune on the shared clone can land inside another spec's worktree move and drop its entry => fixed (plan)
 - claude-plan r1 F3 the trap names only #1796 while #1799 edits the test file near the new test, and fix_shas.from becomes null => fixed (plan)
 - claude-plan r1 F4 name populated submodules as the likely trigger in the D1 comment => rejected: the hunt test with a populated submodule in the old tree passes on dev, git removes that tree with the double force
+- claude-diff r1: 0 findings
