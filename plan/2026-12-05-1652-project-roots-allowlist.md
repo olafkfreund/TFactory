@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1652
 spec: spec/2026-12-05-1652-project-roots-allowlist.md
 coders:
@@ -7,14 +7,17 @@ coders:
   2: claude # Fable-only wave: depends on step 1, same implementer, same session.
   3: claude # Fable-only wave: depends on step 1, same implementer, same session.
   4: claude # Fable-only wave: documentation, same implementer.
+  5: codex # owner rule (2026-12-10): Codex and agy implement, Claude manages
 tiers:
   1: "heavy — new allowlist helper plus a one-token change in the shared containment helper; fail-closed behaviour is the security outcome"
   2: "heavy — access-control check on a multi-user route; a wrong branch silently leaves the path unrestricted"
   3: "heavy — the same access-control check on the MCP proxy, which bypasses add_project"
   4: "light — two documentation lines, checked by grep"
+  5: "heavy — the same access-control check on the PUT route, which can move a registered path (diff review P1, 2026-12-12)"
 reviewers:
   - codex (plan) # Independent check that both entry points and the exemptions are covered before code is written.
   - codex (diff) # A provider other than the implementer checks the diff against this plan.
+  - claude (diff) # step 5 is implemented by Codex, so Claude reviews the final diff
 files:
   - apps/web-server/server/routes/_specpath.py
   - apps/web-server/server/routes/projects.py
@@ -106,6 +109,21 @@ Commands, all from the repo root:
    Traps: `tests/test_scan_secrets.py` reads `.env.example`; keep the value empty. Keep the table's six columns.
 
 Commit steps 1-3 as code with their tests (one commit or one per step), step 4 with them or separately; every commit goes through the pre-commit hooks (pytest, gitleaks, whitespace). Never skip hooks.
+
+5. `apps/web-server/server/routes/projects.py` `update_project` (`@router.put("/{project_id}")`, about line 797): scope extension after diff review P1 (2026-12-12). `PUT` can move a registered project's path, so the allowlist applies there too.
+   - Add the parameter `request: Request = None,  # type: ignore[assignment]`, the same pattern as line 439. Inside `if project.path:`, before `Path(project.path)`, add:
+     `principal = getattr(getattr(request, "state", None), "user", None)` and
+     `checked = project.path if is_service_principal(principal) else allowed_project_path(project.path)`.
+     Then use `checked` in place of `project.path` for `project_path`, the existence check (the error message keeps `project.path`) and the stored value.
+   - The check runs before anything is written, so a refused update keeps the stored path. Unset `APP_PROJECT_ROOTS` keeps today's behaviour.
+   `tests/test_project_org_stamp.py`: append tests calling `projects.update_project(pid, ProjectCreate(path=...), req)` through `env.run` (or directly if it needs no db), with the variable set to `tmp_path/"roots"`:
+     - an existing directory outside the roots raises 403, and `env.store[pid]["path"]` is unchanged;
+     - an existing directory under the roots is stored resolved;
+     - the legacy-token principal and local mode stay unrestricted.
+   Red first: run the refusal test before the edit (`DID NOT RAISE`) for the `5 red:` Evidence line.
+   → verify by `… -m pytest -q -p no:cacheprovider tests/test_project_org_stamp.py tests/test_project_authz_route_table.py tests/test_mcp_stdio_authz.py` and `ruff check`/`ruff format --check` on both files.
+   Deps: 2
+   Traps: the route table test pins dependencies; adding a `Request` parameter is not a dependency. Do not change `_check_claim`. The MCP stdio router has no update route (checked 2026-12-12).
 
 ## Post-merge
 
