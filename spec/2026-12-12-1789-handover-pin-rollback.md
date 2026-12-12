@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1789
 intent: intent/2026-12-12-1789-handover-pin-rollback.md
 ---
