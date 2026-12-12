@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1787
 intent: intent/2026-12-12-1787-org-context-pack.md
 ---
@@ -29,11 +29,13 @@ The decisions mirror the AIFactory slice (AIFactory#2331). TFactory differs in o
 
 ### How the backend reaches the module
 
-- The backend has no `factory_common` package. The agent process is `apps/backend/run.py`, started by the web-server with `apps/backend` on its import path; `apps/web-server` is not reliably there (the same situation, the other way round, as `server/background/completion_relay.py:23`).
-- A small module-level function in `client.py`, `_org_context_text(project_dir) -> tuple[str | None, int]`, does the import inside the flag-on path. It tries `from factory_common.org_context import build_org_context`; on `ImportError` it appends `<repo>/apps/web-server` (`Path(__file__).resolve().parents[2] / "web-server"`) to `sys.path` and imports again. It returns the pack text and the number of sources, or `(None, 0)`.
-- `append`, not `insert`: backend modules keep precedence. `apps/web-server` holds `factory_common`, `server`, `static` and `tests`; the backend has no top-level package with any of those names.
-- A flag-off run never imports the module and never touches `sys.path`.
-- The image ships the whole repository (`Dockerfile:195`, `COPY . /home/projects/MagesticAI/`), so the directory is present wherever the backend runs. If it is missing, the second import raises `ImportError` and the agent start fails with that error; this happens only with the flag on.
+- The backend has no `factory_common` package, and this task adds none. `create_client` runs in two kinds of process:
+  - inside the web-server, for the agent stages it runs inline (the ones `server/main.py` drains and reconciles through `agents.liveness_sweep`); there `apps/web-server` is the import root and `factory_common` resolves;
+  - in an `apps/backend/run.py` child or a backend CLI run, where `apps/web-server` is not reliably on the import path.
+- A small module-level function in `client.py`, `_org_context_text(project_dir) -> tuple[str | None, int] | None`, does `from factory_common.org_context import build_org_context` inside the flag-on path. On `ImportError` it returns `None` ("unavailable"). Otherwise it returns the pack text (or `None` when the repository has none of the files) and the number of sources.
+- When it returns `None`, `_system_prompt` prints `   - Org context: unavailable (factory_common is not importable)` and takes the flag-off path: the prompt and the `CLAUDE.md` handling are exactly what they are with the flag unset. The run goes on.
+- `sys.path` is never changed. A flag-off run never imports the module.
+- Consequence: the pack reaches agents that run inside the web-server process. In a backend child without `apps/web-server` on its path the flag has no effect, and the console line says so.
 
 ### Where the flag is read from
 
@@ -41,14 +43,14 @@ The backend process environment: the pod or host environment and `apps/backend/.
 
 ### Docs
 
-- One row for `TFACTORY_ORG_CONTEXT` in `docs/environment-reference.md`, under `USE_CLAUDE_MD` (line 368), saying that it replaces the `CLAUDE.md` injection while on.
+- One row for `TFACTORY_ORG_CONTEXT` in `docs/environment-reference.md`, under `USE_CLAUDE_MD` (line 368), saying that it replaces the `CLAUDE.md` injection while on and that it has no effect in a process that cannot import `factory_common`.
 - One commented line in `.env.example`, under `USE_CLAUDE_MD` (line 255).
 
 ## Alternatives rejected
 
 - **A second vendored copy under `apps/backend/factory_common`** (AIFactory's layout). It needs the whole package (six modules, README, pin), a drift gate that checks two directories, a `ruff.toml` exclusion and a second pin to keep equal, all to avoid one guarded path entry. TFactory's gate and README describe one copy on purpose.
 - **Vendoring only `org_context.py` into the backend.** The module imports `factory_common.secrets`, and the drift gate refuses a partial module set.
-- **Inserting `apps/web-server` at the front of `sys.path`, or at import time.** It would change import resolution for every backend run, flag on or off.
+- **Adding `apps/web-server` to the backend's `sys.path`** (front or end, at import time or lazily). It changes import resolution inside the agent process to cover one module, and a missing directory would still need the same fallback.
 - **Both injections on together.** `CLAUDE.md` would be in the prompt twice, once as instructions and once as reference material.
 - **A new `org_context` parameter on `build_cached_system_str`.** More code and a second function to change (`build_cached_system_blocks`) for a different heading only.
 - **Passing the pack as `claude_md_content`.** The heading would read "Project Instructions (from CLAUDE.md)" over text that says it is not instructions.
@@ -60,7 +62,7 @@ The backend process environment: the pod or host environment and `apps/backend/.
 - **`CLAUDE.md` changes role while the flag is on.** The pack presents it as reference material, capped at 16,000 bytes, where today it is injected whole as "Project Instructions". An operator who turns the flag on for a repository that relies on a long `CLAUDE.md` gets less of it. The docs row says so; the flag is off by default.
 - **Prompt size.** The pack is bounded at 64,000 bytes of file bodies. It sits in the cached static prefix.
 - **Untrusted repository text.** Confinement to the checkout, the byte limits, redaction and tag escaping are the hub module's, tested in the hub. This task adds no reader of its own.
-- **The path entry.** After the first flag-on prompt, `apps/web-server` stays on that process's `sys.path` (at the end). Nothing in the backend imports a name that only resolves there except the existing lazy `server.services` imports, which already expect it.
+- **The flag is silent in some processes.** A backend child without `apps/web-server` on its path gets no pack. The console line and the docs row say so; widening it is a follow-up, not a second copy in this task.
 - **mypy on the lazy import.** The ratchet type-checks `client.py` from inside `apps/backend`, where `factory_common` does not resolve. The import carries `# type: ignore[import-not-found]`, as `agents/verify_dispatch.py:1215` does for `server.services`, and the helper reads `.text` and `.sources` into annotated locals so no `Any` leaks out.
 - **The helper move.** A slip changes the default prompt for every agent. O1's test pins the flag-off output for both `USE_CLAUDE_MD` values.
 
@@ -71,4 +73,4 @@ The backend process environment: the pod or host environment and `apps/backend/.
 - O3: unit test with the flag on, `USE_CLAUDE_MD=true` and a `CLAUDE.md` holding a marker string: the marker occurs once and the "Project Instructions (from CLAUDE.md)" heading is absent.
 - O4: unit test with the flag on and an empty temp repo: the result equals the base instructions.
 - O5: `cmp` of the vendored `org_context.py` against the hub file at the pinned commit, the pin an ancestor of hub `main`, and the `factory_common drift` check green on the PR.
-- O6: unit test with the flag on that first removes every `apps/web-server` entry from `sys.path` and every `factory_common` module from `sys.modules`: the result still contains `<org-context>`.
+- O6: unit test with the flag on, `USE_CLAUDE_MD=true`, a `CLAUDE.md` in a temp repo and the builder made unimportable (`sys.modules["factory_common.org_context"] = None`): the result equals the flag-off result for the same repo and the console shows the "unavailable" line.
