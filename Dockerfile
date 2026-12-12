@@ -270,7 +270,10 @@ RUN python3 -m venv /home/projects/MagesticAI/.venv
 # anyway. `provider_runtime.install_argv` has a `sys.executable -m pip install`
 # branch for the claude-agent-sdk; PFactory carries that identical branch and
 # still removes pip, so this keeps the three services consistent.
+# real_ladybug has no cp315 wheel: docker/base.Dockerfile builds one into
+# /opt/wheels, and --only-binary keeps the compile out of this image (Factory#4000).
 RUN /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir \
+        --find-links /opt/wheels --only-binary real-ladybug \
         -r /home/projects/MagesticAI/apps/web-server/requirements.txt \
         -r /home/projects/MagesticAI/apps/backend/requirements.txt \
  && /home/projects/MagesticAI/.venv/bin/pip uninstall -y pip
