@@ -128,3 +128,7 @@ Revert the merge commit.
 - claude-plan r1 F5 the second try around rerun_pipeline fires only after record_cycle has written loop state => fixed (plan): noted under D6; the try is kept so the answer is 409, not 500
 - claude-plan r1 F6 a listed project with an empty root_path is the same defect in a narrower form => fixed (plan): D1 returns None for it too; intent O2 and the spec cover it; case "no-path" added to the tests
 - claude-plan r1 F7 the refusal without head_sha reuses action checkout_failed although no checkout was attempted => rejected: it is the route's existing 409 contract
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 rerun route 409 detail is a plain string while the handback route uses a dict => rejected: as planned in D7
+- claude-diff r1 F2 route test covers only the empty-registry case => rejected: unreadable and no-path are covered at the rerun_pipeline level
+- claude-diff r1 F3 AIFactory never marks a refused handback failed, logs or alerts => deferred: olafkfreund/AIFactory#2341
