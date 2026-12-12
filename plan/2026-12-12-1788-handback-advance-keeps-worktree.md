@@ -129,3 +129,8 @@ Revert the merge commit. `.worktree.next`, `.worktree.stale` and `.worktree.lock
 - claude-plan r1 F4 no per-spec lock; a second call can delete the first call's staging tree => fixed (plan)
 - claude-plan r1 F5 the jUnit rglob would upload XML from a stale .worktree.next => fixed (plan)
 - claude-plan r1 F6 the failure deletes the per-spec ref while the kept tree is on the old commit; relative paths resolve against the base clone => fixed (plan)
+- claude-diff r1: 4 findings
+- claude-diff r1 F1 liveness_sweep gc_terminal_worktrees does not reclaim .worktree.stale and does not take the per-spec lock => deferred: #1793
+- claude-diff r1 F2 the blocking lock has no timeout; git calls under it allow 120 s each => rejected: bounded and cannot deadlock; blocking with no timeout is the accepted spec decision
+- claude-diff r1 F3 if the rename to .worktree.stale raises after a partial delete, a gutted .worktree remains => rejected: a same-directory rename failing is the accepted residual risk in the spec
+- claude-diff r1 F4 the 30 s final join in the concurrency test could time out on a loaded runner => rejected: it fails loudly, never passes silently
