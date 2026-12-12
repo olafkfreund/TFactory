@@ -171,7 +171,7 @@ Codex plan review, round 2 (final round allowed): NOT READY, 3 findings. All thr
 ## Deviations
 
 - Step 1 check command: `apps/web-server/tests/test_specpath.py` run alone with `env -u PYTHONPATH` fails two existing tests (`test_canonical_project_path_checks_resolved_containment`, `test_browse_roots_env_not_registry`) with `ModuleNotFoundError: No module named 'core'`, before and after this change: importing `server.routes.projects` needs `apps/backend` on `sys.path`, which the root `tests/` files add but this file does not. The step 1 check was run as `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider apps/web-server/tests/test_specpath.py`. The combined command under `## Tests` is unaffected (the `tests/` files are collected first). No code differs from the plan.
-- Diff review P1 needs the owner. The approved plan covers registration through the two POST routes. Extending enforcement to `PUT /api/projects/{project_id}` requires a scope change and a regression asserting that a refused update preserves the stored path.
+- Diff review P1 (PUT can move a path outside the allowlist): resolved by plan step 5, re-approved 2026-12-12 (491ff9a7), implemented by Codex.
 - Diff review P2. The red checks below ran retrospectively against `git archive` snapshots of each route's pre-fix revision, with the current regression test file copied into each snapshot. All pytest runs used a writable scratch directory as `TMPDIR`.
   - Step 2 REST red at `f23c8da9`. `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short tests/test_project_org_stamp.py::test_allowlist_refuses_path_outside_roots tests/test_project_org_stamp.py::test_allowlist_registers_canonical_path_not_request_spelling` exited 1 with 4 failures. Three refusal cases reported `DID NOT RAISE HTTPException`. The canonical-path case found the unexpected `ghost` directory.
   - Step 3 MCP red at `a43783d7`. `env -u PYTHONPATH apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short tests/test_mcp_stdio_authz.py::test_stdio_registration_enforces_allowed_project_roots` exited 1 with 1 failure. Registration returned HTTP 201 where the test expected HTTP 403.
@@ -190,4 +190,12 @@ Codex plan review, round 2 (final round allowed): NOT READY, 3 findings. All thr
 
 ## Review triage
 
-- Codex diff review round 1: steps 1-4 CONFIRMED; sole finding (empty Evidence, reviewer sandbox could not run pytest) fixed by the Evidence section above.
+- codex-plan r1: not obtained (the plan review ran before the triage format was used; its findings are in the plan revision commits)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 empty Evidence section (reviewer sandbox could not run pytest) => fixed (Evidence section above)
+- codex-diff r1 F2 [blocker] `PUT /api/projects/{project_id}` can change a project's path outside the allowlist => fixed (plan step 5, commit for step 5)
+- codex-diff r2: 0 findings
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 the Deviations entry about P1 is out of date => fixed (Deviations updated)
+- claude-diff r1 F2 no MCP stdio test for the legacy-key and clone exemptions under the allowlist => rejected: the code keeps both exempt (router.py:272-273), the REST route tests the same predicate, and step 3 did not ask for it
+- claude-diff r1 F3 the PUT tests call the handler directly, so the Request injection is untested => rejected: the reviewer checked it with a real FastAPI app, the same pattern as list_projects, and a missing Request fails closed
