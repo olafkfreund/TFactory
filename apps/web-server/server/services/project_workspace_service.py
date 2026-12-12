@@ -368,15 +368,12 @@ async def clone_or_update(
     async with _clone_lock_for(workspace):
         with askpass_ctx as cred_env:
             if (workspace / ".git").is_dir():
-                # Existing clone — fetch + reset/fast-forward.
-                # For credentialed pulls, point origin at the username-only URL
-                # FOR THIS OPERATION ONLY, then restore the bare origin afterwards.
-                if credential is not None:
-                    await _run_git(
-                        ["remote", "set-url", "origin", fetch_url],
-                        cwd=workspace,
-                        timeout=timeout_seconds,
-                    )
+                # Fetch from the requested repository even if origin has drifted.
+                await _run_git(
+                    ["remote", "set-url", "origin", fetch_url],
+                    cwd=workspace,
+                    timeout=timeout_seconds,
+                )
                 try:
                     await _run_git(
                         ["fetch", "--prune", "origin"],

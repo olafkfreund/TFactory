@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/web-server"))
 
-from server.routes import projects
+from server.routes import projects, specs
 from server.services import auto_fix_service
 from server.services import project_workspace_service as workspace
 
@@ -187,3 +187,70 @@ def test_credential_helper_reset_wins_over_inherited_git_config(monkeypatch, tmp
 
     assert git_config("--get-all", "credential.helper")[-1] == ""
     assert git_config("--get", "credential.useHttpPath") == ["false"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url,expected",
+    [(GITHUB_URL, POD_CREDENTIAL), ("https://gitlab.example/o/r.git", None)],
+)
+async def test_spec_clones_select_pod_credential(
+    monkeypatch, tmp_path, mock_clone, url, expected
+):
+    monkeypatch.setenv("GITHUB_TOKEN", POD_CREDENTIAL[1])
+    monkeypatch.setattr(workspace, "workspace_root", lambda: tmp_path)
+    await specs._clone_named_repo(url)
+    assert mock_clone.await_args.kwargs["credential"] == expected
+    await specs._clone_and_register_project(url, branch=None, name="r")
+    assert mock_clone.await_args.kwargs["credential"] == expected
+
+
+@pytest.mark.parametrize("url", [None, "https://gitlab.example/o/r.git"])
+def test_spec_fetch_without_pod_auth(monkeypatch, url):
+    monkeypatch.setenv("GITHUB_TOKEN", POD_CREDENTIAL[1])
+    with specs._pod_git_auth(url) as env:
+        assert env == {}
+
+
+def test_spec_fetch_binds_password_prompt(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", POD_CREDENTIAL[1])
+    with specs._pod_git_auth(GITHUB_URL) as env:
+        assert (
+            env["GIT_PASS_PROMPT"] == "Password for 'https://x-access-token@github.com'"
+        )
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_stale_origin_without_credentials(tmp_path):
+    def git(*args):
+        return subprocess.run(
+            ["git", *map(str, args)],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    bare = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", bare)
+    checkout = tmp_path / "checkout"
+    git("clone", bare, checkout)
+    git(
+        "-C",
+        checkout,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    git("-C", checkout, "push", "origin", "HEAD:main")
+    git("-C", checkout, "remote", "set-url", "origin", tmp_path / "gone")
+    git("-C", checkout, "config", f"url.{bare}.insteadOf", GITHUB_URL)
+    await workspace.clone_or_update(
+        GITHUB_URL, slug="checkout", root=tmp_path, credential=None
+    )
+    assert git("-C", checkout, "config", "remote.origin.url") == GITHUB_URL
