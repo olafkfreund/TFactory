@@ -109,3 +109,6 @@ Revert the merge commit. Side paths the sweep already removed are not needed by 
 - claude-plan r1 F1 the lock helper must catch BlockingIOError around flock only and hold the file across the yield; test (c) should prove the sweep released its lock => fixed (plan)
 - claude-plan r1 F2 contextlib and collections.abc.Iterator imports must exist in task_control.py => fixed (plan)
 - claude-plan r1 F3 a triaged spec loses its worktree to the sweep before its handback arrives (pre-existing) => deferred: #1795
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 hermetic git env built per spec, not per sweep as D4 says => rejected: negligible cost
+- claude-diff r1 F2 local _git test helper is a pass-through => rejected: cosmetic, keeps the diff small
