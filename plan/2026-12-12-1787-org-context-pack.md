@@ -165,3 +165,6 @@ Revert the merge commit. The old pin and module set come back together.
 - claude-plan r1 F4 reviewers entry said the manager session reviews the diff => fixed (plan)
 - claude-plan r1 F5 no console test for the flag-off "not found in project root" line => fixed (plan)
 - claude-plan r1 F6 hub main moved from 46b35a7 to b9936d5 => fixed (plan)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 files: omits the intent and spec files that are in the diff => rejected: workflow artifacts, which the artifact gate counts outside files:
+- claude-diff r1 F2 _org_context_text catches only ImportError, so another import-time error or a builder bug would fail client creation => rejected: accepted design; the vendored builder wraps its reads in except OSError and documents that repository content never makes it raise
