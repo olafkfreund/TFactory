@@ -367,13 +367,17 @@ def _commit_raw_message(sut: Path, msg: bytes) -> str:
         "committer t <t@t> 1700000000 +0000\n"
         "encoding utf-8\n\n"
     ).encode() + msg
-    commit = subprocess.run(
-        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
-        cwd=sut,
-        input=raw,
-        check=True,
-        capture_output=True,
-    ).stdout.decode().strip()
+    commit = (
+        subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            cwd=sut,
+            input=raw,
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
     _git(sut, "update-ref", "HEAD", commit)
     return commit
 
@@ -398,3 +402,42 @@ def test_non_utf8_commit_message_still_rejects_undeclared_test_edit(env):
     assert res_decl["declared"] == [
         {"file": "tests/test_x.py", "why": "updated assertion"}
     ]
+
+
+def test_record_cycle_clears_handback_sha_and_rejects_next_cycle_undeclared_edit(env):
+    """F2 (#1647 r4): record_cycle clears handback_sha so resolve_base_sha falls
+    back to the advanced source_sha B, and a next-cycle edit of a file declared
+    in the previous cycle is rejected when undeclared."""
+    from agents.handback.loop import record_cycle  # noqa: PLC0415
+
+    sut, sd = env
+    src_path = sd / "context" / "source.json"
+    sha_a = json.loads(src_path.read_text())["source_sha"]
+
+    # Cycle 1: declared test edit on tests/test_x.py producing commit B.
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    _git(sut, "commit", "-q", "-am", "cycle 1 fix")
+    sha_b = _git(sut, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    src_path.write_text(json.dumps({"source_sha": sha_b, "handback_sha": sha_a}))
+    res1 = g.check_correction(sd, sut, "Test changed: tests/test_x.py - cycle 1 fix")
+    assert res1["status"] == "accepted"
+    assert res1["base_sha"] == sha_a
+
+    # Cycle completes: record_cycle must clear handback_sha so resolver returns B.
+    record_cycle(sd, cycle=1, failure_signature={"t_bad"})
+    assert g.resolve_base_sha(sd) == (sha_b, "handover")
+    assert "handback_sha" not in json.loads(src_path.read_text())
+
+    # Cycle 2 (no fresh handback_sha recorded): undeclared edit of the same file
+    # must be rejected against B, not accepted via cycle 1's declaration.
+    _write(sut, "tests/test_x.py", "x = 3\n")
+    _git(sut, "commit", "-q", "-am", "cycle 2 undeclared test edit")
+
+    res2 = g.check_correction(sd, sut, "")
+    assert res2["status"] == "rejected"
+    assert res2["base_sha"] == sha_b
+    assert res2["base_kind"] == "handover"
+    assert res2["undeclared"] == ["tests/test_x.py"]
+    assert res2["declared"] == [{"file": "tests/test_x.py", "why": "cycle 1 fix"}]

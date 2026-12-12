@@ -187,6 +187,10 @@ def _capture_handback_sha(spec: Path, request: CorrectionRequest) -> str | None:
 def _record_handback_sha(spec: Path, sha: str | None) -> None:
     """Persist a pre-captured ``handback_sha`` in ``context/source.json``.
 
+    Records only when ``context/source.json`` has no baseline yet for the
+    current cycle (neither a valid ``handback_sha`` nor ``guard_base_sha``),
+    so a resend after a rejected correction keeps the existing baseline intact.
+
     Best-effort: missing SHA or I/O errors leave the existing baseline
     untouched and never raise.
     """
@@ -201,8 +205,11 @@ def _record_handback_sha(spec: Path, sha: str | None) -> None:
             source = raw
         else:
             source = {}
+        for key in ("handback_sha", "guard_base_sha"):
+            existing = source.get(key)
+            if isinstance(existing, str) and _SHA_RE.match(existing):
+                return
         source["handback_sha"] = sha
-        source.pop("guard_base_sha", None)
         _atomic_write_json(source_path, source)
     except Exception:  # noqa: BLE001 — baseline recording must never break handback
         return

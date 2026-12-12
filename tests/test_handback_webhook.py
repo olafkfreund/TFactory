@@ -779,3 +779,76 @@ async def test_webhook_without_valid_handback_sha_rejects_undeclared_committed_t
         correction_message="Test changed: tests/test_sneaky.py - regression test",
     )
     assert accepted["action"] == "retest"
+
+
+@pytest.mark.parametrize("with_initial_handback_sha", [True, False])
+async def test_webhook_reject_then_resend_still_rejects_same_undeclared_test_edit(
+    tmp_path: Path, with_initial_handback_sha: bool
+) -> None:
+    """F1 (#1647 r4): after a rejected callback, resending the handback must not
+    overwrite the cycle's baseline with the rejected HEAD."""
+    from agents.handback import build_correction_request  # noqa: PLC0415
+    from agents.handback.send import send_correction  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    origin = tmp_path / "origin"
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "tests").mkdir(exist_ok=True)
+    (origin / "tests" / "test_sneaky.py").write_text("assert True\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert (
+        _git(origin, "commit", "-qm", "fix with undeclared test edit").returncode == 0
+    )
+    sha_bad = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    src_path = sd / "context" / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    src["aifactory"] = {
+        **src["aifactory"],
+        "api_url": "http://localhost:3101",
+        "task_id": "demo:001-login",
+    }
+    if with_initial_handback_sha:
+        src["handback_sha"] = sha_a
+    else:
+        src.pop("handback_sha", None)
+    src_path.write_text(json.dumps(src), encoding="utf-8")
+
+    # 1. Callback rejects the undeclared test edit (record_cycle does not run).
+    first = await _call(head_sha=sha_bad, source_branch=branch)
+    assert first["action"] == "rejected"
+    assert first["undeclared"] == ["tests/test_sneaky.py"]
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_bad
+
+    # 2. Resend the handback while .worktree HEAD is at the rejected commit.
+    verdicts = json.loads(
+        (sd / "findings" / "verdicts.json").read_text(encoding="utf-8")
+    )
+    current_src = json.loads(src_path.read_text(encoding="utf-8"))
+    req = build_correction_request(verdicts, None, current_src)
+    resent = send_correction(
+        req,
+        sd,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert resent.ok and resent.sent
+
+    after_resend = json.loads(src_path.read_text(encoding="utf-8"))
+    if with_initial_handback_sha:
+        assert after_resend["handback_sha"] == sha_a
+    else:
+        assert "handback_sha" not in after_resend
+        assert after_resend["guard_base_sha"] == sha_a
+
+    # 3. Next callback with the same undeclared test edit must still be rejected.
+    second = await _call(head_sha=sha_bad, source_branch=branch)
+    assert second["action"] == "rejected"
+    assert second["undeclared"] == ["tests/test_sneaky.py"]
+    guard = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard["base_sha"] == sha_a

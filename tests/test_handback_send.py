@@ -465,3 +465,54 @@ def test_send_captures_head_before_sender_advances_it(tmp_path) -> None:
     assert post_send_shas and post_send_shas[0] != pre_send_sha
     source = json.loads((spec / "context" / "source.json").read_text())
     assert source["handback_sha"] == pre_send_sha
+
+
+def test_resend_keeps_existing_baseline_until_record_cycle_clears_it(
+    tmp_path,
+) -> None:
+    """F1+F2 (#1647 r4): resend in the same cycle preserves handback_sha and
+    guard_base_sha; after record_cycle clears them, the next send records fresh."""
+    from agents.handback.loop import record_cycle  # noqa: PLC0415
+
+    spec, wt, _, first_sha = _seed_handback_git(tmp_path)
+
+    res1 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res1.ok and res1.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == first_sha
+
+    # Advance HEAD (simulating a rejected fixer commit) and resend without record_cycle.
+    (wt / "app.py").write_text("VALUE = 2\n")
+    _git_run(wt, "commit", "-q", "-am", "rejected commit")
+    second_sha = _git_run(wt, "rev-parse", "HEAD")
+    assert second_sha != first_sha
+
+    res2 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res2.ok and res2.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == first_sha
+
+    # Once record_cycle advances the cycle, the next send records the new HEAD.
+    record_cycle(spec, cycle=1, failure_signature={"t_bad"})
+    res3 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res3.ok and res3.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == second_sha
