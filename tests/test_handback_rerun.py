@@ -55,6 +55,21 @@ def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     assert status["lane_progress"]["unit"] == "pending"
 
 
+def test_rerun_clears_stop_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rerun attempt must not look stopped to a later re-ingest (#1785).
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    sd = _seed(tmp_path, status="planner_failed")
+    status = json.loads((sd / "status.json").read_text())
+    status.update(stopped_at="2026-12-12T10:00:00Z", stop_state="cancel_pending")
+    (sd / "status.json").write_text(json.dumps(status))
+    rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
+    after = json.loads((sd / "status.json").read_text())
+    assert "stopped_at" not in after
+    assert "stop_state" not in after
+
+
 def test_rerun_missing_status_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         rerun_pipeline("nope", "404", root=tmp_path)
