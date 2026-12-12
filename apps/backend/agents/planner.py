@@ -1068,6 +1068,24 @@ def _finalize_replan(
     _advance_to_gen_functional(spec_dir, project_dir)
 
 
+def _head_sha(project_dir: Path) -> str | None:
+    """Return the lower-cased 40-hex HEAD commit of ``project_dir``, or ``None``."""
+    try:
+        out = subprocess.run(  # noqa: S603
+            ["git", "-C", str(project_dir), "rev-parse", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    sha = out.stdout.strip()
+    return sha.lower() if re.fullmatch(r"[0-9a-fA-F]{40}", sha) else None
+
+
 def _checkout_drift(spec_dir: Path, project_dir: Path) -> str | None:
     """Describe the mismatch if ``project_dir`` no longer holds this spec's build.
 
@@ -1181,6 +1199,9 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
     """
     if _planner_blocked(spec_dir, project_dir):
         return False
+
+    # The commit this run tests, sent in the handback (#1744).
+    _write_status_patch(spec_dir, tested_sha=_head_sha(project_dir))
 
     from agents.services_gate import (  # noqa: PLC0415 - lazy by design
         halt_if_services_declared,

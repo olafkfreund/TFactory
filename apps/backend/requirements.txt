@@ -1,5 +1,7 @@
 # Auto-Build Framework Dependencies
-claude-agent-sdk>=0.1.16
+# 0.2.140+ allow mcp<3 (0.2.144 is the floor tested); 0.2.119 registered MCP tools with decorators mcp 2 removed
+# (and required mcp<2), so the stdio MCP server crashed on 'list_tools' (#1775).
+claude-agent-sdk>=0.2.144
 
 # RFC-0005 Tier A: the Nix-lane k8s-Job sandbox (tools/runners/kube_sandbox.py)
 # dispatches ephemeral Jobs via the in-cluster API. Async client, matches the
