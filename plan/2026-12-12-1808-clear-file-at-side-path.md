@@ -80,8 +80,16 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The PR body carries no `check_plan_evidence.py --pr-body` block: TFactory has no such script.
 
 ## Evidence
+
+- 1 red: `PYTHONPATH=apps/backend:apps/web-server pytest -q tests/test_handback_rerun.py -k file_or_link` before the change → 3 failed, 16 deselected (file at .worktree.next and the dangling link: `git worktree add ... failed`; file at .worktree.stale: the add works but the file stays, `assert not True`)
+- 1: c44e1f80
+- 1: `PYTHONPATH=apps/backend:apps/web-server pytest -q tests/test_handback_rerun.py` → 19 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- 1: `ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handback_rerun.py` → 2 files already formatted
+- O1: `PYTHONPATH=apps/backend:apps/web-server pytest -q tests/test_handback_rerun.py` → 19 passed, including the three cases of test_advance_to_fix_clears_a_file_or_link_at_a_side_path
+- O2: `PYTHONPATH=apps/backend:apps/web-server pytest -q tests/test_handback_rerun.py` → 19 passed, including test_advance_to_fix_clears_locked_staging_and_stale_dirs
 
 ## Review triage
