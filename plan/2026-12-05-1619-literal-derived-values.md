@@ -261,6 +261,8 @@ Unverified by the reviewer in both rounds: the full pytest run (its sandbox had 
 - `apps/backend/.venv/bin/ruff check apps/backend/agents/criterion_literals.py tests/test_criterion_literals.py` → exit 0, both files clean. The same check with `--config standards/ruff.toml` → exit 0. `apps/backend/.venv/bin/ruff format --check apps/backend/agents/criterion_literals.py tests/test_criterion_literals.py` → exit 0, 2 files already formatted.
 - `env -u PYTHONPATH apps/backend/.venv/bin/python -m mypy --strict apps/backend/agents/criterion_literals.py` → exit 1, 158 errors across 13 imported files. The file-scoped check `env -u PYTHONPATH apps/backend/.venv/bin/python -m mypy --strict --follow-imports=silent apps/backend/agents/criterion_literals.py` → exit 0, 1 source file checked with no issues.
 
+- 2026-12-12 (manager): merged `origin/dev` into the branch (no rebase, so no force push). The open diff-review finding about values beyond float precision is a low-impact, fail-open edge case outside this plan's files, so it is deferred to #1780 instead of extending the plan. Symptom 2 of #1619 (the partial-verify path leaving lanes pending) is not in this plan, so the PR says `Refs #1619`.
+
 ## Evidence
 
 Implementer, 2026-12-05, in the team worktree:
@@ -272,4 +274,9 @@ Implementer, 2026-12-05, in the team worktree:
 
 ## Review triage
 
-Codex diff review round 1: NOT READY, two confirmed (wildcard import rebinding; int/float rounding). Both fixed, see Deviations.
+- codex-plan r1: not obtained (plan review ran before the triage format was used; its findings are in the spec and plan revision commits)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] `_constant_names` misses rebinding under a wildcard import => fixed (`wildcard-import` case in tests/test_criterion_literals.py)
+- codex-diff r1 F2 [blocker] ints above 2**53 credited through float rounding => fixed (`test_int_beyond_float_precision_is_not_folded`)
+- codex-diff r2: 1 finding
+- codex-diff r2 F1 exact criterion matching for values beyond float precision (`101.00000000000000000000000001`) needs a rule shared by the gate and the two-step lock => deferred: #1780
