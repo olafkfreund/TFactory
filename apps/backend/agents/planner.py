@@ -1500,7 +1500,9 @@ def schedule_planner(
     """
     if os.environ.get("TFACTORY_AUTO_PLAN", "1") == "0":
         return None
-    task = asyncio.create_task(run_planner(spec_dir, project_dir, mode=mode))
+    task = asyncio.create_task(
+        run_planner(spec_dir, project_dir, mode=mode), name=f"planner:{spec_dir}"
+    )
     _BG_PLANNER_TASKS.add(task)
 
     def _on_done(t: asyncio.Task, _sid: str = spec_dir.name) -> None:
@@ -1524,3 +1526,54 @@ def schedule_planner(
         "[planner] scheduled background planner spec=%s mode=%s", spec_dir.name, mode
     )
     return task
+
+
+# How long a stop waits for the cancelled planner: the agent session's cleanup
+# can hang, and the stop request must not hang with it (#1785).
+_STOP_TIMEOUT_S = 30.0
+
+
+def _is_stopped(status: dict[str, Any]) -> bool:
+    return status.get("status") == "planner_failed" and status.get("phase") == "stopped"
+
+
+async def stop_planner(spec_dir: Path) -> str | None:
+    """Cancel ``spec_dir``'s background planner (#1785).
+
+    Returns ``"stopped"`` once the planner has unwound, ``"stopping"`` when it
+    has not ended within ``_STOP_TIMEOUT_S`` (the status then carries
+    ``stop_state: cancel_pending`` until it does), and ``None`` when no planner
+    is running for this spec or it ended on its own: the status is then the
+    planner's and nothing is written.
+    """
+    name = f"planner:{spec_dir}"
+    task = next(
+        (t for t in _BG_PLANNER_TASKS if t.get_name() == name and not t.done()), None
+    )
+    if task is None:
+        return None
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)
+    if done and not task.cancelled():
+        return None
+    _write_status_patch(
+        spec_dir,
+        status="planner_failed",
+        phase="stopped",
+        planner_error="stopped by request",
+        stopped_at=now_iso(),
+        stop_state=None if done else "cancel_pending",
+    )
+    if done:
+        return "stopped"
+
+    def _clear_pending(_t: asyncio.Task[Any]) -> None:
+        try:
+            write_status_patch(
+                spec_dir, "planner", condition=_is_stopped, stop_state=None
+            )
+        except Exception:  # noqa: BLE001 - a done-callback must never raise
+            _planner_log.exception("[planner] could not clear stop_state")
+
+    task.add_done_callback(_clear_pending)
+    return "stopping"

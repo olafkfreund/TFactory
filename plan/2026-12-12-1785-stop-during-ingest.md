@@ -13,6 +13,8 @@ files:
   - apps/web-server/server/routes/execution.py
   - apps/backend/agents/tools_pkg/tools/task_control.py # create_spec_ingest_workspace only; TFactory#1788 and #1789 edit other functions in this file
   - apps/backend/agents/handback/rerun.py
+  - apps/web-server/server/mcp_stdio/router.py # proxy_stop_task passes the request on (deviation, step 1)
+  - tests/test_mcp_stdio_authz.py
   - tests/test_stop_during_ingest.py
   - tests/test_spec_ingest_workspace.py
   - tests/test_handback_rerun.py
@@ -134,9 +136,16 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 
 ## Deviations
 
-None yet.
+- Step 1: `stop_task` gains `request: Request` only, not `db`. `visible_project_ids` opens its own session when none is passed, so the dependency was not needed.
+- Step 1: two files outside the plan's list changed. `apps/web-server/server/mcp_stdio/router.py`: `proxy_stop_task` called `stop_task(task_id)` and would have broken; it now sets `request.state.user = acw_principal(key)` (as `proxy_list_projects` does) and passes the request, so a stop through the MCP proxy also reaches the planner. `tests/test_mcp_stdio_authz.py`: its `stop_task` stand-in accepts the request.
+- Step 1: the workspace path is built in a sync helper `_ingest_spec_dir` (ruff ASYNC240 forbids path calls in an async function).
+- Step 1: the tests also replace `prompts_pkg.prompts.get_tfactory_planner_prompt` with a constant, so the fixture needs no prompt files; everything else in `run_planner` is real.
+- Step 1: the red run failed on the route's signature (`TypeError`), not on 404, because the tests call the route with the new `request` argument. The 404 itself was reproduced before the plan with a one-argument call on `origin/dev` (see the intent).
 
 ## Evidence
+
+- 1 red: `pytest tests/test_stop_during_ingest.py` before the code change: 7 failed (`TypeError: stop_task() takes 1 positional argument but 3 were given`, `AttributeError: module 'agents.planner' has no attribute 'stop_planner'`); on `origin/dev` 9e115658 a one-argument `stop_task` with a planner running answered `404 Task is not running` and the planner stayed alive.
+- 1: `pytest tests/test_stop_during_ingest.py tests/test_planner.py tests/test_mcp_stdio_authz.py`: 144 passed; ratchet PASSED (planner.py, mcp_stdio/router.py, execution.py); `ruff format --check` clean.
 
 ## Review triage
 
