@@ -83,13 +83,15 @@ Revert the merge commit. No data or schema changes.
 
 ## Deviations
 
-None yet.
+- The ratchet line and the commit id are recorded in a second commit: the ratchet only gates committed files.
 
 ## Evidence
 
 - 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py -k git_cannot_remove` (before the fix) → 1 failed: advance_to_fix returned "git worktree move for aifactory/1767 failed: fatal: '.../.worktree' is a missing but already registered worktree"
 - 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_handover_worktree.py tests/test_handback_webhook.py tests/test_liveness_sweep.py tests/test_spec_ingest_workspace.py tests/test_worktree_repair.py` → 150 passed
 - 1: `ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handback_rerun.py` → 2 files already formatted
+- 1: 1b17dc78
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
 - O1: tests/test_handback_rerun.py
 - O2: tests/test_handback_rerun.py
 
