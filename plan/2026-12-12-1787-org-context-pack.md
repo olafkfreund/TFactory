@@ -134,9 +134,14 @@ Revert the merge commit. The old pin and module set come back together.
 
 ## Deviations
 
-None yet.
+- **Step 1: the pin is `b9936d513da67b65461488a0aa95e9e922545f44`,** hub `main` when the step ran (plan review r1 F6). The spec names `46b35a7f1f8c76a60fc3d0ef20aa70b1775b5df5`, hub `main` when it was written. `org_context.py` is identical at both, and between the old pin and this one the only change under the hub's `factory_common/` is that file.
 
 ## Evidence
+
+- 1: `git -C $HUB show $(cat apps/web-server/factory_common/.hub-sha):shared/factory-common/factory_common/org_context.py | cmp - apps/web-server/factory_common/org_context.py` → no output, exit 0 (pin b9936d513da67b65461488a0aa95e9e922545f44)
+- 1: `git -C $HUB merge-base --is-ancestor $(cat apps/web-server/factory_common/.hub-sha) origin/main` → exit 0
+- 1: `grep -c '^- .factory_common\.' apps/web-server/factory_common/README.md` → 5
+- 1: `PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
 
 ## Review triage
 
