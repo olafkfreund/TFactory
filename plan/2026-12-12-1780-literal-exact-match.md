@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1780
 spec: spec/2026-12-12-1780-literal-exact-match.md
 tiers:
