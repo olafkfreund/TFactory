@@ -171,3 +171,7 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - claude-diff r1 F-b stop_state cancel_pending survives a restart and blocks re-ingest for good => fixed (6a1e8e28)
 - claude-diff r1 F-c the rename cannot decide between processes => fixed (6a1e8e28)
 - claude-diff r1 F-d _clear_pending drops stop_state without the _is_stopped condition => rejected: the callback already passes condition=_is_stopped to write_status_patch; test_pending_mark_is_kept_when_the_status_moved_on, added in 6a1e8e28, passed before any code change
+- claude-diff r2: 3 findings
+- claude-diff r2 F1 the cancel_pending gate sees this process only; another replica could replace a workspace whose planner is still unwinding => rejected: multiple replicas are out of scope in this plan
+- claude-diff r2 F2 a failed rename-back after a concurrent recreate gives an unmapped 500 and leaves the workspace under .replaced => rejected: leaks nothing (walkers read specs/* only) and is recoverable by hand; cross-process only
+- claude-diff r2 F3 a stop that lands as the planner fails on its own replaces planner_error with "stopped by request" => rejected: matches the user's stop; the real error stays in the log
