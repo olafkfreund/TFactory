@@ -93,3 +93,7 @@ Revert the commit.
 - O2: `PYTHONPATH=apps/backend:apps/web-server pytest -q tests/test_handback_rerun.py` → 19 passed, including test_advance_to_fix_clears_locked_staging_and_stale_dirs
 
 ## Review triage
+
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 no test with a link to a live directory that asserts the target survives => rejected: Path.unlink removes only the link and rmtree refuses links; the reviewer confirmed it by reading
+- claude-diff r1 F2 a FIFO or socket at a side path still blocks the add => rejected: out of spec scope (file or link only); no code path creates one
