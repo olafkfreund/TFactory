@@ -119,3 +119,7 @@ Revert the merge commit.
 - codex-plan r1 F4 the spec misdescribed the exposure (token is in GIT_PASS env, not a 0600 file) and failure logs => fixed (spec exposure model corrected; git never prints a password, and the bound askpass refuses other prompts, so no network test is added)
 - codex-plan r1 F5 the route imports clone_or_update inside the function, so the test must patch the service module => fixed (plan)
 - codex-plan r1 F6 Auto-Fix refresh would clone without the credential and go stale => fixed (intent O3, plan)
+- claude-diff r2: 3 findings
+- claude-diff r2 F1 a git credential fill test would catch a future prompt-wording change => rejected: optional per the reviewer; a wording change fails closed, and the real-git config test covers the helper reset
+- claude-diff r2 F2 routes/specs.py askpass call has no host (pre-existing) => deferred: #1778
+- claude-diff r2 F3 a malformed inherited GIT_CONFIG_PARAMETERS passes through => rejected: git then refuses to run, so the clone fails closed
