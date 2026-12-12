@@ -123,7 +123,8 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
 ## Post-merge
 
 1. No deploy step of its own: the change ships with the next TFactory release.
-2. Tell CFactory#584 that TFactory now answers 200 (or 202 while the cancel is pending) to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked. Check there that the relay counts 202 as accepted.
+2. Tell CFactory#584 that TFactory now answers 200 (or 202 while the cancel is pending) to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked.
+   Checked pre-merge (2026-12-12, CFactory dev 162d3b4): the relay reads a 202 as a confirmed stop, exactly as a 200 (`_relay_stop` confirms on any 2xx whose body does not say `success: false`). The stage goes to `stopped` and the card is blocked; nothing stays `stopping`. Shown by a scratch test that reuses the fixtures of CFactory's `tests/test_card_stage_actions.py` with the stop path answering 202: outcome `stopped`, entry `stopped`, 1 passed. Accepted as is, no CFactory change: TFactory has already written `planner_failed` by then, and its completion event would settle a `stopping` entry to `stopped` anyway. The one cost: a resume while the planner is still unwinding gets 409 from TFactory.
 3. If stops of the generating and verify stages are wanted, file a TFactory issue; this plan leaves them at 404.
 
 ## Tests
