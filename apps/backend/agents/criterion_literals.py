@@ -107,9 +107,13 @@ class LiteralDriftResult:
 
 
 def _norm(token: str) -> Decimal | None:
-    """Numeric value of ``token``, normalised so 10.00 == 10.0 == 10."""
+    """Exact numeric value of ``token``; 10.00 == 10.0 == 10 by Decimal equality.
+
+    No ``normalize()``: it rounds to the 28-digit context, which let a longer
+    criterion value be credited by a nearby one (#1780).
+    """
     try:
-        return Decimal(token).normalize()
+        return Decimal(token)
     except (InvalidOperation, ValueError):
         return None
 
