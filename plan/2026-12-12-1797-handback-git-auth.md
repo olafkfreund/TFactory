@@ -126,3 +126,7 @@ Revert the merge commit.
 - claude-plan r1 F4 if the request is cancelled, the git thread outlives the askpass file and git then fails auth => rejected: fails closed, the reviewer asks for no change
 - claude-plan r1 F5 overlap with #1799 and #1803 (#1798) in rerun.py => fixed (plan)
 - claude-plan r1 F6 tier heavy is right and files: is complete (information only) => rejected: nothing to change
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 plan Tests section omits (e) from the red list => rejected: step 1 and the Evidence red line already name it; changing approved text needs a re-approval for a wording nit
+- claude-diff r1 F2 _project_root reads projects.json synchronously on the event loop => rejected: one small read, same as the route's existing load_projects
+- claude-diff r1 F3 spec Risks wording: slug drops the host, so gitlab and github URLs can share a folder => rejected: the askpass answers only github.com's prompt and git fetches from the folder's real origin, so no token leaks
