@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1798
 intent: intent/2026-12-12-1798-handback-project-root.md
 ---
