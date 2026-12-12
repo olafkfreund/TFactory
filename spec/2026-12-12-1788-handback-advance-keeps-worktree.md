@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1788
 intent: intent/2026-12-12-1788-handback-advance-keeps-worktree.md
 ---
