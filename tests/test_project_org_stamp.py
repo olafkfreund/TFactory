@@ -218,3 +218,50 @@ def test_allowlist_exempts_clone_registration(env, roots, tmp_path, monkeypatch)
     body = projects.ProjectCreate(gitUrl="https://x/y.git")
     out = env.run(lambda db: projects.add_project(body, req, db))
     assert out["id"] in env.store
+
+
+def _update(pid, path, user):
+    from server.routes import projects
+
+    req = SimpleNamespace(state=SimpleNamespace(user=user))
+    return asyncio.run(
+        projects.update_project(pid, projects.ProjectCreate(path=str(path)), req)
+    )
+
+
+def test_update_refuses_outside_path_and_preserves_registration(env, roots, tmp_path):
+    pid = _add(env, roots / "original")["id"]
+    original = env.store[pid]["path"]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(HTTPException) as exc:
+        _update(pid, outside, {"id": "solo"})
+    assert exc.value.status_code == 403
+    assert (
+        exc.value.detail == "Access denied: path is outside the allowed project roots"
+    )
+    assert env.store[pid]["path"] == original
+
+
+def test_update_stores_canonical_path_under_root(env, roots):
+    pid = _add(env, roots / "original")["id"]
+    destination = roots / "destination"
+    destination.mkdir()
+    _update(pid, roots / "missing" / ".." / "destination", {"id": "solo"})
+    assert env.store[pid]["path"] == str(destination.resolve())
+
+
+@pytest.mark.parametrize(
+    ("local_mode", "user"),
+    [(False, {"id": "default", "is_legacy_token": True}), (True, None)],
+    ids=["legacy-token", "local-mode"],
+)
+def test_update_exempts_service_principal(
+    env, roots, tmp_path, monkeypatch, local_mode, user
+):
+    pid = _add(env, roots / "original")["id"]
+    monkeypatch.setattr(env.pa.get_settings(), "DISABLE_AUTH", local_mode)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _update(pid, outside, user)
+    assert env.store[pid]["path"] == str(outside.resolve())

@@ -185,6 +185,9 @@ Codex plan review, round 2 (final round allowed): NOT READY, 3 findings. All thr
 - Ruff: only the baseline I001 on `mcp_stdio/router.py`; `ruff format --check` clean. Pre-commit hooks passed on every commit.
 - Step 3 red-first run was not recorded before the router edit (the work resumed after a pause with the edit already in the tree); the test asserts 403/ghost-not-created, which the unguarded route cannot satisfy.
 
+- 5 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server <venv>/python -m pytest -q -p no:cacheprovider tests/test_project_org_stamp.py tests/test_project_authz_route_table.py tests/test_mcp_stdio_authz.py` → exit 1, `test_update_refuses_outside_path_and_preserves_registration` DID NOT RAISE HTTPException (Codex run d7084ccf, 2026-12-12)
+- 5: same command plus apps/web-server/tests/test_specpath.py and tests/test_mcp_stdio_proxy.py → 151 passed (manager re-run, 2026-12-12)
+
 ## Review triage
 
 - Codex diff review round 1: steps 1-4 CONFIRMED; sole finding (empty Evidence, reviewer sandbox could not run pytest) fixed by the Evidence section above.

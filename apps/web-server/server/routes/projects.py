@@ -794,7 +794,11 @@ async def get_project(project_id: str, request: Request):
     "/{project_id}",
     dependencies=[Depends(ProjectAccessChecker("admin"))],
 )
-async def update_project(project_id: str, project: ProjectCreate):
+async def update_project(
+    project_id: str,
+    project: ProjectCreate,
+    request: Request = None,  # type: ignore[assignment]
+):
     """Update a project's metadata."""
     projects = load_projects()
     if project_id not in projects:
@@ -806,7 +810,13 @@ async def update_project(project_id: str, project: ProjectCreate):
     # Update fields
     project_data = projects[project_id]
     if project.path:
-        project_path = Path(project.path)
+        principal = getattr(getattr(request, "state", None), "user", None)
+        checked = (
+            project.path
+            if is_service_principal(principal)
+            else allowed_project_path(project.path)
+        )
+        project_path = Path(checked)
         _check_claim(project_path, project_data.get("org_id"), project_id)
         if not project_path.exists():
             raise HTTPException(
