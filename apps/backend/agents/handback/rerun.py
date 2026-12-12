@@ -146,10 +146,13 @@ def advance_to_fix(
     if warning is not None:
         return warning
 
-    _update_json_file(
-        spec_dir / "context" / "source.json",
-        {"source_sha": head_sha, "source_branch": branch},
-    )
+    from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
+
+    base_sha, base_kind = resolve_base_sha(spec_dir)
+    source_updates: dict[str, Any] = {"source_sha": head_sha, "source_branch": branch}
+    if base_sha is not None and base_kind != "handback":
+        source_updates["guard_base_sha"] = base_sha
+    _update_json_file(spec_dir / "context" / "source.json", source_updates)
     _update_json_file(
         spec_dir / "status.json",
         {"fix_shas": {"from": old, "to": head_sha}},

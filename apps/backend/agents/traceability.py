@@ -139,5 +139,21 @@ def build_traceability(
         text = str(ac.get("text") or "").strip()
         if text:
             row["ac_text"] = text
+        proofs = [
+            {
+                "test": _test_refs([t])[0],
+                **{
+                    k: rp[k]
+                    for k in ("label", "base", "candidate", "reason")
+                    if rp.get(k)
+                },
+            }
+            for t in tests
+            if isinstance(t, dict)
+            and isinstance(rp := t.get("red_proof"), dict)
+            and _test_refs([t])
+        ]
+        if proofs:
+            row["red_proof"] = proofs
         rows.append(row)
     return rows

@@ -7,6 +7,8 @@ dry-run), so the suite asserts the dry-run/opt-in contract without a network.
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 from agents.handback import build_correction_request
@@ -327,3 +329,190 @@ def test_cli_nothing_to_hand_back(tmp_path, capsys) -> None:
 
 def test_cli_missing_artifacts_errors(tmp_path) -> None:
     assert handback_main([str(tmp_path)]) == 2
+
+
+# ── #1647 step 7: handback-time baseline sha recorded in source.json ─────
+
+
+def _git_run(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _seed_handback_git(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    """Create spec dir + .worktree git repo with handover commit + TFactory test commit."""
+    spec = tmp_path / "workspaces" / "demo" / "specs" / "001-login"
+    (spec / "context").mkdir(parents=True)
+    wt = spec / ".worktree"
+    wt.mkdir()
+    _git_run(wt, "init", "-q", "-b", "main")
+    (wt / "app.py").write_text("VALUE = 1\n")
+    _git_run(wt, "add", "-A")
+    _git_run(wt, "commit", "-q", "-m", "handover")
+    handover_sha = _git_run(wt, "rev-parse", "HEAD")
+
+    (wt / "tests").mkdir()
+    (wt / "tests" / "test_gen.py").write_text("def test_gen():\n    assert True\n")
+    _git_run(wt, "add", "-A")
+    _git_run(wt, "commit", "-q", "-m", "tfactory: add generated test")
+    tfactory_sha = _git_run(wt, "rev-parse", "HEAD")
+
+    source = {**SOURCE, "source_sha": handover_sha}
+    (spec / "context" / "source.json").write_text(json.dumps(source))
+    return spec, wt, handover_sha, tfactory_sha
+
+
+def test_send_records_handback_sha_and_guard_accepts_earlier_tfactory_commit(
+    tmp_path,
+) -> None:
+    from agents.handback.change_guard import check_correction
+
+    spec, wt, handover_sha, tfactory_sha = _seed_handback_git(tmp_path)
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: {"success": True},
+    )
+    assert res.ok and res.sent
+
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == tfactory_sha
+    assert source["source_sha"] == handover_sha
+    assert source["aifactory"] == SOURCE["aifactory"]
+
+    # AIFactory commits a non-test fix after handback.
+    (wt / "app.py").write_text("VALUE = 2\n")
+    _git_run(wt, "commit", "-q", "-am", "aifactory: fix app")
+
+    guard = check_correction(spec, wt, "")
+    assert guard["status"] == "accepted"
+    assert guard["base_kind"] == "handback"
+    assert guard["base_sha"] == tfactory_sha
+
+
+def test_send_dry_run_and_failed_send_do_not_record_handback_sha(tmp_path) -> None:
+    spec, _, handover_sha, _ = _seed_handback_git(tmp_path)
+
+    dry = send_correction(_request(), spec, dry_run=True, confirm=False)
+    assert dry.ok and not dry.sent
+    assert "handback_sha" not in json.loads(
+        (spec / "context" / "source.json").read_text()
+    )
+
+    def _boom(_payload):
+        raise ConnectionError("down")
+
+    failed = send_correction(
+        _request(), spec, dry_run=False, confirm=True, sender_fn=_boom
+    )
+    assert not failed.ok and not failed.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["source_sha"] == handover_sha
+    assert "handback_sha" not in source
+
+
+def test_send_recording_failure_leaves_old_baseline_and_succeeds(
+    tmp_path, monkeypatch
+) -> None:
+    spec, _, handover_sha, _ = _seed_handback_git(tmp_path)
+    monkeypatch.setattr(
+        "agents.handback.send.os.replace",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: {"success": True},
+    )
+    assert res.ok and res.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["source_sha"] == handover_sha
+    assert "handback_sha" not in source
+    assert list((spec / "context").glob("*.tmp")) == []
+
+
+def test_send_captures_head_before_sender_advances_it(tmp_path) -> None:
+    """F2 (#1647): HEAD must be captured before calling sender_fn, and persisted
+    only on success."""
+    spec, wt, _, pre_send_sha = _seed_handback_git(tmp_path)
+    post_send_shas: list[str] = []
+
+    def _advancing_sender(_payload: dict) -> dict:
+        (wt / "app.py").write_text("VALUE = 99\n")
+        _git_run(wt, "commit", "-q", "-am", "concurrent commit during send")
+        post_send_shas.append(_git_run(wt, "rev-parse", "HEAD"))
+        return {"success": True}
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=_advancing_sender,
+    )
+    assert res.ok and res.sent
+    assert post_send_shas and post_send_shas[0] != pre_send_sha
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == pre_send_sha
+
+
+def test_resend_keeps_existing_baseline_until_record_cycle_clears_it(
+    tmp_path,
+) -> None:
+    """F1+F2 (#1647 r4): resend in the same cycle preserves handback_sha and
+    guard_base_sha; after record_cycle clears them, the next send records fresh."""
+    from agents.handback.loop import record_cycle  # noqa: PLC0415
+
+    spec, wt, _, first_sha = _seed_handback_git(tmp_path)
+
+    res1 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res1.ok and res1.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == first_sha
+
+    # Advance HEAD (simulating a rejected fixer commit) and resend without record_cycle.
+    (wt / "app.py").write_text("VALUE = 2\n")
+    _git_run(wt, "commit", "-q", "-am", "rejected commit")
+    second_sha = _git_run(wt, "rev-parse", "HEAD")
+    assert second_sha != first_sha
+
+    res2 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res2.ok and res2.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == first_sha
+
+    # Once record_cycle advances the cycle, the next send records the new HEAD.
+    record_cycle(spec, cycle=1, failure_signature={"t_bad"})
+    res3 = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert res3.ok and res3.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == second_sha
