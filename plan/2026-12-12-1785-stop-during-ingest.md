@@ -51,7 +51,7 @@ TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1
   - The access dependency (`require_task_access("member")`) is unchanged.
 - **D3 Re-ingest of a stopped spec** (`create_spec_ingest_workspace`).
   - At line 811: when `spec_dir` exists, read its status with `read_status(spec_dir)`. Replaceable only when `status == "planner_failed"`, `phase == "stopped"` and `stop_state` is empty: set a local `replace_stopped = True`. Anything else: `raise FileExistsError` as today.
-  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `os.rename(spec_dir, <.replaced>/<spec_id>-<uuid4 hex>)`, then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
+  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `spec_dir.rename(<.replaced>/<spec_id>-<uuid4 hex>)` (one `rename(2)` call), then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
   - `.replaced` sits beside `specs`, so no listing or sweep (all walk `workspaces/<project>/specs/*`) sees a directory that is being deleted.
   - `_add_spec_worktree` prunes the worktree registry, clears a stale worktree at the path and force-fetches the per-spec ref, so the checkout needs nothing else.
 - **D4 A rerun clears the stop marks** (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`): pop `stopped_at` and `stop_state` beside `dismissed` and `dismissed_at`.
@@ -103,7 +103,7 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
    - `test_reingest_refused_after_the_stopped_spec_moved_on`: mark stopped, then set `status: planning` keeping `stopped_at` → `FileExistsError`, marker survives (review F1);
    - `test_reingest_refused_while_cancel_is_pending`: stopped with `stop_state: cancel_pending` → `FileExistsError`;
    - `test_unusable_reingest_keeps_the_stopped_spec`: second ingest with spec text without acceptance criteria → `ValueError`, marker and `stopped_at` still there;
-   - `test_reingest_lost_race_is_refused`: `os.rename` replaced to raise `FileNotFoundError` → `FileExistsError`;
+   - `test_reingest_lost_race_is_refused`: `Path.rename` replaced to raise `FileNotFoundError` → `FileExistsError`;
    - `test_reingest_of_a_stopped_git_spec_keeps_one_worktree`: a git repo with a branch (the file's `_git` helper), ingest with `project_root` and `source_branch`, mark stopped, ingest again → `git worktree list --porcelain` in the base clone names the spec's `.worktree` path exactly once and the worktree exists.
 
    In `tests/test_handback_rerun.py`: `test_rerun_clears_stop_marks`: a seeded status with `stopped_at` and `stop_state` has neither after `rerun_pipeline`.
@@ -146,6 +146,8 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 
 - 1 red: `pytest tests/test_stop_during_ingest.py` before the code change: 7 failed (`TypeError: stop_task() takes 1 positional argument but 3 were given`, `AttributeError: module 'agents.planner' has no attribute 'stop_planner'`); on `origin/dev` 9e115658 a one-argument `stop_task` with a planner running answered `404 Task is not running` and the planner stayed alive.
 - 1: `pytest tests/test_stop_during_ingest.py tests/test_planner.py tests/test_mcp_stdio_authz.py`: 144 passed; ratchet PASSED (planner.py, mcp_stdio/router.py, execution.py); `ruff format --check` clean.
+- 2 red: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py` before the code change: 4 failed (three with `FileExistsError: spec_dir already exists`, `test_rerun_clears_stop_marks` on `'stopped_at' not in`), 49 passed.
+- 2: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py tests/test_stop_during_ingest.py`: 100 passed; `git diff origin/dev` on `task_control.py` shows two hunks, both inside `create_spec_ingest_workspace`.
 
 ## Review triage
 

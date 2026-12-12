@@ -188,6 +188,8 @@ def rerun_pipeline(
     status["phase"] = "created"
     status.pop("dismissed", None)
     status.pop("dismissed_at", None)
+    status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
+    status.pop("stop_state", None)
     status["updated_at"] = _now_iso()
     status_file.write_text(json.dumps(status, indent=2))
 

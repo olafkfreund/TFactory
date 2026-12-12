@@ -323,8 +323,104 @@ def test_no_criteria_raises_and_leaves_no_dir(tmp_path):
 
 def test_existing_spec_dir_raises(tmp_path):
     _ingest(tmp_path, _MARKDOWN)
+    marker = _spec_dir(tmp_path) / "marker.txt"
+    marker.write_text("first attempt")
     with pytest.raises(FileExistsError):
         _ingest(tmp_path, _MARKDOWN)  # same spec_id → collision
+    assert marker.exists()
+
+
+# ─── #1785: a stopped attempt can be ingested again ───────────────────────
+
+
+def _mark(tmp_path: Path, **fields: object) -> Path:
+    """Patch the workspace's status.json; returns a marker file dropped in it."""
+    status_file = _spec_dir(tmp_path) / "status.json"
+    status_file.write_text(
+        json.dumps({**json.loads(status_file.read_text()), **fields})
+    )
+    marker = _spec_dir(tmp_path) / "marker.txt"
+    marker.write_text("first attempt")
+    return marker
+
+
+_STOPPED = {
+    "status": "planner_failed",
+    "phase": "stopped",
+    "stopped_at": "2026-12-12T10:00:00Z",
+}
+
+
+def test_reingest_replaces_a_stopped_spec(tmp_path: Path) -> None:
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **_STOPPED)
+    result = _ingest(tmp_path, _MARKDOWN)
+    assert result["spec_dir"] == str(_spec_dir(tmp_path))
+    assert not marker.exists()
+    status = json.loads((_spec_dir(tmp_path) / "status.json").read_text())
+    assert "stopped_at" not in status
+    assert status["phase"] != "stopped"
+    project = tmp_path / "workspaces" / "proj"
+    assert [p.name for p in (project / "specs").iterdir()] == ["spec1"]
+    assert list((project / ".replaced").iterdir()) == []
+
+
+def test_reingest_refused_after_the_stopped_spec_moved_on(tmp_path: Path) -> None:
+    # A rerun keeps stopped_at in status.json; the workspace is live again.
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **{**_STOPPED, "status": "planning", "phase": "x"})
+    with pytest.raises(FileExistsError):
+        _ingest(tmp_path, _MARKDOWN)
+    assert marker.exists()
+
+
+def test_reingest_refused_while_cancel_is_pending(tmp_path: Path) -> None:
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **_STOPPED, stop_state="cancel_pending")
+    with pytest.raises(FileExistsError):
+        _ingest(tmp_path, _MARKDOWN)
+    assert marker.exists()
+
+
+def test_unusable_reingest_keeps_the_stopped_spec(tmp_path: Path) -> None:
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **_STOPPED)
+    with pytest.raises(ValueError):
+        _ingest(tmp_path, "# Title only\n\njust prose, no criteria\n")
+    assert marker.exists()
+    status = json.loads((_spec_dir(tmp_path) / "status.json").read_text())
+    assert status["stopped_at"]
+
+
+def test_reingest_lost_race_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ingest(tmp_path, _MARKDOWN)
+    _mark(tmp_path, **_STOPPED)
+
+    def _gone(*_a: object, **_k: object) -> None:
+        raise FileNotFoundError("another ingest moved it first")
+
+    monkeypatch.setattr(Path, "rename", _gone)
+    with pytest.raises(FileExistsError):
+        _ingest(tmp_path, _MARKDOWN)
+
+
+def test_reingest_of_a_stopped_git_spec_keeps_one_worktree(tmp_path: Path) -> None:
+    origin, base = _origin_with_build(tmp_path)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
+    first = _ingest(tmp_path, _MARKDOWN, **kw)
+    assert first["status"] != "failed", first["warnings"]
+    _mark(tmp_path, **_STOPPED)
+    second = _ingest(tmp_path, _MARKDOWN, **kw)
+    assert second["status"] != "failed", second["warnings"]
+    worktree = _spec_dir(tmp_path) / ".worktree"
+    assert (worktree / "built.rs").exists()
+    listed = _git(clone, "worktree", "list", "--porcelain").stdout.splitlines()
+    assert listed.count(f"worktree {worktree}") == 1
+    assert sum(line.startswith("worktree ") for line in listed) == 2  # clone + spec
 
 
 if __name__ == "__main__":

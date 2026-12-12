@@ -808,8 +808,20 @@ def create_spec_ingest_workspace(
 
     warnings: list[str] = []
     spec_dir = _spec_dir(project_id, spec_id, root)
+    replace_stopped = False
     if spec_dir.exists():
-        raise FileExistsError(f"spec_dir already exists: {spec_dir}")
+        from agents.workspace_status import read_status  # noqa: PLC0415
+
+        old = read_status(spec_dir)
+        # Only an attempt that IS stopped is replaced (#1785). stopped_at alone
+        # proves nothing: status writes merge keys, so it outlives a rerun.
+        replace_stopped = (
+            old.get("status") == "planner_failed"
+            and old.get("phase") == "stopped"
+            and not old.get("stop_state")
+        )
+        if not replace_stopped:
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
     try:
         fmt_enum = SpecFormat(fmt) if fmt else None
@@ -878,6 +890,19 @@ def create_spec_ingest_workspace(
                 warnings.append(f"task contract signature invalid (warn mode): {codes}")
             else:  # enforce, and any unknown value fails closed
                 raise ValueError(f"task contract signature invalid: {codes}")
+
+    if replace_stopped:
+        # One atomic rename decides between concurrent re-ingests; the target is
+        # outside specs/ so no listing sees a workspace that is being deleted.
+        import uuid  # noqa: PLC0415
+
+        aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
+        aside.parent.mkdir(exist_ok=True)
+        try:
+            spec_dir.rename(aside)
+        except OSError as exc:
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
+        shutil.rmtree(aside, ignore_errors=True)
 
     spec_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("context", "tests", "findings", "logs", "memory"):
