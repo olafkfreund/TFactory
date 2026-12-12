@@ -24,10 +24,10 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException
-from fastapi import status as http_status
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, Header, HTTPException, status as http_status
+from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
 from ..rate_limit import FixedWindowLimiter
@@ -39,6 +39,7 @@ from .projects import load_projects
 # unbounded pipeline runs (#242). Generous — a healthy loop fires a handful of
 # times per task, bounded anyway by TFACTORY_HANDBACK_MAX_CYCLES.
 _RATE_LIMITER = FixedWindowLimiter(max_calls=10, window_seconds=60.0)
+_TASK_LOCKS: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
 # Make apps/backend importable for the loop guard + rerun core.
 _BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
@@ -70,6 +71,7 @@ class AIFactoryCompletePayload(BaseModel):
     spec_id: str | None = None
     status: str = "complete"  # "complete" | "failed"
     lane: str = "unit"
+    correction_message: str | None = Field(default=None, max_length=20000)
     head_sha: str | None = None
     source_branch: str | None = None
 
@@ -246,6 +248,24 @@ async def aifactory_complete(
             detail=f"unknown task {task_id}",
         )
 
+    # Let an in-flight scan finish under its lock even if the request is cancelled.
+    return await asyncio.shield(_complete_task(payload, task_id, resolved_id, spec_dir))
+
+
+async def _complete_task(
+    payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
+) -> dict[str, Any]:
+    async with _TASK_LOCKS.setdefault(spec_dir, asyncio.Lock()):
+        return await _complete_task_locked(payload, task_id, resolved_id, spec_dir)
+
+
+async def _complete_task_locked(
+    payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
+) -> dict[str, Any]:
+    from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
+        check_correction,
+        resolve_base_sha,
+    )
     from agents.handback.loop import (
         decide_loop,
         failure_signature,
@@ -253,7 +273,15 @@ async def aifactory_complete(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import rerun_pipeline
+    from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
+
+    status = _read_json(spec_dir / "status.json") or {}
+    if status.get("status") in _ACTIVE_STATUSES:
+        return {
+            "action": "already_running",
+            "status": status.get("status"),
+            "task_id": task_id,
+        }
 
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
@@ -272,22 +300,39 @@ async def aifactory_complete(
         _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
 
-    # retest — guard against double-firing if a run is already in flight.
-    status = _read_json(spec_dir / "status.json") or {}
-    if status.get("status") in _ACTIVE_STATUSES:
+    baseline = resolve_base_sha(spec_dir)
+    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
+
+    guard = await asyncio.to_thread(
+        check_correction,
+        spec_dir,
+        _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root()),
+        payload.correction_message or "",
+        baseline,
+    )
+    if guard["status"] == "rejected":
+        # Git paths may contain bytes that cannot be returned as UTF-8 JSON.
+        undeclared = [
+            path.encode("utf-8", "backslashreplace").decode("utf-8")
+            for path in guard["undeclared"]
+        ]
+        reason = (
+            "correction changed tests without a 'Test changed:' line: "
+            + ", ".join(undeclared)
+        )
+        _mark_stuck(spec_dir, reason)
         return {
-            "action": "already_running",
-            "status": status.get("status"),
+            "action": "rejected",
+            "reason": reason,
+            "undeclared": undeclared,
             "task_id": task_id,
         }
-
-    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
     record_cycle(
         spec_dir, cycle=cycle + 1, failure_signature=current, verdicts=verdicts
     )
     result = rerun_pipeline(
-        resolved_id, spec_id, lane=payload.lane, root=_resolve_workspace_root()
+        resolved_id, spec_dir.name, lane=payload.lane, root=_resolve_workspace_root()
     )
     return {
         "action": "retest",
