@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1808
 spec: spec/2026-12-12-1808-clear-file-at-side-path.md
 tiers:
