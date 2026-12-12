@@ -6,6 +6,7 @@ tiers:
   1: "heavy — changes how a spec's git worktree is replaced and recovered after a failure"
 reviewers:
   - claude (plan) # batch rule: the manager session reviews the plan; the step is heavy
+  - claude (diff) # manager decision (2026-12-12): Opus reviews the diff; the implementer is Fable
 files:
   - intent/2026-12-12-1788-handback-advance-keeps-worktree.md
   - spec/2026-12-12-1788-handback-advance-keeps-worktree.md
@@ -22,20 +23,25 @@ dependencies: []
 Today `_add_spec_worktree` (`apps/backend/agents/tools_pkg/tools/task_control.py`, about lines 560-697) removes an existing `<spec_dir>/.worktree` (lines 669-676) before `git worktree add` (line 678). A failed add leaves the spec with no worktree: every handback retry then returns 409 `no per-spec worktree to move`, and a rerun verifies the shared clone. The fix is only in that function. `advance_to_fix` and `apps/backend/agents/handback/rerun.py` do not change.
 
 - **D1** When `worktree` exists, add the new worktree at a staging path, `staged = worktree.with_name(worktree.name + ".next")`, from the per-spec ref with the same `git worktree add --detach --force`. Run the HEAD check against `target_sha` on the path that was added. When `worktree` does not exist, add straight to `worktree` as today.
-- **D2** Only after the HEAD check passes on the staging path: remove the old worktree with the existing code (`git worktree remove --force`, then `shutil.rmtree(..., ignore_errors=True)` if it is still there), then `git worktree move <staged> <worktree>`. A non-zero move clears the staging path and returns `_failure("git worktree move for <branch> failed: <stderr 200 chars>")`.
+- **D2** Only after the HEAD check passes on the staging path, with `aside = worktree.with_name(worktree.name + ".prev")`:
+  1. `git worktree move <worktree> <aside>`. If it returns non-zero (the directory is not a registered worktree, or git will not move it), clear `worktree` with the existing code (`git worktree remove --force`, then `shutil.rmtree(..., ignore_errors=True)` if it is still there).
+  2. `git worktree move <staged> <worktree>`.
+  3. If step 2 returns non-zero: when `aside` exists, `git worktree move <aside> <worktree>`; clear the staging path; return `_failure("git worktree move for <branch> failed: <stderr 200 chars>")`. If the move back also fails, append `; old worktree left at <aside>: <stderr 200 chars>` to the warning.
+  4. On success, clear `aside`.
 - **D3** On a failed add or a failed HEAD check while staging, clear the staging path the same way and return the warning as today. Do not touch `worktree`.
-- **D4** Before the add, clear a stale staging path (left by a killed process) the same way. `git worktree prune` stays first.
+- **D4** Before the add, clear stale `staged` and `aside` paths (left by a killed process) the same way. `git worktree prune` stays first.
 - **D5** `_failure` is unchanged: it still deletes `refs/tfactory/specs/<id>` when this call wrote it.
 - Keep: the returned `(warning, sha)` contract, the per-spec ref, the HEAD check (#742), the sha pin (#1766), the hermetic `_git` helper, and the `except Exception` that turns any error into a warning. The `except` path must also clear the staging path.
-- Suggested shape: one inner helper `_clear(path)` (remove --force, then rmtree if the path still exists) used for the old tree, the stale staging path and the failure cleanup; `target = staged if worktree.exists() else worktree`.
+- Suggested shape: one inner helper `_clear(path)` (remove --force, then rmtree if the path still exists) used for the old tree, the stale side paths and the failure cleanup; `target = staged if worktree.exists() else worktree`. If the ratchet objects to the function's size, move the swap (D2) into a module-level helper that takes `_git` and returns a warning or `None`.
+- Checked with git 2.56 in a scratch repo: aside, restore and swap leave one spec worktree registered; git refuses to move a directory that is not a registered worktree (exit 128).
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 When the checkout of the fix commit fails, .worktree still exists on its old commit and a rerun still resolves to it | test (a): after the injected add failure, .worktree is on commit A and _rerun_sut_dir returns it | pre-merge |
-| O2 A retry of the same move after a transient failure succeeds and puts .worktree on the fix commit | test (a): the second advance_to_fix returns None and .worktree is on commit B | pre-merge |
-| O3 After a move, successful or failed, the spec has one worktree, with no leftover staging directory or extra worktree list entry | tests (a) and (b): no .worktree.next, two entries in git worktree list | pre-merge |
+| O1 When the checkout of the fix commit fails, .worktree still exists on its old commit and a rerun still resolves to it | tests (a) and (b): after the injected add failure or move failure, .worktree is on commit A and _rerun_sut_dir returns it | pre-merge |
+| O2 A retry of the same move after a transient failure succeeds and puts .worktree on the fix commit | tests (a) and (b): the second advance_to_fix returns None and .worktree is on commit B | pre-merge |
+| O3 After a move, successful or failed, the spec has one worktree, with no leftover staging directory or extra worktree list entry | tests (a), (b) and (c): no .worktree.next or .worktree.prev, two entries in git worktree list | pre-merge |
 
 ## Steps
 
@@ -46,10 +52,11 @@ Today `_add_spec_worktree` (`apps/backend/agents/tools_pkg/tools/task_control.py
        - `sd / ".worktree"` is a directory, its HEAD is `sha_a`, `app.txt` reads `build A\n`;
        - `_rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"` (import it from `agents.handback.rerun`);
        - `source.json` and `status.json` are byte-identical to before the call;
-       - `sd / ".worktree.next"` does not exist, and `git worktree list --porcelain` in `base_clone` has exactly two `worktree ` lines;
-       - the second call returns `None`, HEAD is `sha_b`, `app.txt` reads `fix B\n`, and the two leftover assertions hold again.
-     - (b) `test_advance_to_fix_clears_stale_staging_dir(tmp_path: Path) -> None`: create `sd / ".worktree.next"` with a file in it, call `advance_to_fix`, assert `None`, HEAD `sha_b`, and that `.worktree.next` is gone.
-   - Run the tests before the fix and keep the output for the `1 red:` Evidence line: (a) must fail on the `.worktree` assertion.
+       - `sd / ".worktree.next"` and `sd / ".worktree.prev"` do not exist, and `git worktree list --porcelain` in `base_clone` has exactly two `worktree ` lines;
+       - the second call returns `None`, HEAD is `sha_b`, `app.txt` reads `fix B\n`, and the leftover assertions hold again.
+     - (b) `test_advance_to_fix_failed_move_restores_worktree_and_retry_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None`. The same wrapper, but it fails the first command that contains `"worktree"` and `"move"` and whose source argument (`cmd[cmd.index("move") + 1]`) ends with `.worktree.next`. The move aside and the move back must run for real. Assert the first call returns a string containing `worktree move`, then the same assertions as (a). Share the wrapper and the assertions between (a) and (b) with one small helper in the test file.
+     - (c) `test_advance_to_fix_clears_stale_side_dirs(tmp_path: Path) -> None`: create `sd / ".worktree.next"` and `sd / ".worktree.prev"`, each with a file in it, call `advance_to_fix`, assert `None`, HEAD `sha_b`, and that both are gone.
+   - Run the tests before the fix and keep the output for the `1 red:` Evidence line: (a) must fail on the `.worktree` assertion. (b) cannot inject its fault before the fix (no move exists yet), so it fails on its first assertion; (c) fails on the leftover directories.
    - `apps/backend/agents/tools_pkg/tools/task_control.py`, lines 669-695 of `_add_spec_worktree`: apply D1-D4. Update the docstring with two sentences on the staged add and swap (#1788).
    - Verify by:
      ```
@@ -78,7 +85,7 @@ The step 1 commands: all pass, ratchet PASSED. Before the fix, test (a) fails wi
 
 ## Rollback
 
-Revert the merge commit. A `.worktree.next` directory left by a killed process is harmless and can be deleted by hand.
+Revert the merge commit. A `.worktree.next` or `.worktree.prev` directory left by a killed process is harmless and can be deleted by hand, followed by `git worktree prune` in the base clone.
 
 ## Deviations
 
