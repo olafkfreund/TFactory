@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1797
 author: olafkfreund
 ---
@@ -18,7 +18,8 @@ Spec ingest gives that fetch a credential: `routes/specs.py` builds an askpass e
 
 - **O1.** A handback with `head_sha` for a project the server cloned from a github.com HTTPS URL fetches the fix commit with the pod token, offered only to github.com's password prompt.
 - **O2.** For any other project (no recorded clone URL, or a URL that is not an exact github.com HTTPS repository URL) the handback gives git no credential, as today.
-- **O3.** The token does not appear in the 409 reason, in `status.json`, in `context/source.json` or in argv, and the askpass helper file is gone when the request ends.
+- **O3.** A project whose checkout is not the folder the server cloned its recorded URL into gets no credential, even when the recorded URL is a github.com one.
+- **O4.** The token does not appear in the 409 reason, in `status.json`, in `context/source.json` or in argv, and the askpass helper file is gone when the request ends.
 
 ## Affected users and systems
 
