@@ -124,7 +124,7 @@ Revert the merge commit. `.worktree.next`, `.worktree.stale` and `.worktree.lock
 
 - claude-plan r1: 6 findings
 - claude-plan r1 F1 the mocked add creates nothing, so the leftover check cannot fail; the failed-move and cleanup branches are untested => fixed (plan)
-- claude-plan r1 F2 a failed move after the old tree was removed, or a partial delete, leaves no usable .worktree; move-aside variant offered => fixed (plan)
+- claude-plan r1 F2 a failed move after the old tree was removed, or a partial delete, leaves no usable .worktree; move-aside variant offered => rejected: move-aside needs submodule/lock fallback and rerun.py crash recovery; window accepted in spec (the partial-delete residue is parked at .worktree.stale, D2)
 - claude-plan r1 F3 a kill during worktree add leaves a locked entry that remove --force and prune do not clear => fixed (plan)
 - claude-plan r1 F4 no per-spec lock; a second call can delete the first call's staging tree => fixed (plan)
 - claude-plan r1 F5 the jUnit rglob would upload XML from a stale .worktree.next => fixed (plan)
