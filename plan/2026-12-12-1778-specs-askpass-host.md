@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1778
 spec: spec/2026-12-12-1778-specs-askpass-host.md
 coders:
@@ -8,7 +8,7 @@ tiers:
   1: "heavy — routes a secret (the pod GitHub token) to git"
 reviewers:
   - codex (plan) # agent-team: default plan reviewer; the step is heavy
-  - claude (diff) # a provider other than the implementer (codex)
+  - agy (diff) # owner (2026-12-12): Codex and agy work as parallel teams; agy is not the implementer
 files:
   - intent/2026-12-12-1778-specs-askpass-host.md
   - spec/2026-12-12-1778-specs-askpass-host.md
@@ -18,6 +18,7 @@ files:
   - apps/web-server/server/services/project_workspace_service.py
   - tests/test_verify_branch_ingest.py
   - tests/test_specs_ingest_ensure_clone.py
+  - tests/test_project_workspace_cloning.py # D4: the deleted-branch fixture maps its example URL to the local bare repo
 dependencies: []
 ---
 
@@ -67,8 +68,16 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- D4 broke `tests/test_project_workspace_cloning.py::test_no_branch_refresh_survives_upstream_deleted_branch`, which used an `example.test` request URL and relied on the old origin for transport. The test now maps that URL to its local bare repo with a process-local `url.<bare>.insteadOf` (monkeypatched `GIT_CONFIG_*`). The file was added to `files:` and the plan re-approved.
+- The diff reviewer changed from Claude to agy at the owner's request (Codex and agy as parallel teams); re-approved with the file change.
 
 ## Evidence
+
+- 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q tests/test_project_clone_pod_token.py tests/test_specs_ingest*.py tests/test_verify_branch_ingest.py tests/test_project_workspace*.py` → 9 failed, 70 passed in 2.85s. Non-GitHub clone and restore received the fake credential, the helper was absent, both GitHub fetch prompts were empty, non-GitHub self-registration received askpass, and git fetch used the missing old origin (exit 128).
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q tests/test_project_clone_pod_token.py tests/test_specs_ingest*.py tests/test_verify_branch_ingest.py tests/test_project_workspace*.py` → 1 failed, 78 passed in 3.13s. test_no_branch_refresh_survives_upstream_deleted_branch: Could not resolve host: example.test.
+- 1: `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.../../remote.git.insteadOf GIT_CONFIG_VALUE_0=https://example.test/me/repo.git env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q tests/test_project_clone_pod_token.py tests/test_specs_ingest*.py tests/test_verify_branch_ingest.py tests/test_project_workspace*.py` → 79 passed in 2.79s.
+- 1: same command plus tests/test_project_org_stamp.py, after the fixture fix, no env override → 83 passed (manager, 2026-12-12)
+- O1: tests/test_project_clone_pod_token.py
+- O2: tests/test_verify_branch_ingest.py
 
 ## Review triage
