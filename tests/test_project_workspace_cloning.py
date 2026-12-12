@@ -333,7 +333,9 @@ async def test_clone_lock_is_per_workspace(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_no_branch_refresh_survives_upstream_deleted_branch(tmp_path, monkeypatch):
+async def test_no_branch_refresh_survives_upstream_deleted_branch(
+    tmp_path, monkeypatch
+):
     """#1594: workspace checked out on a branch deleted upstream must refresh."""
     import subprocess
 
