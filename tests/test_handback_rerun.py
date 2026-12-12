@@ -380,6 +380,61 @@ def test_advance_to_fix_partial_delete_parks_residue(
     assert _worktree_count(base_clone) == 2
 
 
+def test_advance_to_fix_occupied_stale_parks_residue_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1804: when .worktree.stale already holds residue that cannot be deleted,
+    a partly deleted old tree is parked inside it and the swap still succeeds."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    stale = sd / ".worktree.stale"
+    stale.mkdir()
+    (stale / "old.txt").write_text("earlier residue\n", encoding="utf-8")
+    _inject_git_fault(
+        monkeypatch,
+        lambda cmd: "remove" in cmd and Path(cmd[-1]).name == ".worktree",
+    )
+    real_rmtree = shutil.rmtree
+
+    def keep_residue(path: Path, **kwargs: object) -> None:
+        if Path(path).name not in (".worktree", ".worktree.stale"):
+            real_rmtree(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(task_control.shutil, "rmtree", keep_residue)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    assert not (sd / ".worktree.next").exists()
+    assert _worktree_count(base_clone) == 2
+    assert (stale / "old.txt").is_file()
+    parked = list(stale.glob("residue-*"))
+    assert len(parked) == 1
+    assert (parked[0] / "app.txt").read_text(encoding="utf-8") == "build A\n"
+
+    monkeypatch.undo()
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+    assert not stale.exists()
+    assert _worktree_count(base_clone) == 2
+
+
+def test_park_residue_does_not_follow_a_symlinked_stale(tmp_path: Path) -> None:
+    """#1804: a .worktree.stale that is a symlink is never followed, so the
+    residue cannot leave the spec dir."""
+    worktree = tmp_path / "spec" / ".worktree"
+    worktree.mkdir(parents=True)
+    (worktree / "left.txt").write_text("residue\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "theirs.txt").write_text("x\n", encoding="utf-8")
+    (tmp_path / "spec" / ".worktree.stale").symlink_to(outside)
+
+    with pytest.raises(OSError):
+        task_control._park_residue(worktree)
+
+    assert (worktree / "left.txt").is_file()
+    assert sorted(p.name for p in outside.iterdir()) == ["theirs.txt"]
+
+
 def test_advance_to_fix_clears_locked_staging_and_stale_dirs(tmp_path: Path) -> None:
     """A staging entry left locked by a killed ``worktree add`` and a stale
     residue are cleared before the add."""

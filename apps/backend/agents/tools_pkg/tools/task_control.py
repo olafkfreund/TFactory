@@ -48,6 +48,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -679,6 +680,19 @@ def _clear_worktree_path(
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _park_residue(worktree: Path) -> None:
+    """Move a partly deleted tree out of the way, under ``.worktree.stale``. Raises OSError."""
+    stale = worktree.with_name(worktree.name + ".stale")
+    try:
+        worktree.rename(stale)
+    except OSError:
+        # .stale still holds residue an earlier call could not delete: park this
+        # residue inside it, so the path is never a gutted directory (#1804).
+        if stale.is_symlink() or not stale.is_dir():
+            raise
+        worktree.rename(tempfile.mkdtemp(prefix="residue-", dir=stale))
+
+
 def _swap_in_staged(
     git: Callable[..., subprocess.CompletedProcess[str]],
     worktree: Path,
@@ -691,7 +705,7 @@ def _swap_in_staged(
         # A partial delete (read-only cache dirs): park the residue so the path
         # is never a gutted directory, and drop its registry entry.
         try:
-            worktree.rename(worktree.with_name(worktree.name + ".stale"))
+            _park_residue(worktree)
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
         git("worktree", "prune")
