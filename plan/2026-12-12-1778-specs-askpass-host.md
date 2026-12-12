@@ -81,3 +81,12 @@ Revert the merge commit.
 - O2: tests/test_verify_branch_ingest.py
 
 ## Review triage
+- codex-plan r1: 3 findings
+- codex-plan r1 F1 [blocker] `_ensure_project_clone` restores with the pod token for any stored URL => fixed (D3, plan re-approved 4af19207)
+- codex-plan r1 F2 a reused checkout keeps its old origin once the token is withheld => fixed (D4)
+- codex-plan r1 F3 tests must check the route wiring, not only the helper => fixed (tests (e)-(g))
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 a service caller with a non-github URL of the same owner/repo can re-point a shared workspace's origin, because workspace folders ignore the host => rejected: the token stays safe (prompt binding), the folder naming predates this change, and before it the old code re-pointed origin the same way whenever the pod token was set
+- claude-diff r1 F2 no real-git test of the username-free .git/config after a credentialed refresh, or of the prompt git actually prints => rejected: the mock test asserts the bare-URL restore, and the #1777 real-git tests cover the binding
+- claude-diff r1 F3 stale `_clone_and_register_project` docstring => fixed (docstring updated)
+- agy-diff r1: not obtained (agent-mcp agy run 28d998b3 failed: denied_actions, no output; Claude reviewed instead)

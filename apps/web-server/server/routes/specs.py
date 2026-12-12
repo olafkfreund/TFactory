@@ -238,7 +238,7 @@ async def _clone_and_register_project(  # noqa: PLR0913
     """Clone ``git_url`` (at ``branch``) into the TFactory workspace and register it.
 
     Returns ``(project_data, project_id)``. Reuses the same clone service
-    ``/api/projects`` uses. Private repos authenticate via ``GITHUB_TOKEN`` when set.
+    ``/api/projects`` uses. Private github.com repos use the pod ``GITHUB_TOKEN`` (#1778).
     Idempotent: an existing registration of the cloned path is reused.
     """
     from datetime import datetime
