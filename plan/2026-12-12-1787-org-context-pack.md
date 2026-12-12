@@ -24,7 +24,7 @@ dependencies:
 
 # Plan: the agent prompt can carry the repository's org context pack
 
-TFactory, branch `feat/1787-org-context-pack` off `dev`. The PR says `Closes #1787`. No step is handed off: the three steps are sequential and stay with the team lead. The decisions mirror AIFactory#2331; the one TFactory-specific decision is "Import path".
+TFactory, branch `feat/1787-org-context-pack` off `dev`. The PR says `Closes #1787`. No step is handed off: the three steps are sequential and stay with the team lead. The decisions mirror AIFactory#2331; the one TFactory-specific decision is "Import path" (the same fail-soft rule as PFactory#1198).
 
 ## Decisions carried from the spec
 
@@ -37,14 +37,15 @@ TFactory, branch `feat/1787-org-context-pack` off `dev`. The PR says `Closes #17
   - Flag on: `CLAUDE.md` is not loaded separately, whatever `USE_CLAUDE_MD` says. The pack text, or `None`, goes to `build_cached_system_str` as `project_context`; `claude_md_content` is `None`. The status is `Org context: <n> source(s) in system prompt` or `Org context: no org files found`.
   - Console output: each branch sets a status string, and one `print(f"   - {status}")` follows, then the same bare `print()` that follows the `CLAUDE.md` status line today. The text on the flag-off path is unchanged (`CLAUDE.md: included in system prompt`, `CLAUDE.md: not found in project root`, `CLAUDE.md: disabled by project settings`); the flag-on path prints exactly its status line and one blank line. One `print` for the status keeps the file's `T201` count from rising under the ratchet.
   - The result of `build_cached_system_str` is bound to a local annotated `str` before it is returned (the function is `Any` to mypy under the shared config).
-- **Import path.** The backend has no `factory_common`. A module-level `_org_context_text(project_dir: Path) -> tuple[str | None, int]` in `client.py`, called only on the flag-on path:
-  - tries `from factory_common.org_context import build_org_context`;
-  - on `ImportError`, appends `str(Path(__file__).resolve().parents[2] / "web-server")` to `sys.path` and imports again (a second failure propagates);
-  - calls `build_org_context(project_dir)` with no `branch_rules` and returns `(pack.text, len(pack.sources))`, or `(None, 0)` when it returns `None`.
-  - `append`, never `insert`. Nothing is imported and `sys.path` is untouched when the flag is off.
+- **Import path.** One vendored copy, under `apps/web-server`; the backend has none and gets none. A module-level `_org_context_text(project_dir: Path) -> tuple[str | None, int] | None` in `client.py`, called only on the flag-on path:
+  - does `from factory_common.org_context import build_org_context` inside the function; on `ImportError` it returns `None` ("unavailable");
+  - otherwise calls `build_org_context(project_dir)` with no `branch_rules` and returns `(pack.text, len(pack.sources))`, or `(None, 0)` when it returns `None`.
+  - When it returns `None`, `_system_prompt` prints `   - Org context: unavailable (factory_common is not importable)` and then runs the flag-off path unchanged (its own status line and the bare `print()`), so the prompt equals the flag-unset prompt and the run goes on.
+  - `sys.path` is never changed. Nothing is imported when the flag is off.
+  - Consequence: the pack reaches agent stages that run inside the web-server process, where `apps/web-server` is the import root. In an `apps/backend/run.py` child or a backend CLI run without `apps/web-server` on its path the flag has no effect; the console line and the docs row say so.
 - **`apps/backend/core/cache.py` is not changed.** `project_context` already exists and renders under `# Project Context` in the static prefix.
-- **Not in this task:** branch rules, a settings toggle, a second vendored copy under `apps/backend`, AIFactory and PFactory.
-- **README.** The module list in `apps/web-server/factory_common/README.md` names five modules after this change: `logsafe`, `secrets`, `http`, `url_safety`, `org_context`. It gains `url_safety` (already vendored, missing from the list) and `org_context`. "Consumers in this repo" gains one sentence: the backend imports `org_context` from this copy when `TFACTORY_ORG_CONTEXT` is on.
+- **Not in this task:** branch rules, a settings toggle, a second vendored copy under `apps/backend`, a drift-gate change, any `sys.path` change, AIFactory and PFactory.
+- **README.** The module list in `apps/web-server/factory_common/README.md` names five modules after this change: `logsafe`, `secrets`, `http`, `url_safety`, `org_context`. It gains `url_safety` (already vendored, missing from the list) and `org_context`. "Consumers in this repo" gains one sentence: the backend imports `org_context` from this copy when `TFACTORY_ORG_CONTEXT` is on and the process can import it.
 - **Known behaviour while the flag is on.** `CLAUDE.md` is handled by the pack, which changes four things. The docs row and the PR body name all four:
   - (a) bytes past 16,000 are dropped, with a `[truncated: CLAUDE.md cut at 16000 bytes]` line;
   - (b) the text is passed through `redact()` and the pack's own tags in it are escaped;
@@ -61,7 +62,7 @@ TFactory, branch `feat/1787-org-context-pack` off `dev`. The PR says `Closes #17
 | O3 With the flag on CLAUDE.md text appears exactly once, also with USE_CLAUDE_MD=true | flag-on test: marker string counted once, Project Instructions heading absent; plus the cap test: a 20 KB CLAUDE.md gives the line [truncated: CLAUDE.md cut at 16000 bytes] | pre-merge |
 | O4 With the flag on and none of the pack's files the prompt is the base instructions alone | flag-on test on an empty temp repo | pre-merge |
 | O5 The vendored copy holds org_context.py byte-identical to the hub at a pin on hub main | cmp against the hub file at the pinned commit, the ancestor check, and the factory_common drift check on the PR | pre-merge |
-| O6 With the flag on a backend process without apps/web-server on its import path still builds the pack | flag-on test that strips web-server entries from sys.path and factory_common from sys.modules first | pre-merge |
+| O6 With the flag on in a process that cannot import the builder the prompt is the same as with the flag unset and client creation does not fail | flag-on test with factory_common.org_context made unimportable: result equals the flag-off literal and the console shows the unavailable line | pre-merge |
 
 ## Steps
 
@@ -73,7 +74,7 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
 HUB=/mnt/code/Source-home/GitHub/Factory
 ```
 
-1. **Re-vendor.** `git -C $HUB fetch -q origin`, then `PIN=$(git -C $HUB rev-parse origin/main)`. Confirm the hub diff is still one file: `git -C $HUB diff --stat b3844b8b224d1ec198afd7a77221eb67b45fe217 $PIN -- shared/factory-common/factory_common/` must list only `org_context.py`; if it lists more, stop and report. Write `git -C $HUB show $PIN:shared/factory-common/factory_common/org_context.py` to `apps/web-server/factory_common/org_context.py`. Write `$PIN` (40 hex characters and a newline) to `apps/web-server/factory_common/.hub-sha`. In `apps/web-server/factory_common/README.md`, after the `factory_common.http` bullet, add a `factory_common.url_safety` bullet (the SSRF guard `assert_safe_outbound_url()`) and a `factory_common.org_context` bullet (`build_org_context()`, the bounded, redacted org context prompt section with a digest); under "Consumers in this repo" add: "`apps/backend/core/client.py` imports `factory_common.org_context` from this copy when `TFACTORY_ORG_CONTEXT` is on, adding `apps/web-server` to the end of its import path if needed."
+1. **Re-vendor.** `git -C $HUB fetch -q origin`, then `PIN=$(git -C $HUB rev-parse origin/main)`. Confirm the hub diff is still one file: `git -C $HUB diff --stat b3844b8b224d1ec198afd7a77221eb67b45fe217 $PIN -- shared/factory-common/factory_common/` must list only `org_context.py`; if it lists more, stop and report. Write `git -C $HUB show $PIN:shared/factory-common/factory_common/org_context.py` to `apps/web-server/factory_common/org_context.py`. Write `$PIN` (40 hex characters and a newline) to `apps/web-server/factory_common/.hub-sha`. In `apps/web-server/factory_common/README.md`, after the `factory_common.http` bullet, add a `factory_common.url_safety` bullet (the SSRF guard `assert_safe_outbound_url()`) and a `factory_common.org_context` bullet (`build_org_context()`, the bounded, redacted org context prompt section with a digest); under "Consumers in this repo" add: "`apps/backend/core/client.py` imports `factory_common.org_context` from this copy when `TFACTORY_ORG_CONTEXT` is on and the process can import it (agent stages run inside the web-server); elsewhere the flag has no effect."
    → verify by:
    ```bash
    PIN=$(cat apps/web-server/factory_common/.hub-sha)
@@ -87,31 +88,30 @@ HUB=/mnt/code/Source-home/GitHub/Factory
    Deps: none
    Traps: never edit or format the vendored file (`ruff.toml` excludes the directory from the format gate); the pin must be a commit on hub `main` (`.github/scripts/assert-hub-pin-on-main.sh`); the file and the pin move in one commit; if the ratchet flags the vendored file, stop and report, because the fix belongs in the hub.
 
-2. **Flag, helpers and tests.** Write `tests/test_org_context_prompt.py` first, with the header of `tests/test_cache_blocks.py` (insert `apps/backend` into `sys.path`; no module-local SDK mock, `tests/conftest.py` owns the stand-in), then `from core import client`. Each test uses `tmp_path` as the repo, `monkeypatch.setenv`/`delenv` for `TFACTORY_ORG_CONTEXT` and `USE_CLAUDE_MD`, calls `client._system_prompt("BASE_MARK", tmp_path, None)`, and is typed (`-> None`, `tmp_path: Path`, `monkeypatch: pytest.MonkeyPatch`, `capsys: pytest.CaptureFixture[str]` where used):
+2. **Flag, helpers and tests.** Write `tests/test_org_context_prompt.py` first, with the header of `tests/test_agent_env_sites.py` (insert `apps/backend` and `apps/web-server` into `sys.path`; no module-local SDK mock, `tests/conftest.py` owns the stand-in), then `from core import client`. Each test uses `tmp_path` as the repo, `monkeypatch.setenv`/`delenv` for `TFACTORY_ORG_CONTEXT` and `USE_CLAUDE_MD`, calls `client._system_prompt("BASE_MARK", tmp_path, None)`, and is typed (`-> None`, `tmp_path: Path`, `monkeypatch: pytest.MonkeyPatch`, `capsys: pytest.CaptureFixture[str]` where used):
    - flag unset, `USE_CLAUDE_MD` unset → result `== "BASE_MARK"`; `capsys` output `== "   - CLAUDE.md: disabled by project settings\n\n"`;
    - flag unset, `USE_CLAUDE_MD=true`, `CLAUDE.md` holding `hello` → result `== "# Project Instructions (from CLAUDE.md)\n\nhello\n\nBASE_MARK"`;
    - flag on, `CONTRIBUTING.md` holding `CONTRIB_MARK` and `CODEOWNERS` holding `OWNERS_MARK` → result contains `<org-context>` and both markers, each at an index below `result.rindex("BASE_MARK")`, and ends with `BASE_MARK`; `capsys` output `== "   - Org context: 2 source(s) in system prompt\n\n"`;
    - flag on, `USE_CLAUDE_MD=true`, `CLAUDE.md` holding `CLAUDE_MARK` → `result.count("CLAUDE_MARK") == 1` and `"Project Instructions (from CLAUDE.md)"` not in the result;
    - flag on, a 20,000-byte `CLAUDE.md` → result contains the line `[truncated: CLAUDE.md cut at 16000 bytes]`;
    - flag on, empty repo → result `== "BASE_MARK"`; `capsys` output `== "   - Org context: no org files found\n\n"`;
-   - flag on, `CONTRIBUTING.md` holding `CONTRIB_MARK`, after `monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.rstrip("/").endswith("apps/web-server")])` and `monkeypatch.delitem(sys.modules, name)` for every name equal to `factory_common` or starting with `factory_common.` → result contains `<org-context>` and `CONTRIB_MARK`.
+   - flag on, `USE_CLAUDE_MD=true`, `CLAUDE.md` holding `hello`, after `monkeypatch.setitem(sys.modules, "factory_common.org_context", None)` (the import then raises `ImportError`) → result `== "# Project Instructions (from CLAUDE.md)\n\nhello\n\nBASE_MARK"`; `capsys` output `== "   - Org context: unavailable (factory_common is not importable)\n   - CLAUDE.md: included in system prompt\n\n"`.
 
-   Run the tests and keep the failing output for the red line (`_system_prompt` does not exist yet). Then change `apps/backend/core/client.py` as the wiring and import-path decisions say: add `import sys` to the top-level imports (it is not imported today), add `should_use_org_context()` after `should_use_claude_md()`, add `_org_context_text` and `_system_prompt` at module level, and replace lines 978-998 in `create_client` with `base_prompt = _system_prompt(_base_instructions, project_dir, model)`. Use one status `print` and a `str` local for the result, as the wiring decision says. Both lazy imports carry `# type: ignore[import-not-found]  # noqa: PLC0415`, as `apps/backend/agents/verify_dispatch.py:1215` does; assign `pack.text` and `len(pack.sources)` to locals annotated `str` and `int` before returning them. Run again.
+   Run the tests and keep the failing output for the red line (`_system_prompt` does not exist yet). Then change `apps/backend/core/client.py` as the wiring and import-path decisions say: add `should_use_org_context()` after `should_use_claude_md()`, add `_org_context_text` and `_system_prompt` at module level, and replace lines 978-998 in `create_client` with `base_prompt = _system_prompt(_base_instructions, project_dir, model)`. Use one status `print` and a `str` local for the result, as the wiring decision says. The lazy import carries `# type: ignore[import-not-found]  # noqa: PLC0415`, as `apps/backend/agents/verify_dispatch.py:1215` does; assign `pack.text` and `len(pack.sources)` to locals annotated `str` and `int` before returning them. Run again.
    → verify by:
    ```bash
    env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py tests/test_cache_blocks.py
-   env -u PYTHONPATH PYTHONPATH=apps/backend $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py
    PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
    $V/ruff format --check apps/backend/core/client.py tests/test_org_context_prompt.py
    ```
-   Both pytest runs pass (the second has no `apps/web-server` on the path, so every flag-on test goes through the fallback); the ratchet says PASSED (after the step's commit); format is clean.
-   Red run: the first pytest command before the `client.py` change fails on every test in `tests/test_org_context_prompt.py` with `AttributeError` for `_system_prompt`.
+   The tests pass; the ratchet says PASSED (after the step's commit); format is clean.
+   Red run: the pytest command before the `client.py` change fails on every test in `tests/test_org_context_prompt.py` with `AttributeError` for `_system_prompt`.
    Deps: 1
    Traps: the flag-off console text must stay exactly as today (three possible `CLAUDE.md` lines, then one blank line), now through the single status `print`; `create_client` passes its existing `model` and `project_dir` values; `from core.cache import build_cached_system_str` stays a local import, moved into `_system_prompt`; do not touch `core/cache.py`; if mypy reports an unused `type: ignore` on the lazy import, remove that ignore and no other; the new test file lives in `tests/` (a collected path) and is not a production module; new test functions need `-> None` and typed arguments.
 
 3. **Docs.**
    - In `docs/environment-reference.md`, directly under the `USE_CLAUDE_MD` row (line 368), add:
-     `| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. | `core/client.py` |`
+     `| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. No effect in a process that cannot import `factory_common` (a backend run without `apps/web-server` on its import path). | `core/client.py` |`
    - In `.env.example`, directly under the `USE_CLAUDE_MD` line (line 255), add:
      `# TFACTORY_ORG_CONTEXT=false   # org context pack in agent context; replaces USE_CLAUDE_MD while on`
    → verify by: `grep -c 'TFACTORY_ORG_CONTEXT' docs/environment-reference.md .env.example` → `1` for each file
