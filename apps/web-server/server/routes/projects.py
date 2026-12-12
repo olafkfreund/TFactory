@@ -680,10 +680,11 @@ async def create_project(
         # Stored credential lookup (#82 PR-C). When the caller passes
         # gitCredentialId, fetch the (username, token) tuple from the
         # git_credentials table and pass it to the clone service.
-        if project.gitCredentialId:
-            credential = await _resolve_git_credential(project.gitCredentialId)
-        else:
-            credential = pod_github_credential(project.gitUrl)
+        credential = (
+            await _resolve_git_credential(project.gitCredentialId)
+            if project.gitCredentialId
+            else pod_github_credential(project.gitUrl)
+        )
         try:
             cloned_path = await clone_or_update(
                 git_url=project.gitUrl,

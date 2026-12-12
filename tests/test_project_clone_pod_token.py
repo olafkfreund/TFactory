@@ -125,3 +125,50 @@ async def test_pull_clone_uses_pod_token(
     )
     await auto_fix_service._pull_clone_if_any("project")
     assert mock_clone.await_args.kwargs["credential"] == credential
+
+
+def test_bound_prompt_host_follows_git_spelling():
+    """The bound host is spelled as git prints it; other URLs stay unbound (diff review r1 F1)."""
+    from server.services import project_workspace_service as pws
+
+    assert (
+        pws._bound_prompt_host("https://github.com/o/r.git", "x-access-token")
+        == "github.com"
+    )
+    assert (
+        pws._bound_prompt_host("https://GitHub.com/o/r/", "x-access-token")
+        == "GitHub.com"
+    )
+    assert pws._bound_prompt_host("https://git.example.com:8443/o/r", "u") is None
+    assert pws._bound_prompt_host("http://host.test/o/r", "u") is None
+    assert pws._bound_prompt_host("https://github.com/o/r", "a+b") is None
+
+
+def test_askpass_matches_the_exact_prompt(tmp_path):
+    """Only git's exact prompt gets the password, for a mixed-case host too."""
+    import subprocess
+
+    from server.services import project_workspace_service as pws
+
+    with pws._git_askpass_env("x-access-token", "tok", host="GitHub.com") as env:
+        run = lambda prompt: subprocess.run(  # noqa: E731
+            [env["GIT_ASKPASS"], prompt],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+        assert run("Password for 'https://x-access-token@GitHub.com': ").stdout == "tok"
+        longer = run("Password for 'https://x-access-token@GitHub.com.evil.test': ")
+        assert (longer.stdout, longer.returncode) == ("", 1)
+
+
+def test_credential_helper_reset_appends_to_existing_git_config(monkeypatch):
+    """An existing GIT_CONFIG_COUNT is extended, not overwritten (diff review r1 F3)."""
+    from server.services import project_workspace_service as pws
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    assert pws._no_credential_helper_env() == {
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_2": "credential.helper",
+        "GIT_CONFIG_VALUE_2": "",
+    }

@@ -92,15 +92,25 @@ Revert the merge commit.
 
 - Step 1 (Codex): the host match in `pod_github_credential` uses `(?ai:github\.com)` (ASCII-only case folding), with a regression case for `gıthub.com`; plain `(?i:...)` folds the dotless i under Unicode rules and would accept that distinct host.
 
+- Step 1 (manager, after the diff review): the askpass password is bound only for a github.com repository URL (`_bound_prompt_host`), with the host spelled as the URL writes it and only for a username git does not percent-encode; other URLs keep the unbound answer. The spec said `host=urlsplit(git_url).hostname` binds stored credentials too, but git's prompt keeps the URL's case, port and scheme, so that broke stored credentials on ports, `http://`, mixed-case hosts and encoded usernames, and pod-token clones of `https://GitHub.com/...`. The match is now exact (`"$GIT_PASS_PROMPT: "`), and the empty `credential.helper` is appended after any `GIT_CONFIG_*` already in the environment (`_no_credential_helper_env`).
+- Step 1 (manager): the credential choice in `create_project` is one conditional expression, not an `if/else`, so the route does not gain a PLR0912 branch (diff-scoped ratchet).
+
 ## Evidence
 
 - 1: `pytest tests/test_project_clone_pod_token.py tests/test_auto_fix_pull_on_poll.py tests/test_git_credentials.py -q` → 21 passed; `ruff format --check` → clean; `ruff check` → no finding on changed lines
 - 1 red: `pytest tests/test_project_clone_pod_token.py::test_create_project_uses_pod_token -q` (before the change) → AssertionError: assert None == ('x-access-token', 'tok')
 - O1: `pytest tests/test_project_clone_pod_token.py -q -k uses_pod_token` → passed
-- O2: `pytest tests/test_project_clone_pod_token.py -q -k "url_table or askpass or stored_credential"` → passed
+- O2: `pytest tests/test_project_clone_pod_token.py -q -k "url_table or askpass or stored_credential or bound_prompt or credential_helper"` → passed
 - O3: `pytest tests/test_project_clone_pod_token.py -q -k pull_clone` → passed
 
 ## Review triage
+
+- claude-diff r1: 5 findings
+- claude-diff r1 F1 the bound prompt used urlsplit().hostname, which differs from git's prompt (case, port, scheme, encoded user), so valid clones failed closed => fixed (deviation: bind only github.com, host as written)
+- claude-diff r1 F2 prefix match on the prompt => fixed (exact match)
+- claude-diff r1 F3 GIT_CONFIG_COUNT overwrote existing entries => fixed (append)
+- claude-diff r1 F4 no test from URL to the bound prompt => fixed (test_bound_prompt_host_follows_git_spelling, test_askpass_matches_the_exact_prompt)
+- claude-diff r1 F5 Auto-Fix refresh ignores a stored gitCredentialId => rejected: unchanged from before (it passed no credential); out of this plan's scope
 
 - codex-plan r1: 6 findings
 - codex-plan r1 F1 [blocker] the URL check does not bind the password to git's effective destination (redirect, rewrite, other remote) => fixed (spec/plan: askpass answers only the bound host's prompt)
