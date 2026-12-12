@@ -98,9 +98,24 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- The route tests wrap the real `advance_to_fix` and record `git_env` before calling it, where the plan had a fake that returns `None`: the handback then runs to its normal end.
+- Tests (a) and (d) use `file:///nonexistent-1797/o/r.git` as the unreachable origin (the plan's fallback), so no name lookup happens.
+- `advance_to_fix` carries `# noqa: PLR0913 - optional git_env keyword`, as `_add_spec_worktree` does for the same keyword; the ratchet counted the sixth argument.
+- The 409 detail, `status.json` and `source.json` are checked in one string in test (d).
 
 ## Evidence
+
+- 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_handback_webhook.py -k "git_env or credential or pod_token"` → 5 failed, 1 passed, 55 deselected in 2.54s (before the change: tests (a), (b), (c) twice and (e) fail; smoke test (d) passes)
+- 1: de949fca
+- 1: bbbdfcc7
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_handback_webhook.py` → 61 passed in 8.87s
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- 1: `ruff format --check apps/backend apps/web-server scripts tests` → 1323 files already formatted
+- O1: tests/test_handback_webhook.py
+- O1: tests/test_handback_rerun.py
+- O2: tests/test_handback_webhook.py
+- O3: tests/test_handback_webhook.py
+- O4: tests/test_handback_webhook.py
 
 ## Review triage
 
