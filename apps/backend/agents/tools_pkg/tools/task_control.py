@@ -673,7 +673,7 @@ def _swap_in_staged(
         # A partial delete (read-only cache dirs): park the residue so the path
         # is never a gutted directory, and drop its registry entry.
         try:
-            os.rename(worktree, worktree.with_name(worktree.name + ".stale"))
+            worktree.rename(worktree.with_name(worktree.name + ".stale"))
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
         git("worktree", "prune")
@@ -683,7 +683,7 @@ def _swap_in_staged(
     return None
 
 
-def _replace_spec_worktree(
+def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same inputs
     git: Callable[..., subprocess.CompletedProcess[str]],
     base_clone: Path,
     worktree: Path,
