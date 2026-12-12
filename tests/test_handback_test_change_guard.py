@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "apps" / "backend"))
-from agents.handback import test_change_guard as g  # noqa: E402
+from agents.handback import change_guard as g  # noqa: E402
 
 
 def _git(sut: Path, *a: str) -> str:

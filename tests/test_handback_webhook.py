@@ -349,7 +349,7 @@ async def test_declared_test_edit_retests(tmp_path):
 
 
 async def test_guard_runs_off_loop_and_serializes_same_task(tmp_path, monkeypatch):
-    from agents.handback import test_change_guard
+    from agents.handback import change_guard
 
     sd = _seed(tmp_path)
     loop = asyncio.get_running_loop()
@@ -365,7 +365,7 @@ async def test_guard_runs_off_loop_and_serializes_same_task(tmp_path, monkeypatc
             assert release.wait(5)
         return {"status": "accepted"}
 
-    monkeypatch.setattr(test_change_guard, "check_correction", guard)
+    monkeypatch.setattr(change_guard, "check_correction", guard)
     first = asyncio.create_task(_call())
     try:
         await asyncio.wait_for(started.wait(), timeout=5)

@@ -146,7 +146,7 @@ def advance_to_fix(
     if warning is not None:
         return warning
 
-    from agents.handback.test_change_guard import resolve_base_sha  # noqa: PLC0415
+    from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
     base_sha, base_kind = resolve_base_sha(spec_dir)
     source_updates: dict[str, Any] = {"source_sha": head_sha, "source_branch": branch}

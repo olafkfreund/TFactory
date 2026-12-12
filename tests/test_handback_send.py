@@ -370,7 +370,7 @@ def _seed_handback_git(tmp_path: Path) -> tuple[Path, Path, str, str]:
 def test_send_records_handback_sha_and_guard_accepts_earlier_tfactory_commit(
     tmp_path,
 ) -> None:
-    from agents.handback.test_change_guard import check_correction
+    from agents.handback.change_guard import check_correction
 
     spec, wt, handover_sha, tfactory_sha = _seed_handback_git(tmp_path)
 
