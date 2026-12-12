@@ -109,3 +109,6 @@ Revert the merge commit. No schema, config or data change; a `fix_shas.from` of 
 - claude-plan r1 F4 the GC test should assert the literal _worktree_count == 2 after the advance => fixed (plan)
 - claude-plan r1 F5 both reviewers are Claude; agent-team policy names Codex for the plan and another provider for the diff => rejected: the owner-approved batch rule for 2026-12-12 has the Opus manager session review plan and diff; the frontmatter now says so
 - claude-diff r1: not obtained (pending the manager's diff review of this PR)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 files: omits the intent and spec files in the diff => rejected: workflow artifacts outside files:
+- claude-diff r1 F2 _set_status writes status.json without indent => rejected: harmless in tests
