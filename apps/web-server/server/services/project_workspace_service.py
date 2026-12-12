@@ -128,16 +128,16 @@ def _bound_prompt_host(git_url: str, username: str) -> str | None:
 
 
 def _no_credential_helper_env() -> dict[str, str]:
-    """Append an empty ``credential.helper`` to any ``GIT_CONFIG_*`` already set."""
-    try:
-        n = max(int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0), 0)
-    except ValueError:
-        n = 0
-    return {
-        "GIT_CONFIG_COUNT": str(n + 1),
-        f"GIT_CONFIG_KEY_{n}": "credential.helper",
-        f"GIT_CONFIG_VALUE_{n}": "",
-    }
+    """Reset git credential helpers and pin a host-only password prompt.
+
+    Appended to ``GIT_CONFIG_PARAMETERS``, which git reads after config files
+    and ``GIT_CONFIG_*`` entries, so an inherited helper cannot come back and
+    inherited settings are kept. ``useHttpPath=false`` keeps the repository path
+    out of the prompt the askpass binding matches.
+    """
+    ours = "'credential.helper=' 'credential.useHttpPath=false'"
+    inherited = os.environ.get("GIT_CONFIG_PARAMETERS", "").strip()
+    return {"GIT_CONFIG_PARAMETERS": f"{inherited} {ours}" if inherited else ours}
 
 
 def _inject_credential(git_url: str, username: str) -> str:

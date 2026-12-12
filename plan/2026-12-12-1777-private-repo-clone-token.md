@@ -92,7 +92,7 @@ Revert the merge commit.
 
 - Step 1 (Codex): the host match in `pod_github_credential` uses `(?ai:github\.com)` (ASCII-only case folding), with a regression case for `gıthub.com`; plain `(?i:...)` folds the dotless i under Unicode rules and would accept that distinct host.
 
-- Step 1 (manager, after the diff review): the askpass password is bound only for a github.com repository URL (`_bound_prompt_host`), with the host spelled as the URL writes it and only for a username git does not percent-encode; other URLs keep the unbound answer. The spec said `host=urlsplit(git_url).hostname` binds stored credentials too, but git's prompt keeps the URL's case, port and scheme, so that broke stored credentials on ports, `http://`, mixed-case hosts and encoded usernames, and pod-token clones of `https://GitHub.com/...`. The match is now exact (`"$GIT_PASS_PROMPT: "`), and the empty `credential.helper` is appended after any `GIT_CONFIG_*` already in the environment (`_no_credential_helper_env`).
+- Step 1 (manager, after the diff review): the askpass password is bound only for a github.com repository URL (`_bound_prompt_host`), with the host spelled as the URL writes it and only for a username git does not percent-encode; other URLs keep the unbound answer. The spec said `host=urlsplit(git_url).hostname` binds stored credentials too, but git's prompt keeps the URL's case, port and scheme, so that broke stored credentials on ports, `http://`, mixed-case hosts and encoded usernames, and pod-token clones of `https://GitHub.com/...`. The match is now exact (`"$GIT_PASS_PROMPT: "`), and the helper reset goes into `GIT_CONFIG_PARAMETERS` (`_no_credential_helper_env`): `'credential.helper=' 'credential.useHttpPath=false'` appended after any inherited parameters. Git reads those last, so an inherited helper cannot come back, inherited settings are kept, and `useHttpPath=false` keeps the repository path out of the prompt the binding matches. This replaces the plan's `GIT_CONFIG_COUNT=1` entries.
 - Step 1 (manager): the credential choice in `create_project` is one conditional expression, not an `if/else`, so the route does not gain a PLR0912 branch (diff-scoped ratchet).
 
 ## Evidence
@@ -108,7 +108,7 @@ Revert the merge commit.
 - claude-diff r1: 5 findings
 - claude-diff r1 F1 the bound prompt used urlsplit().hostname, which differs from git's prompt (case, port, scheme, encoded user), so valid clones failed closed => fixed (deviation: bind only github.com, host as written)
 - claude-diff r1 F2 prefix match on the prompt => fixed (exact match)
-- claude-diff r1 F3 GIT_CONFIG_COUNT overwrote existing entries => fixed (append)
+- claude-diff r1 F3 GIT_CONFIG_COUNT overwrote existing entries => fixed (GIT_CONFIG_* untouched; reset appended to GIT_CONFIG_PARAMETERS, which also beats an inherited helper there)
 - claude-diff r1 F4 no test from URL to the bound prompt => fixed (test_bound_prompt_host_follows_git_spelling, test_askpass_matches_the_exact_prompt)
 - claude-diff r1 F5 Auto-Fix refresh ignores a stored gitCredentialId => rejected: unchanged from before (it passed no credential); out of this plan's scope
 

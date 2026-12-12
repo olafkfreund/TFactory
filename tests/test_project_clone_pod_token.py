@@ -103,11 +103,13 @@ def test_askpass_answers_only_the_bound_host():
 
 
 @pytest.mark.parametrize("host", [None, "github.com"])
-def test_askpass_env_disables_credential_helpers(host):
+def test_askpass_env_disables_credential_helpers(host, monkeypatch):
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     with workspace._git_askpass_env(*POD_CREDENTIAL, host=host) as env:
-        assert env["GIT_CONFIG_COUNT"] == "1"
-        assert env["GIT_CONFIG_KEY_0"] == "credential.helper"
-        assert env["GIT_CONFIG_VALUE_0"] == ""
+        assert (
+            env["GIT_CONFIG_PARAMETERS"]
+            == "'credential.helper=' 'credential.useHttpPath=false'"
+        )
 
 
 @pytest.mark.asyncio
@@ -162,13 +164,24 @@ def test_askpass_matches_the_exact_prompt(tmp_path):
         assert (longer.stdout, longer.returncode) == ("", 1)
 
 
-def test_credential_helper_reset_appends_to_existing_git_config(monkeypatch):
-    """An existing GIT_CONFIG_COUNT is extended, not overwritten (diff review r1 F3)."""
-    from server.services import project_workspace_service as pws
+def test_credential_helper_reset_wins_over_inherited_git_config(monkeypatch, tmp_path):
+    """Git's effective config: an inherited helper is reset last; useHttpPath is off (diff review r1)."""
+    monkeypatch.setenv(
+        "GIT_CONFIG_PARAMETERS",
+        "'credential.helper=cache' 'credential.useHttpPath=true'",
+    )
+    env = {**os.environ, **workspace._no_credential_helper_env()}
 
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
-    assert pws._no_credential_helper_env() == {
-        "GIT_CONFIG_COUNT": "3",
-        "GIT_CONFIG_KEY_2": "credential.helper",
-        "GIT_CONFIG_VALUE_2": "",
-    }
+    def git_config(*args: str) -> list[str]:
+        out = subprocess.run(  # noqa: S603 - fixed git argv in a test
+            ["git", "config", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return out.stdout.splitlines()
+
+    assert git_config("--get-all", "credential.helper")[-1] == ""
+    assert git_config("--get", "credential.useHttpPath") == ["false"]
