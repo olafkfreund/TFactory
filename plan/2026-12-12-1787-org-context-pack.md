@@ -147,8 +147,9 @@ Revert the merge commit. The old pin and module set come back together.
 - 2: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py tests/test_cache_blocks.py` → 36 passed
 - 2: `PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
 - 2: `$V/ruff format --check apps/backend/core/client.py tests/test_org_context_prompt.py` → 2 files already formatted
+- 3: `grep -c 'TFACTORY_ORG_CONTEXT' docs/environment-reference.md .env.example` → docs/environment-reference.md:1 and .env.example:1
 - 2 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_org_context_prompt.py` (before the client.py change) → 8 failed: AttributeError: module 'core.client' has no attribute '_system_prompt'
-- O1: `pytest tests/test_org_context_prompt.py -q -k flag_off` → 3 passed
+- O1: `pytest tests/test_org_context_prompt.py -q -k flag_off` → 4 passed (the three flag-off tests and the fallback test)
 - O2: `pytest tests/test_org_context_prompt.py -q -k includes_pack_before_base` → 1 passed
 - O3: `pytest tests/test_org_context_prompt.py -q -k "claude_md_once or caps_claude_md"` → 2 passed
 - O4: `pytest tests/test_org_context_prompt.py -q -k empty_repo` → 1 passed
