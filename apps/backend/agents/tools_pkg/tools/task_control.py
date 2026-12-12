@@ -1130,7 +1130,7 @@ def _rollback_handover(spec_dir: Path, root_path: str, spec_id: str) -> None:
         ("update-ref", "-d", f"refs/tfactory/specs/{spec_id}"),
     ):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
+            subprocess.run(  # noqa: S603 - fixed argv; spec_id is a spec dir name
                 ["git", "-C", str(base_clone), *args],  # noqa: S607 - git from PATH
                 check=False,
                 capture_output=True,
