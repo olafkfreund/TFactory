@@ -671,12 +671,14 @@ def _swap_in_staged(
     _clear_worktree_path(git, worktree)
     if worktree.exists():
         # A partial delete (read-only cache dirs): park the residue so the path
-        # is never a gutted directory, and drop its registry entry.
+        # is never a gutted directory.
         try:
             worktree.rename(worktree.with_name(worktree.name + ".stale"))
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
-        git("worktree", "prune")
+    # Drop the old tree's registry entry when its directory is gone but git
+    # refused the remove: the move rejects a path git still lists (#1802).
+    git("worktree", "prune")
     move = git("worktree", "move", str(staged), str(worktree))
     if move.returncode != 0:
         return f"git worktree move for {branch} failed: {move.stderr.strip()[:200]}"

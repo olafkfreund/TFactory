@@ -349,6 +349,20 @@ def test_advance_to_fix_failed_move_leaves_no_staging_tree(
     assert _worktree_count(base_clone) == 1
 
 
+def test_advance_to_fix_replaces_a_tree_git_cannot_remove(tmp_path: Path) -> None:
+    """Git refuses to remove the old tree but its directory can be deleted: the
+    entry git still lists must not block the move (#1802)."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    (sd / ".worktree" / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
 def test_advance_to_fix_partial_delete_parks_residue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
