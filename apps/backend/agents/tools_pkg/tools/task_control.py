@@ -39,6 +39,7 @@ shouldn't be able to drive itself recursively.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import importlib
 import json
@@ -658,7 +659,10 @@ def _clear_worktree_path(
     ``remove --force`` and ``prune`` both skip it (#1788)."""
     git("worktree", "unlock", str(path))
     git("worktree", "remove", "-f", "-f", str(path))
-    if path.exists():
+    if path.is_symlink() or path.is_file():
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)  # rmtree skips files and links (#1808)
+    elif path.exists():
         shutil.rmtree(path, ignore_errors=True)
 
 
