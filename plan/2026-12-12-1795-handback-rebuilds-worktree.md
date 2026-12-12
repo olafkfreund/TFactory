@@ -85,8 +85,25 @@ Revert the merge commit. No schema, config or data change; a `fix_shas.from` of 
 
 ## Deviations
 
+- Step 1: the rewritten webhook test asserts `called == [sd / ".worktree"]` with the file's own keyword-only planner stub, instead of copying the success test's recording stub.
+- Step 1: a small `_set_status` helper was added to `tests/test_handback_rerun.py` to put `tested_sha` into the seeded `status.json`.
+
 ## Evidence
+
+- 1: `pytest tests/test_handback_rerun.py tests/test_handback_webhook.py tests/test_liveness_sweep.py tests/test_handover_worktree.py` → 109 passed
+- 1: `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none
+- 1: `scripts/ratchet_lint.py --base origin/fix/1788-handback-advance-keeps-worktree ...` → ratchet PASSED, gating rerun.py and liveness_sweep.py only
+- 1: `pytest tests/test_handback_rerun.py tests/test_handback_webhook.py` (before the fix) → 4 failed, 53 passed: 'no per-spec worktree to move' and the 409
+- O1: `pytest tests/test_handback_rerun.py -k "missing_worktree or startup_gc"` → passed: the tree is rebuilt on the fix commit, also after the real gc_terminal_worktrees removed the tree and the ref
+- O1: `pytest tests/test_handback_webhook.py -k missing_worktree` → passed: action retest, planner scheduled on .worktree, no checkout drift
+- O2: `pytest tests/test_handback_rerun.py -k "advance_to_fix"` → passed: from is the old HEAD, tested_sha, or null
+- O3: `pytest tests/test_handback_rerun.py tests/test_handback_webhook.py` → 57 passed, the unknown-sha, failed-add, lock and no-branch cases unchanged
+- O4: `git diff origin/fix/1788-handback-advance-keeps-worktree -- apps/backend/agents/liveness_sweep.py` → comment lines only; tests/test_liveness_sweep.py passes
 
 ## Review triage
 
+- claude-plan r1: 3 findings
 - claude-plan r1 F1 the webhook test should mirror the success test: assert _checkout_drift is None and fix_shas from => fixed (plan)
+- claude-plan r1 F2 _project_root falls back to the server cwd as the base clone (predates this change) => deferred: #1798
+- claude-plan r1 F3 advance_to_fix passes no git_env, so the fetch has no per-request git auth (pre-existing) => deferred: #1797
+- claude-diff r1: not obtained (pending the manager's diff review of this PR)
