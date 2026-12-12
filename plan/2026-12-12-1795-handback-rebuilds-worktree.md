@@ -19,7 +19,7 @@ dependencies:
 
 # Plan: a handback after a restart rebuilds the spec worktree instead of failing
 
-TFactory, branch `fix/1795-handback-rebuilds-worktree`, cut from `origin/fix/1788-handback-advance-keeps-worktree` at `b326c072` because PR #1792 is not on `dev` yet. Lines read at that commit. The PR targets `dev`, says `Closes #1795`, and is opened only after #1792 has merged and this branch is rebased on `origin/dev` (otherwise its diff would carry #1788's commits).
+TFactory, branch `fix/1795-handback-rebuilds-worktree`, cut from `origin/fix/1788-handback-advance-keeps-worktree` at `b326c072` because PR #1792 is not on `dev` yet. Lines read at that commit. The PR says `Closes #1795` and is opened as a draft stacked on `fix/1788-handback-advance-keeps-worktree`, so its diff shows this change only. After #1792 merges, the branch is rebased on `origin/dev` and the PR retargeted to `dev`.
 
 ## Decisions carried from the spec
 
@@ -33,7 +33,7 @@ TFactory, branch `fix/1795-handback-rebuilds-worktree`, cut from `origin/fix/178
 - **D3** Docstring of `advance_to_fix`: replace "refuses immediately when the spec has no per-spec ``.worktree`` directory" with "a missing ``.worktree`` (startup GC, #1795) is rebuilt on the fixer commit".
 - **D4** `apps/backend/agents/liveness_sweep.py:57-62`: the comment's last sentence ("GC'ing a still-needed one would only degrade a later rerun to the shared-clone fallback, which is already handled.") becomes: "A ``triaged`` spec may still get a fix handback: ``advance_to_fix`` rebuilds its worktree on the fix commit (#1795). Any other rerun of a GC'd spec falls back to the shared clone." No code change in that file.
 - **Not changed:** `_add_spec_worktree`, `gc_terminal_worktrees`, `_GC_TERMINAL_STATUSES`, the route, `_rerun_sut_dir`. Option (b) of the issue and the several-replicas race are out of scope.
-- **Accepted change:** a target-mode spec (never had a worktree) that gets a handback with `head_sha` and `source_branch` now gets a worktree on the fix commit instead of a 409; a non-git project root still gets the 409 from `_add_spec_worktree`'s warning.
+- **Accepted change (confirmed in plan review r1):** a spec without a worktree that gets a handback with `head_sha` and `source_branch` now gets a worktree on the fix commit instead of a 409, with no guard. Since #1404 a target-mode ingest on a git root gets a worktree anyway; a non-git project root still gets the 409 from `_add_spec_worktree`'s warning.
 
 ## Done when
 
@@ -51,7 +51,7 @@ TFactory, branch `fix/1795-handback-rebuilds-worktree`, cut from `origin/fix/178
      - Rewrite `test_advance_to_fix_no_worktree_returns_reason_without_writing` (`:448`) as `test_advance_to_fix_rebuilds_a_missing_worktree`: `_seed_fix_repo(tmp_path, with_worktree=False)`; add `"tested_sha": sha_a` to the seeded `status.json`; `advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)` returns `None`; `.worktree` HEAD is `sha_b`; `source.json` has `source_sha == sha_b`; `status["fix_shas"] == {"from": sha_a, "to": sha_b}`; the base clone's HEAD is unchanged.
      - New `test_advance_to_fix_without_tested_sha_records_null`: the same without `tested_sha`; `fix_shas == {"from": None, "to": sha_b}`.
      - New `test_advance_to_fix_after_startup_gc`: `_seed_fix_repo(tmp_path)` (worktree on A, status `triaged`); call `agents.liveness_sweep.gc_terminal_worktrees(tmp_path)`; assert `.worktree` is gone and `git rev-parse --verify refs/tfactory/specs/001-x` fails in the base clone (if either does not hold, stop: the scenario is not reproduced); then advance to B and assert `None`, HEAD `sha_b`, `_worktree_count(base_clone)` as after a normal advance, and `_assert_no_side_paths(sd)`.
-   - `tests/test_handback_webhook.py`: rewrite `test_missing_worktree_returns_409_and_keeps_state` (`:561`) as `test_missing_worktree_is_rebuilt_and_retested`, mirroring the success test above it (`:487-524`): `_seed_git_task(tmp_path, with_worktree=False, branch=branch)`; `res["action"] == "retest"`; `.worktree` HEAD is `sha_b`; the planner was scheduled with `project_dir == sd / ".worktree"`; `status["fix_shas"]["to"] == sha_b`.
+   - `tests/test_handback_webhook.py`: rewrite `test_missing_worktree_returns_409_and_keeps_state` (`:561`) as `test_missing_worktree_is_rebuilt_and_retested`, mirroring the success test above it (`:487-524`): `_seed_git_task(tmp_path, with_worktree=False, branch=branch)`; `res["action"] == "retest"`; `.worktree` HEAD is `sha_b`; the planner was scheduled with `project_dir == sd / ".worktree"`; `planner._checkout_drift(sd, sd / ".worktree") is None`; `status["fix_shas"] == {"from": None, "to": sha_b}` (the seeded status has no `tested_sha`; if it has one, assert that value instead).
    - Typed signatures and `-> None` on every new or renamed test.
    → verify by (repo root):
    ```bash
@@ -88,3 +88,5 @@ Revert the merge commit. No schema, config or data change; a `fix_shas.from` of 
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1 F1 the webhook test should mirror the success test: assert _checkout_drift is None and fix_shas from => fixed (plan)
