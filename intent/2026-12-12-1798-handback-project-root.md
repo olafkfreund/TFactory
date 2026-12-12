@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1798
 author: olafkfreund
 ---
@@ -19,8 +19,8 @@ Two paths use that result:
 
 ## Proposed outcome
 
-- **O1.** With an unreadable `projects.json`, a handback that carries a fix commit is answered 409 with a reason that says the project's base clone could not be resolved; no git command runs and the spec's `source.json` and `status.json` are unchanged.
-- **O2.** With a project that `projects.json` does not list, the same handback gets the same 409 and leaves the same files unchanged.
+- **O1.** With an unreadable `projects.json`, a handback that carries a fix commit is answered 409 with a reason that says the project's base clone could not be resolved; no git command runs against a base clone and the spec's `source.json` and `status.json` are unchanged.
+- **O2.** With a project that `projects.json` does not list, or lists without a path, the same handback gets the same 409 and leaves the same files unchanged.
 - **O3.** A rerun of a spec that has no worktree and no resolvable base clone is refused with that reason before anything is written: 409 from the handback route and from the task rerun route, an error result from the `task_rerun` MCP tool; `status.json` is unchanged and the Planner is not started.
 - **O4.** A spec with its own worktree reruns as today without the registry being read, and a registered project with a `root_path` resolves as today.
 
@@ -34,7 +34,8 @@ Two paths use that result:
 
 - Open pull requests #1792 and #1799 also edit `rerun.py` (`advance_to_fix`) and `tests/test_handback_rerun.py`. This change stays local to `_project_root` and its callers, and its new tests go in a new file.
 - No deploy, chart or secret change.
-- Not in this task: a registered project whose `root_path` is empty still resolves to `.`. The issue names two cases; no test reaches the third, and whether cluster-mode projects rely on it is not known.
+- A listed project whose `root_path` is empty resolved to `.` too. It is the same defect in a narrower form and is refused the same way. The plan review checked the deployment modes (container, local, MCP server, e2e): the server's directory is always inside the TFactory tree, so no mode relies on the fallback.
+- Not in this task: the other `.` fallbacks for a missing `root_path` in `task_control.py` (handover and target-mode paths).
 
 ## Open questions
 
