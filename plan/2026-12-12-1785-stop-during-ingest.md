@@ -13,8 +13,6 @@ files:
   - apps/web-server/server/routes/execution.py
   - apps/backend/agents/tools_pkg/tools/task_control.py # create_spec_ingest_workspace only; TFactory#1788 and #1789 edit other functions in this file
   - apps/backend/agents/handback/rerun.py
-  - apps/web-server/server/mcp_stdio/router.py # proxy_stop_task passes the request on (deviation, step 1)
-  - tests/test_mcp_stdio_authz.py
   - tests/test_stop_during_ingest.py
   - tests/test_spec_ingest_workspace.py
   - tests/test_handback_rerun.py
@@ -51,7 +49,7 @@ TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1
   - The access dependency (`require_task_access("member")`) is unchanged.
 - **D3 Re-ingest of a stopped spec** (`create_spec_ingest_workspace`).
   - At line 811: when `spec_dir` exists, read its status with `read_status(spec_dir)`. Replaceable only when `status == "planner_failed"`, `phase == "stopped"` and `stop_state` is empty: set a local `replace_stopped = True`. Anything else: `raise FileExistsError` as today.
-  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `spec_dir.rename(<.replaced>/<spec_id>-<uuid4 hex>)` (one `rename(2)` call), then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
+  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `os.rename(spec_dir, <.replaced>/<spec_id>-<uuid4 hex>)`, then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
   - `.replaced` sits beside `specs`, so no listing or sweep (all walk `workspaces/<project>/specs/*`) sees a directory that is being deleted.
   - `_add_spec_worktree` prunes the worktree registry, clears a stale worktree at the path and force-fetches the per-spec ref, so the checkout needs nothing else.
 - **D4 A rerun clears the stop marks** (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`): pop `stopped_at` and `stop_state` beside `dismissed` and `dismissed_at`.
@@ -103,7 +101,7 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
    - `test_reingest_refused_after_the_stopped_spec_moved_on`: mark stopped, then set `status: planning` keeping `stopped_at` → `FileExistsError`, marker survives (review F1);
    - `test_reingest_refused_while_cancel_is_pending`: stopped with `stop_state: cancel_pending` → `FileExistsError`;
    - `test_unusable_reingest_keeps_the_stopped_spec`: second ingest with spec text without acceptance criteria → `ValueError`, marker and `stopped_at` still there;
-   - `test_reingest_lost_race_is_refused`: `Path.rename` replaced to raise `FileNotFoundError` → `FileExistsError`;
+   - `test_reingest_lost_race_is_refused`: `os.rename` replaced to raise `FileNotFoundError` → `FileExistsError`;
    - `test_reingest_of_a_stopped_git_spec_keeps_one_worktree`: a git repo with a branch (the file's `_git` helper), ingest with `project_root` and `source_branch`, mark stopped, ingest again → `git worktree list --porcelain` in the base clone names the spec's `.worktree` path exactly once and the worktree exists.
 
    In `tests/test_handback_rerun.py`: `test_rerun_clears_stop_marks`: a seeded status with `stopped_at` and `stop_state` has neither after `rerun_pipeline`.
@@ -123,8 +121,7 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
 ## Post-merge
 
 1. No deploy step of its own: the change ships with the next TFactory release.
-2. Tell CFactory#584 that TFactory now answers 200 (or 202 while the cancel is pending) to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked.
-   Checked pre-merge (2026-12-12, CFactory dev 162d3b4): the relay reads a 202 as a confirmed stop, exactly as a 200 (`_relay_stop` confirms on any 2xx whose body does not say `success: false`). The stage goes to `stopped` and the card is blocked; nothing stays `stopping`. Shown by a scratch test that reuses the fixtures of CFactory's `tests/test_card_stage_actions.py` with the stop path answering 202: outcome `stopped`, entry `stopped`, 1 passed. Accepted as is, no CFactory change: TFactory has already written `planner_failed` by then, and its completion event would settle a `stopping` entry to `stopped` anyway. The one cost: a resume while the planner is still unwinding gets 409 from TFactory.
+2. Tell CFactory#584 that TFactory now answers 200 (or 202 while the cancel is pending) to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked. Check there that the relay counts 202 as accepted.
 3. If stops of the generating and verify stages are wanted, file a TFactory issue; this plan leaves them at 404.
 
 ## Tests
@@ -142,6 +139,7 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - Step 1: the workspace path is built in a sync helper `_ingest_spec_dir` (ruff ASYNC240 forbids path calls in an async function).
 - Step 1: the tests also replace `prompts_pkg.prompts.get_tfactory_planner_prompt` with a constant, so the fixture needs no prompt files; everything else in `run_planner` is real.
 - Step 1: the red run failed on the route's signature (`TypeError`), not on 404, because the tests call the route with the new `request` argument. The 404 itself was reproduced before the plan with a one-argument call on `origin/dev` (see the intent).
+- Step 2: the move is `spec_dir.rename(...)`, not `os.rename(...)` (ruff PTH104); it is the same single rename call, and the lost-race test replaces `Path.rename`.
 
 ## Evidence
 
@@ -149,6 +147,7 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - 1: `pytest tests/test_stop_during_ingest.py tests/test_planner.py tests/test_mcp_stdio_authz.py`: 144 passed; ratchet PASSED (planner.py, mcp_stdio/router.py, execution.py); `ruff format --check` clean.
 - 2 red: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py` before the code change: 4 failed (three with `FileExistsError: spec_dir already exists`, `test_rerun_clears_stop_marks` on `'stopped_at' not in`), 49 passed.
 - 2: `pytest tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py tests/test_stop_during_ingest.py`: 100 passed; `git diff origin/dev` on `task_control.py` shows two hunks, both inside `create_spec_ingest_workspace`.
+- PM2: checked pre-merge on CFactory dev 162d3b4 with a scratch test that reuses the fixtures of CFactory's `tests/test_card_stage_actions.py` and answers the stop path with 202 → outcome `stopped`, entry `stopped`, 1 passed. The relay confirms on any 2xx whose body does not say `success: false`, so a 202 counts as a 200; nothing stays `stopping`. Accepted as is, no CFactory change. The one cost: a resume while the planner is still unwinding gets 409 from TFactory.
 
 ## Review triage
 
