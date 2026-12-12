@@ -319,3 +319,82 @@ def test_invalid_handback_sha_falls_back_to_handover_sha(env, monkeypatch, bad_s
     assert res["base_sha"] == handover_sha
     assert res["undeclared"] == ["tests/test_x.py"]
     assert all(str(bad_sha) not in arg for args in seen_args for arg in args if bad_sha)
+
+
+def test_prior_declaration_does_not_authorize_different_baseline(env):
+    """F3 (#1647): two handbacks changing the same test file — the second change
+    is undeclared and must be rejected even though the first was declared;
+    earlier declarations stay in the report for reporting."""
+    sut, sd = env
+    base1 = json.loads((sd / "context" / "source.json").read_text())["source_sha"]
+
+    # Handback 1: declared test edit on tests/test_x.py.
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    _git(sut, "commit", "-q", "-am", "fix 1")
+    res1 = g.check_correction(sd, sut, "Test changed: tests/test_x.py - first fix")
+    assert res1["status"] == "accepted"
+    assert res1["base_sha"] == base1
+
+    # Handback 2: new baseline after fix 1; undeclared second edit to tests/test_x.py.
+    base2 = _git(sut, "rev-parse", "HEAD")
+    assert base2 != base1
+    (sd / "context" / "source.json").write_text(
+        json.dumps({"source_sha": base1, "handback_sha": base2})
+    )
+    _write(sut, "tests/test_x.py", "x = 3\n")
+    _git(sut, "commit", "-q", "-am", "fix 2 without declaration")
+
+    res2 = g.check_correction(sd, sut, "")
+    assert res2["status"] == "rejected"
+    assert res2["base_sha"] == base2
+    assert res2["undeclared"] == ["tests/test_x.py"]
+    assert res2["declared"] == [{"file": "tests/test_x.py", "why": "first fix"}]
+
+    # Retrying handback 2 (still undeclared) must still reject.
+    res2_retry = g.check_correction(sd, sut, "")
+    assert res2_retry["status"] == "rejected"
+    assert res2_retry["undeclared"] == ["tests/test_x.py"]
+
+
+def _commit_raw_message(sut: Path, msg: bytes) -> str:
+    """Create a commit whose ``git log --format=%B`` emits ``msg`` raw bytes."""
+    _git(sut, "add", "-A")
+    tree = _git(sut, "write-tree")
+    parent = _git(sut, "rev-parse", "HEAD")
+    raw = (
+        f"tree {tree}\nparent {parent}\n"
+        "author t <t@t> 1700000000 +0000\n"
+        "committer t <t@t> 1700000000 +0000\n"
+        "encoding utf-8\n\n"
+    ).encode() + msg
+    commit = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=sut,
+        input=raw,
+        check=True,
+        capture_output=True,
+    ).stdout.decode().strip()
+    _git(sut, "update-ref", "HEAD", commit)
+    return commit
+
+
+def test_non_utf8_commit_message_still_rejects_undeclared_test_edit(env):
+    """F4 (#1647): a non-UTF-8 commit message must not fall back to not_checked."""
+    sut, sd = env
+    _write(sut, "tests/test_x.py", "x = 2\n")
+    _commit_raw_message(sut, b"fix bug \xff\xfe\n")
+
+    res = g.check_correction(sd, sut, "")
+    assert res["status"] == "rejected"
+    assert res["undeclared"] == ["tests/test_x.py"]
+
+    # A usable declaration in the same non-UTF-8 log still counts.
+    _write(sut, "tests/test_x.py", "x = 3\n")
+    _commit_raw_message(
+        sut, b"bad bytes \xff\n\nTest changed: tests/test_x.py - updated assertion\n"
+    )
+    res_decl = g.check_correction(sd, sut, "")
+    assert res_decl["status"] == "accepted"
+    assert res_decl["declared"] == [
+        {"file": "tests/test_x.py", "why": "updated assertion"}
+    ]

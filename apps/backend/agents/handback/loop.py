@@ -176,4 +176,5 @@ def record_cycle(
         data["round1_ledger"] = round1_ledger(verdicts)
     data["correction_cycle"] = cycle
     data["last_failure_signature"] = sorted(failure_signature, key=str)
+    data.pop("guard_base_sha", None)
     path.write_text(json.dumps(data, indent=2))

@@ -173,19 +173,26 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _record_handback_sha(spec: Path, request: CorrectionRequest) -> None:
-    """Record the SUT checkout's HEAD as ``handback_sha`` in ``context/source.json``.
-
-    Best-effort: missing checkout, non-git dir, or I/O errors leave the existing
-    baseline untouched and never raise.
-    """
+def _capture_handback_sha(spec: Path, request: CorrectionRequest) -> str | None:
+    """Read the SUT checkout's HEAD before sending, or ``None`` if unavailable."""
     try:
         sut = _resolve_sut_dir(spec, request)
         if sut is None:
-            return
-        sha = _git_head_sha(sut)
-        if sha is None:
-            return
+            return None
+        return _git_head_sha(sut)
+    except Exception:  # noqa: BLE001 — baseline capture must never break handback
+        return None
+
+
+def _record_handback_sha(spec: Path, sha: str | None) -> None:
+    """Persist a pre-captured ``handback_sha`` in ``context/source.json``.
+
+    Best-effort: missing SHA or I/O errors leave the existing baseline
+    untouched and never raise.
+    """
+    if sha is None or not _SHA_RE.match(sha):
+        return
+    try:
         source_path = spec / "context" / "source.json"
         if source_path.exists():
             raw = json.loads(source_path.read_text(encoding="utf-8"))
@@ -195,6 +202,7 @@ def _record_handback_sha(spec: Path, request: CorrectionRequest) -> None:
         else:
             source = {}
         source["handback_sha"] = sha
+        source.pop("guard_base_sha", None)
         _atomic_write_json(source_path, source)
     except Exception:  # noqa: BLE001 — baseline recording must never break handback
         return
@@ -420,6 +428,7 @@ def send_correction(
         "manifest_hash": manifest_hash,
         "tested_sha": tested_sha,
     }
+    handback_sha = _capture_handback_sha(spec, request)
     try:
         result.response = (sender_fn or default_sender)(payload)
         result.sent = True
@@ -427,5 +436,5 @@ def send_correction(
         result.ok = False
         result.error = f"{type(exc).__name__}: {exc}"
     if result.sent:
-        _record_handback_sha(spec, request)
+        _record_handback_sha(spec, handback_sha)
     return result

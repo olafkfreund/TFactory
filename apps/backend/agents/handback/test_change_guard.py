@@ -62,7 +62,8 @@ def _git(sut_dir: Path, *args: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
+def resolve_base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
+    """Read and validate the guard's baseline SHA and kind from ``context/source.json``."""
     try:
         src = json.loads(
             (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
@@ -73,6 +74,7 @@ def _base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
         return None, None
     for key, kind in (
         ("handback_sha", "handback"),
+        ("guard_base_sha", "handover"),
         ("source_sha", "handover"),
         ("sha_at_handover", "handover"),
     ):
@@ -80,6 +82,9 @@ def _base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
         if isinstance(val, str) and _SHA_RE.match(val):
             return val, kind
     return None, None
+
+
+_base_sha = resolve_base_sha
 
 
 def _section(path: str, data: bytes | None) -> Any:
@@ -151,12 +156,23 @@ def _result(
     return {
         "status": status, "reason": reason, "base_sha": sha,
         "base_kind": base_kind,
-        "changed": [], "declared": [], "undeclared": [], **kw,
+        "changed": [], "declared": [], "undeclared": [], "base_declared": {}, **kw,
     }  # fmt: skip
 
 
-def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
-    sha, base_kind = _base_sha(spec_dir)
+def _check(
+    spec_dir: Path,
+    sut_dir: Path,
+    message: str,
+    base: tuple[str | None, str | None] | None = None,
+) -> dict[str, Any]:
+    if base is None:
+        sha, base_kind = resolve_base_sha(spec_dir)
+    else:
+        raw_sha, base_kind = base
+        sha = raw_sha if isinstance(raw_sha, str) and _SHA_RE.match(raw_sha) else None
+        if sha is None:
+            base_kind = None
     if sha is None:
         return _result("not_checked", "no handover sha")
     # -z: git otherwise quotes non-ASCII paths, which would dodge the name patterns.
@@ -165,10 +181,9 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD")
     if diff is None or untracked is None or log is None:
         return _result("not_checked", "git failed", sha, base_kind)
-    try:
-        log_text = log.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except UnicodeError:
-        return _result("not_checked", "git failed", sha, base_kind)
+    log_text = (
+        log.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    )
     files = sorted({os.fsdecode(f) for f in (diff + untracked).split(b"\0") if f})
     changed = [
         f for f in files
@@ -177,45 +192,84 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     ]  # fmt: skip
     declared = parse_declarations(log_text)
     declared.update(parse_declarations(message))
-    prior = _prior_declared(spec_dir)
-    for k, v in prior.items():
-        declared.setdefault(k, v)
+    prior_base, prior_all, prior_auth = _prior_report(spec_dir)
+    if prior_base == sha:
+        for k, v in prior_auth.items():
+            declared.setdefault(k, v)
     undeclared = [f for f in changed if f not in declared]
-    kept = [
-        {"file": f, "why": w} for f, w in declared.items() if f in changed or f in prior
-    ]
+    base_declared = {
+        f: w
+        for f, w in declared.items()
+        if f in changed or (prior_base == sha and f in prior_auth)
+    }
+    reported = dict(prior_all)
+    for f, w in declared.items():
+        if f in changed:
+            reported[f] = w
+    kept = [{"file": f, "why": w} for f, w in reported.items()]
     return _result(
         "rejected" if undeclared else "accepted",
         "undeclared test changes" if undeclared else "ok",
         sha, base_kind, changed=changed, declared=kept, undeclared=undeclared,
+        base_declared=base_declared,
     )  # fmt: skip
 
 
-def _prior_declared(spec_dir: Path) -> dict[str, str]:
+def _prior_report(
+    spec_dir: Path,
+) -> tuple[str | None, dict[str, str], dict[str, str]]:
     try:
         doc = json.loads(
             (spec_dir / "findings" / "test_change_guard.json").read_text("utf-8")
         )
-        return {d["file"]: d["why"] for d in doc["declared"]}
+        if not isinstance(doc, dict):
+            return None, {}, {}
+        raw_base = doc.get("base_sha")
+        prior_base = (
+            raw_base if isinstance(raw_base, str) and _SHA_RE.match(raw_base) else None
+        )
+        prior_all = {
+            d["file"]: d["why"]
+            for d in doc["declared"]
+            if isinstance(d, dict)
+            and isinstance(d.get("file"), str)
+            and isinstance(d.get("why"), str)
+        }
+        raw_auth = doc.get("base_declared")
+        if isinstance(raw_auth, dict):
+            prior_auth = {
+                k: v
+                for k, v in raw_auth.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+        else:
+            prior_auth = dict(prior_all)
+        return prior_base, prior_all, prior_auth
     except (OSError, ValueError, KeyError, TypeError):
-        return {}
+        return None, {}, {}
 
 
-def check_correction(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
+def check_correction(
+    spec_dir: Path,
+    sut_dir: Path,
+    message: str,
+    base: tuple[str | None, str | None] | None = None,
+) -> dict[str, Any]:
     """Compare the SUT with the handback/handover baseline and write the guard report.
 
     Writes ``findings/test_change_guard.json``.
     """
     try:
-        result = _check(Path(spec_dir), Path(sut_dir), message or "")
+        result = _check(Path(spec_dir), Path(sut_dir), message or "", base=base)
     except Exception as exc:  # noqa: BLE001 - the guard must never break the webhook
         result = _result("not_checked", type(exc).__name__)
     if (
         result["status"] == "not_checked"
     ):  # a git hiccup must not erase earlier declarations
-        result["declared"] = [
-            {"file": f, "why": w} for f, w in _prior_declared(Path(spec_dir)).items()
-        ]
+        prior_base, prior_all, prior_auth = _prior_report(Path(spec_dir))
+        result["declared"] = [{"file": f, "why": w} for f, w in prior_all.items()]
+        if prior_base is not None and result.get("base_sha") == prior_base:
+            result["base_declared"] = prior_auth
     try:
         out = Path(spec_dir) / "findings"
         out.mkdir(parents=True, exist_ok=True)

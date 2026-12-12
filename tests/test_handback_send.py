@@ -440,3 +440,28 @@ def test_send_recording_failure_leaves_old_baseline_and_succeeds(
     assert source["source_sha"] == handover_sha
     assert "handback_sha" not in source
     assert list((spec / "context").glob("*.tmp")) == []
+
+
+def test_send_captures_head_before_sender_advances_it(tmp_path) -> None:
+    """F2 (#1647): HEAD must be captured before calling sender_fn, and persisted
+    only on success."""
+    spec, wt, _, pre_send_sha = _seed_handback_git(tmp_path)
+    post_send_shas: list[str] = []
+
+    def _advancing_sender(_payload: dict) -> dict:
+        (wt / "app.py").write_text("VALUE = 99\n")
+        _git_run(wt, "commit", "-q", "-am", "concurrent commit during send")
+        post_send_shas.append(_git_run(wt, "rev-parse", "HEAD"))
+        return {"success": True}
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=_advancing_sender,
+    )
+    assert res.ok and res.sent
+    assert post_send_shas and post_send_shas[0] != pre_send_sha
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == pre_send_sha

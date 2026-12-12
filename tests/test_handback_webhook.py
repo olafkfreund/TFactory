@@ -725,3 +725,57 @@ async def test_webhook_head_sha_uses_handback_sha_baseline(tmp_path: Path) -> No
     )
     assert guard["base_kind"] == "handback"
     assert guard["base_sha"] == sha_a
+
+
+@pytest.mark.parametrize("handback_sha", [None, "not-a-valid-sha"])
+async def test_webhook_without_valid_handback_sha_rejects_undeclared_committed_test_edit(
+    tmp_path: Path, handback_sha: str | None
+) -> None:
+    """F1 (#1647): without a valid handback_sha, advance_to_fix overwrites source_sha
+    with head_sha; the guard must still compare against the pre-advance baseline,
+    and keep that baseline across retries for the same handback."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    origin = tmp_path / "origin"
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "tests").mkdir(exist_ok=True)
+    (origin / "tests" / "test_sneaky.py").write_text("assert True\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert (
+        _git(origin, "commit", "-qm", "fix with undeclared test edit").returncode == 0
+    )
+    sha_bad = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    src_path = sd / "context" / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    src.pop("handback_sha", None)
+    if handback_sha is not None:
+        src["handback_sha"] = handback_sha
+    src_path.write_text(json.dumps(src), encoding="utf-8")
+
+    res = await _call(head_sha=sha_bad, source_branch=branch)
+    assert res["action"] == "rejected"
+    assert res["undeclared"] == ["tests/test_sneaky.py"]
+    guard = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard["base_kind"] == "handover"
+    assert guard["base_sha"] == sha_a
+
+    # Retry for the same handback must NOT pick up the overwritten source_sha.
+    retry = await _call(head_sha=sha_bad, source_branch=branch)
+    assert retry["action"] == "rejected"
+    assert retry["undeclared"] == ["tests/test_sneaky.py"]
+    guard_retry = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard_retry["base_sha"] == sha_a
+
+    # Retry WITH declaration accepts and transitions to retest.
+    accepted = await _call(
+        head_sha=sha_bad,
+        source_branch=branch,
+        correction_message="Test changed: tests/test_sneaky.py - regression test",
+    )
+    assert accepted["action"] == "retest"

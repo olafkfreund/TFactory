@@ -271,7 +271,10 @@ async def _complete_task_locked(
         record_cycle,
     )
     from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
-    from agents.handback.test_change_guard import check_correction  # noqa: PLC0415 - backend path
+    from agents.handback.test_change_guard import (  # noqa: PLC0415 - backend path
+        check_correction,
+        resolve_base_sha,
+    )
 
     status = _read_json(spec_dir / "status.json") or {}
     if status.get("status") in _ACTIVE_STATUSES:
@@ -298,6 +301,7 @@ async def _complete_task_locked(
         _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
 
+    baseline = resolve_base_sha(spec_dir)
     await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
     guard = await asyncio.to_thread(
@@ -305,6 +309,7 @@ async def _complete_task_locked(
         spec_dir,
         _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root()),
         payload.correction_message or "",
+        baseline,
     )
     if guard["status"] == "rejected":
         # Git paths may contain bytes that cannot be returned as UTF-8 JSON.
