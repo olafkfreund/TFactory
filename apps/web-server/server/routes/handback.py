@@ -18,6 +18,7 @@ fires on the running uvicorn event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import os
@@ -165,6 +166,42 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
         pass
 
 
+def _fix_fetch_auth(
+    resolved_id: str,
+) -> contextlib.AbstractContextManager[dict[str, str]]:
+    """Git auth for fetching a fix commit, built the way spec ingest builds it (#1797).
+
+    The pod token is offered only when the project's recorded ``clonedFrom`` is a
+    github.com URL AND the directory the fetch runs in is the folder the server
+    cloned that URL into. An admin can re-point a project's ``path`` and keep
+    ``clonedFrom``; that directory's origin was never set by the server.
+    """
+    from agents.handback.rerun import _project_root  # noqa: PLC0415 - backend path
+
+    from server.services.project_workspace_service import (  # noqa: PLC0415 - keeps handback's import light
+        pod_github_credential,
+        slug_from_git_url,
+        workspace_root,
+    )
+
+    from .specs import _pod_git_auth  # noqa: PLC0415 - specs pulls the DB layer
+
+    no_auth: contextlib.AbstractContextManager[dict[str, str]] = contextlib.nullcontext(
+        {}
+    )
+    git_url = (load_projects().get(resolved_id) or {}).get("clonedFrom")
+    if not isinstance(git_url, str) or pod_github_credential(git_url) is None:
+        return no_auth
+    base_clone = _project_root(resolved_id, _resolve_workspace_root())
+    try:
+        managed = workspace_root() / slug_from_git_url(git_url)
+        if base_clone is None or base_clone.resolve() != managed.resolve():
+            return no_auth
+    except (HTTPException, OSError):
+        return no_auth
+    return _pod_git_auth(git_url)
+
+
 async def _advance_worktree_for_fix(
     spec_dir: Path,
     resolved_id: str,
@@ -179,14 +216,18 @@ async def _advance_worktree_for_fix(
     else:
         from agents.handback.rerun import advance_to_fix  # noqa: PLC0415
 
-        reason = await asyncio.to_thread(
-            advance_to_fix,
-            spec_dir,
-            resolved_id,
-            payload.head_sha,
-            payload.source_branch,
-            root=_resolve_workspace_root(),
-        )
+        # The askpass helper must exist for the whole git run, so the ``with``
+        # encloses the await. The token stays in the git subprocess env.
+        with _fix_fetch_auth(resolved_id) as git_env:
+            reason = await asyncio.to_thread(
+                advance_to_fix,
+                spec_dir,
+                resolved_id,
+                payload.head_sha,
+                payload.source_branch,
+                root=_resolve_workspace_root(),
+                git_env=git_env,
+            )
     if reason:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,

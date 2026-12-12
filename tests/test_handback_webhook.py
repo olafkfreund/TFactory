@@ -697,6 +697,139 @@ async def test_advance_to_fix_runs_via_asyncio_to_thread(
     assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
 
 
+# --- #1797: the fix-commit fetch gets the ingest's git auth ------------------
+
+_FAKE_TOKEN = "ghp_fake_1797"  # noqa: S105 - fake token
+_GITHUB_URL = "https://github.com/o/r.git"
+
+
+def _project_with_clone_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    base_clone: Path,
+    cloned_from: str | None,
+    *,
+    managed: bool = True,
+) -> None:
+    """Register ``demo`` with ``cloned_from``; ``managed`` makes ``base_clone``
+    the folder the server clones ``o/r`` into."""
+    monkeypatch.setenv("GITHUB_TOKEN", _FAKE_TOKEN)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    workspace = tmp_path / "managed"
+    workspace.mkdir()
+    monkeypatch.setenv("PROJECT_WORKSPACE_ROOT", str(workspace))
+    if managed:
+        (workspace / "o-r").symlink_to(base_clone)
+    entry = {"name": "demo", "path": str(base_clone)}
+    if cloned_from is not None:
+        entry["clonedFrom"] = cloned_from
+    monkeypatch.setattr(hb, "load_projects", lambda: {"demo": entry})
+
+
+def _record_advance_env(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Wrap the real advance_to_fix and record the git_env it is given."""
+    from agents.handback import rerun  # noqa: PLC0415 - backend path set at import
+
+    real = rerun.advance_to_fix
+    seen: list[dict[str, object]] = []
+
+    def recording(*args: object, **kwargs: object) -> str | None:
+        git_env = kwargs["git_env"]
+        assert isinstance(git_env, dict)
+        askpass = git_env.get("GIT_ASKPASS")
+        seen.append(
+            {
+                "git_env": dict(git_env),
+                "askpass_existed": bool(askpass) and Path(askpass).is_file(),
+            }
+        )
+        result: str | None = real(*args, **kwargs)  # type: ignore[arg-type]
+        return result
+
+    monkeypatch.setattr(rerun, "advance_to_fix", recording)
+    return seen
+
+
+async def test_head_sha_handback_gives_github_clone_the_pod_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O1/O4: the server's own github.com clone gets the pod token, bound to
+    github.com's prompt, and the askpass helper is gone afterwards."""
+    branch = "aifactory/1767"
+    sd, base_clone, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    _project_with_clone_url(tmp_path, monkeypatch, base_clone, _GITHUB_URL)
+    seen = _record_advance_env(monkeypatch)
+
+    res = await _call(head_sha=sha_b, source_branch=branch)
+
+    assert res["action"] == "retest"
+    assert len(seen) == 1
+    git_env = seen[0]["git_env"]
+    assert isinstance(git_env, dict)
+    assert (
+        git_env["GIT_PASS_PROMPT"] == "Password for 'https://x-access-token@github.com'"
+    )
+    assert seen[0]["askpass_existed"] is True
+    assert not Path(git_env["GIT_ASKPASS"]).exists()
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
+
+
+@pytest.mark.parametrize("cloned_from", [None, "https://gitlab.example/o/r.git"])
+async def test_head_sha_handback_gives_other_projects_no_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cloned_from: str | None
+) -> None:
+    """O2: no recorded clone URL, or one that is not github.com: no credential."""
+    branch = "aifactory/1767"
+    _, base_clone, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    _project_with_clone_url(tmp_path, monkeypatch, base_clone, cloned_from)
+    seen = _record_advance_env(monkeypatch)
+
+    await _call(head_sha=sha_b, source_branch=branch)
+
+    assert [call["git_env"] for call in seen] == [{}]
+
+
+async def test_head_sha_handback_gives_a_repointed_project_no_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O3: a github.com clonedFrom whose checkout is not the server's clone
+    folder for it (an admin re-pointed ``path``) gets no credential."""
+    branch = "aifactory/1767"
+    _, base_clone, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    _project_with_clone_url(
+        tmp_path, monkeypatch, base_clone, _GITHUB_URL, managed=False
+    )
+    seen = _record_advance_env(monkeypatch)
+
+    await _call(head_sha=sha_b, source_branch=branch)
+
+    assert [call["git_env"] for call in seen] == [{}]
+
+
+async def test_failed_fetch_does_not_leak_the_pod_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O4 smoke test: git fails before any password prompt, so this only shows
+    the route itself writes the token nowhere. Argv safety is by design."""
+    branch = "aifactory/1767"
+    sd, base_clone, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    _project_with_clone_url(tmp_path, monkeypatch, base_clone, _GITHUB_URL)
+    unreachable = "file:///nonexistent-1797/o/r.git"
+    assert _git(base_clone, "remote", "set-url", "origin", unreachable).returncode == 0
+
+    with pytest.raises(HTTPException) as ei:
+        await _call(head_sha=sha_b, source_branch=branch)
+
+    assert ei.value.status_code == 409
+    assert ei.value.detail["action"] == "checkout_failed"
+    written = (
+        json.dumps(ei.value.detail)
+        + (sd / "status.json").read_text(encoding="utf-8")
+        + (sd / "context" / "source.json").read_text(encoding="utf-8")
+    )
+    assert _FAKE_TOKEN not in written
+
+
 async def test_webhook_head_sha_uses_handback_sha_baseline(tmp_path: Path) -> None:
     """#1647 + #1767: advancing to a fixer commit checks it against handback_sha."""
     branch = "aifactory/1767"
