@@ -162,6 +162,8 @@ def test_askpass_matches_the_exact_prompt(tmp_path):
         assert run("Password for 'https://x-access-token@GitHub.com': ").stdout == "tok"
         longer = run("Password for 'https://x-access-token@GitHub.com.evil.test': ")
         assert (longer.stdout, longer.returncode) == ("", 1)
+        suffixed = run("Password for 'https://x-access-token@GitHub.com': extra")
+        assert (suffixed.stdout, suffixed.returncode) == ("", 1)
 
 
 def test_credential_helper_reset_wins_over_inherited_git_config(monkeypatch, tmp_path):
