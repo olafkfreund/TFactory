@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1777
 spec: spec/2026-12-12-1777-private-repo-clone-token.md
 coders:
