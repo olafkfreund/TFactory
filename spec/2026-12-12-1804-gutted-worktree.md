@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1804
 intent: intent/2026-12-12-1804-gutted-worktree.md
 ---
@@ -11,23 +11,35 @@ intent: intent/2026-12-12-1804-gutted-worktree.md
 One change, in `_swap_in_staged` (`apps/backend/agents/tools_pkg/tools/task_control.py:664-683`), in the branch that handles a partial delete:
 
 ```python
-stale = worktree.with_name(worktree.name + ".stale")
-try:
-    worktree.rename(stale)
-except OSError:
-    # .stale still holds residue an earlier call could not delete: park this
-    # residue inside it, so the path is never a gutted directory (#1804).
+def _park_residue(worktree: Path) -> None:
+    """Move a partly deleted tree out of the way, under ``.worktree.stale``. Raises OSError."""
+    stale = worktree.with_name(worktree.name + ".stale")
     try:
+        worktree.rename(stale)
+    except OSError:
+        # .stale still holds residue an earlier call could not delete: park this
+        # residue inside it, so the path is never a gutted directory (#1804).
+        if stale.is_symlink() or not stale.is_dir():
+            raise
         worktree.rename(tempfile.mkdtemp(prefix="residue-", dir=stale))
-    except OSError as exc:
-        return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
 ```
+
+and the branch in `_swap_in_staged` calls it:
+
+```python
+try:
+    _park_residue(worktree)
+except OSError as exc:
+    return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
+```
+
+The `is_symlink` / `is_dir` guard keeps the residue inside the spec dir: a `.worktree.stale` that is a symlink is never followed (plan review r1 F2).
 
 `rename` onto a non-empty directory fails, which is the realistic cause (the intent's two partial deletes in a row). `tempfile.mkdtemp` makes a new empty directory inside `.worktree.stale`, and `rename` onto an empty directory is allowed, so the gutted directory moves there. `.worktree` is then free, the existing `git worktree prune` drops the old registry entry, and `git worktree move` puts the staged tree in place: the advance succeeds on the fix commit.
 
 All residue stays under the one name `.worktree.stale`. The next call's leftover loop (`:754-757`) tries to delete it again, and the artifact sweep and the GC keep treating it as one side path.
 
-If the second rename also fails (`.worktree.stale` is a file, or is not writable), the function returns the same warning as today and `_failure` runs as today. That last case is not fixed; see Risks.
+If parking fails, the function returns the same warning as today and `_failure` runs as today. That covers: `.worktree.stale` is a file or a symlink; `.worktree.stale` or the spec dir is not writable (EACCES); the path is a mount point (EBUSY); `.worktree.stale` is missing when `mkdtemp` runs (`FileNotFoundError`). All are `OSError` and are caught, so behaviour there is unchanged. Those cases are not fixed; see Risks.
 
 ## Why this and not the two ideas in the issue
 
@@ -46,7 +58,7 @@ Measured against TFactory#1788's outcomes:
 ## Risks
 
 - `.worktree.stale` can accumulate one `residue-*` directory per failed delete until something can remove it. It is bounded by the number of handbacks of one spec, and it is the same residue that would otherwise sit in `.worktree`.
-- The last-resort case (the second rename fails too) still leaves a gutted `.worktree`, as today.
+- The last-resort cases listed under Design still leave a gutted `.worktree`, as today.
 - Overlap: PR #1805 moves the `git worktree prune` line two lines below this hunk, and PR #1796 edits the same file. Whichever merges second rebases; the hunks touch adjacent lines.
 - New `import tempfile` in the import block that TFactory#1789 and #1788 also extended (`contextlib`, `fcntl`); it sorts after `subprocess`, away from those lines.
 
