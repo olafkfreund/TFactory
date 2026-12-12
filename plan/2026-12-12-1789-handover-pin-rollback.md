@@ -18,16 +18,16 @@ dependencies: []
 
 TFactory, branch `fix/1789-handover-pin-rollback` off `dev` (includes #1784). Lines read at `c324578d`. The PR says `Closes #1789`.
 
-TFactory#1788 (branch `fix/1788-handback-advance-keeps-worktree`) also edits `apps/backend/agents/tools_pkg/tools/task_control.py`, inside `_add_spec_worktree` around lines 669-695. This plan does not touch that function. Whichever PR merges second rebases; no coordination is needed.
+TFactory#1788 (branch `fix/1788-handback-advance-keeps-worktree`) also edits `apps/backend/agents/tools_pkg/tools/task_control.py`, inside `_add_spec_worktree` around lines 669-695. This plan does not touch that function. One line does collide: PR #1792 adds `import fcntl` at the spot where this plan adds `import contextlib`. Whichever PR merges second keeps both imports, sorted `contextlib`, `fcntl`, `importlib`. If #1792 is on `dev` when step 1 runs, reuse its `_clear_worktree_path(git, path)` for the worktree half of D2 and record that as a deviation; otherwise `worktree remove --force` stays.
 
 ## Decisions carried from the spec
 
 - **D1 Catch the fault.** In `task_create_and_run`, the `try` at `task_control.py:1287-1305` keeps `except SnapshotError as exc: setup_err = str(exc)` and gains, after it:
   ```python
-  except (OSError, ValueError) as exc:
+  except (OSError, ValueError, TypeError) as exc:
       setup_err = f"handover setup failed: {type(exc).__name__}: {exc}"
   ```
-  This covers the `read_text` / `json.loads` at `:1130`, the `write_text` at `:1133`, and an `OSError` or `ValueError` from `snapshot_aifactory_spec` itself. No `except Exception`.
+  This covers the `read_text` / `json.loads` at `:1130`, JSON that parses but is not an object (`TypeError` at `:1131`), the `write_text` at `:1133`, and the same errors from `snapshot_aifactory_spec` itself. No `except Exception`.
 - **D2 Unwind helper.** New module-level function placed directly above `_pin_handover_worktree` (`:1105`):
   ```python
   def _unwind_spec_worktree(base_clone: Path, worktree: Path, spec_id: str) -> None:
@@ -55,7 +55,7 @@ TFactory#1788 (branch `fix/1788-handback-advance-keeps-worktree`) also edits `ap
      - repo with `feature/x` via `_init_repo_with_branches`; `_scaffold_aifactory_spec(aifactory_root, "demo", "spec-x")`; `project_create`;
      - `monkeypatch.setattr(tc, "snapshot_aifactory_spec", faulty)` where `faulty(**kwargs)` calls the real function, then writes `"{"` to `<dest_spec_dir>/context/source.json` (corrupt) or unlinks it (missing), and returns the snapshot;
      - call `task_create_and_run` with `confirm: True`; assert `res.get("isError") is True` and `"handover setup failed" in _tool_text(res)` (the call itself must not raise);
-     - assert `not spec_dir.exists()`; `str(spec_dir)` not in `_git(repo, "worktree", "list", "--porcelain").stdout`; `_git(repo, "rev-parse", "--verify", "refs/tfactory/specs/spec-x").returncode != 0`; `planner_calls == []`;
+     - assert `not spec_dir.exists()`; `str(spec_dir.resolve())` not in `_git(repo, "worktree", "list", "--porcelain").stdout` (resolved from the start, so a symlinked tmp path cannot make the assert pass vacuously); `_git(repo, "rev-parse", "--verify", "refs/tfactory/specs/spec-x").returncode != 0`; `planner_calls == []`;
      - `monkeypatch.undo()` is not usable here (the fixture also patches); instead restore with `monkeypatch.setattr(tc, "snapshot_aifactory_spec", real_snapshot)`, call again and assert no `isError` and `(spec_dir / ".worktree").is_dir()`.
    - Typed signature: `tmp_path: Path, handover_env: dict, monkeypatch: pytest.MonkeyPatch, fault: str` and `-> None`; type `faulty`'s `**kwargs: Any` and its return.
    → verify by (repo root):
@@ -71,7 +71,6 @@ TFactory#1788 (branch `fix/1788-handback-advance-keeps-worktree`) also edits `ap
    - `contextlib` may not be imported in `task_control.py` (imports at `:42-48`); add it in sorted position if missing.
    - Apply D1 alone first and rerun: the test must then fail on the worktree or ref assert, which proves D2-D3 are needed. If it already passes, stop and report (the unwind would be untested).
    - If the tests are skipped by `_requires_sdk` in this venv, they prove nothing: stop and report rather than record a pass.
-   - `spec_dir` resolves through a symlinked tmp path on some hosts; compare the worktree list against `str(spec_dir.resolve())` as well if the plain string does not match on the red run.
    - Known local issue: pre-commit may fail on `test_mcp_remote_session_key` (stale `mcp` in the venv); commits use `--no-verify`.
 
 ## Post-merge
@@ -91,3 +90,9 @@ Revert the merge commit. No schema, config or data change.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 4 findings
+- claude-plan r1 F1 'no coordination needed' is wrong: PR #1792 adds import fcntl where this plan adds import contextlib => fixed (plan)
+- claude-plan r1 F2 reuse _clear_worktree_path from #1792 for the worktree half if it is on dev at implementation time => fixed (plan)
+- claude-plan r1 F3 add TypeError to the except tuple for JSON that parses but is not an object => fixed (plan)
+- claude-plan r1 F4 assert on str(spec_dir.resolve()) from the start so the worktree assert cannot pass vacuously => fixed (plan)
