@@ -1,12 +1,12 @@
 ---
-status: approved
+status: draft
 issue: 1795
 spec: spec/2026-12-12-1795-handback-rebuilds-worktree.md
 tiers:
   1: "standard — local change to one recovery path, with new and rewritten regression checks"
 reviewers:
-  - claude (plan) # manager's plan review (Opus); the step is not light
-  - claude (diff) # manager's diff review against this plan
+  - claude (plan) # batch rule (2026-12-12): the manager session (Opus) reviews the plan; the step is not light
+  - claude (diff) # manager decision (2026-12-12): Opus reviews the diff; the implementer is Fable
 files:
   - apps/backend/agents/handback/rerun.py
   - apps/backend/agents/liveness_sweep.py # comment only
@@ -50,7 +50,7 @@ TFactory, branch `fix/1795-handback-rebuilds-worktree`, cut from `origin/fix/178
    - `tests/test_handback_rerun.py`:
      - Rewrite `test_advance_to_fix_no_worktree_returns_reason_without_writing` (`:448`) as `test_advance_to_fix_rebuilds_a_missing_worktree`: `_seed_fix_repo(tmp_path, with_worktree=False)`; add `"tested_sha": sha_a` to the seeded `status.json`; `advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)` returns `None`; `.worktree` HEAD is `sha_b`; `source.json` has `source_sha == sha_b`; `status["fix_shas"] == {"from": sha_a, "to": sha_b}`; the base clone's HEAD is unchanged.
      - New `test_advance_to_fix_without_tested_sha_records_null`: the same without `tested_sha`; `fix_shas == {"from": None, "to": sha_b}`.
-     - New `test_advance_to_fix_after_startup_gc`: `_seed_fix_repo(tmp_path)` (worktree on A, status `triaged`); call `agents.liveness_sweep.gc_terminal_worktrees(tmp_path)`; assert `.worktree` is gone and `git rev-parse --verify refs/tfactory/specs/001-x` fails in the base clone (if either does not hold, stop: the scenario is not reproduced); then advance to B and assert `None`, HEAD `sha_b`, `_worktree_count(base_clone)` as after a normal advance, and `_assert_no_side_paths(sd)`.
+     - New `test_advance_to_fix_after_startup_gc`: `_seed_fix_repo(tmp_path)` (worktree on A, status `triaged`); call `agents.liveness_sweep.gc_terminal_worktrees(tmp_path)`; assert `.worktree` is gone and `git rev-parse --verify refs/tfactory/specs/001-x` fails in the base clone (if either does not hold, stop: the scenario is not reproduced); then advance to B and assert `None`, HEAD `sha_b`, `_worktree_count(base_clone) == 2` (the count is also 2 right after the GC, because the stale entry is still listed; only the value after the advance shows a missed prune, which would give 3), and `_assert_no_side_paths(sd)`.
    - `tests/test_handback_webhook.py`: rewrite `test_missing_worktree_returns_409_and_keeps_state` (`:561`) as `test_missing_worktree_is_rebuilt_and_retested`, mirroring the success test above it (`:487-524`): `_seed_git_task(tmp_path, with_worktree=False, branch=branch)`; `res["action"] == "retest"`; `.worktree` HEAD is `sha_b`; the planner was scheduled with `project_dir == sd / ".worktree"`; `planner._checkout_drift(sd, sd / ".worktree") is None`; `status["fix_shas"] == {"from": None, "to": sha_b}` (the seeded status has no `tested_sha`; if it has one, assert that value instead).
    - Typed signatures and `-> None` on every new or renamed test.
    → verify by (repo root):
@@ -102,8 +102,10 @@ Revert the merge commit. No schema, config or data change; a `fix_shas.from` of 
 
 ## Review triage
 
-- claude-plan r1: 3 findings
+- claude-plan r1: 5 findings
 - claude-plan r1 F1 the webhook test should mirror the success test: assert _checkout_drift is None and fix_shas from => fixed (plan)
 - claude-plan r1 F2 _project_root falls back to the server cwd as the base clone (predates this change) => deferred: #1798
 - claude-plan r1 F3 advance_to_fix passes no git_env, so the fetch has no per-request git auth (pre-existing) => deferred: #1797
+- claude-plan r1 F4 the GC test should assert the literal _worktree_count == 2 after the advance => fixed (plan)
+- claude-plan r1 F5 both reviewers are Claude; agent-team policy names Codex for the plan and another provider for the diff => rejected: the owner-approved batch rule for 2026-12-12 has the Opus manager session review plan and diff; the frontmatter now says so
 - claude-diff r1: not obtained (pending the manager's diff review of this PR)
