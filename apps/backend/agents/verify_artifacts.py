@@ -61,6 +61,7 @@ def _junit_reports(spec_dir: Path) -> list[Path]:
         and report.relative_to(spec_dir).parts[0] not in _WORKTREE_SIDE_PATHS
     )
 
+
 def emit_verify_artifacts(
     spec_dir: Path | str,
     *,

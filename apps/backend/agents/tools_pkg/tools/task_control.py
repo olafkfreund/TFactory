@@ -715,7 +715,9 @@ def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same 
                     "update-ref", *([spec_ref, old_head] if keep else ["-d", spec_ref])
                 )
                 if undo.returncode != 0:
-                    warning += f"; per-spec ref not removed: {undo.stderr.strip()[:200]}"
+                    warning += (
+                        f"; per-spec ref not removed: {undo.stderr.strip()[:200]}"
+                    )
         except Exception as exc:  # noqa: BLE001 — cleanup must preserve the failure warning
             warning += f"; per-spec ref not removed: {str(exc)[:200]}"
         return warning, ""
@@ -776,6 +778,7 @@ def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same 
         return None, head_sha
     except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
         return _failure(f"ref {branch!r} worktree error: {exc}")
+
 
 def _default_branch(
     base_clone: Path, *, git_env: dict[str, str] | None = None

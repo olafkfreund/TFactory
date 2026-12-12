@@ -102,9 +102,23 @@ Revert the merge commit. `.worktree.next`, `.worktree.stale` and `.worktree.lock
 
 ## Deviations
 
-None yet.
+- Test (a) fails before the fix on the HEAD assertion (`.worktree` is on commit B), not on a missing `.worktree`: the fault now lets the real add run (review F1), so the old code had already replaced the tree.
+- On a first ingest (no `.worktree` directory) the target path gets the same D6 clear before the add. It drops a locked registry entry that a killed `worktree add` left for `.worktree` itself (review F3 names this as the same latent issue).
+- D2 uses `Path.rename` instead of `os.rename` (ratchet rule PTH104). Same behaviour.
+- The body under the lock is in module-level helpers `_replace_spec_worktree`, `_swap_in_staged` and `_clear_worktree_path` (the plan's suggested shape, needed for the ratchet).
 
 ## Evidence
+
+- 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py` → 6 failed, 8 passed in 6.64s (before the fix: tests (a) to (f) fail; (a) finds .worktree on commit B after the failed call)
+- 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_verify_artifacts_side_paths.py` → ImportError: cannot import name '_junit_reports' from 'agents.verify_artifacts'
+- 1: d548df84
+- 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_handback_rerun.py tests/test_verify_artifacts_side_paths.py tests/test_handover_worktree.py tests/test_handback_webhook.py tests/test_liveness_sweep.py tests/test_spec_ingest_workspace.py tests/test_worktree_repair.py tests/test_verify_workspace.py tests/test_nix_junit_artifacts.py` → 204 passed in 135.73s
+- 1: `python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
+- 1: `ruff format --check apps/backend apps/web-server scripts tests` → 1323 files already formatted
+- O1: tests/test_handback_rerun.py
+- O2: tests/test_handback_rerun.py
+- O3: tests/test_handback_rerun.py
+- O3: tests/test_verify_artifacts_side_paths.py
 
 ## Review triage
 
