@@ -20,24 +20,25 @@ TFactory, branch `fix/1804-gutted-worktree` off `origin/dev` at `42c8a106` (neit
 
 ## Decisions carried from the spec
 
-- **D1** In `_swap_in_staged` (`apps/backend/agents/tools_pkg/tools/task_control.py:664-683`), the partial-delete branch (`:672-678`) becomes:
+- **D1** New module-level helper directly above `_swap_in_staged` (`apps/backend/agents/tools_pkg/tools/task_control.py:664`):
   ```python
-  stale = worktree.with_name(worktree.name + ".stale")
-  try:
-      worktree.rename(stale)
-  except OSError:
-      # .stale still holds residue an earlier call could not delete: park this
-      # residue inside it, so the path is never a gutted directory (#1804).
+  def _park_residue(worktree: Path) -> None:
+      """Move a partly deleted tree out of the way, under ``.worktree.stale``. Raises OSError."""
+      stale = worktree.with_name(worktree.name + ".stale")
       try:
+          worktree.rename(stale)
+      except OSError:
+          # .stale still holds residue an earlier call could not delete: park this
+          # residue inside it, so the path is never a gutted directory (#1804).
+          if stale.is_symlink() or not stale.is_dir():
+              raise
           worktree.rename(tempfile.mkdtemp(prefix="residue-", dir=stale))
-      except OSError as exc:
-          return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
   ```
-  The lines after it (`git worktree prune`, `git worktree move`) are unchanged.
+  In `_swap_in_staged`, the `try` at `:673-674` calls `_park_residue(worktree)` instead of `worktree.rename(...)`; its `except OSError as exc: return f"old worktree for {branch} could not be removed: ..."` is unchanged. The lines after it (`git worktree prune`, `git worktree move`) are unchanged. The symlink and directory guard keeps the residue inside the spec dir (plan review r1 F2).
 - **D2** `import tempfile` in the import block (`:42-49`), sorted after `subprocess`.
 - **D3** The warning text of the last-resort case is unchanged. `_failure`, `_clear_worktree_path`, `_replace_spec_worktree` and the side path names are not changed.
 - **Why not the issue's two ideas** (against TFactory#1788's outcomes): removing the gutted directory is not possible in general, because the delete has just failed; leaving `.worktree.next` breaks #1788 O3 (leftover staging directory, extra registry entry) and nothing resolves to it. Parking inside `.worktree.stale` ends the call with a usable `.worktree` on the fix commit, one worktree and no staging directory.
-- **Accepted limit:** if the second rename fails too (`.worktree.stale` is a file or not writable), the gutted `.worktree` stays, as today.
+- **Accepted limit:** when parking fails the gutted `.worktree` stays, as today. The cases: `.worktree.stale` is a file or a symlink; `.worktree.stale` or the spec dir is not writable (EACCES); the path is a mount point (EBUSY); `.worktree.stale` is missing when `mkdtemp` runs (`FileNotFoundError`). All are `OSError`, all are caught, and the warning text is unchanged.
 
 ## Done when
 
@@ -57,6 +58,7 @@ TFactory, branch `fix/1804-gutted-worktree` off `origin/dev` at `42c8a106` (neit
      - `advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None`; `_head(sd / ".worktree") == sha_b`; `not (sd / ".worktree.next").exists()`; `_worktree_count(base_clone) == 2`;
      - `(stale / "old.txt").is_file()`; exactly one `stale.glob("residue-*")` directory and its `app.txt` reads `"build A\n"`;
      - `monkeypatch.undo()`, advance again: `None`, `not stale.exists()`, `_worktree_count(base_clone) == 2`.
+   - Add `test_park_residue_does_not_follow_a_symlinked_stale` (unit test of `task_control._park_residue`, no git): `tmp_path / "spec" / ".worktree"` with a file; `tmp_path / "outside"` with a file; `.worktree.stale` is a symlink to `outside`; `pytest.raises(OSError)`; afterwards `.worktree` still holds its file and `outside` holds only its own file.
    - Typed signature (`tmp_path: Path, monkeypatch: pytest.MonkeyPatch`) and `-> None`.
    → verify by (repo root):
    ```bash
@@ -69,9 +71,10 @@ TFactory, branch `fix/1804-gutted-worktree` off `origin/dev` at `42c8a106` (neit
    Deps: none
    Traps:
    - PR #1805 (TFactory#1802) edits the lines directly below this hunk (it moves `git("worktree", "prune")` out of the `if`), and PR #1796 (TFactory#1793) edits the same file. Fetch before starting: if either is on `dev`, rebase first and apply D1 to the code as it then stands. Whichever PR merges second resolves the adjacent hunks by keeping both changes.
+   - After a rebase over #1805 the prune sits after the `if` and runs unconditionally. D1 still holds: the residue has left `.worktree` either way, and the prune then drops the old registry entry. The two edits touch, so expect a textual conflict and keep both.
+   - On a symlinked `.worktree.stale`, `Path.rename` onto it replaces the symlink on POSIX when the source is a directory only if the kernel allows it; the unit test decides. If the first rename succeeds there (the symlink is replaced, nothing is followed), assert that outcome instead of `OSError`, and record the deviation.
    - TFactory#1789 added `import contextlib` and #1788 `import fcntl` to the same import block; keep the block sorted (`…, subprocess, tempfile`).
    - If the red run fails for another reason than the warning above (for example the leftover loop deletes the seeded `.worktree.stale` despite the patched `rmtree`), the scenario is not reproduced: stop and report.
-   - The ratchet counts statements and branches per function; if D1 trips it in `_swap_in_staged`, move the two renames into a small module-level helper next to it and record the deviation.
    - `tempfile.mkdtemp` returns a `str`; `Path.rename` accepts it.
    - Known local issue: pre-commit may fail on `test_mcp_remote_session_key`; commits use `--no-verify`.
 
@@ -92,3 +95,9 @@ Revert the merge commit. No schema, config or data change; a `residue-*` directo
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 4 findings
+- claude-plan r1 F1 add a trap: after a #1805 rebase the prune runs unconditionally after the if; D1 still holds; expect a textual conflict => fixed (plan)
+- claude-plan r1 F2 guard the mkdtemp rename with stale.is_dir() and not stale.is_symlink(), so a symlinked .worktree.stale cannot move the tree outside the spec dir => fixed (plan)
+- claude-plan r1 F3 complete the accepted-limit text: unwritable spec dir, EBUSY on a mount point, .worktree.stale missing at mkdtemp => fixed (plan)
+- claude-plan r1 F4 the test seed is an intact tree, not a truly gutted one => rejected: same simulation as the existing partial-delete test; the swap logic does not depend on how much of the tree is left
