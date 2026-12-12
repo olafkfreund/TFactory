@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1789
 intent: intent/2026-12-12-1789-handover-pin-rollback.md
 ---
@@ -13,11 +13,11 @@ All changes are in `apps/backend/agents/tools_pkg/tools/task_control.py`, outsid
 **Catch the fault.** In `task_create_and_run`, the `try` around `snapshot_aifactory_spec` and `_pin_handover_worktree` (`:1287-1305`) keeps `except SnapshotError as exc: setup_err = str(exc)` and gains a second clause:
 
 ```python
-except (OSError, ValueError) as exc:
+except (OSError, ValueError, TypeError) as exc:
     setup_err = f"handover setup failed: {type(exc).__name__}: {exc}"
 ```
 
-`FileNotFoundError` is an `OSError` and `json.JSONDecodeError` is a `ValueError`, so a missing or corrupt `source.json` at `:1130`, and a failing `write_text` at `:1133`, now set `setup_err` and reach the existing rollback. The same clause also covers an `OSError` or `ValueError` from the snapshot call itself, which today escapes the same way.
+`FileNotFoundError` is an `OSError` and `json.JSONDecodeError` is a `ValueError`, and JSON that parses but is not an object raises `TypeError` on the item assignment at `:1131`, so a missing, corrupt or non-object `source.json`, and a failing `write_text` at `:1133`, now set `setup_err` and reach the existing rollback. The same clause also covers an `OSError`, `ValueError` or `TypeError` from the snapshot call itself, which today escapes the same way.
 
 **Unwind the worktree.** A new module-level helper next to `_pin_handover_worktree`:
 
@@ -45,12 +45,12 @@ The guard keeps today's behaviour where no worktree was added: a `SnapshotError`
 
 ## Risks
 
-- Both this PR and TFactory#1788 edit `task_control.py`. This change touches lines near 1104 and 1304-1310 only, so a textual conflict is unlikely; whichever merges second rebases.
+- Both this PR and TFactory#1788 edit `task_control.py`. This change touches lines near 1104 and 1304-1310 and adds `import contextlib`; TFactory#1788 (PR #1792) adds `import fcntl` at the same spot, so whichever merges second keeps both imports, sorted `contextlib`, `fcntl`, `importlib`.
 - `git worktree remove --force` on a path git no longer knows fails harmlessly; `rmtree` still removes the directory.
 - The stripped git environment is a third copy of the same five lines (also in `_add_spec_worktree` and `liveness_sweep._delete_spec_ref`).
 
 ## Verification
 
 - O1: new cases in `tests/test_handover_worktree.py`, parametrized over a corrupt and a missing `context/source.json` (the fault is injected by wrapping `snapshot_aifactory_spec`): the call returns `isError` with `handover setup failed` in the text and raises nothing. They fail before the change with the escaped `JSONDecodeError` / `FileNotFoundError`.
-- O2: the same cases assert the spec dir is gone, `git worktree list --porcelain` in the base clone has no entry under the spec dir, `git rev-parse --verify refs/tfactory/specs/<spec_id>` fails, the planner was not scheduled, and, with the fault removed, the same `task_create_and_run` call succeeds.
+- O2: the same cases assert the spec dir is gone, `git worktree list --porcelain` in the base clone has no entry under the resolved spec dir, `git rev-parse --verify refs/tfactory/specs/<spec_id>` fails, the planner was not scheduled, and, with the fault removed, the same `task_create_and_run` call succeeds.
 - O3: the whole of `tests/test_handover_worktree.py` and `tests/test_mcp_task_control.py` pass unchanged, including the three existing `o4` unwind tests and `test_missing_sha_preserves_older_pin`.
