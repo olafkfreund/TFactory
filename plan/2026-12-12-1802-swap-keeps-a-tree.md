@@ -28,6 +28,7 @@ TFactory, branch `fix/1802-swap-keeps-a-tree` off `dev`. The PR says `Closes #18
 - **D2** Nothing else changes: the order (build, verify, clear, move), the per-spec lock, the ref handling in `_failure`, and the cleanup of `.worktree.next` after a failed move (#1788).
 - Rejected, do not build: keeping `.worktree.next` after a failed move (nothing reads it; the next replacement clears it; it contradicts #1788's outcome and `test_advance_to_fix_failed_move_leaves_no_staging_tree`), `git worktree move --force`, and a fallback `git worktree add --force` at `.worktree`.
 - Accepted risk, unchanged from #1788: a move that fails for another reason leaves the spec without `.worktree`.
+- Accepted risk: the prune runs on the shared base clone under the per-spec lock only, so it can land inside another spec's `git worktree move`, between the directory rename and the registry update, and drop that spec's entry. The window is microseconds and already exists through the prune before every add (line 754); this change adds one more prune per replacement.
 
 ## Done when
 
@@ -63,8 +64,8 @@ TFactory, branch `fix/1802-swap-keeps-a-tree` off `dev`. The PR says `Closes #18
    - `test_advance_to_fix_partial_delete_parks_residue` relies on the prune after the rename: the prune must still run on that path. Moving the call below the `if` block keeps it.
    - `test_advance_to_fix_failed_move_leaves_no_staging_tree` expects a worktree count of 1 after a failed move; do not change `_failure`.
    - The new test needs no fault injection and no `monkeypatch`: the damaged `.git` file makes real git fail.
-   - `advance_to_fix` reads the old HEAD with its own `_git_head` before the call; with the damaged file it is empty and `status.json` records `"from": ""`. Do not assert on `fix_shas` in this test.
-   - PR #1796 (open, #1793) changes the lock helper in `task_control.py`. If it merges first, rebase; `_swap_in_staged` is outside its hunk. Check with `git log origin/dev -3 -- apps/backend/agents/tools_pkg/tools/task_control.py` before pushing.
+   - `advance_to_fix` reads the old commit before the call; with the damaged file it cannot (today `fix_shas.from` is `""`, after PR #1799 it is null). Do not assert on `fix_shas` in this test.
+   - Two open PRs touch the same files. #1796 (#1793) changes the lock helper in `task_control.py`; `_swap_in_staged` is outside its hunk. #1799 edits `tests/test_handback_rerun.py` near line 336, where the new test goes: expect a conflict there. Before pushing, `git fetch origin` and `git log origin/dev -3 -- apps/backend/agents/tools_pkg/tools/task_control.py tests/test_handback_rerun.py`; rebase if either merged.
    - New test functions need `-> None` and typed arguments (mypy strict).
    - Use `TMPDIR=/tmp/claude-1000/s/923992629301/scratchpad` if pytest reports no tmp space.
 
@@ -87,3 +88,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 4 findings
+- claude-plan r1 F1 a failed rename of a partly deleted old tree leaves a gutted .worktree that cannot be rebuilt => deferred: #1804
+- claude-plan r1 F2 the prune on the shared clone can land inside another spec's worktree move and drop its entry => fixed (plan)
+- claude-plan r1 F3 the trap names only #1796 while #1799 edits the test file near the new test, and fix_shas.from becomes null => fixed (plan)
+- claude-plan r1 F4 name populated submodules as the likely trigger in the D1 comment => rejected: the hunt test with a populated submodule in the old tree passes on dev, git removes that tree with the double force
