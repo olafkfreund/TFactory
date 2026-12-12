@@ -7,10 +7,12 @@ dry-run), so the suite asserts the dry-run/opt-in contract without a network.
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 from agents.handback import build_correction_request
-from agents.handback.send import send_correction
+from agents.handback.send import _tested_sha, send_correction
 from agents.handback.trigger import maybe_handback
 
 SOURCE = {
@@ -93,6 +95,49 @@ def test_send_payload_carries_self_callback(tmp_path, monkeypatch) -> None:
     )
 
 
+def test_send_payload_carries_tested_sha(tmp_path) -> None:
+    upper_sha = "A1B2C3D4" * 5
+    writer_sha = "f" * 40
+    (tmp_path / "status.json").write_text(
+        json.dumps(
+            {
+                "tested_sha": upper_sha,
+                "git_writer": {"commit_sha": writer_sha},
+            }
+        )
+    )
+    captured = {}
+    send_correction(
+        _request(),
+        tmp_path,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: captured.update(p) or {},
+    )
+    expected = upper_sha.lower()
+    assert captured["tested_sha"] == expected
+    assert captured["tested_sha"] != writer_sha
+    doc = json.loads((tmp_path / "findings" / "handback_request.json").read_text())
+    assert doc["tested_sha"] == expected
+
+
+@pytest.mark.parametrize(
+    "status_content",
+    [
+        None,
+        json.dumps({"other": "value"}),
+        json.dumps({"tested_sha": "a" * 39}),
+        json.dumps([]),
+        json.dumps({"tested_sha": 12345}),
+    ],
+    ids=["no_file", "no_key", "short_39", "non_dict", "non_string"],
+)
+def test_tested_sha_is_none_when_unknown(tmp_path, status_content) -> None:
+    if status_content is not None:
+        (tmp_path / "status.json").write_text(status_content)
+    assert _tested_sha(tmp_path) is None
+
+
 def test_default_sender_forwards_callback_fields(monkeypatch) -> None:
     """default_sender includes the self-reference in the POST body to AIFactory."""
     from agents.handback import send as send_mod
@@ -123,12 +168,14 @@ def test_default_sender_forwards_callback_fields(monkeypatch) -> None:
             "confirm": True,
             "tfactory_task_id": "demo:001-login",
             "tfactory_callback_url": "http://tfactory.local:3103/api/handback/aifactory-complete",
+            "tested_sha": "a" * 40,
         }
     )
     assert sent_body["tfactory_task_id"] == "demo:001-login"
     assert sent_body["tfactory_callback_url"].endswith(
         "/api/handback/aifactory-complete"
     )
+    assert sent_body["tested_sha"] == "a" * 40
 
 
 @pytest.mark.parametrize(
@@ -282,3 +329,114 @@ def test_cli_nothing_to_hand_back(tmp_path, capsys) -> None:
 
 def test_cli_missing_artifacts_errors(tmp_path) -> None:
     assert handback_main([str(tmp_path)]) == 2
+
+
+# ── #1647 step 7: handback-time baseline sha recorded in source.json ─────
+
+
+def _git_run(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _seed_handback_git(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    """Create spec dir + .worktree git repo with handover commit + TFactory test commit."""
+    spec = tmp_path / "workspaces" / "demo" / "specs" / "001-login"
+    (spec / "context").mkdir(parents=True)
+    wt = spec / ".worktree"
+    wt.mkdir()
+    _git_run(wt, "init", "-q", "-b", "main")
+    (wt / "app.py").write_text("VALUE = 1\n")
+    _git_run(wt, "add", "-A")
+    _git_run(wt, "commit", "-q", "-m", "handover")
+    handover_sha = _git_run(wt, "rev-parse", "HEAD")
+
+    (wt / "tests").mkdir()
+    (wt / "tests" / "test_gen.py").write_text("def test_gen():\n    assert True\n")
+    _git_run(wt, "add", "-A")
+    _git_run(wt, "commit", "-q", "-m", "tfactory: add generated test")
+    tfactory_sha = _git_run(wt, "rev-parse", "HEAD")
+
+    source = {**SOURCE, "source_sha": handover_sha}
+    (spec / "context" / "source.json").write_text(json.dumps(source))
+    return spec, wt, handover_sha, tfactory_sha
+
+
+def test_send_records_handback_sha_and_guard_accepts_earlier_tfactory_commit(
+    tmp_path,
+) -> None:
+    from agents.handback.test_change_guard import check_correction
+
+    spec, wt, handover_sha, tfactory_sha = _seed_handback_git(tmp_path)
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: {"success": True},
+    )
+    assert res.ok and res.sent
+
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["handback_sha"] == tfactory_sha
+    assert source["source_sha"] == handover_sha
+    assert source["aifactory"] == SOURCE["aifactory"]
+
+    # AIFactory commits a non-test fix after handback.
+    (wt / "app.py").write_text("VALUE = 2\n")
+    _git_run(wt, "commit", "-q", "-am", "aifactory: fix app")
+
+    guard = check_correction(spec, wt, "")
+    assert guard["status"] == "accepted"
+    assert guard["base_kind"] == "handback"
+    assert guard["base_sha"] == tfactory_sha
+
+
+def test_send_dry_run_and_failed_send_do_not_record_handback_sha(tmp_path) -> None:
+    spec, _, handover_sha, _ = _seed_handback_git(tmp_path)
+
+    dry = send_correction(_request(), spec, dry_run=True, confirm=False)
+    assert dry.ok and not dry.sent
+    assert "handback_sha" not in json.loads(
+        (spec / "context" / "source.json").read_text()
+    )
+
+    def _boom(_payload):
+        raise ConnectionError("down")
+
+    failed = send_correction(
+        _request(), spec, dry_run=False, confirm=True, sender_fn=_boom
+    )
+    assert not failed.ok and not failed.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["source_sha"] == handover_sha
+    assert "handback_sha" not in source
+
+
+def test_send_recording_failure_leaves_old_baseline_and_succeeds(
+    tmp_path, monkeypatch
+) -> None:
+    spec, _, handover_sha, _ = _seed_handback_git(tmp_path)
+    monkeypatch.setattr(
+        "agents.handback.send.os.replace",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    res = send_correction(
+        _request(),
+        spec,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda p: {"success": True},
+    )
+    assert res.ok and res.sent
+    source = json.loads((spec / "context" / "source.json").read_text())
+    assert source["source_sha"] == handover_sha
+    assert "handback_sha" not in source
+    assert list((spec / "context").glob("*.tmp")) == []

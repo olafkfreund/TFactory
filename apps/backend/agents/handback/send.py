@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -49,6 +52,8 @@ CONTRACT_VERSION = "1.0"
 # Path AIFactory POSTs back to when its QA Fixer finishes — closes the loop
 # automatically (epic #182). Base URL is this TFactory web-server.
 _CALLBACK_PATH = "/api/handback/aifactory-complete"
+_SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
+_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
 
 
 def _self_callback_url() -> str:
@@ -80,6 +85,117 @@ class SendResult:
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _tested_sha(spec: Path) -> str | None:
+    """Return the lower-cased 40-hex ``tested_sha`` from ``status.json``, or ``None``."""
+    try:
+        data = json.loads((spec / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sha = data.get("tested_sha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return None
+    return sha.lower()
+
+
+def _resolve_sut_dir(spec: Path, request: CorrectionRequest) -> Path | None:
+    """Return the SUT checkout directory for ``spec``, or ``None`` if unknown."""
+    worktree = spec / ".worktree"
+    if worktree.is_dir():
+        return worktree
+    if (
+        len(spec.parts) >= 4
+        and spec.parent.name == "specs"
+        and spec.parents[2].name == "workspaces"
+    ):
+        root = spec.parents[3]
+        project_id = (request.aifactory or {}).get("project_id") or spec.parents[1].name
+        try:
+            from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
+                ProjectsFileError,
+                _load_projects,
+            )
+
+            data = _load_projects(root)
+        except (ImportError, ProjectsFileError, OSError, ValueError):
+            return None
+        for proj in data.get("projects", []):
+            if proj.get("id") == project_id:
+                raw_root = proj.get("root_path")
+                if isinstance(raw_root, str) and raw_root.strip():
+                    candidate = Path(raw_root).expanduser()
+                    if candidate.is_dir():
+                        return candidate
+    return None
+
+
+def _git_head_sha(sut_dir: Path) -> str | None:
+    """Return the lower-cased HEAD commit SHA of ``sut_dir``, or ``None``."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["git", "-C", str(sut_dir), "rev-parse", "--verify", "--quiet", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            shell=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip().lower()
+    return sha if _SHA_RE.match(sha) else None
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Write ``data`` as JSON to ``path`` atomically (temp file + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _record_handback_sha(spec: Path, request: CorrectionRequest) -> None:
+    """Record the SUT checkout's HEAD as ``handback_sha`` in ``context/source.json``.
+
+    Best-effort: missing checkout, non-git dir, or I/O errors leave the existing
+    baseline untouched and never raise.
+    """
+    try:
+        sut = _resolve_sut_dir(spec, request)
+        if sut is None:
+            return
+        sha = _git_head_sha(sut)
+        if sha is None:
+            return
+        source_path = spec / "context" / "source.json"
+        if source_path.exists():
+            raw = json.loads(source_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            source = raw
+        else:
+            source = {}
+        source["handback_sha"] = sha
+        _atomic_write_json(source_path, source)
+    except Exception:  # noqa: BLE001 — baseline recording must never break handback
+        return
 
 
 def _correlation_key_for(spec_dir: Path) -> str | None:
@@ -193,6 +309,8 @@ def default_sender(payload: dict) -> dict:
             "correlation_key": payload.get("correlation_key"),
             "triage": payload.get("triage"),
             "manifest_hash": payload.get("manifest_hash"),
+            # AIFactory rejects a stale commit; null means unknown (AIFactory#2178).
+            "tested_sha": payload.get("tested_sha"),
         }
     ).encode()
     headers = {"Content-Type": "application/json", **_auth_headers(api_url)}
@@ -234,6 +352,7 @@ def send_correction(
     # RFC-0001 shared key so AIFactory reconciles the hand-back with the same
     # correlation as the completion event (#249).
     correlation_key = _correlation_key_for(spec)
+    tested_sha = _tested_sha(spec)
 
     # Assertion pinning (#283): pin the suite that just failed as the bar for
     # this spec (idempotent — later cycles reuse the same manifest), and ride
@@ -265,6 +384,7 @@ def send_correction(
         "fix_request_md_path": "findings/handback_request.md",
         "correlation_key": correlation_key,
         "manifest_hash": manifest_hash,
+        "tested_sha": tested_sha,
     }
     json_path = findings / "handback_request.json"
     json_path.write_text(json.dumps(json_doc, indent=2))
@@ -296,6 +416,7 @@ def send_correction(
         # Typed handback triage contract + assertion-manifest hash (#283).
         "triage": triage,
         "manifest_hash": manifest_hash,
+        "tested_sha": tested_sha,
     }
     try:
         result.response = (sender_fn or default_sender)(payload)
@@ -303,4 +424,6 @@ def send_correction(
     except Exception as exc:  # best-effort — never raise into the pipeline
         result.ok = False
         result.error = f"{type(exc).__name__}: {exc}"
+    if result.sent:
+        _record_handback_sha(spec, request)
     return result

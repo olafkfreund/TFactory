@@ -333,7 +333,9 @@ async def test_clone_lock_is_per_workspace(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_no_branch_refresh_survives_upstream_deleted_branch(tmp_path):
+async def test_no_branch_refresh_survives_upstream_deleted_branch(
+    tmp_path, monkeypatch
+):
     """#1594: workspace checked out on a branch deleted upstream must refresh."""
     import subprocess
 
@@ -367,7 +369,10 @@ async def test_no_branch_refresh_survives_upstream_deleted_branch(tmp_path):
     git("commit", "-q", "--allow-empty", "-m", "two", cwd=seed)
     git("push", "-q", "origin", "HEAD:main", cwd=seed)
 
-    # Origin stays the local bare repo (fetch uses it); the URL only passes validation.
+    # clone_or_update points origin at the requested URL (#1778); map it to the bare repo.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{bare}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.test/me/repo.git")
     result = await svc.clone_or_update(
         git_url="https://example.test/me/repo.git", slug="me-repo", root=root
     )

@@ -28,7 +28,7 @@ from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi import status as http_status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
 from ..rate_limit import FixedWindowLimiter
@@ -73,6 +73,31 @@ class AIFactoryCompletePayload(BaseModel):
     status: str = "complete"  # "complete" | "failed"
     lane: str = "unit"
     correction_message: str | None = Field(default=None, max_length=20000)
+    head_sha: str | None = None
+    source_branch: str | None = None
+
+    @field_validator("head_sha")
+    @classmethod
+    def _validate_head_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from agents.tools_pkg.tools.task_control import _SHA40_RE  # noqa: PLC0415
+
+        cleaned = value.strip().lower()
+        if not _SHA40_RE.fullmatch(cleaned):
+            raise ValueError("head_sha must be a 40-character hex commit SHA")
+        return cleaned
+
+    @field_validator("source_branch")
+    @classmethod
+    def _validate_source_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from agents.tools_pkg.tools.task_control import _REF_RE  # noqa: PLC0415
+
+        if value.startswith("-") or ".." in value or not _REF_RE.fullmatch(value):
+            raise ValueError(f"invalid source_branch: {value!r}")
+        return value
 
 
 def _resolve_workspace_root() -> Path:
@@ -139,6 +164,39 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
         _notify_completion(spec_dir, {**status, "phase": "needs_human"})
     except Exception:  # noqa: BLE001 — notification is best-effort
         pass
+
+
+async def _advance_worktree_for_fix(
+    spec_dir: Path,
+    resolved_id: str,
+    task_id: str,
+    payload: AIFactoryCompletePayload,
+) -> None:
+    """Move ``spec_dir/.worktree`` onto ``payload.head_sha`` before rerunning."""
+    if not payload.head_sha:
+        return
+    if not payload.source_branch:
+        reason: str | None = "head_sha without source_branch"
+    else:
+        from agents.handback.rerun import advance_to_fix  # noqa: PLC0415
+
+        reason = await asyncio.to_thread(
+            advance_to_fix,
+            spec_dir,
+            resolved_id,
+            payload.head_sha,
+            payload.source_branch,
+            root=_resolve_workspace_root(),
+        )
+    if reason:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={
+                "action": "checkout_failed",
+                "reason": reason,
+                "task_id": task_id,
+            },
+        )
 
 
 @router.post("/aifactory-complete")
@@ -239,6 +297,8 @@ async def _complete_task_locked(
     if decision.action == "stuck":
         _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
+
+    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
     guard = await asyncio.to_thread(
         check_correction,

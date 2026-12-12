@@ -230,3 +230,92 @@ def test_not_checked_keeps_earlier_declarations(env, monkeypatch):
     assert g.check_correction(sd, sut, "")["status"] == "not_checked"
     monkeypatch.undo()
     assert g.check_correction(sd, sut, "")["status"] == "accepted"
+
+
+def _seed_pre_handback_tfactory_commit(sut: Path, sd: Path) -> tuple[str, str]:
+    """Commit a TFactory test edit, then a clean AIFactory fix commit."""
+    handover_sha = json.loads((sd / "context" / "source.json").read_text())[
+        "source_sha"
+    ]
+    _write(sut, "tests/test_generated.py", "def test_gen():\n    assert True\n")
+    _git(sut, "add", "tests/test_generated.py")
+    _git(sut, "commit", "-q", "-m", "tfactory: add generated test")
+    handback_sha = _git(sut, "rev-parse", "HEAD")
+
+    _write(sut, "app.py", "VALUE = 42\n")
+    _git(sut, "add", "app.py")
+    _git(sut, "commit", "-q", "-m", "aifactory: fix bug")
+    return handover_sha, handback_sha
+
+
+def test_tfactory_test_commit_before_handback_accepted_with_handback_sha(env):
+    sut, sd = env
+    handover_sha, handback_sha = _seed_pre_handback_tfactory_commit(sut, sd)
+    (sd / "context" / "source.json").write_text(
+        json.dumps({"source_sha": handover_sha, "handback_sha": handback_sha})
+    )
+
+    res = g.check_correction(sd, sut, "")
+    assert res["status"] == "accepted"
+    assert res["base_kind"] == "handback"
+    assert res["base_sha"] == handback_sha
+    assert res["undeclared"] == []
+    persisted = json.loads((sd / "findings" / "test_change_guard.json").read_text())
+    assert persisted["base_kind"] == "handback"
+    assert persisted["base_sha"] == handback_sha
+
+
+def test_tfactory_test_commit_without_handback_sha_keeps_handover_baseline(env):
+    """Documents the old limit when handback_sha is absent: handover sha sees TFactory's commit."""
+    sut, sd = env
+    handover_sha, _ = _seed_pre_handback_tfactory_commit(sut, sd)
+
+    res = g.check_correction(sd, sut, "")
+    assert res["status"] == "rejected"
+    assert res["base_kind"] == "handover"
+    assert res["base_sha"] == handover_sha
+    assert res["undeclared"] == ["tests/test_generated.py"]
+
+
+def test_undeclared_test_edit_after_handback_rejected(env):
+    sut, sd = env
+    handover_sha, handback_sha = _seed_pre_handback_tfactory_commit(sut, sd)
+    (sd / "context" / "source.json").write_text(
+        json.dumps({"source_sha": handover_sha, "handback_sha": handback_sha})
+    )
+    _write(sut, "tests/test_x.py", "x = 2\n")
+
+    res = g.check_correction(sd, sut, "")
+    assert res["status"] == "rejected"
+    assert res["base_kind"] == "handback"
+    assert res["base_sha"] == handback_sha
+    assert res["undeclared"] == ["tests/test_x.py"]
+
+
+@pytest.mark.parametrize(
+    "bad_sha", ["--output=x", "not-a-sha", "abcdef1\n", "", "123456", 12345]
+)
+def test_invalid_handback_sha_falls_back_to_handover_sha(env, monkeypatch, bad_sha):
+    sut, sd = env
+    handover_sha = json.loads((sd / "context" / "source.json").read_text())[
+        "source_sha"
+    ]
+    (sd / "context" / "source.json").write_text(
+        json.dumps({"source_sha": handover_sha, "handback_sha": bad_sha})
+    )
+    _write(sut, "tests/test_x.py", "x = 2\n")
+
+    seen_args: list[tuple[str, ...]] = []
+    real_git = g._git
+
+    def _spy_git(sut_dir: Path, *args: str) -> bytes | None:
+        seen_args.append(args)
+        return real_git(sut_dir, *args)
+
+    monkeypatch.setattr(g, "_git", _spy_git)
+    res = g.check_correction(sd, sut, "")
+    assert res["status"] == "rejected"
+    assert res["base_kind"] == "handover"
+    assert res["base_sha"] == handover_sha
+    assert res["undeclared"] == ["tests/test_x.py"]
+    assert all(str(bad_sha) not in arg for args in seen_args for arg in args if bad_sha)

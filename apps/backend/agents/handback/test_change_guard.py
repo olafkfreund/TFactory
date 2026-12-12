@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
 _DECL_RE = re.compile(
     r"^[ \t]*Test changed:[ \t]+(\S+)[ \t]+-[ \t]+(\S.*?)[ \t]*$", re.MULTILINE
 )
@@ -59,20 +59,24 @@ def _git(sut_dir: Path, *args: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _handover_sha(spec_dir: Path) -> str | None:
+def _base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
     try:
         src = json.loads(
             (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
         )
     except (OSError, ValueError):
-        return None
+        return None, None
     if not isinstance(src, dict):
-        return None
-    for key in ("source_sha", "sha_at_handover"):
+        return None, None
+    for key, kind in (
+        ("handback_sha", "handback"),
+        ("source_sha", "handover"),
+        ("sha_at_handover", "handover"),
+    ):
         val = src.get(key)
         if isinstance(val, str) and _SHA_RE.match(val):
-            return val
-    return None
+            return val, kind
+    return None, None
 
 
 def _section(path: str, data: bytes | None) -> Any:
@@ -133,16 +137,21 @@ def _config_changed(sut_dir: Path, sha: str, path: str) -> bool:
 
 
 def _result(
-    status: str, reason: str, sha: str | None = None, **kw: Any
+    status: str,
+    reason: str,
+    sha: str | None = None,
+    base_kind: str | None = None,
+    **kw: Any,
 ) -> dict[str, Any]:
     return {
         "status": status, "reason": reason, "base_sha": sha,
+        "base_kind": base_kind,
         "changed": [], "declared": [], "undeclared": [], **kw,
     }  # fmt: skip
 
 
 def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
-    sha = _handover_sha(spec_dir)
+    sha, base_kind = _base_sha(spec_dir)
     if sha is None:
         return _result("not_checked", "no handover sha")
     # -z: git otherwise quotes non-ASCII paths, which would dodge the name patterns.
@@ -150,11 +159,11 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     untracked = _git(sut_dir, "ls-files", "-z", "--others", "--exclude-standard")
     log = _git(sut_dir, "log", "--format=%B", f"{sha}..HEAD")
     if diff is None or untracked is None or log is None:
-        return _result("not_checked", "git failed", sha)
+        return _result("not_checked", "git failed", sha, base_kind)
     try:
         log_text = log.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeError:
-        return _result("not_checked", "git failed", sha)
+        return _result("not_checked", "git failed", sha, base_kind)
     files = sorted({os.fsdecode(f) for f in (diff + untracked).split(b"\0") if f})
     changed = [
         f for f in files
@@ -173,7 +182,7 @@ def _check(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
     return _result(
         "rejected" if undeclared else "accepted",
         "undeclared test changes" if undeclared else "ok",
-        sha, changed=changed, declared=kept, undeclared=undeclared,
+        sha, base_kind, changed=changed, declared=kept, undeclared=undeclared,
     )  # fmt: skip
 
 
@@ -188,7 +197,7 @@ def _prior_declared(spec_dir: Path) -> dict[str, str]:
 
 
 def check_correction(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
-    """Compare the SUT with the handover sha and write ``findings/test_change_guard.json``."""
+    """Compare the SUT with the handback/handover baseline and write ``findings/test_change_guard.json``."""
     try:
         result = _check(Path(spec_dir), Path(sut_dir), message or "")
     except Exception as exc:  # noqa: BLE001 - the guard must never break the webhook

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -108,6 +110,56 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def aifactory_root(tmp_path: Path) -> Path:
     """Convenience: the fake AIFactory root set by the workspace fixture."""
     return tmp_path / "aifactory"
+
+
+@pytest.fixture
+def make_git_repo(tmp_path: Path):
+    """Create a temporary git repo with ``main`` and the requested branches."""
+    counter = 0
+
+    def _make(*branches: str, name: str | None = None) -> str:
+        nonlocal counter
+        counter += 1
+        repo = tmp_path / (name or f"git-repo-{counter}")
+        repo.mkdir(parents=True, exist_ok=True)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+        }
+        env.update(
+            {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@t",
+            }
+        )
+
+        def _git(*args: str) -> None:
+            res = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            assert res.returncode == 0, res.stderr
+
+        _git("-c", "init.defaultBranch=main", "init", "-q")
+        _git("config", "user.email", "t@t")
+        _git("config", "user.name", "t")
+        (repo / "README.md").write_text("base\n")
+        _git("add", ".")
+        _git("commit", "-qm", "base")
+        for idx, branch in enumerate(branches):
+            _git("checkout", "-qb", branch, "main")
+            (repo / f"branch_{idx}.txt").write_text(f"{branch}\n")
+            _git("add", ".")
+            _git("commit", "-qm", f"commit {branch}")
+        _git("checkout", "-q", "main")
+        return str(repo)
+
+    return _make
 
 
 def _scaffold_aifactory_spec(root: Path, project_id: str, spec_id: str) -> Path:
@@ -259,10 +311,11 @@ async def test_task_create_and_run_unknown_project(tools: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_task_create_and_run_happy(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001-login")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("feature/login")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -294,8 +347,8 @@ async def test_task_create_and_run_happy(
     src = json.loads((spec_dir / "context" / "source.json").read_text())
     assert src["has_spec_md"] is True
     assert src["has_plan_json"] is True
-    # branch missing from the (fake) git repo at /tmp/d → diff skipped with warning
-    assert src["has_diff_patch"] is False
+    # Real git repo has main..feature/login, so diff.patch is captured (#1766).
+    assert src["has_diff_patch"] is True
 
 
 @pytest.mark.asyncio
@@ -325,6 +378,7 @@ async def test_task_create_and_run_auto_fires_planner(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When TFACTORY_AUTO_PLAN=1, task_create_and_run schedules the planner.
@@ -367,7 +421,8 @@ async def test_task_create_and_run_auto_fires_planner(
     monkeypatch.setattr("agents.planner._resolve_planner_client", _resolve)
     monkeypatch.setattr("agents.planner._invoke_session", _invoke)
 
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -402,10 +457,12 @@ async def test_task_create_and_run_does_not_auto_fire_when_disabled(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
 ) -> None:
     """Default workspace fixture sets TFACTORY_AUTO_PLAN=0 — verify it sticks."""
     _scaffold_aifactory_spec(aifactory_root, "demo", "no-auto")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -426,9 +483,12 @@ async def test_task_create_and_run_does_not_auto_fire_when_disabled(
 
 
 @pytest.mark.asyncio
-async def test_task_create_and_run_duplicate(tools: dict, aifactory_root: Path) -> None:
+async def test_task_create_and_run_duplicate(
+    tools: dict, aifactory_root: Path, make_git_repo
+) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f/x")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     args = {
         "project_id": "demo",
         "spec_id": "001",
@@ -453,9 +513,12 @@ async def test_task_status_unknown(tools: dict) -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_status_existing(tools: dict, aifactory_root: Path) -> None:
+async def test_task_status_existing(
+    tools: dict, aifactory_root: Path, make_git_repo
+) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f/x")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -475,14 +538,15 @@ async def test_task_status_existing(tools: dict, aifactory_root: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_task_status_lane_progress_is_derived_after_evaluator_failed(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     # #1369: the Evaluator failed before its end-of-run lane write, so the
     # stored lane_progress is the all-pending seed while the unit lane ran.
     from agents.lane_progress import derive_lane_progress
 
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f/x")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -519,10 +583,13 @@ async def test_task_list_empty(tools: dict) -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_list_after_create(tools: dict, aifactory_root: Path) -> None:
+async def test_task_list_after_create(
+    tools: dict, aifactory_root: Path, make_git_repo
+) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "a")
     _scaffold_aifactory_spec(aifactory_root, "demo", "b")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f/a", "f/b")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -548,11 +615,15 @@ async def test_task_list_after_create(tools: dict, aifactory_root: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_task_list_filter_by_project(tools: dict, aifactory_root: Path) -> None:
+async def test_task_list_filter_by_project(
+    tools: dict, aifactory_root: Path, make_git_repo
+) -> None:
     _scaffold_aifactory_spec(aifactory_root, "p1", "a")
     _scaffold_aifactory_spec(aifactory_root, "p2", "b")
-    await tools["project_create"]({"id": "p1", "name": "P1", "root_path": "/tmp/p1"})
-    await tools["project_create"]({"id": "p2", "name": "P2", "root_path": "/tmp/p2"})
+    repo1 = make_git_repo("f", name="repo-p1")
+    repo2 = make_git_repo("f", name="repo-p2")
+    await tools["project_create"]({"id": "p1", "name": "P1", "root_path": repo1})
+    await tools["project_create"]({"id": "p2", "name": "P2", "root_path": repo2})
     await tools["task_create_and_run"](
         {
             "project_id": "p1",
@@ -595,10 +666,11 @@ async def test_report_get_invalid_format(tools: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_report_get_missing_report(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -615,10 +687,11 @@ async def test_report_get_missing_report(
 
 @pytest.mark.asyncio
 async def test_report_get_md_happy(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -639,10 +712,11 @@ async def test_report_get_md_happy(
 
 @pytest.mark.asyncio
 async def test_report_get_json_happy(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -665,10 +739,12 @@ async def test_report_get_reads_findings_triage_report(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
 ) -> None:
     """report_get reads the Triager's real output: findings/triage_report.md (#57)."""
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -693,10 +769,12 @@ async def test_report_get_findings_precedes_legacy(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
 ) -> None:
     """When both exist, the findings/triage_report.* wins over legacy report.*."""
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -719,7 +797,9 @@ async def test_report_get_findings_precedes_legacy(
 
 
 @pytest.mark.asyncio
-async def test_task_rerun_disallowed_lane(tools: dict, aifactory_root: Path) -> None:
+async def test_task_rerun_disallowed_lane(
+    tools: dict, aifactory_root: Path, make_git_repo
+) -> None:
     """Out-of-scope lanes are rejected with a Decision-2 message.
 
     'sast'/'dast'/'fuzz' have v0.1 deprecation aliases (map to 'unit'),
@@ -728,7 +808,8 @@ async def test_task_rerun_disallowed_lane(tools: dict, aifactory_root: Path) -> 
     test rejection.
     """
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -755,10 +836,11 @@ async def test_task_rerun_unknown_task(tools: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_task_rerun_happy_bumps_count(
-    tools: dict, workspace: Path, aifactory_root: Path
+    tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -790,10 +872,12 @@ async def test_task_rerun_does_not_refire_when_disabled(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
 ) -> None:
     """Default fixture sets TFACTORY_AUTO_PLAN=0 — rerun records but doesn't fire (#57)."""
     _scaffold_aifactory_spec(aifactory_root, "demo", "001")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
             "project_id": "demo",
@@ -813,6 +897,7 @@ async def test_task_rerun_refires_planner_when_enabled(
     tools: dict,
     workspace: Path,
     aifactory_root: Path,
+    make_git_repo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With TFACTORY_AUTO_PLAN=1, task_rerun re-fires the Planner (#57).
@@ -852,7 +937,8 @@ async def test_task_rerun_refires_planner_when_enabled(
     monkeypatch.setattr("agents.planner._resolve_planner_client", _resolve)
     monkeypatch.setattr("agents.planner._invoke_session", _invoke)
 
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
     # Create with auto-plan on, then drain so we start from a settled state.
     await tools["task_create_and_run"](
         {
