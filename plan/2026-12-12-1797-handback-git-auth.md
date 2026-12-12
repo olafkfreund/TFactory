@@ -119,9 +119,10 @@ Revert the merge commit.
 
 ## Review triage
 
-- claude-plan r1: 5 findings
+- claude-plan r1: 6 findings
 - claude-plan r1 F1 clonedFrom alone is not enough: an admin PUT can re-point path and keep clonedFrom, so the token could go to a directory whose origin the server never set => fixed (plan)
 - claude-plan r1 F2 test (d) cannot reach a password prompt, so it is a smoke test; argv safety is structural => fixed (plan)
 - claude-plan r1 F3 the spec said a mixed-case host gets no token, but the regex ignores case, as at ingest => fixed (plan)
-- claude-plan r1 F4 no change needed; the case fails safe => rejected: fails safe, no change asked
+- claude-plan r1 F4 if the request is cancelled, the git thread outlives the askpass file and git then fails auth => rejected: fails closed, the reviewer asks for no change
 - claude-plan r1 F5 overlap with #1799 and #1803 (#1798) in rerun.py => fixed (plan)
+- claude-plan r1 F6 tier heavy is right and files: is complete (information only) => rejected: nothing to change
