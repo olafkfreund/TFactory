@@ -670,6 +670,7 @@ async def create_project(
         from server.services.project_workspace_service import (  # noqa: PLC0415
             GitOperationError,
             clone_or_update,
+            pod_github_credential,
             slug_from_git_url,
             workspace_root,
         )
@@ -679,9 +680,10 @@ async def create_project(
         # Stored credential lookup (#82 PR-C). When the caller passes
         # gitCredentialId, fetch the (username, token) tuple from the
         # git_credentials table and pass it to the clone service.
-        credential: tuple[str, str] | None = None
         if project.gitCredentialId:
             credential = await _resolve_git_credential(project.gitCredentialId)
+        else:
+            credential = pod_github_credential(project.gitUrl)
         try:
             cloned_path = await clone_or_update(
                 git_url=project.gitUrl,

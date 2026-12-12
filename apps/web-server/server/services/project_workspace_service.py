@@ -36,7 +36,7 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from factory_common.logsafe import sanitize_log
 
@@ -100,6 +100,16 @@ def slug_from_git_url(git_url: str) -> str:
     return safe_component(slug or "workspace")
 
 
+def pod_github_credential(git_url: str) -> tuple[str, str] | None:
+    """Return the pod token for a GitHub HTTPS repository (Factory#3890)."""
+    if not re.fullmatch(
+        r"https://(?ai:github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?", git_url
+    ):
+        return None
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    return ("x-access-token", token) if token else None
+
+
 def _inject_credential(git_url: str, username: str) -> str:
     """Rewrite an HTTPS git URL to carry the *username only* (#82 PR-C).
 
@@ -131,13 +141,23 @@ def _inject_credential(git_url: str, username: str) -> str:
 _GIT_ASKPASS_SCRIPT = """#!/bin/sh
 case "$1" in
   Username*) printf '%s' "$GIT_USER" ;;
-  *)         printf '%s' "$GIT_PASS" ;;
+  *)
+    if [ -z "$GIT_PASS_PROMPT" ]; then
+      printf '%s' "$GIT_PASS"
+    else
+      case "$1" in
+        "$GIT_PASS_PROMPT"*) printf '%s' "$GIT_PASS" ;;
+        *) exit 1 ;;
+      esac
+    fi ;;
 esac
 """
 
 
 @contextlib.contextmanager
-def _git_askpass_env(username: str, token: str) -> Iterator[dict[str, str]]:
+def _git_askpass_env(
+    username: str, token: str, *, host: str | None = None
+) -> Iterator[dict[str, str]]:
     """Yield env vars that feed a git credential via ``GIT_ASKPASS``.
 
     Writes the askpass helper to a ``0700`` temp file and points
@@ -157,6 +177,12 @@ def _git_askpass_env(username: str, token: str) -> Iterator[dict[str, str]]:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_USER": username,
             "GIT_PASS": token,
+            "GIT_PASS_PROMPT": f"Password for 'https://{username}@{host}'"
+            if host
+            else "",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "",
         }
     finally:
         try:
@@ -305,7 +331,7 @@ async def clone_or_update(
     if credential is not None:
         username, token = credential
         fetch_url = _inject_credential(git_url, username)
-        askpass_ctx = _git_askpass_env(username, token)
+        askpass_ctx = _git_askpass_env(username, token, host=urlsplit(git_url).hostname)
     else:
         askpass_ctx = contextlib.nullcontext({})
 
