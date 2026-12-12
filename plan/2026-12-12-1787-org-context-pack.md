@@ -8,7 +8,7 @@ tiers:
   3: "light — one table row and one commented line in two docs files, checked by grep"
 reviewers:
   - claude (plan) # steps 1 and 2 are standard, so the plan gets one review (the manager's)
-  - claude (diff) # the manager session reviews the diff against this plan
+  - claude (diff) # a fresh Opus agent reviews the diff against this plan, not the manager's own session
 files:
   - apps/web-server/factory_common/org_context.py # byte copy from the hub
   - apps/web-server/factory_common/.hub-sha
@@ -28,7 +28,7 @@ TFactory, branch `feat/1787-org-context-pack` off `dev`. The PR says `Closes #17
 
 ## Decisions carried from the spec
 
-- **Vendoring.** `org_context.py` is copied byte for byte from the hub (`shared/factory-common/factory_common/org_context.py`) into `apps/web-server/factory_common/`, TFactory's only copy of the package. `.hub-sha` there moves from `b3844b8b224d1ec198afd7a77221eb67b45fe217` to a hub `main` commit that holds the module (`46b35a7f1f8c76a60fc3d0ef20aa70b1775b5df5` on 2026-12-12). Between those two commits the only change under the hub's `factory_common/` is the new file. `__init__.py` does not change. The drift workflow, `ruff.toml` and `scripts/ratchet_lint.py` do not change: the hub file passes TFactory's ruff and `mypy --strict` bar as it is.
+- **Vendoring.** `org_context.py` is copied byte for byte from the hub (`shared/factory-common/factory_common/org_context.py`) into `apps/web-server/factory_common/`, TFactory's only copy of the package. `.hub-sha` there moves from `b3844b8b224d1ec198afd7a77221eb67b45fe217` to a hub `main` commit that holds the module (hub `main` at the time step 1 runs; `b9936d513da67b65461488a0aa95e9e922545f44` at plan review on 2026-12-12; the pin actually used is recorded under Deviations). Between those two commits the only change under the hub's `factory_common/` is the new file. `__init__.py` does not change. The drift workflow, `ruff.toml` and `scripts/ratchet_lint.py` do not change: the hub file passes TFactory's ruff and `mypy --strict` bar as it is.
 - **Flag.** `TFACTORY_ORG_CONTEXT`, on only when its value is `true` (case-insensitive), read from the backend process environment. Off by default. Not added to the project `.tfactory/.env` allowlist (`apps/web-server/server/utils/project_env.py`); no settings toggle.
 - **Wiring.** In `apps/backend/core/client.py`:
   - `should_use_org_context()` sits next to `should_use_claude_md()` (line 496).
@@ -91,6 +91,7 @@ HUB=/mnt/code/Source-home/GitHub/Factory
 2. **Flag, helpers and tests.** Write `tests/test_org_context_prompt.py` first, with the header of `tests/test_agent_env_sites.py` (insert `apps/backend` and `apps/web-server` into `sys.path`; no module-local SDK mock, `tests/conftest.py` owns the stand-in), then `from core import client`. Each test uses `tmp_path` as the repo, `monkeypatch.setenv`/`delenv` for `TFACTORY_ORG_CONTEXT` and `USE_CLAUDE_MD`, calls `client._system_prompt("BASE_MARK", tmp_path, None)`, and is typed (`-> None`, `tmp_path: Path`, `monkeypatch: pytest.MonkeyPatch`, `capsys: pytest.CaptureFixture[str]` where used):
    - flag unset, `USE_CLAUDE_MD` unset → result `== "BASE_MARK"`; `capsys` output `== "   - CLAUDE.md: disabled by project settings\n\n"`;
    - flag unset, `USE_CLAUDE_MD=true`, `CLAUDE.md` holding `hello` → result `== "# Project Instructions (from CLAUDE.md)\n\nhello\n\nBASE_MARK"`;
+   - flag unset, `USE_CLAUDE_MD=true`, no `CLAUDE.md` → result `== "BASE_MARK"`; `capsys` output `== "   - CLAUDE.md: not found in project root\n\n"`;
    - flag on, `CONTRIBUTING.md` holding `CONTRIB_MARK` and `CODEOWNERS` holding `OWNERS_MARK` → result contains `<org-context>` and both markers, each at an index below `result.rindex("BASE_MARK")`, and ends with `BASE_MARK`; `capsys` output `== "   - Org context: 2 source(s) in system prompt\n\n"`;
    - flag on, `USE_CLAUDE_MD=true`, `CLAUDE.md` holding `CLAUDE_MARK` → `result.count("CLAUDE_MARK") == 1` and `"Project Instructions (from CLAUDE.md)"` not in the result;
    - flag on, a 20,000-byte `CLAUDE.md` → result contains the line `[truncated: CLAUDE.md cut at 16000 bytes]`;
@@ -138,3 +139,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 6 findings
+- claude-plan r1 F1 appending apps/web-server to sys.path would change verify_pipeline._record_terminal and verify_dispatch._job_store behaviour => fixed (plan)
+- claude-plan r1 F2 agents started as run.py children are not reached by the flag => rejected: accepted limit, documented in the plan and the docs row
+- claude-plan r1 F3 no local test of the 64 KB cap and redaction => rejected: covered by the hub's tests through the byte-exact copy
+- claude-plan r1 F4 reviewers entry said the manager session reviews the diff => fixed (plan)
+- claude-plan r1 F5 no console test for the flag-off "not found in project root" line => fixed (plan)
+- claude-plan r1 F6 hub main moved from 46b35a7 to b9936d5 => fixed (plan)
