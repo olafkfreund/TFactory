@@ -295,6 +295,148 @@ def test_code_values_excludes_booleans() -> None:
     assert code_values("def t():\n    assert x is True\n") == set()
 
 
+# --- derived values (#1619) ---
+
+_LIMIT_PLUS_ONE = "LIMIT = 100\ndef test_x():\n    assert len(make(LIMIT + 1)) > 0\n"
+
+
+def test_name_plus_constant_is_asserted() -> None:
+    result = check_criterion_literals(
+        "a title of 101 chars is rejected", _LIMIT_PLUS_ONE
+    )
+    assert result.ok is True
+
+
+def test_constant_times_constant_is_asserted() -> None:
+    source = "def test_x():\n    assert ttl() == 60 * 60\n"
+    assert check_criterion_literals("the token lives 3600 seconds", source).ok is True
+
+
+def test_decimal_sum_is_exact() -> None:
+    source = "def test_x():\n    assert x == 0.1 + 0.2\n"
+    assert check_criterion_literals("total is 0.3", source).ok is True
+
+
+def test_unrelated_value_next_to_a_derivation_is_still_missing() -> None:
+    result = check_criterion_literals(
+        "a title of 102 chars is rejected", _LIMIT_PLUS_ONE
+    )
+    assert result.ok is False
+    assert result.missing == ["102"]
+
+
+def test_rebound_name_is_not_folded() -> None:
+    source = "N = 100\nN = 5\ndef test_x():\n    assert f(N + 1)\n"
+    assert check_criterion_literals("limit is 101", source).missing == ["101"]
+
+
+def test_division_is_not_folded() -> None:
+    source = "def test_x():\n    assert x == 100 / 2\n"
+    assert check_criterion_literals("half is 50", source).missing == ["50"]
+
+
+def test_annotated_name_minus_constant_is_asserted() -> None:
+    source = "CAP: int = 100\ndef test_x():\n    assert left() == CAP - 1\n"
+    assert check_criterion_literals("99 remain", source).ok is True
+
+
+def test_nested_expression_is_asserted() -> None:
+    source = "A = 100\ndef test_x():\n    assert total() == (A + 25) * 2\n"
+    assert check_criterion_literals("total is 250", source).ok is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "N = 100\ndef test_x(N):\n    assert f(N + 1)\n",
+        "N = 100\ndef test_x():\n    match 5:\n        case N:\n            assert f(N + 1)\n",
+        "class T:\n    N = 100\n    def test_x(self):\n        assert f(N + 1)\n",
+        "N = 100\ndef test_x[N]():\n    assert f(N + 1)\n",
+        "pi = 100\nfrom math import *\ndef test_x():\n    assert f(pi + 1)\n",
+    ],
+    ids=[
+        "parameter",
+        "match-capture",
+        "class-body",
+        "type-parameter",
+        "wildcard-import",
+    ],
+)
+def test_shadowed_name_is_not_folded(source: str) -> None:
+    assert check_criterion_literals("limit is 101", source).missing == ["101"]
+
+
+def test_inexact_arithmetic_is_not_credited() -> None:
+    """(1e28 + 13) - 1e28 is 13; rounding at any precision must not make it 10."""
+    big = "1" + "0" * 28
+    source = f"def test_x():\n    y = ({big} + 13) - {big}\n"
+    assert check_criterion_literals("result is 10", source).missing == ["10"]
+
+
+def test_int_beyond_float_precision_is_not_folded() -> None:
+    """Python rounds 9999999999999999 to a float when mixed with one; Decimal would not."""
+    source = "def test_x():\n    assert 10000000000000000.0 - 9999999999999999 == 0\n"
+    assert check_criterion_literals("result is 1", source).missing == ["1"]
+
+
+def test_float_conversion_does_not_invent_a_difference() -> None:
+    source = "x = 1000000000000000128.0 - 1000000000000000000.0\n"
+    values = code_values(source)
+    assert Decimal("100") not in values
+    assert Decimal("128") in values
+
+
+def test_large_integer_subtraction_is_folded() -> None:
+    source = "x = 10000000000000007 - 10000000000000000\n"
+    assert check_criterion_literals("result is 7", source).ok
+
+
+def test_class_control_flow_does_not_expose_constants_to_methods() -> None:
+    source = """\
+class T:
+    if True:
+        N = 100
+
+    def test_x(self):
+        local = 200
+        assert f(N + 1, local + 1)
+"""
+    assert check_criterion_literals("result is 101 and 201", source).missing == ["101"]
+
+
+def test_arithmetic_error_drops_only_that_expression() -> None:
+    source = "def test_x():\n    a = 1e999 - 1e999\n    b = 1 + 2\n"
+    assert check_criterion_literals("sum is 3", source).ok is True
+
+
+def test_long_chain_folds_without_recursion() -> None:
+    source = "def test_x():\n    x = " + " + ".join(["1"] * 1101) + "\n"
+    assert check_criterion_literals("sum is 1101", source).ok is True
+
+
+def test_function_local_constant_is_folded() -> None:
+    source = "def test_x():\n    n = 100\n    assert f(n + 1)\n"
+    assert check_criterion_literals("limit is 101", source).ok is True
+
+
+def test_large_product_does_not_match_a_rounded_criterion_number() -> None:
+    """The exact product 10^28 is not the 29-digit number ``_norm`` rounds to it."""
+    source = "def test_x():\n    y = 100000000000000 * 100000000000000\n"
+    result = check_criterion_literals("id is 10000000000000000000000000001", source)
+    assert result.ok is False
+
+
+def test_code_values_holds_a_derived_value_only_while_it_is_derived() -> None:
+    """Ingredient of the #1516 locked-value check (``locked - code_values(final)``)."""
+    assert Decimal("101") in code_values(_LIMIT_PLUS_ONE)
+    assert Decimal("101") not in code_values(_LIMIT_PLUS_ONE.replace(" + 1", ""))
+
+
+def test_derivation_does_not_rescue_the_888_case() -> None:
+    result = check_criterion_literals(AC3_DESCRIPTION, REWRITTEN_TEST)
+    assert result.missing == ["11.76"]
+
+
 def test_enabled_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     assert enabled() is True
     monkeypatch.setenv("TFACTORY_CRITERION_LITERAL_CHECK", "0")
