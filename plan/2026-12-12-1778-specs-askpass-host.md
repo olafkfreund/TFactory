@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1778
 spec: spec/2026-12-12-1778-specs-askpass-host.md
 coders:
