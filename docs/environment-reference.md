@@ -476,6 +476,7 @@ provider config.
 | `APP_PROJECTS_BACKEND` | `json` | No | — | Project persistence backend: `json` (legacy) or `db` (org-scoped rows). | `server/config.py` |
 | `APP_BACKEND_PATH` | derived | No | — | Path to `apps/backend` (auto-detected as a sibling if unset). | `server/config.py` |
 | `PROJECT_WORKSPACE_ROOT` | derived | No | — | Root for per-project workspaces the portal manages. | `server/services/project_workspace_service.py` |
+| `APP_PROJECT_ROOTS` | unset | No | — | Comma-separated absolute directories. When set, multi-user project registration (REST and MCP) only accepts local paths that resolve under one of them; clone registrations and local mode are unaffected. Unset: any path. | `server/routes/_specpath.py` |
 | `APP_DEFAULT_SHELL` | `/bin/bash` | No | — | Shell for portal terminals. | `server/config.py` |
 | `APP_MAX_TERMINALS` | `20` | No | — | Max concurrent portal terminals. | `server/config.py` |
 | `APP_MAX_CONCURRENT_TASKS` | `5` | No | — | Max concurrent task executions. | `server/config.py` |
