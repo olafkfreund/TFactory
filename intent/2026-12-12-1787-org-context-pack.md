@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1787
 author: olafkfreund
 ---
@@ -19,7 +19,7 @@ The hub ships a builder for exactly this (`factory_common.org_context.build_org_
 - **O3.** With the flag on, `CLAUDE.md` text appears in the system prompt exactly once (inside the pack), also when `USE_CLAUDE_MD=true`.
 - **O4.** With the flag on and a repository holding none of the pack's files, the system prompt is the base instructions alone and client creation does not fail.
 - **O5.** The vendored `apps/web-server/factory_common` holds `org_context.py`, byte-identical to the hub at a pin on hub `main`.
-- **O6.** With the flag on, a backend process that does not have `apps/web-server` on its import path still builds the pack.
+- **O6.** With the flag on in a process that cannot import the builder, the system prompt is the same as with the flag unset and client creation does not fail.
 
 ## Affected users and systems
 
@@ -32,6 +32,8 @@ The hub ships a builder for exactly this (`factory_common.org_context.build_org_
 - Off by default. No deploy, chart or secret change is needed to merge.
 - The pack informs the agent only. Approvals, CI choice and secret bindings stay enforced in code.
 - The vendored module is a byte copy; TFactory does not edit it.
+- One vendored copy, as today: no second copy under `apps/backend` and no change to the drift gate.
+- A flag-on run never fails because the builder is unavailable.
 - Same flag rule and `CLAUDE.md` rule as the AIFactory slice (AIFactory#2331), so the two portals behave alike.
 - Not in this task: branch rules in the pack (`branch_rules`), a per-project settings toggle, AIFactory and PFactory adoption.
 
