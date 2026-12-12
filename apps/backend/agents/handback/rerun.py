@@ -122,14 +122,13 @@ def advance_to_fix(
     """Move ``spec_dir/.worktree`` onto a fixer commit and update spec metadata.
 
     Returns ``None`` on success or a short failure reason string. Never touches
-    the shared project clone's checkout; refuses immediately when the spec has
-    no per-spec ``.worktree`` directory.
+    the shared project clone's checkout; a missing ``.worktree`` (startup GC,
+    #1795) is rebuilt on the fixer commit.
     """
-    worktree = spec_dir / ".worktree"
-    if not worktree.is_dir():
-        return "no per-spec worktree to move"
+    from agents.handback.send import _tested_sha  # noqa: PLC0415
 
-    old = _git_head(worktree)
+    worktree = spec_dir / ".worktree"
+    old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
     base_clone = _project_root(project_id, root)
 
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
@@ -155,7 +154,7 @@ def advance_to_fix(
     _update_json_file(spec_dir / "context" / "source.json", source_updates)
     _update_json_file(
         spec_dir / "status.json",
-        {"fix_shas": {"from": old, "to": head_sha}},
+        {"fix_shas": {"from": old or None, "to": head_sha}},
     )
     return None
 

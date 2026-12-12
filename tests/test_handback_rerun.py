@@ -445,23 +445,64 @@ def test_advance_to_fix_two_concurrent_calls_leave_one_tree(tmp_path: Path) -> N
     assert _worktree_count(base_clone) == 2
 
 
-def test_advance_to_fix_no_worktree_returns_reason_without_writing(
-    tmp_path: Path,
-) -> None:
-    """Without a per-spec .worktree directory, advance_to_fix refuses cleanly
-    without touching the shared clone or writing metadata."""
-    branch = "aifactory/1767"
-    sd, base_clone, _, sha_b = _seed_fix_repo(
-        tmp_path, with_worktree=False, branch=branch
+def _set_status(sd: Path, **fields: object) -> None:
+    path = sd / "status.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(fields)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_advance_to_fix_rebuilds_a_missing_worktree(tmp_path: Path) -> None:
+    """#1795: without a per-spec .worktree (startup GC), advance_to_fix builds it
+    on the fix commit; fix_shas.from falls back to tested_sha."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(
+        tmp_path, with_worktree=False, branch=_BRANCH
     )
+    _set_status(sd, tested_sha=sha_a)
     clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
-    source_before = (sd / "context" / "source.json").read_text(encoding="utf-8")
-    status_before = (sd / "status.json").read_text(encoding="utf-8")
 
-    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+    err = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
 
-    assert err == "no per-spec worktree to move"
-    assert not (sd / ".worktree").exists()
-    assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
-    assert (sd / "status.json").read_text(encoding="utf-8") == status_before
+    assert err is None
+    assert _head(sd / ".worktree") == sha_b
+    source = json.loads((sd / "context" / "source.json").read_text(encoding="utf-8"))
+    assert source["source_sha"] == sha_b
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+def test_advance_to_fix_without_tested_sha_records_null(tmp_path: Path) -> None:
+    """#1795: an unknown previous commit is null in fix_shas, never ""."""
+    sd, _, _, sha_b = _seed_fix_repo(tmp_path, with_worktree=False, branch=_BRANCH)
+
+    err = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert err is None
+    assert _head(sd / ".worktree") == sha_b
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": None, "to": sha_b}
+
+
+def test_advance_to_fix_after_startup_gc(tmp_path: Path) -> None:
+    """#1795: the startup GC removes a triaged spec's worktree and ref; the
+    handback's advance rebuilds the tree on the fix commit."""
+    from agents.liveness_sweep import gc_terminal_worktrees
+
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    _set_status(sd, tested_sha=sha_a)
+
+    assert gc_terminal_worktrees(tmp_path) == [sd]
+    assert not (sd / ".worktree").exists()
+    ref = _git(base_clone, "rev-parse", "--verify", f"refs/tfactory/specs/{sd.name}")
+    assert ref.returncode != 0
+
+    err = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert err is None
+    assert _head(sd / ".worktree") == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
