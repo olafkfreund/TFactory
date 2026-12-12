@@ -28,9 +28,11 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from tools.runners.net_guard import assert_safe_target_url
@@ -54,6 +56,7 @@ CONTRACT_VERSION = "1.0"
 _CALLBACK_PATH = "/api/handback/aifactory-complete"
 _SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
 _GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+_MIN_SPEC_PARTS = 4
 
 
 def _self_callback_url() -> str:
@@ -107,7 +110,7 @@ def _resolve_sut_dir(spec: Path, request: CorrectionRequest) -> Path | None:
     if worktree.is_dir():
         return worktree
     if (
-        len(spec.parts) >= 4
+        len(spec.parts) >= _MIN_SPEC_PARTS
         and spec.parent.name == "specs"
         and spec.parents[2].name == "workspaces"
     ):
@@ -153,21 +156,20 @@ def _git_head_sha(sut_dir: Path) -> str | None:
     return sha if _SHA_RE.match(sha) else None
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
-    """Write ``data`` as JSON to ``path`` atomically (temp file + os.replace)."""
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Write ``data`` as JSON to ``path`` atomically (temp file + Path.replace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        tmp.replace(path)
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        with suppress(OSError):
+            tmp.unlink()
         raise
 
 

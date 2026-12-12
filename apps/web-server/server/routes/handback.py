@@ -271,7 +271,7 @@ async def _complete_task_locked(
         record_cycle,
     )
     from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
-    from agents.handback.test_change_guard import check_correction
+    from agents.handback.test_change_guard import check_correction  # noqa: PLC0415 - backend path
 
     status = _read_json(spec_dir / "status.json") or {}
     if status.get("status") in _ACTIVE_STATUSES:

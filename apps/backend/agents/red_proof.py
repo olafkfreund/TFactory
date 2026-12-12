@@ -75,7 +75,7 @@ def resolve_base(
     from agents.dependency_review import _detect_base_ref  # noqa: PLC0415 - lazy
 
     try:
-        candidates = (
+        candidates: tuple[Callable[[], str | None], ...] = (
             lambda: _json_field(spec_dir / "status.json", "base_ref"),
             lambda: _json_field(spec_dir / "context" / "source.json", "base_ref"),
             lambda: _detect_base_ref(project_dir),  # only reached when the others fail
@@ -124,6 +124,19 @@ def _is_timeout(exc: BaseException) -> bool:
     return isinstance(exc, DockerTimeoutError)
 
 
+def _classify_failure(text: str, code: int) -> tuple[str, str, str | None]:
+    kind = classify_pytest_failure(text, code)
+    if kind != "assertion":
+        return _NOT_RUN, _COULD_NOT, kind
+    if not _ASSERT_LINE_RE.search(text):
+        return _NOT_RUN, _COULD_NOT, "error"
+    if _ERRORS_RE.search(text):
+        return _NOT_RUN, _COULD_NOT, "setup_error"  # fixture failed, not the test
+    if not _FAILED_RE.search(text):
+        return _NOT_RUN, _COULD_NOT, "error"
+    return "failed", "fails_before", None
+
+
 def classify_base(result_or_exc: Any) -> tuple[str, str, str | None]:
     """``(base, label, reason)`` for one run of a test against the base checkout."""
     if isinstance(result_or_exc, BaseException):
@@ -140,16 +153,7 @@ def classify_base(result_or_exc: Any) -> tuple[str, str, str | None]:
         if _PASSED_RE.search(text):
             return "passed", "passes_on_nothing", None
         return _NOT_RUN, _COULD_NOT, "no_pass"  # e.g. xfail only
-    kind = classify_pytest_failure(text, code)
-    if kind != "assertion":
-        return _NOT_RUN, _COULD_NOT, kind
-    if not _ASSERT_LINE_RE.search(text):
-        return _NOT_RUN, _COULD_NOT, "error"
-    if _ERRORS_RE.search(text):
-        return _NOT_RUN, _COULD_NOT, "setup_error"  # fixture failed, not the test
-    if not _FAILED_RE.search(text):
-        return _NOT_RUN, _COULD_NOT, "error"
-    return "failed", "fails_before", None
+    return _classify_failure(text, code)
 
 
 def _run(runner: Callable[..., Any], test_file: Path, project_dir: Path) -> Any:
@@ -209,10 +213,12 @@ def _bundle_candidate(bundle: Any) -> str:
             f"{getattr(first, 'stdout_tail', '')}\n{getattr(first, 'stderr_tail', '')}"
         )
         return "passed" if _PASSED_RE.search(tail) else _NOT_RUN
+    if not isinstance(verdict, str):
+        return _NOT_RUN
     return {"consistent_fail": "failed", "flaky": "flaky"}.get(verdict, _NOT_RUN)
 
 
-def _candidate(  # noqa: PLR0913 - one row's inputs
+def _candidate(
     row: dict[str, Any],
     test_file: Path,
     project_dir: Path,
@@ -282,6 +288,47 @@ def _stamp(  # noqa: PLR0913 - the fields of one record
         )
 
 
+def _checkout_base(project_dir: Path, base_sha: str) -> tuple[Path, Path | None]:
+    """Create a detached worktree at ``base_sha``; returns ``(tmp_dir, base_dir | None)``."""
+    tmp = Path(tempfile.mkdtemp(prefix="tf-redproof-"))
+    try:
+        added = _git(
+            project_dir,
+            "worktree",
+            "add",
+            "--detach",
+            str(tmp / "base"),
+            base_sha,
+        )
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    if added.returncode == 0:
+        return tmp, tmp / "base"
+    _log.warning("red proof: base checkout failed")
+    return tmp, None
+
+
+def _cleanup_base_checkout(
+    project_dir: Path,
+    tmp: Path | None,
+    base_dir: Path | None,
+    cleanup: Callable[[Path], None] | None,
+) -> None:
+    if base_dir is not None:
+        if cleanup is not None:
+            try:
+                cleanup(base_dir)
+            except Exception:  # noqa: BLE001 - the checkout must still go
+                _log.warning("red proof: cleanup failed", exc_info=True)
+        try:
+            _git(project_dir, "worktree", "remove", "--force", str(base_dir))
+        except (OSError, subprocess.SubprocessError):
+            _log.warning("red proof: worktree remove failed", exc_info=True)
+    if tmp is not None:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_red_proof(  # noqa: PLR0913 - the Evaluator hands over its own state
     spec_dir: Path,
     project_dir: Path,
@@ -338,20 +385,8 @@ def run_red_proof(  # noqa: PLR0913 - the Evaluator hands over its own state
                 continue
             if base_dir is None and not base_failed:
                 # One checkout serves every test of the run.
-                tmp = Path(tempfile.mkdtemp(prefix="tf-redproof-"))
-                added = _git(
-                    project_dir,
-                    "worktree",
-                    "add",
-                    "--detach",
-                    str(tmp / "base"),
-                    str(base_sha),
-                )
-                if added.returncode == 0:
-                    base_dir = tmp / "base"
-                else:
-                    base_failed = True
-                    _log.warning("red proof: base checkout failed")
+                tmp, base_dir = _checkout_base(project_dir, str(base_sha))
+                base_failed = base_dir is None
             if base_dir is None:
                 _stamp(
                     row,
@@ -368,16 +403,5 @@ def run_red_proof(  # noqa: PLR0913 - the Evaluator hands over its own state
             )
             _stamp(row, label, base, candidate, reason, base_sha, digest)
     finally:
-        if base_dir is not None:
-            if cleanup is not None:
-                try:
-                    cleanup(base_dir)
-                except Exception:  # noqa: BLE001 - the checkout must still go
-                    _log.warning("red proof: cleanup failed", exc_info=True)
-            try:
-                _git(project_dir, "worktree", "remove", "--force", str(base_dir))
-            except (OSError, subprocess.SubprocessError):
-                _log.warning("red proof: worktree remove failed", exc_info=True)
-        if tmp is not None:
-            shutil.rmtree(tmp, ignore_errors=True)
+        _cleanup_base_checkout(project_dir, tmp, base_dir, cleanup)
     return document

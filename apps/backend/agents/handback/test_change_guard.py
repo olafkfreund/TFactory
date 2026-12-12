@@ -35,7 +35,10 @@ _GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
 
 
 def is_test_surface(path: str) -> bool:
-    """True for a test file, a test directory entry or test configuration (not package.json/pyproject)."""
+    """True for a test file, test directory entry, or test configuration.
+
+    Excludes ``package.json`` and ``pyproject.toml`` (checked separately).
+    """
     p = PurePosixPath(path)
     return bool(_TEST_DIRS & set(p.parts[:-1])) or any(
         fnmatch.fnmatchcase(p.name, pat) for pat in _TEST_BASENAMES
@@ -131,7 +134,9 @@ def _config_changed(sut_dir: Path, sha: str, path: str) -> bool:
         if old is None:
             return True
     try:
-        return _section(path, old) != _section(path, _worktree_config(sut_dir, path))
+        return bool(
+            _section(path, old) != _section(path, _worktree_config(sut_dir, path))
+        )
     except (OSError, ValueError, AttributeError):
         return True
 
@@ -197,7 +202,10 @@ def _prior_declared(spec_dir: Path) -> dict[str, str]:
 
 
 def check_correction(spec_dir: Path, sut_dir: Path, message: str) -> dict[str, Any]:
-    """Compare the SUT with the handback/handover baseline and write ``findings/test_change_guard.json``."""
+    """Compare the SUT with the handback/handover baseline and write the guard report.
+
+    Writes ``findings/test_change_guard.json``.
+    """
     try:
         result = _check(Path(spec_dir), Path(sut_dir), message or "")
     except Exception as exc:  # noqa: BLE001 - the guard must never break the webhook
