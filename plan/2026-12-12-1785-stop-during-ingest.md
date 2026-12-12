@@ -4,7 +4,7 @@ issue: 1785
 spec: spec/2026-12-12-1785-stop-during-ingest.md
 tiers:
   1: "heavy — concurrency: cancels a running asyncio task and writes its terminal status; the stop route's answer changes"
-  2: "standard — local new logic in one function that deletes a stopped workspace, with regression tests"
+  2: "standard — local new logic in one function that moves aside and deletes a stopped workspace, with regression tests"
 reviewers:
   - claude (plan) # step 1 is heavy, so the plan gets one review (the manager's)
   - claude (diff) # a fresh Opus agent reviews the diff against this plan, not the manager's own session
@@ -12,8 +12,11 @@ files:
   - apps/backend/agents/planner.py
   - apps/web-server/server/routes/execution.py
   - apps/backend/agents/tools_pkg/tools/task_control.py # create_spec_ingest_workspace only; TFactory#1788 and #1789 edit other functions in this file
+  - apps/backend/agents/handback/rerun.py
   - tests/test_stop_during_ingest.py
   - tests/test_spec_ingest_workspace.py
+  - tests/test_handback_rerun.py
+  - spec/2026-12-12-1785-stop-during-ingest.md
   - plan/2026-12-12-1785-stop-during-ingest.md
 dependencies: []
 ---
@@ -22,39 +25,45 @@ dependencies: []
 
 TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1785`. No step is handed off: the two steps stay with the team lead.
 
-**Shared file.** Step 2 changes `apps/backend/agents/tools_pkg/tools/task_control.py`, which TFactory#1788 and #1789 are editing in other functions. This plan touches `create_spec_ingest_workspace` only (the check at line 811 and one statement before line 882) and adds no top-level import there.
+**Shared file.** Step 2 changes `apps/backend/agents/tools_pkg/tools/task_control.py`, which TFactory#1788 and #1789 are editing in other functions. This plan touches `create_spec_ingest_workspace` only (the check at line 811 and a few statements before line 882) and adds no top-level import there (`os`, `shutil` are imported; `uuid` and `read_status` are imported inside the function). D3 relies on the `git worktree prune` in `_add_spec_worktree`, which #1788 and #1792 rewrite; both keep the prune.
 
 ## Decisions carried from the spec
 
 - **D1 Cancel one spec's planner** (`apps/backend/agents/planner.py`).
   - `schedule_planner` names the task it creates `planner:<spec_dir>` (`task.set_name(f"planner:{spec_dir}")`). The task set `_BG_PLANNER_TASKS` is unchanged.
-  - New `async def stop_planner(spec_dir: Path) -> bool`:
-    1. Find the task in `_BG_PLANNER_TASKS` whose name is `planner:<spec_dir>` and that is not done. None: return `False`.
-    2. `task.cancel()`, then `await asyncio.gather(task, return_exceptions=True)`.
-    3. If `task.cancelled()` is false, return `False` and write nothing.
-    4. Otherwise `_write_status_patch(spec_dir, status="planner_failed", phase="stopped", planner_error="stopped by request", stopped_at=now_iso())` and return `True`.
-  - `planner_failed` is an existing terminal status: the completion event goes to CFactory as for any failed planner, and no later stage starts. `stopped_at` marks a stopped attempt. No new status value.
+  - Module constant `_STOP_TIMEOUT_S = 30.0`.
+  - New `async def stop_planner(spec_dir: Path) -> str | None`, answering `"stopped"`, `"stopping"` or `None`:
+    1. Find the task in `_BG_PLANNER_TASKS` whose name is `planner:<spec_dir>` and that is not done. None: return `None`.
+    2. `task.cancel()`, then `await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)`.
+    3. If the task is done and `task.cancelled()` is false, return `None` and write nothing.
+    4. Otherwise `_write_status_patch(spec_dir, status="planner_failed", phase="stopped", planner_error="stopped by request", stopped_at=now_iso(), stop_state=None if done else "cancel_pending")`.
+    5. Done: return `"stopped"`. Timed out: add a done-callback that clears `stop_state` when the task ends, with a `condition` that the status is still `planner_failed` and `phase == "stopped"`; return `"stopping"`.
+  - The field is `stop_state`, not `condition`: `condition` is a keyword of `write_status_patch`.
+  - `planner_failed` is an existing terminal status: the completion event goes to CFactory as for any failed planner, and no later stage starts. No new status value.
 - **D2 The stop route** (`apps/web-server/server/routes/execution.py`, `stop_task`, line 697).
   - A task running as a child process (`agent_service.is_running`) is stopped exactly as today.
-  - Otherwise resolve `(project_id, spec_id)`: `project_id:spec_id` is split on the first `:`; a bare id goes through `resolve_task_project(task_id, await visible_project_ids(getattr(request.state, "user", None), db))`. The route gains `request: Request` and `db: AsyncSession = Depends(get_db)`.
-  - `spec_dir = <workspace root> / "workspaces" / safe_component(project_id) / "specs" / safe_component(spec_id)`, with the workspace root as `resolve_task_project` reads it: `Path(os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory").expanduser()`.
-  - `await stop_planner(spec_dir)` true: answer 200 `{"success": True, "task_id": task_id, "message": "Planner stopped"}`, with no `emit_task_status`. False: today's `404 Task is not running`.
+  - Otherwise resolve `(project_id, spec_id)`: `project_id:spec_id` is split on the first `:`, with a one-line comment that `require_task_access` has already authorised that project; a bare id goes through `resolve_task_project(task_id, await visible_project_ids(getattr(request.state, "user", None), db))`. The route gains `request: Request` and `db: AsyncSession = Depends(get_db)`.
+  - `spec_dir = <workspace root> / "workspaces" / safe_component(project_id) / "specs" / safe_component(spec_id)`, with the workspace root as `resolve_task_project` reads it.
+  - `await stop_planner(spec_dir)`: `"stopped"` answers 200 `{"success": True, "task_id": task_id, "message": "Planner stopped"}`; `"stopping"` answers 202 `{"success": True, "task_id": task_id, "status": "stopping"}`; `None` is today's `404 Task is not running`.
+  - No `emit_task_status`: the cockpit's pipeline view polls the task list (`TFactoryPipelineView`), so it picks the stopped status up on its next poll.
   - The access dependency (`require_task_access("member")`) is unchanged.
 - **D3 Re-ingest of a stopped spec** (`create_spec_ingest_workspace`).
-  - At line 811: when `spec_dir` exists, read its status with `read_status(spec_dir)` (imported inside the function from `agents.workspace_status`). No `stopped_at` value: `raise FileExistsError` as today. With one: set a local `replace_stopped = True` and go on.
-  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882): `if replace_stopped: shutil.rmtree(spec_dir)`. The spec has parsed and the contract checks have passed by then, so an unusable re-ingest leaves the stopped workspace in place.
-  - `_add_spec_worktree` already prunes the worktree registry, clears a stale worktree at the path and force-fetches the per-spec ref, so the checkout needs nothing else.
-- **Not in this task:** stopping the generating, evaluating or triaging stages (they still answer 404); a new status value; a typed 409; more than one web-server replica; any CFactory change.
+  - At line 811: when `spec_dir` exists, read its status with `read_status(spec_dir)`. Replaceable only when `status == "planner_failed"`, `phase == "stopped"` and `stop_state` is empty: set a local `replace_stopped = True`. Anything else: `raise FileExistsError` as today.
+  - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `os.rename(spec_dir, <.replaced>/<spec_id>-<uuid4 hex>)`, then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
+  - `.replaced` sits beside `specs`, so no listing or sweep (all walk `workspaces/<project>/specs/*`) sees a directory that is being deleted.
+  - `_add_spec_worktree` prunes the worktree registry, clears a stale worktree at the path and force-fetches the per-spec ref, so the checkout needs nothing else.
+- **D4 A rerun clears the stop marks** (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`): pop `stopped_at` and `stop_state` beside `dismissed` and `dismissed_at`.
+- **Not in this task:** stopping the generating, evaluating or triaging stages (they still answer 404); a new status value; more than one web-server replica; any CFactory change.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 A stop sent while an ingested spec's planner is running cancels the planner and answers 200 | tests/test_stop_during_ingest.py: stop_task on a spec with a never-ending planner returns the 200 body and the planner task is cancelled (red on origin/dev: 404) | pre-merge |
+| O1 A stop sent while an ingested spec's planner is running cancels the planner and answers 200 | tests/test_stop_during_ingest.py: stop_task with the real run_planner held in its session returns the 200 body and the planner task is cancelled (red on origin/dev: 404); a planner that ignores the cancel gets 202 and stop_state cancel_pending | pre-merge |
 | O2 After that stop the spec's status is terminal and says it was stopped, and no later stage starts | same test: status.json has planner_failed, phase stopped and stopped_at, and schedule_gen_functional was not called | pre-merge |
-| O3 Ingesting a spec whose earlier attempt was stopped starts a new attempt, not 409 | tests/test_spec_ingest_workspace.py: second ingest over a workspace with stopped_at returns, the new status has no stopped_at, and the old workspace's marker file is gone | pre-merge |
-| O4 Ingesting a spec whose workspace exists and was not stopped still answers 409 and leaves it untouched | extended test_existing_spec_dir_raises (marker file survives) and a test that an unusable re-ingest of a stopped workspace raises ValueError and leaves it in place | pre-merge |
-| O5 A stop for a task with no running planner and no running child process still answers 404 | route test without a planner task raises HTTPException 404; unit test that stop_planner returns False and writes nothing when the planner finishes before the cancel | pre-merge |
+| O3 Ingesting a spec whose earlier attempt was stopped starts a new attempt, not 409 | tests/test_spec_ingest_workspace.py: a stopped workspace is replaced, its marker file is gone and .replaced is empty; git-backed case leaves one worktree entry for the path | pre-merge |
+| O4 Ingesting a spec whose workspace exists and was not stopped still answers 409 and leaves it untouched | extended test_existing_spec_dir_raises; refused cases for a stopped spec that moved on to planning, for cancel_pending and for a failed rename; unusable re-ingest keeps the stopped workspace; rerun_pipeline drops stopped_at and stop_state | pre-merge |
+| O5 A stop for a task with no running planner and no running child process still answers 404 | route test without a planner task raises HTTPException 404; stop_planner returns None and writes nothing when the planner finished first or swallowed the cancel | pre-merge |
 
 ## Steps
 
@@ -65,14 +74,16 @@ cd /tmp/claude-1000/s/923992629301/scratchpad/wt/tf1785 || exit 1
 V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
 ```
 
-1. **Stop a running planner (D1, D2).** Write `tests/test_stop_during_ingest.py` first, with the header of `tests/test_agent_env_sites.py` (insert `apps/backend` and `apps/web-server` into `sys.path`), then `from agents import planner` and `from server.routes import execution`. Tests are `async` bodies run with `asyncio.run` inside plain typed test functions (`-> None`, `tmp_path: Path`, `monkeypatch: pytest.MonkeyPatch`). Common setup: `monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))`, `monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")`, a spec dir `tmp_path / "workspaces" / "proj" / "specs" / "spec1"` holding `status.json` with `{"status": "planning"}`, `monkeypatch.setattr(planner, "run_planner", <coroutine that awaits asyncio.sleep(3600)>)`, and a `request` stand-in `SimpleNamespace(state=SimpleNamespace(user=None))`. Cases:
-   - **stop during planning** (the red test): `planner.schedule_planner(spec_dir, spec_dir)`, `await asyncio.sleep(0)`, then `await execution.stop_task("proj:spec1", request, None)` returns `{"success": True, "task_id": "proj:spec1", "message": "Planner stopped"}`; the task is `cancelled()`; `status.json` has `status == "planner_failed"`, `phase == "stopped"`, `planner_error == "stopped by request"` and a non-empty `stopped_at`; a `schedule_gen_functional` replaced by a recorder (`monkeypatch.setattr("agents.gen_functional.schedule_gen_functional", ...)`) was not called.
-   - **bare task id**: with `monkeypatch.setattr(execution, "visible_project_ids", <async returning {"proj"}>)` and `monkeypatch.setattr(execution, "resolve_task_project", lambda task_id, allowed: ("proj", "spec1"))`, `stop_task("spec1", request, None)` stops the same planner.
-   - **no planner**: no task scheduled → `stop_task("proj:spec1", request, None)` raises `HTTPException` with `status_code == 404`, and `status.json` is unchanged.
-   - **planner finishes first**: `run_planner` replaced by a coroutine that returns `True` at once; schedule, let it finish (`await asyncio.sleep(0)` twice), then `await planner.stop_planner(spec_dir)` is `False` and `status.json` is unchanged.
-   - **another spec's planner is left alone**: planners scheduled for `spec1` and `spec2`; stopping `spec1` leaves the `spec2` task running (cancel it in the test's cleanup).
+1. **Stop a running planner (D1, D2).** Write `tests/test_stop_during_ingest.py` first: `from agents import planner` and `from server.routes import execution`, async tests with `@pytest.mark.asyncio` (as `tests/test_planner.py`), typed (`-> None`, `tmp_path: Path`, `monkeypatch: pytest.MonkeyPatch`). Common setup: `TFACTORY_WORKSPACE_ROOT=tmp_path`, `TFACTORY_AUTO_PLAN=1`, a workspace made by `create_spec_ingest_workspace(project_id="proj", spec_id="spec1", ..., root=tmp_path, schedule=False)`, a project dir with one file, and a `request` stand-in `SimpleNamespace(state=SimpleNamespace(user=None))`. The real `run_planner` runs; only `planner._run_session_with_retry` is replaced (and the prompt builder if it needs files the fixture lacks; record that as a deviation). Cases:
+   - **stop during planning** (the red test): session stand-in sleeps; `planner.schedule_planner(spec_dir, project_dir)`, wait until `status.json` says `planning`, then `await execution.stop_task("proj:spec1", request, None)` returns `{"success": True, "task_id": "proj:spec1", "message": "Planner stopped"}`; the task is `cancelled()`; `status.json` has `status == "planner_failed"`, `phase == "stopped"`, `planner_error == "stopped by request"`, a non-empty `stopped_at` and no `stop_state` value; a recorder in place of `agents.gen_functional.schedule_gen_functional` was not called.
+   - **bare task id**: with `execution.visible_project_ids` and `execution.resolve_task_project` replaced, `stop_task("spec1", request, None)` stops the same planner.
+   - **no planner**: nothing scheduled → `stop_task` raises `HTTPException` 404 and `status.json` is unchanged.
+   - **planner finishes first**: session stand-in returns `(False, None)` at once; after the task is done `await planner.stop_planner(spec_dir)` is `None` and `status.json` is unchanged.
+   - **planner swallows the cancel**: session stand-in catches `CancelledError` and returns `(False, None)` → `stop_planner` is `None`, the status is not `phase: stopped` (D1 step 3).
+   - **planner ignores the first cancel**: `planner._STOP_TIMEOUT_S` set to `0.05`; session stand-in catches the first `CancelledError` and sleeps on → `stop_task` returns a response with `status_code == 202` and body `{"success": True, "task_id": "proj:spec1", "status": "stopping"}`; `status.json` has `phase == "stopped"` and `stop_state == "cancel_pending"`; after `task.cancel()` and the task's end, `stop_state` is cleared.
+   - **another spec's planner is left alone**: planners for `spec1` and `spec2`; stopping `spec1` leaves the `spec2` task running (cancelled in the test's cleanup).
 
-   Run the file and keep the failing output for the red line. Then implement D1 in `apps/backend/agents/planner.py` (`task.set_name` in `schedule_planner` after `asyncio.create_task`; `stop_planner` directly below `schedule_planner`) and D2 in `apps/web-server/server/routes/execution.py` (import `stop_planner` lazily inside `stop_task` with `# noqa: PLC0415`, as `server/main.py` imports `agents.*`; import `resolve_task_project` beside `visible_project_ids` at line 23). Run again.
+   Run the file and keep the failing output for the red line. Then implement D1 in `apps/backend/agents/planner.py` and D2 in `apps/web-server/server/routes/execution.py` (import `stop_planner` lazily inside `stop_task` with `# noqa: PLC0415`; import `resolve_task_project` beside `visible_project_ids` at line 23; the 202 answer is a `JSONResponse`). Run again.
    → verify by:
    ```bash
    env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_stop_during_ingest.py tests/test_planner.py
@@ -82,29 +93,35 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
    Tests pass; the ratchet says PASSED (run it after the step's commit: it reads `origin/dev...HEAD`); format is clean.
    Red run: the first pytest command, on `tests/test_stop_during_ingest.py` before the code change, fails the stop-during-planning case with `HTTPException: 404: Task is not running` (and the `stop_planner` cases with `AttributeError`).
    Deps: none
-   Traps: the child-process path of `stop_task` (`is_running`, `agent_service.stop_task`, `emit_task_status(task_id, "backlog")`) must not change; write the status only when `task.cancelled()` is true; match the task by its exact name, never by spec id alone (the same spec id can exist in several projects, #1583); both ids go through `safe_component` before they become path segments; do not catch `CancelledError` inside `run_planner`; the new test file lives in `tests/` and is not a production module; new test functions need `-> None` and typed arguments; a planner task left running by a test must be cancelled in that test.
+   Traps: the child-process path of `stop_task` (`is_running`, `agent_service.stop_task`, `emit_task_status(task_id, "backlog")`) must not change; never write the stopped status when the task ended without being cancelled; never pass a field called `condition` as a status field; match the task by its exact name, never by spec id alone (the same spec id can exist in several projects, #1583); both ids go through `safe_component` before they become path segments; do not catch `CancelledError` inside `run_planner`; the new test file lives in `tests/` and is not a production module; new test functions need `-> None` and typed arguments; a planner task left running by a test must be cancelled in that test.
 
-2. **Re-ingest of a stopped spec (D3).** In `tests/test_spec_ingest_workspace.py`, next to `test_existing_spec_dir_raises` (line 324), write first:
-   - extend `test_existing_spec_dir_raises`: drop a file `marker.txt` into `_spec_dir(tmp_path)` after the first ingest and assert it still exists after the refused second ingest;
-   - `test_reingest_replaces_a_stopped_spec`: ingest, add `marker.txt`, merge `"stopped_at": "2026-12-12T10:00:00Z"` into the workspace's `status.json`, ingest the same spec id again → the call returns a result, `marker.txt` is gone, and the new `status.json` has no `stopped_at`;
-   - `test_unusable_reingest_keeps_the_stopped_spec`: same setup, second ingest with spec text that has no acceptance criteria → `pytest.raises(ValueError)`, and `marker.txt` and `stopped_at` are still there.
+2. **Re-ingest of a stopped spec (D3, D4).** In `tests/test_spec_ingest_workspace.py`, next to `test_existing_spec_dir_raises` (line 324), write first (a helper sets the workspace's status to the stopped one: `status: planner_failed`, `phase: stopped`, `stopped_at`):
+   - extend `test_existing_spec_dir_raises`: a `marker.txt` in the first workspace survives the refused second ingest;
+   - `test_reingest_replaces_a_stopped_spec`: ingest, add `marker.txt`, mark stopped, ingest again → returns a result, `marker.txt` is gone, the new `status.json` has no `stopped_at`, `specs/` holds only `spec1`, and `.replaced` is empty;
+   - `test_reingest_refused_after_the_stopped_spec_moved_on`: mark stopped, then set `status: planning` keeping `stopped_at` → `FileExistsError`, marker survives (review F1);
+   - `test_reingest_refused_while_cancel_is_pending`: stopped with `stop_state: cancel_pending` → `FileExistsError`;
+   - `test_unusable_reingest_keeps_the_stopped_spec`: second ingest with spec text without acceptance criteria → `ValueError`, marker and `stopped_at` still there;
+   - `test_reingest_lost_race_is_refused`: `os.rename` replaced to raise `FileNotFoundError` → `FileExistsError`;
+   - `test_reingest_of_a_stopped_git_spec_keeps_one_worktree`: a git repo with a branch (the file's `_git` helper), ingest with `project_root` and `source_branch`, mark stopped, ingest again → `git worktree list --porcelain` in the base clone names the spec's `.worktree` path exactly once and the worktree exists.
 
-   Run and keep the failing output (the replace test fails with `FileExistsError`). Then change `create_spec_ingest_workspace` as D3 says.
+   In `tests/test_handback_rerun.py`: `test_rerun_clears_stop_marks`: a seeded status with `stopped_at` and `stop_state` has neither after `rerun_pipeline`.
+
+   Run and keep the failing output (the replace test fails with `FileExistsError`). Then change `create_spec_ingest_workspace` (D3) and `rerun_pipeline` (D4).
    → verify by:
    ```bash
-   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_spec_ingest_workspace.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py
+   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py
    PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
-   $V/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py tests/test_spec_ingest_workspace.py
+   $V/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py apps/backend/agents/handback/rerun.py tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py
    ```
    Tests pass; the ratchet says PASSED (after the step's commit); format is clean.
    Red run: `pytest tests/test_spec_ingest_workspace.py -k reingest_replaces` before the code change fails with `FileExistsError`.
    Deps: 1
-   Traps: `rmtree` runs only when the existing `status.json` carries `stopped_at`, and only at the point named in D3, never at the top of the function; add no top-level import to `task_control.py` (`shutil` is already imported; `read_status` is imported inside the function with `# noqa: PLC0415`); before committing, `git fetch -q origin` and `git diff origin/dev -- apps/backend/agents/tools_pkg/tools/task_control.py` must show changes inside `create_spec_ingest_workspace` only; if `dev` has moved in that function, merge `origin/dev` first and re-run the step's tests; the 409 text and the route's `except FileExistsError` in `routes/specs.py` do not change.
+   Traps: the old workspace is moved only when its current status is the stopped one, and only at the point named in D3, never at the top of the function; the move target is outside `specs/`; add no top-level import to `task_control.py`; before committing, `git fetch -q origin` and `git diff origin/dev -- apps/backend/agents/tools_pkg/tools/task_control.py` must show changes inside `create_spec_ingest_workspace` only; if `dev` has moved in that function, merge `origin/dev` first and re-run the step's tests; the 409 text and the route's `except FileExistsError` in `routes/specs.py` do not change.
 
 ## Post-merge
 
 1. No deploy step of its own: the change ships with the next TFactory release.
-2. Tell CFactory#584 that TFactory now answers 200 to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked.
+2. Tell CFactory#584 that TFactory now answers 200 (or 202 while the cancel is pending) to a stop during planning and accepts a re-ingest of a stopped spec, so its Post-merge 3 can be ticked. Check there that the relay counts 202 as accepted.
 3. If stops of the generating and verify stages are wanted, file a TFactory issue; this plan leaves them at 404.
 
 ## Tests
@@ -113,7 +130,7 @@ The commands under steps 1 and 2, all green.
 
 ## Rollback
 
-Revert the merge commit. No data migration: a workspace stopped before the revert keeps `status: planner_failed` and an extra `stopped_at` key that the old code ignores (its re-ingest answers 409 again).
+Revert the merge commit. No data migration: a workspace stopped before the revert keeps `status: planner_failed` and extra `stopped_at` / `stop_state` keys that the old code ignores (its re-ingest answers 409 again). An empty `.replaced` directory may remain under a project's workspace; nothing reads it.
 
 ## Deviations
 
@@ -122,3 +139,12 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude-plan r1: 7 findings
+- claude-plan r1 F1 stopped_at is never cleared, so a re-ingest after a rerun would delete a live workspace => fixed (plan): replace only on status planner_failed with phase stopped (D3); rerun_pipeline pops the stop marks (D4, rerun.py in files); test for a stopped spec that moved on to planning
+- claude-plan r1 F2 waiting on the cancelled task has no time limit => fixed (plan): asyncio.wait with a 30 s limit; on timeout the stopped status is written with a cancel_pending mark and the route answers 202 (D1, D2); test with a planner that ignores the first cancel. The mark is the status field stop_state, because condition is a keyword of write_status_patch; a re-ingest is refused while it is set, and a done-callback clears it
+- claude-plan r1 F3 two concurrent re-ingests of one stopped spec => fixed (plan): one atomic os.rename to workspaces/<project>/.replaced/<spec>-<uuid>, then delete; a failed rename is 409 (D3). The target is outside specs/ because listings and the liveness sweep walk specs/*
+- claude-plan r1 F4 no git-backed re-ingest test => fixed (plan): step 2 test asserts one worktree entry after the replace; the plan notes the reliance on _add_spec_worktree's prune and that #1788 and #1792 keep it
+- claude-plan r1 F5 the tests replaced run_planner whole => fixed (plan): only _run_session_with_retry is replaced, and a stand-in that catches CancelledError and returns covers D1 step 3
+- claude-plan r1 F6 hand-split task id and cockpit refresh => fixed (plan): one-line comment on why the split is safe; checked that the cockpit's pipeline view polls the task list, so no emit_task_status is added (D2)
+- claude-plan r1 F7 tiers => fixed (plan): no change, the tiers stand
