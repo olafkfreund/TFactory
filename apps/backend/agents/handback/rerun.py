@@ -112,7 +112,7 @@ def _update_json_file(path: Path, updates: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def advance_to_fix(
+def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     spec_dir: Path,
     project_id: str,
     head_sha: str,
