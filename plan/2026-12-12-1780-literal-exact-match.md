@@ -83,6 +83,7 @@ None yet.
 
 - 1 red: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_criterion_literals.py tests/test_gen_functional_two_step.py tests/test_literal_gate_waiver.py tests/test_gen_functional.py tests/test_criterion_authority.py tests/test_criterion_conflict.py` → 5 failed, 139 passed (tests only, before D1). Failed: the 29-digit value credited by `x = 101`, `x = 101.0`, the 29-digit float literal and the Go `101`; the lock accepted wiring that wrote `101.0`.
 - 1: `env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server /mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_criterion_literals.py tests/test_gen_functional_two_step.py tests/test_literal_gate_waiver.py tests/test_gen_functional.py tests/test_criterion_authority.py tests/test_criterion_conflict.py` → 144 passed
+- 1: `scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts` → ratchet PASSED: no changed file regressed (ruff + mypy); new violations: none.
 - O1: tests/test_criterion_literals.py
 - O2: tests/test_criterion_literals.py
 - O3: tests/test_gen_functional_two_step.py
