@@ -456,6 +456,29 @@ def test_advance_to_fix_clears_locked_staging_and_stale_dirs(tmp_path: Path) -> 
     assert _worktree_count(base_clone) == 2
 
 
+@pytest.mark.parametrize(
+    ("name", "link"),
+    [(".worktree.next", False), (".worktree.stale", False), (".worktree.next", True)],
+    ids=["file-at-next", "file-at-stale", "dangling-link-at-next"],
+)
+def test_advance_to_fix_clears_a_file_or_link_at_a_side_path(
+    tmp_path: Path, name: str, link: bool
+) -> None:
+    """rmtree skips a file or a link, which then blocked every add (#1808)."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    if link:
+        (sd / name).symlink_to(tmp_path / "nowhere")
+    else:
+        (sd / name).write_text("junk", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert not (sd / name).is_symlink()
+    assert _worktree_count(base_clone) == 2
+
+
 def test_advance_to_fix_waits_for_the_spec_lock(tmp_path: Path) -> None:
     """Replacing a spec's worktree waits for .worktree.lock."""
     sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
