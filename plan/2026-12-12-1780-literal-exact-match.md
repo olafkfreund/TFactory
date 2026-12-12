@@ -93,3 +93,5 @@ None yet.
 - claude-plan r1 F1 D2 credits a float literal's source spelling, which the test never executes (fail-open) => fixed (spec)
 - claude-plan r1 F2 the issue's repro already returns ok=False on dev; say so and keep it as a test case => fixed (plan)
 - claude-plan r1 F3 O1 "exactly equal to it" is too strong for a literal Python reads as the value => fixed (plan)
+- claude-diff r1: 1 findings
+- claude-diff r1 F1 the `x = 100 + 1` case already passes on dev, so it guards only after #1746 merges => rejected: intended, the plan says so
