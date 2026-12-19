@@ -169,6 +169,57 @@ async def test_clone_or_update_without_credential_unchanged(tmp_path):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://git.example.com/me/private.git",
+        "ssh://git@git.example.com/me/private.git",
+        "git://git.example.com/me/private.git",
+        "git@git.example.com:me/private.git",
+    ],
+)
+async def test_clone_or_update_drops_credential_for_non_https_url(
+    tmp_path, monkeypatch, url
+):
+    """#1810: a stored credential is never offered to a non-https remote."""
+    from server.services import project_workspace_service as svc
+
+    # The runner's own env may already set these; the check is on what we add.
+    for key in ("GIT_ASKPASS", "GIT_USER", "GIT_PASS"):
+        monkeypatch.delenv(key, raising=False)
+
+    captured: list[list[str]] = []
+    captured_env: list[dict] = []
+
+    async def fake_create_subprocess_exec(*args, **kw):
+        captured.append(list(args))
+        captured_env.append(kw.get("env") or {})
+        return _mock_proc(returncode=0)
+
+    with patch("asyncio.create_subprocess_exec", new=fake_create_subprocess_exec):
+        await svc.clone_or_update(
+            git_url=url,
+            root=tmp_path,
+            credential=("oauth2", "ghp_secret"),
+        )
+
+    assert captured
+    env_keys = {key for env in captured_env for key in env}
+    env_values = [str(v) for env in captured_env for v in env.values()]
+    argv_items = [arg for cmd in captured for arg in cmd]
+    leaked_keys = env_keys & {"GIT_ASKPASS", "GIT_USER", "GIT_PASS"}
+    leaked_in_env = any("ghp_secret" in v for v in env_values)
+    leaked_in_argv = any("ghp_secret" in a for a in argv_items)
+    set_url_calls = [c for c in captured if c[1:3] == ["remote", "set-url"]]
+    clone_cmd = next(c for c in captured if c[1] == "clone")
+    assert not leaked_keys, "credential env passed to git for a non-https URL"
+    assert not leaked_in_env, "token leaked into env"
+    assert not leaked_in_argv, "token leaked into argv"
+    assert url in clone_cmd
+    assert set_url_calls == []
+
+
 # ---------------------------------------------------------------------------
 # GitCredential model
 # ---------------------------------------------------------------------------
