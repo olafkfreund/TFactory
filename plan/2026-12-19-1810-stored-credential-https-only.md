@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1810
 spec: spec/2026-12-19-1810-stored-credential-https-only.md
 tiers:
