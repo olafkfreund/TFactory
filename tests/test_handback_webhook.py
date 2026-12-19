@@ -65,6 +65,10 @@ def _seed(root: Path, *, status="triaged", failures=("t_bad",), source_extra=Non
 def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")  # never fire the real Planner
+    # A rerun needs the project listed with a base clone (#1798).
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"demo": {"name": "demo", "path": str(tmp_path / "demo")}})
+    )
     monkeypatch.delenv("TFACTORY_HANDBACK_MAX_CYCLES", raising=False)  # default 2
     monkeypatch.setattr(hb, "get_settings", lambda: _Settings())
     monkeypatch.setattr(

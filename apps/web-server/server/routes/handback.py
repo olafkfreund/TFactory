@@ -273,7 +273,17 @@ async def _complete_task_locked(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
+    from agents.handback.rerun import NoBaseCloneError, _rerun_sut_dir, rerun_pipeline
+
+    def _refuse(exc: NoBaseCloneError) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "action": "checkout_failed",
+                "reason": str(exc),
+                "task_id": task_id,
+            },
+        )
 
     status = _read_json(spec_dir / "status.json") or {}
     if status.get("status") in _ACTIVE_STATUSES:
@@ -303,10 +313,14 @@ async def _complete_task_locked(
     baseline = resolve_base_sha(spec_dir)
     await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
+    try:
+        sut_dir = _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root())
+    except NoBaseCloneError as exc:
+        raise _refuse(exc) from exc
     guard = await asyncio.to_thread(
         check_correction,
         spec_dir,
-        _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root()),
+        sut_dir,
         payload.correction_message or "",
         baseline,
     )
@@ -331,9 +345,15 @@ async def _complete_task_locked(
     record_cycle(
         spec_dir, cycle=cycle + 1, failure_signature=current, verdicts=verdicts
     )
-    result = rerun_pipeline(
-        resolved_id, spec_dir.name, lane=payload.lane, root=_resolve_workspace_root()
-    )
+    try:
+        result = rerun_pipeline(
+            resolved_id,
+            spec_dir.name,
+            lane=payload.lane,
+            root=_resolve_workspace_root(),
+        )
+    except NoBaseCloneError as exc:  # registry changed since the guard
+        raise _refuse(exc) from exc
     return {
         "action": "retest",
         "reason": decision.reason,

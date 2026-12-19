@@ -71,6 +71,15 @@ def scoped_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         yield db
 
     monkeypatch.setattr("server.database.engine.async_session_factory", session)
+    # A rerun needs the project listed with a base clone (#1798).
+    (tmp_path / "projects.json").write_text(
+        json.dumps(
+            {
+                pid: {"name": pid, "path": str(tmp_path / pid)}
+                for pid in ("uuid-a", "uuid-b")
+            }
+        )
+    )
     for pid in ("uuid-a", "uuid-b"):
         spec_dir = tmp_path / "workspaces" / pid / "specs" / "same-spec"
         spec_dir.mkdir(parents=True)
@@ -304,6 +313,24 @@ def test_inflight_run_refuses_rerun(
         == 409
     )
     assert json.loads(status.read_text())["status"] == run_status
+
+
+def test_rerun_without_a_base_clone_is_refused_409(
+    scoped_tasks: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, root = scoped_tasks
+    monkeypatch.chdir(root)
+    (root / "projects.json").unlink(missing_ok=True)  # empty registry (#1798)
+    status = root / "workspaces/uuid-a/specs/same-spec/status.json"
+    before = status.read_bytes()
+
+    response = client.post(
+        "/api/tfactory/tasks/same-spec/rerun", params={"project_id": "uuid-a"}
+    )
+
+    assert response.status_code == 409
+    assert "no base clone for project 'uuid-a'" in response.json()["detail"]
+    assert status.read_bytes() == before
 
 
 def test_concurrent_rerun_schedules_once(
