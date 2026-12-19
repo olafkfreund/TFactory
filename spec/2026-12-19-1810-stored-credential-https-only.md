@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1810
 intent: intent/2026-12-19-1810-stored-credential-https-only.md
 ---
@@ -25,7 +25,7 @@ The log line names neither the URL (it may carry userinfo) nor the credential.
 
 - Reject the request with 400 in `routes/projects.py`: covers one caller of five and leaves the service unsafe for the next one. The issue asks for a clone without the credential.
 - Bind the prompt for every host: git's prompt keeps the URL's own case, port and scheme, which is why `_bound_prompt_host` covers github.com only; it would still send the token over http.
-- Case-insensitive scheme match: `HTTPS://` would pass the guard but `_inject_credential` would not inject the username. Failing closed (no token) is the safe side.
+- Case-insensitive scheme match: not needed. `validate_git_url` accepts lower-case schemes only, so `HTTPS://` is rejected before the guard.
 
 ## Risks
 
@@ -34,5 +34,5 @@ The log line names neither the URL (it may carry userinfo) nor the credential.
 
 ## Verification
 
-- O1: new parametrised test in `tests/test_git_credentials.py`: for `http://`, `ssh://`, `git@host:path` and `HTTPS://` URLs with a credential, no captured git call has `GIT_ASKPASS`, `GIT_USER` or `GIT_PASS` in its env, the clone argv holds the URL unchanged, and the token is in no argv. It fails before the fix.
+- O1: new parametrised test in `tests/test_git_credentials.py`: for `http://`, `ssh://`, `git://` and `git@host:path` URLs with a credential, no captured git call has `GIT_ASKPASS`, `GIT_USER` or `GIT_PASS` in its env, the clone argv holds the URL unchanged, and the token is in no argv. It fails before the fix.
 - O2: the existing tests in `tests/test_git_credentials.py`, `tests/test_project_clone_pod_token.py` and `tests/test_project_workspace_cloning.py` pass unchanged.
