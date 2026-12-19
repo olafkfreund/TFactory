@@ -12,6 +12,10 @@ issue Factory#161):
 - `factory_common.secrets` - the canonical secret-pattern table + `redact()` /
   `scan()` / `contains_secret()`.
 - `factory_common.http` - the Cloudflare-friendly typed `urllib` JSON client.
+- `factory_common.url_safety` - `assert_safe_outbound_url()`, the SSRF guard for
+  outbound URLs.
+- `factory_common.org_context` - `build_org_context()`, the bounded, redacted org
+  context prompt section with a digest.
 
 It sits beside `server/` rather than inside it because the modules use absolute
 imports (`from factory_common.http import ...`), so the package must be
@@ -42,3 +46,7 @@ See `.hub-sha`.
 `sanitize_log` is applied to untrusted values interpolated into log messages
 across `apps/web-server/server/` (routes, services, websockets) - see
 `apps/web-server/tests/test_logsafe_vendored.py` for the behaviour lock.
+
+`apps/backend/core/client.py` imports `factory_common.org_context` from this copy
+when `TFACTORY_ORG_CONTEXT` is on and the process can import it (agent stages run
+inside the web-server); elsewhere the flag has no effect.
