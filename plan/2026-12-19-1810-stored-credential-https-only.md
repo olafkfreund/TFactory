@@ -69,11 +69,13 @@ Revert the PR's merge commit. No data or config changes.
 
 ## Deviations
 
-None yet.
+- Step 1 test: also `monkeypatch.delenv` of GIT_ASKPASS, GIT_USER and GIT_PASS, so an inherited value in the runner's environment cannot fail the check (plan review minor finding). The env check compares key sets and values, not an empty dict.
+- The repo `.venv` lacks fastapi; tests ran in a throwaway venv built from `apps/web-server/requirements.txt` plus pytest and pytest-asyncio.
 
 ## Evidence
 
-None yet.
+- 1 red: before the guard, all four parametrised cases failed with `assert not {'GIT_ASKPASS', 'GIT_PASS', 'GIT_USER'}` ("credential env passed to git for a non-https URL").
+- 1 green: `pytest tests/test_git_credentials.py tests/test_project_clone_pod_token.py tests/test_project_workspace_cloning.py apps/web-server/tests/test_clone_security.py` gives 62 passed.
 
 ## Review triage
 
