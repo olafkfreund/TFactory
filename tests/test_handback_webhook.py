@@ -558,16 +558,18 @@ async def test_unknown_head_sha_returns_409_and_keeps_state(
     assert called == []
 
 
-async def test_missing_worktree_returns_409_and_keeps_state(
+async def test_missing_worktree_is_rebuilt_and_retested(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """O3: missing per-spec .worktree returns 409 checkout_failed with cycle
-    and status untouched."""
+    """#1795: a missing per-spec .worktree (startup GC) is rebuilt on the fix
+    commit and the re-test proceeds."""
     from agents import planner  # noqa: PLC0415
-    from agents.handback.loop import read_loop_state  # noqa: PLC0415
 
     branch = "aifactory/1767"
-    sd, _, _, sha_b = _seed_git_task(tmp_path, with_worktree=False, branch=branch)
+    sd, base_clone, _, sha_b = _seed_git_task(
+        tmp_path, with_worktree=False, branch=branch
+    )
+    clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
     called: list[Path] = []
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
     monkeypatch.setattr(
@@ -576,20 +578,15 @@ async def test_missing_worktree_returns_409_and_keeps_state(
         lambda *, project_dir, **_kw: called.append(project_dir),
     )
 
-    with pytest.raises(HTTPException) as ei:
-        await _call(head_sha=sha_b, source_branch=branch)
+    res = await _call(head_sha=sha_b, source_branch=branch)
 
-    assert ei.value.status_code == 409
-    assert isinstance(ei.value.detail, dict)
-    assert ei.value.detail["action"] == "checkout_failed"
-    assert ei.value.detail["reason"] == "no per-spec worktree to move"
-    assert ei.value.detail["task_id"] == "demo:001-login"
-    assert read_loop_state(sd) == (0, None)
-    assert (
-        json.loads((sd / "status.json").read_text(encoding="utf-8"))["status"]
-        == "triaged"
-    )
-    assert called == []
+    assert res["action"] == "retest"
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
+    assert planner._checkout_drift(sd, sd / ".worktree") is None
+    assert called == [sd / ".worktree"]
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": None, "to": sha_b}
+    assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
 
 
 async def test_head_sha_without_source_branch_returns_409_and_keeps_state(

@@ -57,9 +57,10 @@ __all__ = [
 # Statuses at which a spec is DONE — no further verify will run, so its per-spec
 # git worktree (#742) can be reclaimed. Union of the triager + verify-dispatch
 # terminal sets plus the loud-fail states. Conservative on purpose: a status
-# missed here just leaves a worktree lingering (wasted disk, never wrong); GC'ing
-# a still-needed one would only degrade a later rerun to the shared-clone
-# fallback, which is already handled.
+# missed here just leaves a worktree lingering (wasted disk, never wrong). A
+# ``triaged`` spec may still get a fix handback: ``advance_to_fix`` rebuilds its
+# worktree on the fix commit (#1795). Any other rerun of a GC'd spec falls back
+# to the shared clone.
 _GC_TERMINAL_STATUSES = frozenset(
     {
         "triaged",
