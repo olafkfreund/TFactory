@@ -11,6 +11,7 @@ from pathlib import Path
 
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +24,7 @@ from ._specpath import safe_component
 from .project_authz import (
     require_project_role,
     require_task_access,
+    resolve_task_project,
     visible_project_ids,
 )
 from .projects import load_projects
@@ -694,12 +696,48 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     }
 
 
+def _ingest_spec_dir(project_id: str, spec_id: str) -> Path:
+    """The workspace of an ingested spec, rooted as resolve_task_project roots it."""
+    root = Path(
+        os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory"
+    ).expanduser()
+    return (
+        root
+        / "workspaces"
+        / safe_component(project_id)
+        / "specs"
+        / safe_component(spec_id)
+    )
+
+
+async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
+    """Cancel the inline planner of the spec ``task_id`` names; see stop_planner."""
+    from agents.planner import stop_planner  # noqa: PLC0415 - backend is lazy here
+
+    if ":" in task_id:
+        # Safe to split by hand: require_task_access authorised this project.
+        project_id, spec_id = task_id.split(":", 1)
+    else:
+        allowed = await visible_project_ids(getattr(request.state, "user", None))
+        project_id, spec_id = resolve_task_project(task_id, allowed)
+    return await stop_planner(_ingest_spec_dir(project_id, spec_id))
+
+
 @router.post("/{task_id}/stop", dependencies=[Depends(require_task_access("member"))])
-async def stop_task(task_id: str):
-    """Stop a running task."""
+async def stop_task(task_id: str, request: Request):
+    """Stop a running task, or an ingested spec's background planner (#1785)."""
     agent_service = get_agent_service()
 
     if not agent_service.is_running(task_id):
+        stopped = await _stop_ingest_planner(task_id, request)
+        if stopped == "stopping":
+            # The planner has not unwound yet: accepted, not confirmed.
+            return JSONResponse(
+                {"success": True, "task_id": task_id, "status": "stopping"},
+                status_code=status.HTTP_202_ACCEPTED,
+            )
+        if stopped == "stopped":
+            return {"success": True, "task_id": task_id, "message": "Planner stopped"}
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task is not running",

@@ -125,7 +125,7 @@ def env(tmp_path, monkeypatch):
 
     calls: list[str] = []
 
-    async def _stop_task(task_id: str):
+    async def _stop_task(task_id: str, request: object = None):
         calls.append(task_id)
         return {"stopped": task_id}
 
