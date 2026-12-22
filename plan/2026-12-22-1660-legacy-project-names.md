@@ -367,7 +367,7 @@ use `--no-verify` and record it under Deviations.
 
 ## Deviations
 
-- The second review-fix commit used `--no-verify`: the pre-commit test lane
+- The second review-fix commit and the step 6 commit used `--no-verify`: the pre-commit test lane
   stopped only on `test_mcp_remote_session_key` (stale local `mcp` package).
 - Step 4: `tests/test_tfactory_tasks_scope.py` (#1661) asserted that a name
   shared with a hidden project resolved to the visible one. Spec 2a.3 reverses

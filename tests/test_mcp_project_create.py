@@ -33,6 +33,9 @@ if isinstance(sys.modules.get("claude_agent_sdk"), MagicMock):
     sys.modules.pop("agents.tools_pkg.tools.task_control", None)
 
 
+_UUID = "22222222-2222-4222-8222-222222222222"
+
+
 def _get_project_create_tool():
     """Return the SdkMcpTool wrapper for project_create from the registry."""
     from agents.tools_pkg.tools.task_control import create_task_control_tools
@@ -81,11 +84,11 @@ async def test_project_create_rejects_missing_root_path(isolated_workspace):
 async def test_project_create_registers_new_project(isolated_workspace):
     tool = _get_project_create_tool()
     result = await tool.handler(
-        {"id": "proj-1", "name": "My Project", "root_path": "/tmp/checkout"}
+        {"id": _UUID, "name": "My Project", "root_path": "/tmp/checkout"}
     )
     assert result.get("isError") is not True
     entry = json.loads(result["content"][0]["text"])
-    assert entry["id"] == "proj-1"
+    assert entry["id"] == _UUID
     assert entry["name"] == "My Project"
     assert (
         entry["root_path"].endswith("/tmp/checkout")
@@ -97,15 +100,15 @@ async def test_project_create_registers_new_project(isolated_workspace):
     # web-server's JsonProjectStore reads. The old {"projects": [...]} envelope
     # left the file invisible to the portal (and vice versa).
     saved = json.loads((isolated_workspace / "projects.json").read_text())
-    assert list(saved) == ["proj-1"]
-    assert saved["proj-1"]["name"] == "My Project"
-    assert saved["proj-1"]["path"] == saved["proj-1"]["root_path"]
+    assert list(saved) == [_UUID]
+    assert saved[_UUID]["name"] == "My Project"
+    assert saved[_UUID]["path"] == saved[_UUID]["root_path"]
 
 
 @pytest.mark.asyncio
 async def test_project_create_rejects_duplicate_id(isolated_workspace):
     tool = _get_project_create_tool()
-    args = {"id": "proj-1", "name": "My Project", "root_path": "/tmp/checkout"}
+    args = {"id": _UUID, "name": "My Project", "root_path": "/tmp/checkout"}
     first = await tool.handler(args)
     assert first.get("isError") is not True
 
@@ -114,24 +117,61 @@ async def test_project_create_rejects_duplicate_id(isolated_workspace):
     assert "already registered" in second["content"][0]["text"]
 
 
+async def _create(pid: str, name: str) -> dict:
+    return await _get_project_create_tool().handler(
+        {"id": pid, "name": name, "root_path": "/tmp/checkout"}
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "pid,name",
-    [
-        ("factory", "Other"),
-        ("new-id", "Factory"),
-        ("new-id", "x-" + "1" * 8 + "-1111" * 3 + "-" + "1" * 12),
-    ],
-)
-async def test_project_create_refuses_an_old_name(isolated_workspace, pid, name):
-    """An old name is never issued again, as an id or a name (#1660)."""
+@pytest.mark.parametrize("name", ["Factory", "x-" + _UUID])
+async def test_project_create_refuses_an_old_name(isolated_workspace, name):
+    """An old name is never issued again, nor a name holding an id (#1660)."""
     registry = isolated_workspace / "projects.json"
     registry.write_text(json.dumps({"u1": {"name": "new", "aliases": ["factory"]}}))
     before = registry.read_bytes()
 
-    result = await _get_project_create_tool().handler(
-        {"id": pid, "name": name, "root_path": "/tmp/checkout"}
-    )
+    result = await _create(_UUID, name)
 
     assert result.get("isError") is True
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pid",
+    [
+        # Its built link "west-west" could be another project's old name.
+        "west",
+        # Removed later, it could be taken as a name by another project.
+        "retired-key",
+        _UUID.upper().replace("2", "A"),
+        _UUID.replace("-", ""),
+        "{" + _UUID + "}",
+    ],
+)
+async def test_project_create_refuses_a_new_non_uuid_id(isolated_workspace, pid):
+    registry = isolated_workspace / "projects.json"
+    registry.write_text(json.dumps({"u1": {"name": "new", "aliases": ["west-west"]}}))
+    before = registry.read_bytes()
+
+    result = await _create(pid, pid)
+
+    assert result.get("isError") is True
+    text = result["content"][0]["text"]
+    assert "AIFactory project id" in text and "name" in text
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_registering_an_existing_readable_id_again_changes_nothing(
+    isolated_workspace,
+):
+    registry = isolated_workspace / "projects.json"
+    registry.write_text(json.dumps({"l3-readable": {"name": "old", "path": "/tmp/c"}}))
+    before = registry.read_bytes()
+
+    result = await _create("l3-readable", "old")
+
+    assert "already registered" in result["content"][0]["text"]
     assert registry.read_bytes() == before
