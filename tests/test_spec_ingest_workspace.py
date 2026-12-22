@@ -463,6 +463,33 @@ def test_failed_write_gives_the_stopped_spec_back(
     assert _ingest(tmp_path, _MARKDOWN)  # still replaceable
 
 
+def test_failed_write_gives_a_stopped_git_spec_back_on_its_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, base = _origin_with_build(tmp_path)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
+    _ingest(tmp_path, _MARKDOWN, **kw)
+    worktree = _spec_dir(tmp_path) / ".worktree"
+    first_head = _git(worktree, "rev-parse", "HEAD").stdout
+    _mark(tmp_path, **_STOPPED)
+    _git(origin, "checkout", "-q", "aifactory/999")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", "moved")
+
+    def _full(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "agents.tools_pkg.tools.task_control.json.dumps", _full, raising=True
+    )
+    with pytest.raises(OSError, match="disk full"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    monkeypatch.undo()
+    assert first_head
+    assert _git(worktree, "rev-parse", "HEAD").stdout == first_head
+
+
 def test_reingest_lost_race_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -65,8 +65,6 @@ from fastapi import (
     Response,
     WebSocket,
     WebSocketDisconnect,
-)
-from fastapi import (
     status as http_status,
 )
 from pydantic import BaseModel

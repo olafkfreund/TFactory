@@ -11,9 +11,13 @@ reviewers:
 files:
   - apps/backend/agents/planner.py
   - apps/web-server/server/routes/execution.py
-  - apps/backend/agents/tools_pkg/tools/task_control.py # create_spec_ingest_workspace only; TFactory#1788 and #1789 edit other functions in this file
+  - apps/backend/agents/tools_pkg/tools/task_control.py # create_spec_ingest_workspace, its rollback helper _restore_spec_worktree and one except clause in task_rerun
   - apps/backend/agents/handback/rerun.py
+  - apps/web-server/server/mcp_stdio/router.py
+  - apps/web-server/server/routes/handback.py
+  - apps/web-server/server/routes/tfactory_tasks.py
   - tests/test_stop_during_ingest.py
+  - tests/test_mcp_stdio_authz.py
   - tests/test_spec_ingest_workspace.py
   - tests/test_handback_rerun.py
   - spec/2026-12-12-1785-stop-during-ingest.md
@@ -25,7 +29,7 @@ dependencies: []
 
 TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1785`. No step is handed off: the two steps stay with the team lead.
 
-**Shared file.** Step 2 changes `apps/backend/agents/tools_pkg/tools/task_control.py`, which TFactory#1788 and #1789 are editing in other functions. This plan touches `create_spec_ingest_workspace` only (the check at line 811 and a few statements before line 882) and adds no top-level import there (`os`, `shutil` are imported; `uuid` and `read_status` are imported inside the function). D3 relies on the `git worktree prune` in `_add_spec_worktree`, which #1788 and #1792 rewrite; both keep the prune.
+**Shared file.** Step 2 changes `apps/backend/agents/tools_pkg/tools/task_control.py`, which TFactory#1788 and #1789 are editing in other functions. This plan touches `create_spec_ingest_workspace` (the check at line 811 and a few statements before line 882), and after review also its rollback helper `_restore_spec_worktree` and one `except` clause in `task_rerun` (see Deviations). It adds no top-level import there (`os`, `shutil` are imported; `uuid` and `read_status` are imported inside the function). D3 relies on the `git worktree prune` in `_add_spec_worktree`, which #1788 and #1792 rewrite; both keep the prune.
 
 ## Decisions carried from the spec
 
@@ -87,9 +91,9 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
    Run the file and keep the failing output for the red line. Then implement D1 in `apps/backend/agents/planner.py` and D2 in `apps/web-server/server/routes/execution.py` (import `stop_planner` lazily inside `stop_task` with `# noqa: PLC0415`; import `resolve_task_project` beside `visible_project_ids` at line 23; the 202 answer is a `JSONResponse`). Run again.
    → verify by:
    ```bash
-   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_stop_during_ingest.py tests/test_planner.py
+   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_stop_during_ingest.py tests/test_planner.py tests/test_mcp_stdio_authz.py
    PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
-   $V/ruff format --check apps/backend/agents/planner.py apps/web-server/server/routes/execution.py tests/test_stop_during_ingest.py
+   $V/ruff format --check apps/backend/agents/planner.py apps/web-server/server/routes/execution.py apps/web-server/server/mcp_stdio/router.py tests/test_stop_during_ingest.py tests/test_mcp_stdio_authz.py
    ```
    Tests pass; the ratchet says PASSED (run it after the step's commit: it reads `origin/dev...HEAD`); format is clean.
    Red run: the first pytest command, on `tests/test_stop_during_ingest.py` before the code change, fails the stop-during-planning case with `HTTPException: 404: Task is not running` (and the `stop_planner` cases with `AttributeError`).
@@ -110,14 +114,14 @@ V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv/bin
    Run and keep the failing output (the replace test fails with `FileExistsError`). Then change `create_spec_ingest_workspace` (D3) and `rerun_pipeline` (D4).
    → verify by:
    ```bash
-   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py
+   env -u PYTHONPATH PYTHONPATH=apps/backend:apps/web-server $V/python -m pytest -q -p no:cacheprovider tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py tests/test_specs_ingest_clone.py tests/test_specs_ingest_ensure_clone.py tests/test_verify_branch_ingest.py tests/test_stop_during_ingest.py
    PATH=$V:$PATH env -u PYTHONPATH $V/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
-   $V/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py apps/backend/agents/handback/rerun.py tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py
+   $V/ruff format --check apps/backend/agents/tools_pkg/tools/task_control.py apps/backend/agents/handback/rerun.py apps/web-server/server/routes/handback.py apps/web-server/server/routes/tfactory_tasks.py tests/test_spec_ingest_workspace.py tests/test_handback_rerun.py
    ```
    Tests pass; the ratchet says PASSED (after the step's commit); format is clean.
    Red run: `pytest tests/test_spec_ingest_workspace.py -k reingest_replaces` before the code change fails with `FileExistsError`.
    Deps: 1
-   Traps: the old workspace is moved only when its current status is the stopped one, and only at the point named in D3, never at the top of the function; the move target is outside `specs/`; add no top-level import to `task_control.py`; before committing, `git fetch -q origin` and `git diff origin/dev -- apps/backend/agents/tools_pkg/tools/task_control.py` must show changes inside `create_spec_ingest_workspace` only; if `dev` has moved in that function, merge `origin/dev` first and re-run the step's tests; the 409 text and the route's `except FileExistsError` in `routes/specs.py` do not change.
+   Traps: the old workspace is moved only when its current status is the stopped one, and only at the point named in D3, never at the top of the function; the move target is outside `specs/`; add no top-level import to `task_control.py`; before committing, `git fetch -q origin` and `git diff origin/dev -- apps/backend/agents/tools_pkg/tools/task_control.py` must show changes inside `create_spec_ingest_workspace`, `_restore_spec_worktree` and the `task_rerun` except clause only; if `dev` has moved in that function, merge `origin/dev` first and re-run the step's tests; the 409 text and the route's `except FileExistsError` in `routes/specs.py` do not change.
 
 ## Post-merge
 
@@ -153,6 +157,9 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - PR review r1, finding 4 (D2): where `agents.planner` cannot be imported, stop answers 404.
 - The r1 fix commit used `--no-verify`: the pre-commit critical lane's only failure was `tests/test_mcp_remote_session_key.py` (stale local `mcp` package); the lane without that file: 861 passed, 1 skipped.
 
+- PR review r2, finding 3 (D3 rollback): giving a stopped workspace back after a failed re-ingest left its `.worktree` answering for the new commit, because the failed checkout prunes and takes over the git registration. `_restore_spec_worktree` now checks the given-back tree out on its recorded `source_sha` again, so it is a clean checkout of that commit. If that checkout fails, a warning is logged, the original error is still raised and a re-ingest is still allowed.
+- PR review r2, finding 5, known limit: "a planner is alive" is judged per process. A re-ingest or rerun from the local task tool, while the web server's planner is still unwinding after a 202, treats the pending mark as stale, and that planner could still write `test_plan.json` into the replaced workspace. Whether the local tool shares the web server's workspace in any deployment was not checked.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_stop_during_ingest.py` before the code change: 7 failed (`TypeError: stop_task() takes 1 positional argument but 3 were given`, `AttributeError: module 'agents.planner' has no attribute 'stop_planner'`); on `origin/dev` 9e115658 a one-argument `stop_task` with a planner running answered `404 Task is not running` and the planner stayed alive.
@@ -165,6 +172,8 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - Late plan red: `pytest tests/test_stop_during_ingest.py -k arrives_after` before the guard: 2 failed (`planned` and `planned_empty` instead of the stopped status).
 - Late plan: stop, ingest, rerun, planner, MCP authz, the three other ingest test files and the three project-alias and task-scope web-server files, after the merge: 335 passed, 1 failed (`test_rerun_clears_stop_marks`, fixed by registering the project; `test_handback_rerun.py` then 26 passed); after the guard: stop, planner and MCP authz 151 passed; `ruff check apps/backend tests scripts` and `ruff format --check` clean.
 - Plan review of the amendment, finding 1 red: the `rerun` case of `arrives_after` with the plan-file assertions, 1 failed (`test_plan.json` still there); after the rename: stop, rerun, handback webhook, planner and MCP authz 223 passed; ruff clean.
+- PR review r2 red: `pytest tests/test_spec_ingest_workspace.py -k back_on_its_commit` before the fix: 1 failed (the given-back worktree answered for the new commit).
+- PR review r2: spec ingest, stop, rerun, MCP authz, planner and the three other ingest test files: 265 passed; ratchet PASSED; `ruff check apps/backend tests scripts` and `ruff format --check apps/backend apps/web-server scripts tests` clean.
 
 ## Review triage
 
@@ -188,3 +197,9 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - codex-plan amendment r1: 1 finding
 - codex-plan amendment r1 F1 a rerun after a discarded plan could validate the leftover test_plan.json => fixed (D4): a rerun of a stopped attempt renames it to test_plan.stopped.json first
 - codex-plan amendment r2: 0 findings
+- codex-diff PR review r2: 5 findings
+- codex-diff PR r2 F1 the split `status as http_status` imports fail the lint ratchet => fixed: one combined import in routes/handback.py and routes/tfactory_tasks.py
+- codex-diff PR r2 F2 the plan's files list and check commands omit four changed files and the task_rerun clause => fixed (plan)
+- codex-diff PR r2 F3 a failed re-ingest does not restore the worktree's git state => fixed: _restore_spec_worktree, with a git-backed regression test (see Deviations)
+- codex-diff PR r2 F4 race between the rename and the mkdir => rejected for the web process: ingest_spec calls the sync function with no await, so two requests cannot interleave; a concurrent ingest from another process was not exercised
+- codex-diff PR r2 F5 a pending stop is judged per process => accepted as a known limit (see Deviations)

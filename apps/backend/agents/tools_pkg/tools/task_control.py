@@ -897,6 +897,32 @@ def _handoff_key(contract: object) -> str | None:
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
+def _restore_spec_worktree(
+    spec_dir: Path, base_clone: Path, spec_id: str, git_env: dict[str, str] | None
+) -> None:
+    """Check a given-back attempt's worktree out on its own commit again (#1785).
+
+    The failed attempt's checkout prunes the old worktree's git registration and
+    takes its name, so the moved-back tree no longer answers for its commit."""
+    try:
+        old = json.loads((spec_dir / "context" / "source.json").read_text())
+    except (OSError, ValueError):
+        return
+    if old.get("worktree") and old.get("source_sha"):
+        warning, _ = _add_spec_worktree(
+            base_clone,
+            spec_dir / ".worktree",
+            old.get("source_ref"),
+            spec_id,
+            sha=old["source_sha"],
+            git_env=git_env,
+        )
+        if warning:
+            logging.getLogger(__name__).warning(
+                "stopped attempt %r not restored to its commit: %s", spec_id, warning
+            )
+
+
 def create_spec_ingest_workspace(
     *,
     project_id: str,
@@ -1246,6 +1272,9 @@ def create_spec_ingest_workspace(
         if replace_stopped:
             shutil.rmtree(spec_dir, ignore_errors=True)
             aside.rename(spec_dir)
+            _restore_spec_worktree(
+                spec_dir, Path(project_root).expanduser(), spec_id, git_env
+            )
         raise
     if replace_stopped:
         shutil.rmtree(aside, ignore_errors=True)
