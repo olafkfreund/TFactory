@@ -89,6 +89,15 @@ write. **Comments and docstrings do not count**, so a value you mention only
 to explain why you are not asserting it counts as absent, and the file is
 rejected.
 
+**Write computed values as literals.** When the criterion states a number
+and your test would build it by calculation (`limit + 1`, repetition,
+padding), write the resulting number itself: `title = "a" * 101`, then
+`assert len(title) == 101`, not `"a" * (LIMIT + 1)`. The number comes from
+the criterion, never from the implementation. Use the test's own language.
+The length check only confirms your input: the test must still assert the
+behaviour (here, the 422 response). Do not add an assertion only to mention
+a number.
+
 So: assert the criterion AS WRITTEN. Never derive an expected value from the
 implementation — you read the target code for its signature, never to decide
 what the answer should be. If a criterion contradicts the code, or another
