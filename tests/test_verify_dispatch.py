@@ -2133,7 +2133,9 @@ async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
     await sweep()
     assert json.loads((spec / "status.json").read_text())["status"] == "triager_failed"
     assert queued == [event_id(first)]
-    assert {e.id for e in ob.pending(outbox)} == {event_id(first), event_id(second)}
+    delivered = sorted(e.id for e in ob.pending(outbox))
+    assert event_id(first) != event_id(second)
+    assert delivered == sorted([event_id(first), event_id(second)])
     assert sent == [event_id(second)]
 
 
