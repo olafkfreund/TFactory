@@ -401,9 +401,14 @@ async def _run_ci(  # noqa: PLR0911, PLR0912, PLR0915 - one linear sequence of g
     resp = await api.get(f"{base}/jobs", params={"filter": "latest", "per_page": 100})
     if resp.status_code != httpx.codes.OK:
         return done("blocked", f"jobs {resp.status_code}")
+    body = resp.json()
+    listed = body.get("jobs", [])
+    # Not paged: an unread page could hold a failed job with a required name.
+    if body.get("total_count", 0) > len(listed):
+        return done("blocked", "job list truncated")
     jobs = [
         (job.get("name"), str(job.get("conclusion")))
-        for job in resp.json().get("jobs", [])
+        for job in listed
         if isinstance(job, dict)
     ]
     rec["jobs"] = {
@@ -570,6 +575,8 @@ def report_section(spec_dir: Path) -> str:
     lines = ["## CI-native lane", "", f"- Status: `{ci_run.get('status')}`"]
     if ci_run.get("reason"):
         lines.append(f"- Reason: {ci_run['reason']}")
+    if ci_run.get("sha"):
+        lines.append(f"- Commit: `{ci_run['sha']}`")
     if ci_run.get("workflow"):
         lines.append(f"- Workflow: `{ci_run['workflow']}`")
     if ci_run.get("url"):

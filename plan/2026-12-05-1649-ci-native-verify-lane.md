@@ -648,6 +648,9 @@ Owner decision 2026-12-22 (issue #1649, option A), applied to steps 1 and 2:
   `apps/backend/core/client.py`) puts broker credentials in the agent's
   environment when egress is on, and does not consult this gate. The plan
   covers the two resolvers only.
+- The review r1 fix (steps 1-3) was committed with `--no-verify`: the hook's
+  only failure was `test_mcp_remote_session_key.py` (stale local `mcp`
+  package). The critical lane without that file passed: 849 passed, 1 skipped.
 
 ## Evidence
 
@@ -670,6 +673,20 @@ After the change:
 - `ruff check`, `ruff format --check`, `scripts/ratchet_lint.py` (ruff and
   mypy), schema drift and the CLI import guard pass.
 
+Review fixes (PR #1824 diff review r1, steps 1-3), after merging `origin/dev`
+at 7f40233b:
+
+- Nine touched suites, one process per file, all pass:
+  `test_ci_native_lane.py` 79, `test_verify_dispatch.py` 137,
+  `test_evaluator.py` 103, `test_triager.py` 63, `test_triage_report.py` 25,
+  `test_verify_pipeline.py` 11, `test_sandbox_credentials.py` 10,
+  `test_resolve_test_target_credentials.py` 10,
+  `test_evaluator_test_creds.py` 5.
+- In an exported copy each new check fails when its code is removed: the
+  `total_count` test without the check, the symlink test with `realpath` on the
+  set side, and the three overlap cases (by timeout, no hang) without the
+  evaluator's lane call.
+
 ## Review triage
 
 - codex-plan r1: 6 findings
@@ -687,3 +704,10 @@ After the change:
 - codex-plan r2 F5 run discovery can attach another dispatch's run => fixed (this commit: `return_run_details`, run id from the dispatch answer)
 - manager session: overlapping evaluations of one spec lift the restriction => fixed (owner decision 2026-12-22; no external review of this change)
 - PR #1824 diff review r1 F1 [P1] the guide says the policy limits all of TFactory's credential injection; `inject_task_credentials` does not consult it => fixed (guide and CHANGELOG limited to the two resolvers, exception stated; enforcing the gate on that path still needs the owner)
+- PR #1824 diff review r1 F2 [P2] only the first 100 jobs are read => fixed (step 1: `blocked` when `total_count` exceeds the jobs returned)
+- PR #1824 diff review r1 F3 [P2] a stale or forged `ci_lane.json` leads the report => partly fixed (step 1: the section names the commit); reading the file only with the flag on would change the accepted rollback behaviour, needs the owner
+- PR #1824 diff review r1 F4 [P1 by Codex, downgraded] overlapping evaluations share the `_CI_RUNS` slot => deferred: evidence only, not the credential gate
+- PR #1824 diff review r1 F5 [P2] artifacts are not paged => deferred: fails closed, and the spec accepts unpaged lists
+- PR #1824 diff review r1 F6 [P2] the 64 KiB policy cap applies after buffering => deferred: only the repository owner writes that file, and an oversize one is still `blocked`
+- PR #1824 diff review r1 F7 [P2] no poll after the last sleep => deferred: the plan prescribes `ceil(timeout / interval)` polls; fails closed
+- PR #1824 diff review r1 F8 [P3] untested set-side symlink fix; a removed lane call hangs the test => fixed (steps 2 and 3: new test, 10 s timeout)

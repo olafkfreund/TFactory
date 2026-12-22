@@ -312,6 +312,18 @@ async def test_all_jobs_with_required_name_must_succeed(
     assert doc["ci_run"]["jobs"] == {"test": "failure"}
 
 
+async def test_truncated_job_list_is_blocked(spec_dir, gate_calls):
+    page = [{"name": "test", "conclusion": "success"}] * 100
+    jobs = {"total_count": 101, "jobs": page}
+    gh = FakeGitHub(**{f"{RUNS}/jobs": jobs})
+    doc = await _go(spec_dir, gh)
+    assert (doc["ci_run"]["status"], doc["ci_run"]["reason"]) == (
+        "blocked",
+        "job list truncated",
+    )
+    assert f"{RUNS}/artifacts" not in gh.paths()
+
+
 @pytest.mark.parametrize(
     ("route", "answer", "reason"),
     [
@@ -515,6 +527,7 @@ async def test_report_section(spec_dir, gate_calls):
         "10 tests",
         "0 failures",
         "1 skipped",
+        f"Commit: `{SHA}`",
     ):
         assert expected in section
     # With no in-memory record the file is the fallback.
@@ -604,6 +617,13 @@ async def test_retargeted_spec_dir_keeps_the_restriction(
     assert lane.read_ci_run(path, memory_only=True) == doc["ci_run"]
 
 
+async def test_spec_dir_that_is_a_symlink_is_restricted(spec_dir, real_gate):
+    link = spec_dir.with_name(f"{spec_dir.name}-link")
+    link.symlink_to(spec_dir, target_is_directory=True)
+    await _go(link, FakeGitHub(policy=CI_ONLY))
+    assert _denied(link, real_gate)
+
+
 @pytest.mark.parametrize(
     "second_policy", [None, CI_ONLY, POLICY], ids=["no-policy", "ci-only", "grants"]
 )
@@ -638,7 +658,8 @@ async def test_overlapping_evaluation_never_lifts_the_restriction(
     monkeypatch.setattr(services_gate, "halt_if_services_declared", lambda *_: False)
 
     first = asyncio.create_task(run_evaluator(spec_dir, spec_dir))
-    await restricted.wait()
+    # A timeout, not a hang, if run_evaluator stops calling the lane.
+    await asyncio.wait_for(restricted.wait(), 10)
     with pytest.raises(RuntimeError):
         await run_evaluator(spec_dir, spec_dir)
     assert during_second and all(during_second)
