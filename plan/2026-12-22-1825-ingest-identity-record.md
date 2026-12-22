@@ -94,7 +94,8 @@ worktree). No `coders:`.
   fix-branch advance (`source_sha`, `source_branch`, and `branch` when the
   record has it, in record and file) change a record: under
   `workspace_status.worker_ref_lock`, record first (replaced values kept as
-  superseded), then file. Neither creates one.
+  superseded), then file, in one `update` call that also reads the file it
+  merges into. Neither creates a record.
 - **D8** The git writer requires every `git remote get-url --all origin` and
   `--push --all origin` URL to normalise to the recorded `origin`, immediately
   before its fetch and again immediately before its push (none recorded:
@@ -128,11 +129,14 @@ worktree). No `coders:`.
    `core.child_env.git_env`, `core.file_utils.write_json_atomic`):
    `record(spec_dir, source, origin_url=None)`, `load(spec_dir, record_of=None)`,
    `check` (raises
-   `IdentityMismatch`), `update(spec_dir, **keys)`, `halt(spec_dir, stage)`
+   `IdentityMismatch`), `update(spec_dir, keys, extra=None)` (under one
+   `worker_ref_lock`: write the record, then read `context/source.json`,
+   merge `keys` and the non-identity `extra` such as `pr_number`, and write
+   it; with no record, only the file, with `extra` only), `halt(spec_dir, stage)`
    (through `workspace_status.write_status_patch`), `job_env(spec_dir)`,
    `record_path(spec_dir)`, `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
    needs the `<root>/workspaces/<p>/specs/<s>` layout; `record` raises
-   otherwise. `update` takes `worker_ref_lock`; `halt` takes it through
+   otherwise. `update` takes `worker_ref_lock` itself; `halt` takes it through
    `write_status_patch`, and the lock is not reentrant, so never call either
    while holding it. New `tests/test_source_identity.py`: place; override; absent key
    fine; superseded value fine; a record update injected between the two reads
@@ -153,7 +157,9 @@ worktree). No `coders:`.
    `scripts/demo/full-pipeline.py:60` and `scripts/demo/verify-provider.py:46`
    exit with a message, before removing the workspace, when
    `record_path(spec_dir)` exists → verify by
-   `python -m py_compile scripts/demo/full-pipeline.py scripts/demo/verify-provider.py` and
+   a case in `tests/test_source_identity.py` that runs each script in a
+   subprocess with a temporary HOME, an existing record and a marker file in
+   the spec dir (nonzero exit, marker still there), and
    `pytest tests/test_spec_ingest_workspace.py tests/test_handover_worktree.py tests/test_pfactory_run.py tests/test_tfactory_mcp_tools.py tests/test_verify_branch_ingest.py`
    Deps: 1
    Traps: a failed record write must roll back or fail the ingest, not warn
@@ -215,17 +221,20 @@ worktree). No `coders:`.
    Traps: `_correlation_key` must not rise in precedence; dry-run argv tests with
    plain dicts stay unchanged
    Skills: none
-5. Control plane: `handback/rerun.py:advance_to_fix` calls `update` before the
-   write at `:155` (with `branch` when recorded, in both);
+5. Control plane: `handback/rerun.py:advance_to_fix` replaces its
+   `_update_json_file` write of `source.json` (`:155`) with one `update` call
+   (with `branch` when recorded);
    `routes/handback.py:_complete_task_locked` calls `check` first thing
    (`:265`, before the already-running, passed and stuck returns) → 409, status
    unchanged; `routes/specs.py:attach_pr`
-   (`:662-708`): `check` → 409, different `repo_slug` → 409, `update`, post to
+   (`:662-708`): `check` → 409, different `repo_slug` → 409, `update` with `pr_number` as
+   `extra`, replacing its own read and write of the file, post to
    the request's or record's repo only, and not off GitHub;
    `routes/tfactory_tasks.py:235,428,1179` and `mcp_stdio/router.py:425` use
    `load`, and `merge_accepted_tests` (`:1156`) calls `check` → 409. Tests: a
    failed file write after the record update is not a mismatch; merge with a
-   disagreeing file writes nothing; MCP task detail shows the recorded
+   disagreeing file writes nothing; an attach and an advance overlapping on one
+   spec keep both the PR number and the new branch and SHA; MCP task detail shows the recorded
    `source_ref` for a changed file and none for a record-less task → verify by
    `pytest tests/test_specs_attach_pr.py tests/test_handback_rerun.py tests/test_handback_webhook.py tests/test_tfactory_routes_tasks.py tests/test_mcp_stdio_spec_tasks.py tests/test_tasks_correlation_issue.py apps/web-server/tests`
    Deps: 1
@@ -238,14 +247,18 @@ worktree). No `coders:`.
    "gen_functional")` (mismatch or unreadable record: raise
    `VerifyWorkspacePackError`, no Job) and fills the field from
    `job_env(spec_dir)` (`:1050`).
-   `verify_workspace.restore_spec_from_workspace` (`:483-500`): right after
-   the archive is unpacked and its push-back marker accepted, before
-   `_archived_terminal_status`, run `check(src, record_of=spec_dir)`; on a
-   mismatch or unreadable record set `status: triager_failed`, `phase:
-   identity_mismatch`, `identity_error` in `src/status.json` (the temporary
-   copy, written with `write_json_atomic`, keeping `updated_at`). The existing
-   copy then restores the failure under its lock and ownership check, before
-   the sentinel. Do not call `write_status_patch` or `halt` there. Tests: unreadable record submits no Job; a restored
+   `verify_workspace.restore_spec_from_workspace` (`:483-520`): only for an
+   archive every existing check has accepted (marker, and
+   `_archived_terminal_status` where it is required today, both on the
+   unchanged status), and inside the lock after `current()`, just before
+   `_copy_spec_tree`, run `check(src, record_of=spec_dir)`; on a mismatch or
+   unreadable record set `status: triager_failed`, `phase:
+   identity_mismatch`, `identity_error` both in `src/status.json` (the
+   temporary copy, written with `write_json_atomic`, keeping `updated_at`) and
+   in the `status` passed to `stage_completion`. The copy then restores the
+   failure before the sentinel. Do not call `write_status_patch` or `halt`
+   there. Tests: a nonterminal archive with a disagreeing file is still
+   rejected and leaves a live evidence file untouched; unreadable record submits no Job; a restored
    disagreeing file leaves status `triager_failed`, `identity_mismatch`, and
    no success outcome, with publication on (one event, a failure) and off (no
    event); the same when writing the sentinel raises; a restore that lost
@@ -321,3 +334,7 @@ three and also confirmed the round 3 F1 rejection.
 - codex r5 F2 [blocker] that halt would also send its own completion and could patch a run the restore no longer owns => fixed (step 6)
 - codex r5 F3 [blocker] the Triager re-check missed the `triaged_empty` path => fixed (D5, step 4)
 - codex r5 F4 [blocker] a demo script could inherit a record left under its fixed ids => fixed (D9, step 2)
+- codex r6: 3 findings
+- codex r6 F1 [blocker] marking the archive failed before validation would let a nonterminal archive be restored => fixed (step 6)
+- codex r6 F2 [blocker] record and file were written by separate steps, so an attach and an advance could lose each other's fields => fixed (D7, steps 1 and 5)
+- codex r6 F3 the demo guard was checked for syntax only => fixed (step 2)

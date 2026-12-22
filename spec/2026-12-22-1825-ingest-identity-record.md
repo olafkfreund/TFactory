@@ -97,8 +97,9 @@ identity.
   (after its existing origin check) and refuses a different one; the
   fix-branch advance sets `source_sha`, `source_branch` and, where the record
   has one, `branch` (today the Triager prefers `branch`, so a fix on another
-  branch would be pushed to the old one). Both update the record first, under
-  the spec's `worker_ref_lock`, keeping the replaced values as superseded.
+  branch would be pushed to the old one). Both go through one
+  call that, under the spec's `worker_ref_lock`, updates the record first,
+  keeping the replaced values as superseded, then merges the file.
 - **D8. Push and comment target.** The git writer, immediately before its
   network fetch and again immediately before its push, compares every fetch
   and push URL of the checkout's `origin` (with `insteadOf` applied) with
