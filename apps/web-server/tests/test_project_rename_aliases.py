@@ -6,13 +6,16 @@ neither an old name, a removed id nor an alias can reach another project.
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 for _root in (
     Path(__file__).resolve().parents[1],
@@ -23,13 +26,14 @@ for _root in (
 
 from server.routes import project_authz, projects, specs, tfactory_tasks  # noqa: E402
 
+Write = Callable[..., Path]
 GONE = "11111111-1111-4111-8111-111111111111"
 A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 
 @pytest.fixture
-def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Write:
     """A real ``projects.json`` in ``tmp_path``; returns a writer for it."""
     file = tmp_path / "projects.json"
     monkeypatch.setattr(projects, "get_projects_file", lambda: file)
@@ -37,9 +41,9 @@ def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
 
     def write(**records: dict[str, Any]) -> Path:
-        data = {}
-        for pid, record in records.items():
-            pid = {"a": A, "b": B}.get(pid, pid)
+        data: dict[str, dict[str, Any]] = {}
+        for key, record in records.items():
+            pid = {"a": A, "b": B}.get(key, key)
             path = tmp_path / f"repo-{len(data)}"
             path.mkdir(exist_ok=True)
             data[pid] = {"path": str(path), **record}
@@ -49,13 +53,20 @@ def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     return write
 
 
-def _stored() -> dict[str, dict]:
+def _body(**fields: Any) -> projects.ProjectCreate:
+    return projects.ProjectCreate.model_validate(fields)
+
+
+def _stored() -> dict[str, dict[str, Any]]:
     return projects.load_projects()
 
 
-async def _put(pid: str, name: str | None = None, path: str | None = None) -> dict:
-    body = projects.ProjectCreate(path=path or _stored()[pid]["path"], name=name)
-    return await projects.update_project(pid, body)
+async def _put(
+    pid: str, name: str | None = None, path: str | None = None
+) -> dict[str, Any]:
+    body = _body(path=path or _stored()[pid]["path"], name=name)
+    updated: dict[str, Any] = await projects.update_project(pid, body)
+    return updated
 
 
 def _ingest_request(ref: str, **extra: Any) -> specs.SpecIngestRequest:
@@ -72,13 +83,13 @@ def ingest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Stub the clone and the workspace, recording what each was asked for."""
     seen = SimpleNamespace(clones=[], workspaces=[])
 
-    async def clone(*, git_url: str, branch: Any, credential: Any) -> Path:
+    async def clone(*, git_url: str, **_: Any) -> Path:
         seen.clones.append(git_url)
         path = tmp_path / "clone"
         (path / ".git").mkdir(parents=True, exist_ok=True)
         return path
 
-    def workspace(**kw: Any) -> dict:
+    def workspace(**kw: Any) -> dict[str, str]:
         seen.workspaces.append(kw["project_id"])
         return {"spec_dir": str(tmp_path)}
 
@@ -96,7 +107,7 @@ async def _refused(call: Any, status_code: int) -> str:
     with pytest.raises(HTTPException) as exc:
         await call
     assert exc.value.status_code == status_code
-    return exc.value.detail
+    return str(exc.value.detail)
 
 
 # -- resolver ----------------------------------------------------------------
@@ -113,7 +124,7 @@ def test_an_id_shaped_reference_is_never_a_name_or_alias(ref: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rename_keeps_the_old_name_and_can_be_undone(registry) -> None:
+async def test_rename_keeps_the_old_name_and_can_be_undone(registry: Write) -> None:
     registry(a={"name": "owner-repo"})
 
     response = await _put(A, "repo")
@@ -127,7 +138,9 @@ async def test_rename_keeps_the_old_name_and_can_be_undone(registry) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unnamed_record_keeps_its_old_basename(registry, tmp_path) -> None:
+async def test_unnamed_record_keeps_its_old_basename(
+    registry: Write, tmp_path: Path
+) -> None:
     registry(a={})
     old = Path(_stored()[A]["path"]).name
     (tmp_path / "moved").mkdir()
@@ -141,7 +154,7 @@ async def test_unnamed_record_keeps_its_old_basename(registry, tmp_path) -> None
 @pytest.mark.parametrize(
     "name", ["Taken Name", "taken-name", "old-name", "OLD name", B + "!"]
 )
-async def test_rename_to_a_name_in_use_is_409(registry, name: str) -> None:
+async def test_rename_to_a_name_in_use_is_409(registry: Write, name: str) -> None:
     file = registry(
         a={"name": "mine", "org_id": "one"},
         b={"name": "Taken Name", "aliases": ["old-name"], "org_id": "two"},
@@ -156,7 +169,7 @@ async def test_rename_to_a_name_in_use_is_409(registry, name: str) -> None:
 
 @pytest.mark.asyncio
 async def test_path_change_cannot_give_an_unnamed_record_an_old_name(
-    registry, tmp_path
+    registry: Write, tmp_path: Path
 ) -> None:
     file = registry(a={}, b={"name": "x", "aliases": ["moved"]})
     (tmp_path / "moved").mkdir()
@@ -170,11 +183,11 @@ async def test_path_change_cannot_give_an_unnamed_record_an_old_name(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["old-name", "Old Name"])
 async def test_registration_cannot_take_an_old_name(
-    registry, tmp_path, name: str
+    registry: Write, tmp_path: Path, name: str
 ) -> None:
     file = registry(b={"name": "x", "aliases": ["old-name"]})
     before = file.read_bytes()
-    body = projects.ProjectCreate(path=str(tmp_path / "new"), name=name)
+    body = _body(path=str(tmp_path / "new"), name=name)
 
     detail = await _refused(projects.create_project(body), 409)
 
@@ -183,9 +196,9 @@ async def test_registration_cannot_take_an_old_name(
 
 
 @pytest.mark.asyncio
-async def test_an_id_shaped_name_is_refused(registry, tmp_path) -> None:
+async def test_an_id_shaped_name_is_refused(registry: Write, tmp_path: Path) -> None:
     registry(a={"name": "mine"})
-    body = projects.ProjectCreate(path=str(tmp_path / "new"), name=GONE)
+    body = _body(path=str(tmp_path / "new"), name=GONE)
 
     await _refused(projects.create_project(body), 400)
     await _refused(_put(A, GONE), 400)
@@ -193,22 +206,20 @@ async def test_an_id_shaped_name_is_refused(registry, tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_writers_hold_the_registry_lock_while_saving(
-    registry, tmp_path, monkeypatch
+    registry: Write, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry(a={"name": "mine"})
     held: list[bool] = []
     save = projects.save_projects
 
-    def checking_save(data: dict) -> None:
+    def checking_save(data: dict[str, dict[str, Any]]) -> None:
         held.append(projects.registry_lock.locked())
         save(data)
 
     monkeypatch.setattr(projects, "save_projects", checking_save)
 
     await _put(A, "other")
-    await projects.create_project(
-        projects.ProjectCreate(path=str(tmp_path / "new"), name="new")
-    )
+    await projects.create_project(_body(path=str(tmp_path / "new"), name="new"))
 
     assert held[:2] == [True, True]
 
@@ -217,7 +228,9 @@ async def test_writers_hold_the_registry_lock_while_saving(
 
 
 @pytest.mark.asyncio
-async def test_ingest_by_the_old_name_reuses_the_project(registry, ingest) -> None:
+async def test_ingest_by_the_old_name_reuses_the_project(
+    registry: Write, ingest: SimpleNamespace
+) -> None:
     registry(a={"name": "owner-repo"})
     await _put(A, "repo")
 
@@ -228,7 +241,9 @@ async def test_ingest_by_the_old_name_reuses_the_project(registry, ingest) -> No
 
 
 @pytest.mark.asyncio
-async def test_ingest_of_a_shared_name_registers_nothing(registry, ingest) -> None:
+async def test_ingest_of_a_shared_name_registers_nothing(
+    registry: Write, ingest: SimpleNamespace
+) -> None:
     file = registry(a={"name": "new", "aliases": ["shared"]}, b={"name": "shared"})
     before = file.read_bytes()
     request = _ingest_request("shared", git_url="https://github.com/o/repo.git")
@@ -243,7 +258,7 @@ async def test_ingest_of_a_shared_name_registers_nothing(registry, ingest) -> No
 
 @pytest.mark.asyncio
 async def test_ingest_of_a_removed_id_does_not_follow_an_alias(
-    registry, ingest
+    registry: Write, ingest: SimpleNamespace
 ) -> None:
     registry(b={"name": "x", "aliases": [GONE]})
 
@@ -253,7 +268,10 @@ async def test_ingest_of_a_removed_id_does_not_follow_an_alias(
 
 
 @pytest.mark.asyncio
-async def test_ingest_of_an_unknown_id_stores_no_alias(registry, ingest) -> None:
+@pytest.mark.usefixtures("ingest")
+async def test_ingest_of_an_unknown_id_stores_no_alias(
+    registry: Write,
+) -> None:
     registry()
 
     await specs.ingest_spec(
@@ -264,14 +282,15 @@ async def test_ingest_of_an_unknown_id_stores_no_alias(registry, ingest) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("ingest")
 async def test_fork_of_a_renamed_project_gets_a_suffixed_name(
-    registry, ingest, monkeypatch
+    registry: Write, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry(a={"name": "new", "aliases": ["repo"]}, b={"name": "repo-2"})
     held: list[bool] = []
     save = projects.save_projects
 
-    def checking_save(data: dict) -> None:
+    def checking_save(data: dict[str, dict[str, Any]]) -> None:
         held.append(projects.registry_lock.locked())
         save(data)
 
@@ -288,9 +307,8 @@ async def test_fork_of_a_renamed_project_gets_a_suffixed_name(
 
 
 @pytest.mark.asyncio
-async def test_ingest_stores_no_alias_spelled_like_an_old_name(
-    registry, ingest
-) -> None:
+@pytest.mark.usefixtures("ingest")
+async def test_ingest_stores_no_alias_spelled_like_an_old_name(registry: Write) -> None:
     registry(a={"name": "new", "aliases": ["owner-repo"]})
 
     await specs.ingest_spec(
@@ -302,7 +320,10 @@ async def test_ingest_stores_no_alias_spelled_like_an_old_name(
 
 
 @pytest.mark.asyncio
-async def test_ingest_of_an_id_shaped_repository_is_refused(registry, ingest) -> None:
+@pytest.mark.usefixtures("ingest")
+async def test_ingest_of_an_id_shaped_repository_is_refused(
+    registry: Write,
+) -> None:
     file = registry()
     before = file.read_bytes()
     request = _ingest_request("sender", git_url=f"https://github.com/o/{GONE}.git")
@@ -316,7 +337,9 @@ async def test_ingest_of_an_id_shaped_repository_is_refused(registry, ingest) ->
 
 
 @pytest.fixture
-def only_b_visible(registry, tmp_path, monkeypatch) -> None:
+def only_b_visible(
+    registry: Write, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry(a={"name": "new", "aliases": ["shared"]}, b={"name": "shared"})
     for pid in (A, B):
         spec_dir = tmp_path / "workspaces" / pid / "specs" / "s1"
@@ -329,7 +352,8 @@ def only_b_visible(registry, tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("ref", ["shared", "unknown", A])
-def test_task_list_refuses_like_an_unknown_name(only_b_visible, ref: str) -> None:
+@pytest.mark.usefixtures("only_b_visible")
+def test_task_list_refuses_like_an_unknown_name(ref: str) -> None:
     with pytest.raises(HTTPException) as exc:
         tfactory_tasks.list_tasks(visible={B}, project_id=ref)
     assert (exc.value.status_code, exc.value.detail) == (404, "Project not found")
@@ -337,9 +361,8 @@ def test_task_list_refuses_like_an_unknown_name(only_b_visible, ref: str) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ref", ["shared", "unknown", A])
-async def test_task_route_refuses_like_an_unknown_name(
-    only_b_visible, ref: str
-) -> None:
+@pytest.mark.usefixtures("only_b_visible")
+async def test_task_route_refuses_like_an_unknown_name(ref: str) -> None:
     request = SimpleNamespace(state=SimpleNamespace(user={}), query_params={})
 
     detail = await _refused(
@@ -350,13 +373,10 @@ async def test_task_route_refuses_like_an_unknown_name(
 
 
 @pytest.mark.parametrize("ref", ["shared", "unknown", A])
+@pytest.mark.usefixtures("only_b_visible")
 def test_log_websocket_refuses_like_an_unknown_name(
-    only_b_visible, monkeypatch, ref: str
+    monkeypatch: pytest.MonkeyPatch, ref: str
 ) -> None:
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from starlette.websockets import WebSocketDisconnect
-
     monkeypatch.setattr(
         tfactory_tasks, "authenticate_websocket", AsyncMock(return_value={})
     )
@@ -364,8 +384,10 @@ def test_log_websocket_refuses_like_an_unknown_name(
     app.include_router(tfactory_tasks.router, prefix="/api/tfactory/tasks")
     url = f"/api/tfactory/tasks/s1/logs/stream?project_id={ref}"
 
-    with pytest.raises(WebSocketDisconnect) as closed:
-        with TestClient(app).websocket_connect(url) as websocket:
-            websocket.receive_text()
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        TestClient(app).websocket_connect(url) as websocket,
+    ):
+        websocket.receive_text()
 
     assert (closed.value.code, closed.value.reason) == (4404, "Project not found")

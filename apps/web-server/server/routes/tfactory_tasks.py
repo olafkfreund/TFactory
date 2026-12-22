@@ -352,11 +352,6 @@ def list_tasks(
     "default") are returned; off = unchanged (all rows).
     """
     projects = _load_projects()
-    allowed = (
-        projects
-        if visible is None
-        else {pid: data for pid, data in projects.items() if pid in visible}
-    )
     resolved_id = resolve_project_id(project_id, projects) if project_id else None
     if project_id and (
         resolved_id is None or (visible is not None and resolved_id not in visible)

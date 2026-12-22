@@ -247,17 +247,20 @@ def slug_key(value: str) -> str:
     return name_slug(value) or value
 
 
-def alias_slugs(records: dict[str, dict]) -> set[str]:
+def alias_slugs(records: dict[str, dict[str, Any]]) -> set[str]:
     """Every old name in the registry; none of them is ever issued again."""
     return {slug_key(a) for r in records.values() for a in r.get("aliases") or ()}
 
 
-def _record_name(record: dict) -> str:
-    return record.get("name") or Path(record.get("path") or "").name
+def _record_name(record: dict[str, Any]) -> str:
+    return str(record.get("name") or Path(record.get("path") or "").name)
 
 
 def _rename(
-    records: dict[str, dict], project_id: str, old_name: str, name: str | None
+    records: dict[str, dict[str, Any]],
+    project_id: str,
+    old_name: str,
+    name: str | None,
 ) -> None:
     """Keep ``old_name`` as an alias; refuse a new name that is in use (#1660)."""
     record = records[project_id]

@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
+from itertools import count
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
@@ -244,7 +245,6 @@ async def _clone_and_register_project(  # noqa: PLR0913
     Idempotent: an existing registration of the cloned path is reused.
     """
     from datetime import datetime
-    from itertools import count
     from pathlib import Path
     from uuid import uuid4
 

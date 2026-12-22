@@ -227,7 +227,7 @@ def test_status_json_naming_another_task_is_not_returned(
 # -- #1660: aliases, and one resolution per request ----------------------------
 
 
-def _client(ex: ModuleType, access: Any) -> Any:
+def _client(ex: ModuleType, access: Any) -> tuple[FastAPI, Any]:
     app = FastAPI()
     app.include_router(ex.router, prefix="/api/tasks")
     app.dependency_overrides[ex.get_db] = lambda: None
@@ -244,6 +244,7 @@ def test_old_name_is_authorized_as_and_reads_the_renamed_project(
     with patched, patch.object(ex, "load_projects", return_value=registry):
         body = TestClient(app).get("/api/tasks/old:s1/status").json()
     assert (body["phase"], body["task_id"]) == ("mine", "old:s1")
+    assert access.await_args is not None
     assert access.await_args.args[0] == "uuid-1:s1"
     svc.is_running.assert_called_once_with("uuid-1:s1")
 
@@ -264,7 +265,7 @@ def test_removing_the_project_during_authorization_reads_no_other(
 ) -> None:
     _spec(tmp_path, "uuid-1", "s1", status="generating", phase="authorized")
     _spec(tmp_path, "uuid-2", "s1", status="generating", phase="other")
-    registry: dict = {"uuid-1": {}, "uuid-2": {}}
+    registry: dict[str, Any] = {"uuid-1": {}, "uuid-2": {}}
 
     async def access(*_a: Any) -> None:
         del registry["uuid-1"]
