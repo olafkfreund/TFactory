@@ -39,6 +39,7 @@ shouldn't be able to drive itself recursively.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import importlib
 import json
@@ -47,7 +48,8 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -638,13 +640,30 @@ def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
         worktree.parent.mkdir(parents=True, exist_ok=True)
         # The handback route's guard is check-then-act; without this a second
         # call could clear the first call's staging tree mid-swap (#1788).
-        with worktree.with_name(worktree.name + ".lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with _spec_worktree_lock(worktree):
             return _replace_spec_worktree(
                 _git, base_clone, worktree, branch, spec_id, sha
             )
     except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
         return f"ref {branch!r} worktree error: {exc}", ""
+
+
+@contextlib.contextmanager
+def _spec_worktree_lock(worktree: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """Hold the per-spec lock ``<worktree>.lock`` (#1788) for the ``with`` body.
+
+    Yields ``True`` once the lock is held. With ``blocking=False`` it yields
+    ``False`` at once when another holder has it; the caller must then leave
+    the spec's worktree paths alone (#1793)."""
+    with worktree.with_name(worktree.name + ".lock").open("w") as lock:
+        try:
+            fcntl.flock(
+                lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+            held = True
+        except BlockingIOError:
+            held = False
+        yield held
 
 
 def _clear_worktree_path(
@@ -661,6 +680,19 @@ def _clear_worktree_path(
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _park_residue(worktree: Path) -> None:
+    """Move a partly deleted tree out of the way, under ``.worktree.stale``. Raises OSError."""
+    stale = worktree.with_name(worktree.name + ".stale")
+    try:
+        worktree.rename(stale)
+    except OSError:
+        # .stale still holds residue an earlier call could not delete: park this
+        # residue inside it, so the path is never a gutted directory (#1804).
+        if stale.is_symlink() or not stale.is_dir():
+            raise
+        worktree.rename(tempfile.mkdtemp(prefix="residue-", dir=stale))
+
+
 def _swap_in_staged(
     git: Callable[..., subprocess.CompletedProcess[str]],
     worktree: Path,
@@ -673,7 +705,7 @@ def _swap_in_staged(
         # A partial delete (read-only cache dirs): park the residue so the path
         # is never a gutted directory, and drop its registry entry.
         try:
-            worktree.rename(worktree.with_name(worktree.name + ".stale"))
+            _park_residue(worktree)
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
         git("worktree", "prune")
