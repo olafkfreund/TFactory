@@ -2066,8 +2066,11 @@ async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
         )
         assert result is not None
         # Checked by the caller: what dispatch left of the last attempt's restore.
-        left = [n for n in (vw.RESTORED_SENTINEL, vw._RESTORE_ATTEMPTS)
-                if (spec / n).exists()]
+        left = [
+            n
+            for n in (vw.RESTORED_SENTINEL, vw._RESTORE_ATTEMPTS)
+            if (spec / n).exists()
+        ]
         env = {e["name"]: e.get("value") for e in _env_of(apply.calls[-1][1])}
         assert env["TFACTORY_DISPATCH_ID"] == result.worker_ref["dispatch_id"]
         monkeypatch.setenv("TFACTORY_DISPATCH_ID", env["TFACTORY_DISPATCH_ID"])

@@ -1063,7 +1063,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # image (it imports the backend); only the lanes it spawns nix-develop.
         nix_develop=False,
         workspace_uri=workspace_uri,
-        dispatch_id=worker_ref["dispatch_id"],
+        dispatch_id=str(worker_ref["dispatch_id"]),
     )
     manifest = build_verify_job_manifest(cfg)
     _log.info(
