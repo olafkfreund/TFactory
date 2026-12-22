@@ -39,6 +39,8 @@ shouldn't be able to drive itself recursively.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import importlib
 import json
 import logging
@@ -46,6 +48,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -526,19 +530,49 @@ def _format_json(data: Any) -> dict[str, Any]:
 
 # A branch, tag or commit sha (#1404); no leading "-", no ":" or whitespace.
 _REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./@+-]*")
+# A full 40-character lower-case git commit SHA (#1766).
+_SHA40_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def _add_spec_worktree(
+def _pin_spec_ref_to_sha(
+    git: Callable[..., subprocess.CompletedProcess[str]],
+    sha: str,
+    branch: str,
+    spec_ref: str,
+    base_clone: Path,
+) -> tuple[str | None, str]:
+    """Verify ``sha`` exists in ``base_clone`` (fetching if absent) and pin ref."""
+    has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
+    if has_commit.returncode != 0:
+        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
+        has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
+    if has_commit.returncode != 0:
+        return (
+            f"commit {sha[:12]} for ref {branch!r} not found in {base_clone}",
+            "",
+        )
+    upd = git("update-ref", spec_ref, sha)
+    if upd.returncode != 0:
+        return (
+            f"git update-ref for {sha[:12]} failed: {upd.stderr.strip()[:200]}",
+            "",
+        )
+    return None, sha
+
+
+def _add_spec_worktree(  # noqa: PLR0913 - optional sha pin + git_env keyword
     base_clone: Path,
     worktree: Path,
     branch: str,
     spec_id: str,
     *,
+    sha: str | None = None,
     git_env: dict[str, str] | None = None,
 ) -> tuple[str | None, str]:
-    """Materialize ``branch`` as this spec's OWN git worktree at ``worktree`` off
-    the shared ``base_clone`` — so concurrent specs each get an independent HEAD
-    instead of racing the one shared clone's checkout (#742).
+    """Materialize ``branch`` (or a known commit ``sha``) as this spec's OWN git
+    worktree at ``worktree`` off the shared ``base_clone`` — so concurrent specs
+    each get an independent HEAD instead of racing the one shared clone's
+    checkout (#742).
 
     Replaces the old in-place ``git checkout --force FETCH_HEAD``, which moved the
     single shared clone's HEAD for every spec on the project — whichever spec ran
@@ -549,13 +583,31 @@ def _add_spec_worktree(
 
     The build branch is fetched into a PER-SPEC ref (``refs/tfactory/specs/<id>``)
     and the worktree is added from that ref — never from the shared ``FETCH_HEAD``,
-    which a concurrent ingest's fetch would repoint. That makes the checkout
-    race-free by construction, not merely race-detected.
+    which a concurrent ingest's fetch would repoint. When ``sha`` is given (#1766),
+    the commit is verified locally (fetching ``branch`` first if absent), the
+    per-spec ref is pinned to ``sha`` via ``git update-ref``, and the worktree is
+    still added from that per-spec ref. That makes the checkout race-free by
+    construction, not merely race-detected.
 
     Returns ``(warning, sha)``: warning ``None`` on success or a short string on
     failure. A non-``None`` warning is terminal at the caller — a named build
     branch that can't be materialized fails the spec loudly rather than verifying
-    whatever tree happens to be present (#96). sha is the worktree HEAD."""
+    whatever tree happens to be present (#96). sha is the worktree HEAD.
+
+    Replacing an existing worktree never removes it first (#1788): the new tree
+    is added and verified at ``<worktree>.next`` and only then swapped in, so a
+    failed checkout leaves the old tree for reruns and retries. One replacement
+    runs per spec at a time, under a lock on ``<worktree>.lock``."""
+
+    if sha is not None and (not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha)):
+        return (
+            f"invalid commit sha {sha!r}: expected 40 lower-case hex characters",
+            "",
+        )
+
+    # Both go to ``git -C <base_clone>``; a relative path would resolve there.
+    base_clone = base_clone.resolve()
+    worktree = worktree.resolve()
 
     # Run git hermetically: an explicit cwd (immune to a caller leaving the
     # process in a since-deleted directory) and a stripped env so an ambient
@@ -569,7 +621,7 @@ def _add_spec_worktree(
     }
     _git_env.update(git_env or {})
 
-    def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["git", "-C", str(cwd or base_clone), *args],
             capture_output=True,
@@ -585,51 +637,179 @@ def _add_spec_worktree(
                 f"ref {branch!r} requested but {base_clone} is not a git repo",
                 "",
             )
-        # Fetch the build branch into a ref scoped to THIS spec, so no two specs
-        # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
-        # resolve it to the pinned sha the worktree will be added from.
-        spec_ref = f"refs/tfactory/specs/{spec_id}"
-        fetch = _git("fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}")
-        # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
-        rp = (
-            _git("rev-parse", f"{spec_ref}^{{commit}}")
-            if fetch.returncode == 0
-            else fetch
-        )
-        if fetch.returncode != 0 or rp.returncode != 0:
-            err = (fetch if fetch.returncode != 0 else rp).stderr.strip()[:200]
-            return f"git fetch/resolve of {branch} failed: {err}", ""
-        target_sha = rp.stdout.strip()
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        # The handback route's guard is check-then-act; without this a second
+        # call could clear the first call's staging tree mid-swap (#1788).
+        with _spec_worktree_lock(worktree):
+            return _replace_spec_worktree(
+                _git, base_clone, worktree, branch, spec_id, sha
+            )
+    except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
+        return f"ref {branch!r} worktree error: {exc}", ""
+
+
+@contextlib.contextmanager
+def _spec_worktree_lock(worktree: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """Hold the per-spec lock ``<worktree>.lock`` (#1788) for the ``with`` body.
+
+    Yields ``True`` once the lock is held. With ``blocking=False`` it yields
+    ``False`` at once when another holder has it; the caller must then leave
+    the spec's worktree paths alone (#1793)."""
+    with worktree.with_name(worktree.name + ".lock").open("w") as lock:
+        try:
+            fcntl.flock(
+                lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+            held = True
+        except BlockingIOError:
+            held = False
+        yield held
+
+
+def _clear_worktree_path(
+    git: Callable[..., subprocess.CompletedProcess[str]], path: Path
+) -> None:
+    """Remove the worktree at ``path`` and its registry entry, best effort.
+
+    The unlock and the double force also drop an entry that a process killed
+    during ``git worktree add`` left locked ("initializing"); a plain
+    ``remove --force`` and ``prune`` both skip it (#1788)."""
+    git("worktree", "unlock", str(path))
+    git("worktree", "remove", "-f", "-f", str(path))
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _park_residue(worktree: Path) -> None:
+    """Move a partly deleted tree out of the way, under ``.worktree.stale``. Raises OSError."""
+    stale = worktree.with_name(worktree.name + ".stale")
+    try:
+        worktree.rename(stale)
+    except OSError:
+        # .stale still holds residue an earlier call could not delete: park this
+        # residue inside it, so the path is never a gutted directory (#1804).
+        if stale.is_symlink() or not stale.is_dir():
+            raise
+        worktree.rename(tempfile.mkdtemp(prefix="residue-", dir=stale))
+
+
+def _swap_in_staged(
+    git: Callable[..., subprocess.CompletedProcess[str]],
+    worktree: Path,
+    staged: Path,
+    branch: str,
+) -> str | None:
+    """Replace ``worktree`` with the verified tree at ``staged``; a warning on failure."""
+    _clear_worktree_path(git, worktree)
+    if worktree.exists():
+        # A partial delete (read-only cache dirs): park the residue so the path
+        # is never a gutted directory, and drop its registry entry.
+        try:
+            _park_residue(worktree)
+        except OSError as exc:
+            return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
+        git("worktree", "prune")
+    move = git("worktree", "move", str(staged), str(worktree))
+    if move.returncode != 0:
+        return f"git worktree move for {branch} failed: {move.stderr.strip()[:200]}"
+    return None
+
+
+def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same inputs
+    git: Callable[..., subprocess.CompletedProcess[str]],
+    base_clone: Path,
+    worktree: Path,
+    branch: str,
+    spec_id: str,
+    sha: str | None,
+) -> tuple[str | None, str]:
+    """The body of :func:`_add_spec_worktree`, run under the per-spec lock."""
+    # Scope the ref to THIS spec, so no two specs share FETCH_HEAD.
+    spec_ref = f"refs/tfactory/specs/{spec_id}"
+    staged = worktree.with_name(worktree.name + ".next")
+    stale = worktree.with_name(worktree.name + ".stale")
+    replacing = worktree.exists()
+    old_head = ""
+    if (worktree / ".git").is_file():
+        old = git("rev-parse", "HEAD", cwd=worktree)
+        old_head = old.stdout.strip() if old.returncode == 0 else ""
+    wrote_ref = False
+
+    def _failure(warning: str) -> tuple[str, str]:
+        try:
+            if replacing:
+                _clear_worktree_path(git, staged)
+            if wrote_ref:
+                # The kept tree is still on its old commit: put the ref back
+                # there. With no tree left, drop the ref.
+                keep = bool(old_head) and worktree.is_dir()
+                undo = git(
+                    "update-ref", *([spec_ref, old_head] if keep else ["-d", spec_ref])
+                )
+                if undo.returncode != 0:
+                    warning += (
+                        f"; per-spec ref not removed: {undo.stderr.strip()[:200]}"
+                    )
+        except Exception as exc:  # noqa: BLE001 — cleanup must preserve the failure warning
+            warning += f"; per-spec ref not removed: {str(exc)[:200]}"
+        return warning, ""
+
+    try:
+        warn: str | None = None
+        if sha is not None:
+            warn, target_sha = _pin_spec_ref_to_sha(
+                git, sha, branch, spec_ref, base_clone
+            )
+            wrote_ref = warn is None
+        else:
+            # Fetch the build branch into a ref scoped to THIS spec, so no two specs
+            # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
+            # resolve it to the pinned sha the worktree will be added from.
+            fetch = git(
+                "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+            )
+            wrote_ref = fetch.returncode == 0
+            # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
+            rp = git("rev-parse", f"{spec_ref}^{{commit}}") if wrote_ref else fetch
+            if rp.returncode != 0:
+                err = rp.stderr.strip()[:200]
+                warn = f"git fetch/resolve of {branch} failed: {err}"
+                target_sha = ""
+            else:
+                target_sha = rp.stdout.strip()
+        if warn is not None:
+            return _failure(warn)
 
         # Reap worktree registry entries whose dirs are gone (crash leaks), then
-        # clear any stale worktree already at this path (rerun / retry).
-        _git("worktree", "prune")
-        if worktree.exists():
-            _git("worktree", "remove", "--force", str(worktree))
-            if worktree.exists():
-                shutil.rmtree(worktree, ignore_errors=True)
-        worktree.parent.mkdir(parents=True, exist_ok=True)
+        # clear what a killed process or a partial delete left behind. An
+        # existing worktree stays until the new one is verified (#1788).
+        git("worktree", "prune")
+        target = staged if replacing else worktree
+        for leftover in {staged, stale, target}:
+            _clear_worktree_path(git, leftover)
 
-        add = _git("worktree", "add", "--detach", "--force", str(worktree), spec_ref)
+        add = git("worktree", "add", "--detach", "--force", str(target), spec_ref)
         if add.returncode != 0:
-            return (
-                f"git worktree add for {branch} failed: {add.stderr.strip()[:200]}",
-                "",
+            return _failure(
+                f"git worktree add for {branch} failed: {add.stderr.strip()[:200]}"
             )
 
-        head = _git("rev-parse", "HEAD", cwd=worktree)
+        head = git("rev-parse", "HEAD", cwd=target)
         head_sha = head.stdout.strip()
         # The worktree must sit exactly on the commit we pinned; anything else
         # means the add didn't land what we fetched — refuse it.
         if head.returncode != 0 or head_sha != target_sha:
-            return (
+            return _failure(
                 f"ref {branch!r} worktree not verified: HEAD "
-                f"{head_sha[:12] or '?'} != fetched {target_sha[:12] or '?'} (#742)",
-                "",
+                f"{head_sha[:12] or '?'} != fetched {target_sha[:12] or '?'} (#742)"
             )
+        if replacing:
+            swap_warning = _swap_in_staged(git, worktree, staged, branch)
+            if swap_warning is not None:
+                return _failure(swap_warning)
         return None, head_sha
     except Exception as exc:  # noqa: BLE001 — worktree setup must never break ingest
-        return f"ref {branch!r} worktree error: {exc}", ""
+        return _failure(f"ref {branch!r} worktree error: {exc}")
 
 
 def _default_branch(
@@ -1037,6 +1217,38 @@ def create_spec_ingest_workspace(
     }
 
 
+def _pin_handover_worktree(
+    spec_dir: Path,
+    project_entry: dict[str, Any],
+    branch: str,
+    spec_id: str,
+    sha_at_handover: str | None,
+) -> tuple[str | None, Path]:
+    """Pin the handover worktree to ``sha_at_handover`` and update ``source.json``."""
+    worktree = spec_dir / ".worktree"
+    if not sha_at_handover:
+        return (
+            f"could not resolve commit sha_at_handover for branch {branch!r}",
+            worktree,
+        )
+    base_clone = Path(project_entry.get("root_path", ".")).expanduser()
+    wt_warning, _wt_sha = _add_spec_worktree(
+        base_clone,
+        worktree,
+        branch,
+        spec_id,
+        sha=sha_at_handover,
+    )
+    if wt_warning is not None:
+        return wt_warning, worktree
+    source_path = spec_dir / "context" / "source.json"
+    source_data = json.loads(source_path.read_text(encoding="utf-8"))
+    source_data["source_sha"] = sha_at_handover
+    source_data["source_branch"] = branch
+    source_path.write_text(json.dumps(source_data, indent=2), encoding="utf-8")
+    return None, worktree
+
+
 # ---------------------------------------------------------------------------
 # Tool factory
 # ---------------------------------------------------------------------------
@@ -1179,7 +1391,14 @@ def create_task_control_tools() -> list:
         # we just created so a retry isn't blocked by the "already exists"
         # guard above.
         snapshot_warnings: list[str] = []
-        if snapshot_aifactory_spec is not None:
+        setup_err: str | None = None
+        worktree = spec_dir / ".worktree"
+        if snapshot_aifactory_spec is None:
+            setup_err = (
+                f"snapshotter not importable in this environment — cannot resolve "
+                f"commit for branch {branch!r}"
+            )
+        else:
             try:
                 snap = snapshot_aifactory_spec(
                     project_id=project_id,
@@ -1190,16 +1409,20 @@ def create_task_control_tools() -> list:
                     dest_spec_dir=spec_dir,
                 )
                 snapshot_warnings = list(snap.warnings)
+                setup_err, worktree = _pin_handover_worktree(
+                    spec_dir,
+                    project_entry,
+                    branch,
+                    spec_id,
+                    snap.sha_at_handover,
+                )
             except SnapshotError as exc:
-                # Roll back the partial workspace so the user can fix and retry.
-                import shutil as _shutil
+                setup_err = str(exc)
 
-                _shutil.rmtree(spec_dir, ignore_errors=True)
-                return _format_error(str(exc))
-        else:
-            snapshot_warnings.append(
-                "snapshotter not importable in this environment — context/ left empty"
-            )
+        if setup_err is not None:
+            # Roll back the partial workspace so the user can fix and retry.
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            return _format_error(setup_err)
 
         # task.md — agent-readable handover payload
         (spec_dir / "task.md").write_text(
@@ -1246,10 +1469,9 @@ def create_task_control_tools() -> list:
         try:
             from agents.planner import schedule_planner
 
-            project_root = project_entry.get("root_path", ".")
             task = schedule_planner(
                 spec_dir=spec_dir,
-                project_dir=Path(project_root).expanduser(),
+                project_dir=worktree,
                 mode="initial",
             )
             planner_scheduled = task is not None

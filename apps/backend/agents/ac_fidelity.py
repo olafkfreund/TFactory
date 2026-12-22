@@ -164,13 +164,14 @@ def build_ac_ledger(
             sid = s.get("id", "")
             v = _find_verdict(vby, sid) or _find_regen(regen, sid)
             if v:
-                tests.append(
-                    {
-                        "test_id": v.get("test_id"),
-                        "test_file": v.get("test_file"),
-                        "verdict": v.get("verdict"),
-                    }
-                )
+                test = {
+                    "test_id": v.get("test_id"),
+                    "test_file": v.get("test_file"),
+                    "verdict": v.get("verdict"),
+                }
+                if isinstance(v.get("red_proof"), dict):
+                    test["red_proof"] = v["red_proof"]
+                tests.append(test)
         status = _ac_status(tests, unverifiable=ac_id in unverifiable_ids)
         counts[status] = counts.get(status, 0) + 1
         entry = {"ac_id": ac_id, "text": text, "status": status, "tests": tests}

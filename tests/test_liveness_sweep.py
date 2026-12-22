@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -367,6 +369,176 @@ def test_gc_keeps_active_and_worktreeless(tmp_path: Path) -> None:
 
     assert reclaimed == []
     assert wt_gen.exists() and wt_eval.exists()
+
+
+def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+    )
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def _handover_base_clone(tmp_path: Path) -> tuple[Path, str]:
+    """A base clone with branch ``aifactory/1766``; returns it and that branch's sha."""
+    base_clone = tmp_path / "base-clone"
+    base_clone.mkdir()
+    for args in (
+        ("-c", "init.defaultBranch=main", "init", "-q"),
+        ("config", "user.email", "t@t"),
+        ("config", "user.name", "t"),
+    ):
+        assert _run_git(base_clone, *args).returncode == 0
+    (base_clone / "README.md").write_text("base\n")
+    assert _run_git(base_clone, "add", ".").returncode == 0
+    assert _run_git(base_clone, "commit", "-qm", "base").returncode == 0
+    assert _run_git(base_clone, "checkout", "-qb", "aifactory/1766").returncode == 0
+    (base_clone / "feature.txt").write_text("handover\n")
+    assert _run_git(base_clone, "add", ".").returncode == 0
+    assert _run_git(base_clone, "commit", "-qm", "handover").returncode == 0
+    handover_sha = _run_git(base_clone, "rev-parse", "HEAD").stdout.strip()
+    assert _run_git(base_clone, "checkout", "-q", "main").returncode == 0
+    return base_clone, handover_sha
+
+
+# ── side paths and the per-spec lock (#1793) ────────────────────────────────
+
+_SIDE_PATHS = (".worktree", ".worktree.next", ".worktree.stale")
+
+
+def _spec_with_paths(root: Path, spec: str, status: str, *names: str) -> Path:
+    d = _spec(root, "p1", spec, status=status, updated_at=_iso(_NOW))
+    for name in names:
+        (d / name).mkdir()
+        (d / name / "built.py").write_text("x = 1")
+    return d
+
+
+def test_gc_removes_side_paths_of_a_terminal_spec(tmp_path: Path) -> None:
+    from agents.liveness_sweep import gc_terminal_worktrees
+
+    sd = _spec_with_paths(tmp_path, "s-triaged", "triaged", *_SIDE_PATHS)
+
+    assert gc_terminal_worktrees(tmp_path) == [sd]
+    assert not any((sd / name).exists() for name in _SIDE_PATHS)
+    assert (sd / "status.json").exists()
+
+
+def test_gc_removes_a_lone_stale_dir(tmp_path: Path) -> None:
+    from agents.liveness_sweep import gc_terminal_worktrees
+
+    sd = _spec_with_paths(tmp_path, "s-failed", "failed", ".worktree.stale")
+
+    assert gc_terminal_worktrees(tmp_path) == [sd]
+    assert not (sd / ".worktree.stale").exists()
+
+
+def test_gc_skips_a_spec_whose_worktree_lock_is_held(tmp_path: Path) -> None:
+    """A replacement in progress holds .worktree.lock: the sweep leaves the spec
+    for a later run, and releases the lock it takes itself."""
+    from agents.liveness_sweep import gc_terminal_worktrees
+
+    names = (".worktree", ".worktree.stale")
+    sd = _spec_with_paths(tmp_path, "s-busy", "triaged", *names)
+
+    with (sd / ".worktree.lock").open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        assert gc_terminal_worktrees(tmp_path) == []
+        assert all((sd / name).is_dir() for name in names)
+
+    assert gc_terminal_worktrees(tmp_path) == [sd]
+    assert not any((sd / name).exists() for name in names)
+    with (sd / ".worktree.lock").open("w") as again:
+        fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if still held
+
+
+def test_gc_keeps_side_paths_of_an_active_spec(tmp_path: Path) -> None:
+    from agents.liveness_sweep import gc_terminal_worktrees
+
+    sd = _spec_with_paths(tmp_path, "s-gen", "generating", *_SIDE_PATHS)
+
+    assert gc_terminal_worktrees(tmp_path) == []
+    assert all((sd / name).is_dir() for name in _SIDE_PATHS)
+
+
+def test_gc_removes_registered_worktrees_and_their_registry_entries(
+    tmp_path: Path,
+) -> None:
+    """Real git: .worktree and a staging tree left locked by a killed
+    ``worktree add`` are removed together with their registry entries."""
+    from agents.liveness_sweep import gc_terminal_worktrees
+    from agents.tools_pkg.tools.task_control import _add_spec_worktree
+
+    base_clone, sha = _handover_base_clone(tmp_path)
+    ws_root = tmp_path / "tfactory"
+    sd = _spec(ws_root, "p1", "side-1793", status="triaged", updated_at=_iso(_NOW))
+    warning, _ = _add_spec_worktree(
+        base_clone, sd / ".worktree", "aifactory/1766", "side-1793", sha=sha
+    )
+    assert warning is None
+    staged = sd / ".worktree.next"
+    added = _run_git(base_clone, "worktree", "add", "--detach", str(staged), sha)
+    assert added.returncode == 0, added.stderr
+    locked = _run_git(
+        base_clone, "worktree", "lock", "--reason", "initializing", str(staged)
+    )
+    assert locked.returncode == 0, locked.stderr
+
+    assert gc_terminal_worktrees(ws_root) == [sd]
+
+    assert not (sd / ".worktree").exists()
+    assert not staged.exists()
+    ref = "refs/tfactory/specs/side-1793"
+    assert _run_git(base_clone, "show-ref", "--verify", "--quiet", ref).returncode != 0
+    listing = _run_git(base_clone, "worktree", "list", "--porcelain").stdout
+    assert sum(line.startswith("worktree ") for line in listing.splitlines()) == 1
+
+
+def test_gc_removes_handover_worktree_and_deletes_spec_ref(tmp_path: Path) -> None:
+    """O5 (#1766): a terminal spec whose .worktree was created via
+    _add_spec_worktree(..., sha=...) is reclaimed and its per-spec ref deleted."""
+    from agents.liveness_sweep import gc_terminal_worktrees
+    from agents.tools_pkg.tools.task_control import _add_spec_worktree
+
+    base_clone, handover_sha = _handover_base_clone(tmp_path)
+
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return _run_git(cwd, *args)
+
+    ws_root = tmp_path / "tfactory"
+    spec_dir = _spec(
+        ws_root, "p1", "handover-1766", status="triaged", updated_at=_iso(_NOW)
+    )
+    worktree = spec_dir / ".worktree"
+    warning, returned_sha = _add_spec_worktree(
+        base_clone, worktree, "aifactory/1766", "handover-1766", sha=handover_sha
+    )
+    assert warning is None
+    assert returned_sha == handover_sha
+    assert worktree.is_dir()
+    spec_ref = "refs/tfactory/specs/handover-1766"
+    assert _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode == 0
+
+    reclaimed = gc_terminal_worktrees(ws_root)
+
+    assert reclaimed == [spec_dir]
+    assert not worktree.exists()
+    assert (spec_dir / "status.json").exists()
+    assert _git(base_clone, "show-ref", "--verify", "--quiet", spec_ref).returncode != 0
 
 
 def test_unregistered_process_stamps_no_owner(

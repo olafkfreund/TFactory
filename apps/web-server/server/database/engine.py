@@ -14,6 +14,7 @@ from collections.abc import AsyncGenerator
 from pathlib import Path
 
 from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -23,8 +24,8 @@ from sqlalchemy.pool import NullPool
 
 from server.db_pool import pool_kwargs
 
-from .models import Base
 from ..paths import get_data_dir
+from .models import Base as Base
 
 logger = logging.getLogger(__name__)
 
@@ -251,20 +252,29 @@ async def init_db() -> None:
         async with async_session_factory() as session:
             from sqlalchemy import select
 
-            existing = await session.execute(select(User).where(User.id == "default"))
+            default_user = select(User).where(User.id == "default")
+            existing = await session.execute(default_user)
             if not existing.scalar_one_or_none():
-                session.add(
-                    User(
-                        id="default",
-                        email="default@localhost",
-                        name="Default User",
-                        password_hash="disabled",
-                        role="admin",
-                        is_active=True,
+                try:
+                    session.add(
+                        User(
+                            id="default",
+                            email="default@localhost",
+                            name="Default User",
+                            password_hash="disabled",
+                            role="admin",
+                            is_active=True,
+                        )
                     )
-                )
-                await session.commit()
-                logger.info("Created default user for auth-disabled mode")
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    existing = await session.execute(default_user)
+                    if existing.scalar_one_or_none() is None:
+                        raise
+                    logger.info("Another worker created the default user")
+                else:
+                    logger.info("Created default user for auth-disabled mode")
 
     logger.info("Database initialization complete")
 

@@ -101,6 +101,12 @@ on each verdict's `signals_summary.confidence` plus a run-level
 `confidence_summary` (`mean`, `accepted_mean`, `commit_readiness`). A golden
 corpus guards against scoring drift.
 
+### Red proof and test-change guard
+
+- **Red proof** (opt-in, `TFACTORY_RED_PROOF=1`): each generated Python unit test that passes on the candidate is also run against the merge-base with the base branch. Labels: `fails_before` (it failed on base with an assertion, so it demonstrates the change), `passes_on_nothing` (it also passes on base and proves nothing; the report says so) and `could_not_compare` (with a reason, for example a skip, an import error or a missing base ref). Only an assertion failure counts as red. It never changes accept, flag or reject.
+- **Test-change guard**: when AIFactory reports a correction, TFactory diffs the checkout against the handover commit. A change to a test file or test configuration needs a line `Test changed: <file> - <why>` in the correction message or a commit message; otherwise the task is marked stuck and not re-tested. Declared changes are listed in the triage report.
+- Limits: red proof covers the Python unit lane only; the guard sees nothing when the rerun checkout is not refreshed with the corrected branch.
+
 ## 6. Verification in the repo + Backstage
 
 - **Repo:** the Triager writes `findings/triage_report.{md,json}`, and

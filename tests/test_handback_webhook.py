@@ -9,11 +9,16 @@ Skipped automatically in venvs without FastAPI (see tests/conftest.py).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 # Make apps/web-server importable for `server.routes.handback`.
 _WEB_SERVER = Path(__file__).parent.parent / "apps" / "web-server"
@@ -21,6 +26,7 @@ if str(_WEB_SERVER) not in sys.path:
     sys.path.insert(0, str(_WEB_SERVER))
 
 from fastapi import HTTPException  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
 from server.routes import handback as hb  # noqa: E402
 
 SECRET = "s3cret"
@@ -283,3 +289,566 @@ async def test_wrong_token_is_401(tmp_path):
     with pytest.raises(HTTPException) as ei:
         await _call(token="not-the-secret")
     assert ei.value.status_code == 401
+
+
+# ── test-change guard (#1647) ────────────────────────────────────────────
+
+
+def _git_sut(path: Path) -> str:
+    def g(*a):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            cwd=path, check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+
+    path.mkdir()
+    g("init", "-q", "-b", "main")
+    (path / "tests").mkdir()
+    (path / "tests" / "test_x.py").write_text("def test_a():\n    assert 1\n")
+    g("add", "-A")
+    g("commit", "-q", "-m", "base")
+    sha = g("rev-parse", "HEAD")
+    (path / "tests" / "test_x.py").write_text("def test_a():\n    assert True\n")
+    return sha
+
+
+def _seed_git(root: Path) -> Path:
+    sha = _git_sut(root / "sut")
+    sd = _seed(root, source_extra={"source_sha": sha})
+    (sd / ".worktree").symlink_to(root / "sut")
+    return sd
+
+
+@pytest.mark.parametrize("extra_test", [None, b"test_\xff.py"])
+async def test_undeclared_test_edit_is_rejected(tmp_path, monkeypatch, extra_test):
+    sd = _seed_git(tmp_path)
+    import agents.handback.rerun as rr
+
+    expected = ["tests/test_x.py"]
+    if extra_test is not None:
+        (sd / ".worktree" / os.fsdecode(extra_test)).touch()
+        expected.insert(0, r"test_\udcff.py")
+    fired = []
+    monkeypatch.setattr(rr, "rerun_pipeline", lambda *a, **k: fired.append(1))
+    res = await _call()
+    assert res["action"] == "rejected"
+    assert json.loads(JSONResponse(res).body)["undeclared"] == expected
+    assert json.loads((sd / "status.json").read_text())["status"] == "stuck"
+    assert "correction_cycle" not in json.loads(
+        (sd / "context" / "source.json").read_text()
+    )
+    assert not fired
+
+
+async def test_declared_test_edit_retests(tmp_path):
+    _seed_git(tmp_path)
+    res = await _call(
+        correction_message="Test changed: tests/test_x.py - simplified assert"
+    )
+    assert res["action"] == "retest"
+
+
+async def test_guard_runs_off_loop_and_serializes_same_task(tmp_path, monkeypatch):
+    from agents.handback import change_guard
+
+    sd = _seed(tmp_path)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    scan_threads = []
+
+    def guard(*_):
+        scan_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(started.set)
+        if threading.get_ident() != loop_thread:
+            assert release.wait(5)
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(change_guard, "check_correction", guard)
+    first = asyncio.create_task(_call())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert scan_threads[0] != loop_thread
+        second = asyncio.create_task(_call())
+        await asyncio.sleep(0)
+        assert not second.done()
+    finally:
+        release.set()
+        result = await first
+
+    assert result["action"] == "retest"
+    assert (await second)["action"] == "already_running"
+    assert len(scan_threads) == 1
+    assert json.loads((sd / "status.json").read_text())["rerun_count"] == 1
+
+
+# ── #1767: advance per-spec worktree to fixer commit before rerun ─────────
+
+
+def _git_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+    )
+    return env
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", str(cwd), *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        check=False,
+    )
+
+
+def _seed_git_task(
+    tmp_path: Path,
+    *,
+    with_worktree: bool = True,
+    status: str = "triaged",
+    branch: str = "aifactory/1767",
+) -> tuple[Path, Path, str, str]:
+    """Create origin + base_clone (at A, then B pushed to origin), write
+    projects.json, seed the demo:001-login workspace and optional .worktree."""
+    from agents.tools_pkg.tools.task_control import _add_spec_worktree  # noqa: PLC0415
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    assert _git(origin, "-c", "init.defaultBranch=main", "init", "-q").returncode == 0
+    assert _git(origin, "config", "user.email", "t@t").returncode == 0
+    assert _git(origin, "config", "user.name", "t").returncode == 0
+    (origin / "README.md").write_text("base\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "base").returncode == 0
+
+    assert _git(origin, "checkout", "-qb", branch).returncode == 0
+    (origin / "app.txt").write_text("build A\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "initial build A").returncode == 0
+    sha_a = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    base_clone = tmp_path / "demo"
+    clone = subprocess.run(  # noqa: S603
+        ["git", "clone", "-q", str(origin), str(base_clone)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        check=False,
+    )
+    assert clone.returncode == 0, clone.stderr
+
+    # Add fixer commit B to origin after base_clone was cloned so the webhook
+    # path must fetch it from origin.
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "app.txt").write_text("fix B\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "fix commit B").returncode == 0
+    sha_b = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"projects": [{"id": "demo", "root_path": str(base_clone)}]}),
+        encoding="utf-8",
+    )
+
+    sd = _seed(
+        tmp_path,
+        status=status,
+        source_extra={"source_sha": sha_a, "source_branch": branch},
+    )
+    if with_worktree:
+        warn, landed = _add_spec_worktree(
+            base_clone, sd / ".worktree", branch, sd.name, sha=sha_a
+        )
+        assert warn is None, warn
+        assert landed == sha_a
+
+    return sd, base_clone, sha_a, sha_b
+
+
+async def test_retest_with_head_sha_advances_worktree_and_schedules_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O1/O2: valid head_sha + source_branch moves .worktree to B, updates
+    source.json and status.json fix_shas, and schedules Planner on .worktree."""
+    from agents import planner  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, base_clone, sha_a, sha_b = _seed_git_task(tmp_path, branch=branch)
+    clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
+
+    recorded: dict[str, object] = {}
+
+    def _fake_schedule_planner(
+        spec_dir: Path, project_dir: Path, mode: str = "initial"
+    ) -> object:
+        recorded["spec_dir"] = spec_dir
+        recorded["project_dir"] = project_dir
+        recorded["mode"] = mode
+        return object()
+
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
+    monkeypatch.setattr(planner, "schedule_planner", _fake_schedule_planner)
+
+    res = await _call(head_sha=f"  {sha_b.upper()}  ", source_branch=branch)
+
+    assert res["action"] == "retest"
+    assert res["cycle"] == 1
+    assert res["planner_scheduled"] is True
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
+    assert planner._head_sha(sd / ".worktree") == sha_b
+    assert planner._checkout_drift(sd, sd / ".worktree") is None
+    assert recorded["project_dir"] == sd / ".worktree"
+
+    source = json.loads((sd / "context" / "source.json").read_text(encoding="utf-8"))
+    assert source["source_sha"] == sha_b
+    assert source["source_branch"] == branch
+
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
+    assert status["status"] == "pending"
+    assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+async def test_unknown_head_sha_returns_409_and_keeps_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O3: an unknown 40-hex commit returns 409 checkout_failed without
+    recording a cycle, altering status.json, or scheduling the planner."""
+    from agents import planner  # noqa: PLC0415
+    from agents.handback.loop import read_loop_state  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    called: list[Path] = []
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
+    monkeypatch.setattr(
+        planner,
+        "schedule_planner",
+        lambda *, project_dir, **_kw: called.append(project_dir),
+    )
+
+    with pytest.raises(HTTPException) as ei:
+        await _call(head_sha="f" * 40, source_branch=branch)
+
+    assert ei.value.status_code == 409
+    assert isinstance(ei.value.detail, dict)
+    assert ei.value.detail["action"] == "checkout_failed"
+    assert ei.value.detail["task_id"] == "demo:001-login"
+    assert ei.value.detail["reason"]
+    assert read_loop_state(sd) == (0, None)
+    assert (
+        json.loads((sd / "status.json").read_text(encoding="utf-8"))["status"]
+        == "triaged"
+    )
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert called == []
+
+
+async def test_missing_worktree_returns_409_and_keeps_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O3: missing per-spec .worktree returns 409 checkout_failed with cycle
+    and status untouched."""
+    from agents import planner  # noqa: PLC0415
+    from agents.handback.loop import read_loop_state  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, _, _, sha_b = _seed_git_task(tmp_path, with_worktree=False, branch=branch)
+    called: list[Path] = []
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
+    monkeypatch.setattr(
+        planner,
+        "schedule_planner",
+        lambda *, project_dir, **_kw: called.append(project_dir),
+    )
+
+    with pytest.raises(HTTPException) as ei:
+        await _call(head_sha=sha_b, source_branch=branch)
+
+    assert ei.value.status_code == 409
+    assert isinstance(ei.value.detail, dict)
+    assert ei.value.detail["action"] == "checkout_failed"
+    assert ei.value.detail["reason"] == "no per-spec worktree to move"
+    assert ei.value.detail["task_id"] == "demo:001-login"
+    assert read_loop_state(sd) == (0, None)
+    assert (
+        json.loads((sd / "status.json").read_text(encoding="utf-8"))["status"]
+        == "triaged"
+    )
+    assert called == []
+
+
+async def test_head_sha_without_source_branch_returns_409_and_keeps_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O3: head_sha without source_branch returns 409 checkout_failed with
+    cycle and status untouched."""
+    from agents import planner  # noqa: PLC0415
+    from agents.handback.loop import read_loop_state  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, _, sha_a, sha_b = _seed_git_task(tmp_path, branch=branch)
+    called: list[Path] = []
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
+    monkeypatch.setattr(
+        planner,
+        "schedule_planner",
+        lambda *, project_dir, **_kw: called.append(project_dir),
+    )
+
+    with pytest.raises(HTTPException) as ei:
+        await _call(head_sha=sha_b)
+
+    assert ei.value.status_code == 409
+    assert isinstance(ei.value.detail, dict)
+    assert ei.value.detail["action"] == "checkout_failed"
+    assert ei.value.detail["reason"] == "head_sha without source_branch"
+    assert ei.value.detail["task_id"] == "demo:001-login"
+    assert read_loop_state(sd) == (0, None)
+    assert (
+        json.loads((sd / "status.json").read_text(encoding="utf-8"))["status"]
+        == "triaged"
+    )
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert called == []
+
+
+@pytest.mark.parametrize("bad_branch", ["-x", "a..b", "a b", ""])
+def test_invalid_source_branch_raises_validation_error(bad_branch: str) -> None:
+    """O3: bad source_branch values are rejected at payload validation (422)."""
+    with pytest.raises(ValidationError):
+        hb.AIFactoryCompletePayload(
+            tfactory_task_id="demo:001-login", source_branch=bad_branch
+        )
+
+
+@pytest.mark.parametrize("bad_sha", ["a" * 39, "a" * 41, "g" * 40, "not-a-sha", ""])
+def test_invalid_head_sha_raises_validation_error(bad_sha: str) -> None:
+    """O3: bad head_sha values are rejected at payload validation (422)."""
+    with pytest.raises(ValidationError):
+        hb.AIFactoryCompletePayload(tfactory_task_id="demo:001-login", head_sha=bad_sha)
+
+
+async def test_retest_without_head_sha_leaves_worktree_and_source_unchanged(
+    tmp_path: Path,
+) -> None:
+    """O4: a callback without head_sha behaves as today and does not move .worktree."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+
+    res = await _call()
+
+    assert res["action"] == "retest"
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    source = json.loads((sd / "context" / "source.json").read_text(encoding="utf-8"))
+    assert source["source_sha"] == sha_a
+    assert source["source_branch"] == branch
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert "fix_shas" not in status
+
+
+async def test_already_running_returns_before_advancing_worktree(
+    tmp_path: Path,
+) -> None:
+    """Route order: already_running returns before advance_to_fix runs."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, sha_b = _seed_git_task(tmp_path, status="planning", branch=branch)
+
+    res = await _call(head_sha=sha_b, source_branch=branch)
+
+    assert res["action"] == "already_running"
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+
+
+async def test_advance_to_fix_runs_via_asyncio_to_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking git work in advance_to_fix is offloaded via asyncio.to_thread."""
+    branch = "aifactory/1767"
+    sd, _, _, sha_b = _seed_git_task(tmp_path, branch=branch)
+    called: list[str] = []
+    real_to_thread = hb.asyncio.to_thread
+
+    async def _recording_to_thread(func, *args, **kwargs):
+        called.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(hb.asyncio, "to_thread", _recording_to_thread)
+
+    res = await _call(head_sha=sha_b, source_branch=branch)
+
+    assert res["action"] == "retest"
+    assert called == ["advance_to_fix", "check_correction"]
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
+
+
+async def test_webhook_head_sha_uses_handback_sha_baseline(tmp_path: Path) -> None:
+    """#1647 + #1767: advancing to a fixer commit checks it against handback_sha."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    origin = tmp_path / "origin"
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "tests").mkdir(exist_ok=True)
+    (origin / "tests" / "test_sneaky.py").write_text("assert True\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert (
+        _git(origin, "commit", "-qm", "fix with undeclared test edit").returncode == 0
+    )
+    sha_bad = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    src_path = sd / "context" / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    src["handback_sha"] = sha_a
+    src_path.write_text(json.dumps(src), encoding="utf-8")
+
+    res = await _call(head_sha=sha_bad, source_branch=branch)
+    assert res["action"] == "rejected"
+    assert res["undeclared"] == ["tests/test_sneaky.py"]
+    guard = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard["base_kind"] == "handback"
+    assert guard["base_sha"] == sha_a
+
+
+@pytest.mark.parametrize("handback_sha", [None, "not-a-valid-sha"])
+async def test_webhook_without_valid_handback_sha_rejects_undeclared_committed_test_edit(
+    tmp_path: Path, handback_sha: str | None
+) -> None:
+    """F1 (#1647): without a valid handback_sha, advance_to_fix overwrites source_sha
+    with head_sha; the guard must still compare against the pre-advance baseline,
+    and keep that baseline across retries for the same handback."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    origin = tmp_path / "origin"
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "tests").mkdir(exist_ok=True)
+    (origin / "tests" / "test_sneaky.py").write_text("assert True\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert (
+        _git(origin, "commit", "-qm", "fix with undeclared test edit").returncode == 0
+    )
+    sha_bad = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    src_path = sd / "context" / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    src.pop("handback_sha", None)
+    if handback_sha is not None:
+        src["handback_sha"] = handback_sha
+    src_path.write_text(json.dumps(src), encoding="utf-8")
+
+    res = await _call(head_sha=sha_bad, source_branch=branch)
+    assert res["action"] == "rejected"
+    assert res["undeclared"] == ["tests/test_sneaky.py"]
+    guard = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard["base_kind"] == "handover"
+    assert guard["base_sha"] == sha_a
+
+    # Retry for the same handback must NOT pick up the overwritten source_sha.
+    retry = await _call(head_sha=sha_bad, source_branch=branch)
+    assert retry["action"] == "rejected"
+    assert retry["undeclared"] == ["tests/test_sneaky.py"]
+    guard_retry = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard_retry["base_sha"] == sha_a
+
+    # Retry WITH declaration accepts and transitions to retest.
+    accepted = await _call(
+        head_sha=sha_bad,
+        source_branch=branch,
+        correction_message="Test changed: tests/test_sneaky.py - regression test",
+    )
+    assert accepted["action"] == "retest"
+
+
+@pytest.mark.parametrize("with_initial_handback_sha", [True, False])
+async def test_webhook_reject_then_resend_still_rejects_same_undeclared_test_edit(
+    tmp_path: Path, with_initial_handback_sha: bool
+) -> None:
+    """F1 (#1647 r4): after a rejected callback, resending the handback must not
+    overwrite the cycle's baseline with the rejected HEAD."""
+    from agents.handback import build_correction_request  # noqa: PLC0415
+    from agents.handback.send import send_correction  # noqa: PLC0415
+
+    branch = "aifactory/1767"
+    sd, _, sha_a, _ = _seed_git_task(tmp_path, branch=branch)
+    origin = tmp_path / "origin"
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "tests").mkdir(exist_ok=True)
+    (origin / "tests" / "test_sneaky.py").write_text("assert True\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert (
+        _git(origin, "commit", "-qm", "fix with undeclared test edit").returncode == 0
+    )
+    sha_bad = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    src_path = sd / "context" / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8"))
+    src["aifactory"] = {
+        **src["aifactory"],
+        "api_url": "http://localhost:3101",
+        "task_id": "demo:001-login",
+    }
+    if with_initial_handback_sha:
+        src["handback_sha"] = sha_a
+    else:
+        src.pop("handback_sha", None)
+    src_path.write_text(json.dumps(src), encoding="utf-8")
+
+    # 1. Callback rejects the undeclared test edit (record_cycle does not run).
+    first = await _call(head_sha=sha_bad, source_branch=branch)
+    assert first["action"] == "rejected"
+    assert first["undeclared"] == ["tests/test_sneaky.py"]
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_bad
+
+    # 2. Resend the handback while .worktree HEAD is at the rejected commit.
+    verdicts = json.loads(
+        (sd / "findings" / "verdicts.json").read_text(encoding="utf-8")
+    )
+    current_src = json.loads(src_path.read_text(encoding="utf-8"))
+    req = build_correction_request(verdicts, None, current_src)
+    resent = send_correction(
+        req,
+        sd,
+        dry_run=False,
+        confirm=True,
+        sender_fn=lambda _p: {"success": True},
+    )
+    assert resent.ok and resent.sent
+
+    after_resend = json.loads(src_path.read_text(encoding="utf-8"))
+    if with_initial_handback_sha:
+        assert after_resend["handback_sha"] == sha_a
+    else:
+        assert "handback_sha" not in after_resend
+        assert after_resend["guard_base_sha"] == sha_a
+
+    # 3. Next callback with the same undeclared test edit must still be rejected.
+    second = await _call(head_sha=sha_bad, source_branch=branch)
+    assert second["action"] == "rejected"
+    assert second["undeclared"] == ["tests/test_sneaky.py"]
+    guard = json.loads(
+        (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
+    )
+    assert guard["base_sha"] == sha_a

@@ -48,7 +48,7 @@ def _make_spec(tmp_path: Path, **extra) -> Path:
     subtask = {
         "id": "s0",
         # The criterion states 11.76 so the lock covers it.
-        "description": "the order total is 11.76",
+        "description": extra.pop("description", "the order total is 11.76"),
         "status": "pending",
         "lane": "unit",
         "language": "python",
@@ -156,6 +156,35 @@ async def test_wiring_that_adopts_the_implementation_value_is_rejected(
 
     rr = _replan(spec)
     assert rr is not None and "11.76" in rr["reason"]
+
+
+# #1780: the lock compares long values exactly, with the gate's own rule.
+_LONG = "101.00000000000000000000000001"  # 29 significant digits
+_ASSERT_LONG = (
+    "from decimal import Decimal\n\nfrom shop import total\n\n\n"
+    f'def test_total():\n    assert total() == Decimal("{_LONG}")\n'
+)
+
+
+async def test_wiring_that_rounds_a_long_criterion_value_is_rejected(
+    tmp_path: Path, project: Path, sdk
+) -> None:
+    spec = _make_spec(tmp_path, description=f"the order total is {_LONG}")
+    sdk(_ASSERT_LONG, _ASSERT_CRITERION.replace("11.76", "101.0"))
+
+    assert await run_gen_functional(spec, project) is False
+
+    rr = _replan(spec)
+    assert rr is not None and _LONG in rr["reason"]
+
+
+async def test_wiring_that_keeps_a_long_criterion_value_is_committed(
+    tmp_path: Path, project: Path, sdk
+) -> None:
+    spec = _make_spec(tmp_path, description=f"the order total is {_LONG}")
+    sdk(_ASSERT_LONG, _ASSERT_LONG.replace("from shop", "import shop\nfrom shop"))
+
+    assert await run_gen_functional(spec, project) is True
 
 
 async def test_an_import_retry_that_overwrites_the_value_is_rejected(

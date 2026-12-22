@@ -65,14 +65,24 @@ async def test_existing_clone_is_used_as_is(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_missing_clone_is_rematerialized_and_persisted(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "url,credential",
+    [
+        ("https://github.com/o/r.git", ("x-access-token", "tok")),
+        ("https://gitlab.example/o/r.git", None),
+    ],
+)
+async def test_missing_clone_is_rematerialized_and_persisted(
+    tmp_path, monkeypatch, url, credential
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
     missing = tmp_path / "gone"  # deliberately never created
     recloned = tmp_path / "reclone"
     recloned.mkdir()
     seen: dict = {}
 
     async def fake_clone(*, git_url, branch, credential):
-        seen.update(git_url=git_url, branch=branch)
+        seen.update(git_url=git_url, branch=branch, credential=credential)
         return recloned
 
     saved: dict = {}
@@ -83,7 +93,7 @@ async def test_missing_clone_is_rematerialized_and_persisted(tmp_path, monkeypat
     monkeypatch.setattr(projects_store, "save_projects", lambda p: saved.update(p))
     entry = {
         "path": str(missing),
-        "clonedFrom": "https://example.test/y.git",
+        "clonedFrom": url,
         "clonedBranch": "main",
     }
 
@@ -92,7 +102,7 @@ async def test_missing_clone_is_rematerialized_and_persisted(tmp_path, monkeypat
     resolved = str(recloned.resolve())
     assert out == resolved
     # clonedBranch wins over source_branch; the stored origin is cloned.
-    assert seen == {"git_url": "https://example.test/y.git", "branch": "main"}
+    assert seen == {"git_url": url, "branch": "main", "credential": credential}
     # the re-materialized path is persisted to the store and back onto the entry.
     assert saved["pid"]["path"] == resolved
     assert entry["path"] == resolved

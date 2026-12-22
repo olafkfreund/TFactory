@@ -44,7 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.database.engine import get_db
 from server.error_ref import client_error
 from server.routes import specs as specs_routes, tfactory_tasks as tfactory_tasks_routes
-from server.routes._specpath import safe_component
+from server.routes._specpath import allowed_project_path, safe_component
 from server.routes.project_authz import (
     creator_org,
     require_project_role,
@@ -270,6 +270,10 @@ async def proxy_add_project(
     project = ProjectCreate(**body)
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
+        if not project.gitUrl:
+            project = project.model_copy(
+                update={"path": allowed_project_path(project.path or "")}
+            )
         target = (
             workspace_root() / slug_from_git_url(project.gitUrl)
             if project.gitUrl

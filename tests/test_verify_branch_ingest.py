@@ -246,6 +246,10 @@ async def test_route_token_passed_only_in_environment(route_env, monkeypatch, ca
             repo="owner/name",
         )
     )
+    assert (
+        seen["workspace"]["git_env"]["GIT_PASS_PROMPT"]
+        == "Password for 'https://x-access-token@github.com'"
+    )
     assert "GIT_ASKPASS" in seen["workspace"]["git_env"]
     assert token not in seen["clone"]["git_url"]
     assert seen["clone"]["credential"] == ("x-access-token", token)
@@ -285,5 +289,36 @@ async def test_route_registered_project_without_repo_gets_no_token(
             git_url="https://github.com/owner/name.git",
         )
     )
-    assert "GIT_ASKPASS" not in seen["workspace"]["git_env"]
+    assert seen["workspace"]["git_env"] == {}
     assert result["tree"] == "local"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url", ["https://github.com/o/r.git", "https://gitlab.example/o/r.git"]
+)
+async def test_self_registered_fetch_auth(route_env, monkeypatch, tmp_path, url):
+    seen, _ = route_env
+
+    async def ensure(entry, *args, **kwargs):
+        return entry["path"]
+
+    monkeypatch.setattr(specs, "_ensure_project_clone", ensure)
+    monkeypatch.setattr("server.routes.projects.save_projects", lambda projects: None)
+    monkeypatch.setattr(
+        "server.services.project_workspace_service.workspace_root", lambda: tmp_path
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    result = await specs.ingest_spec(
+        specs.SpecIngestRequest(
+            project_id="new", spec_id="s", spec_text=SPEC, git_url=url
+        )
+    )
+    assert result["tree"] == "cluster_clone"
+    env = seen["workspace"]["git_env"]
+    if url == "https://github.com/o/r.git":
+        assert (
+            env["GIT_PASS_PROMPT"] == "Password for 'https://x-access-token@github.com'"
+        )
+    else:
+        assert env == {}

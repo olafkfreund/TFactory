@@ -161,7 +161,7 @@ def contained_path(
     for root in roots:
         try:
             root_resolved = Path(str(root)).resolve()
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             continue
         if resolved == root_resolved or root_resolved in resolved.parents:
             return resolved
@@ -196,6 +196,28 @@ def browse_roots() -> list[Path]:
             with contextlib.suppress(OSError):
                 roots.append(Path(extra).resolve())
     return roots
+
+
+def project_roots() -> list[str]:
+    """``APP_PROJECT_ROOTS`` (comma list); empty means no allowlist. Entries stay
+    unresolved so an unresolvable value fails closed in :func:`contained_path`."""
+    return [
+        e.strip()
+        for e in os.environ.get("APP_PROJECT_ROOTS", "").split(",")
+        if e.strip()
+    ]
+
+
+def allowed_project_path(path: str) -> str:
+    """The canonical *path* when ``APP_PROJECT_ROOTS`` is set and it lies inside;
+    HTTP 403 when outside; *path* unchanged when unset.
+
+    Callers must register the returned path, not the one they passed in.
+    """
+    roots = project_roots()
+    if not roots:
+        return path
+    return str(within_roots(path, roots, "allowed project roots", expand_user=True))
 
 
 # Allow-list for request-supplied values (branches, tags, versions, dates) that

@@ -7,10 +7,19 @@ and honor ``TFACTORY_AUTO_PLAN=0`` (no Planner fired in tests).
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import shutil
+import subprocess
+import threading
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import pytest
-from agents.handback.rerun import rerun_pipeline, spec_dir_for
+from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
+from agents.tools_pkg.tools import task_control
+from agents.tools_pkg.tools.task_control import _add_spec_worktree
 
 
 def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
@@ -84,3 +93,430 @@ def test_rerun_sut_dir_falls_back_to_shared_clone(tmp_path):
     sd = spec_dir_for("proj", "001-x", tmp_path)
     sd.mkdir(parents=True)  # no .worktree
     assert _rerun_sut_dir(sd, "proj", tmp_path) == tmp_path / "clone"
+
+
+def _git_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+    )
+    return env
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", str(cwd), *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        check=False,
+    )
+
+
+def _seed_fix_repo(
+    tmp_path: Path,
+    *,
+    with_worktree: bool = True,
+    branch: str = "aifactory/1767",
+) -> tuple[Path, Path, str, str]:
+    """Create origin + base_clone (commit A cloned, commit B added to origin
+    afterwards), register base_clone in projects.json, and seed a spec dir."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    assert _git(origin, "-c", "init.defaultBranch=main", "init", "-q").returncode == 0
+    assert _git(origin, "config", "user.email", "t@t").returncode == 0
+    assert _git(origin, "config", "user.name", "t").returncode == 0
+    (origin / "README.md").write_text("base\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "base").returncode == 0
+
+    assert _git(origin, "checkout", "-qb", branch).returncode == 0
+    (origin / "app.txt").write_text("build A\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "initial build A").returncode == 0
+    sha_a = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    base_clone = tmp_path / "base-clone"
+    clone = subprocess.run(  # noqa: S603
+        ["git", "clone", "-q", str(origin), str(base_clone)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        check=False,
+    )
+    assert clone.returncode == 0, clone.stderr
+
+    # Push fix commit B to origin after base_clone was cloned so advance_to_fix
+    # must fetch it from origin.
+    assert _git(origin, "checkout", "-q", branch).returncode == 0
+    (origin / "app.txt").write_text("fix B\n", encoding="utf-8")
+    assert _git(origin, "add", ".").returncode == 0
+    assert _git(origin, "commit", "-qm", "fix commit B").returncode == 0
+    sha_b = _git(origin, "rev-parse", "HEAD").stdout.strip()
+    assert _git(origin, "checkout", "-q", "main").returncode == 0
+
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"projects": [{"id": "proj", "root_path": str(base_clone)}]}),
+        encoding="utf-8",
+    )
+
+    sd = _seed(tmp_path, project_id="proj", spec_id="001-x")
+    ctx_dir = sd / "context"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    (ctx_dir / "source.json").write_text(
+        json.dumps(
+            {
+                "source_sha": sha_a,
+                "source_branch": branch,
+                "aifactory": {"issue": 1767},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if with_worktree:
+        warn, landed = _add_spec_worktree(
+            base_clone, sd / ".worktree", branch, sd.name, sha=sha_a
+        )
+        assert warn is None, warn
+        assert landed == sha_a
+
+    return sd, base_clone, sha_a, sha_b
+
+
+def test_advance_to_fix_fetches_and_updates_worktree_and_metadata(
+    tmp_path: Path,
+) -> None:
+    """Advancing a spec worktree to fixer commit B moves .worktree to B,
+    updates source.json and status.json fix_shas, and leaves base_clone untouched."""
+    branch = "aifactory/1767"
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=branch)
+    clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
+    assert _git(base_clone, "cat-file", "-e", f"{sha_b}^{{commit}}").returncode != 0
+
+    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+
+    assert err is None
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+
+    source = json.loads((sd / "context" / "source.json").read_text(encoding="utf-8"))
+    assert source["source_sha"] == sha_b
+    assert source["source_branch"] == branch
+    assert source["aifactory"] == {"issue": 1767}
+
+    status = json.loads((sd / "status.json").read_text(encoding="utf-8"))
+    assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
+    assert status["status"] == "triaged"
+
+    assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(
+    tmp_path: Path,
+) -> None:
+    """An unknown 40-hex commit returns a failure reason and leaves .worktree
+    at A plus source.json and status.json untouched."""
+    branch = "aifactory/1767"
+    sd, base_clone, sha_a, _ = _seed_fix_repo(tmp_path, branch=branch)
+    clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
+    source_before = (sd / "context" / "source.json").read_text(encoding="utf-8")
+    status_before = (sd / "status.json").read_text(encoding="utf-8")
+
+    unknown_sha = "f" * 40
+    err = advance_to_fix(sd, "proj", unknown_sha, branch, root=tmp_path)
+
+    assert err is not None
+    assert unknown_sha[:12] in err
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
+    assert (sd / "status.json").read_text(encoding="utf-8") == status_before
+    assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+# --- #1788: a failed replacement must not strand the spec -------------------
+
+_BRANCH = "aifactory/1767"
+
+
+def _inject_git_fault(
+    monkeypatch: pytest.MonkeyPatch,
+    match: Callable[[Sequence[str]], bool],
+    *,
+    run_first: bool = False,
+) -> list[list[str]]:
+    """Make the first ``subprocess.run`` call that ``match`` accepts report exit
+    128; every other call is real git. ``run_first`` runs the real command before
+    reporting the failure, so its side effects exist."""
+    real_run = subprocess.run
+    hits: list[list[str]] = []
+
+    def fake_run(
+        cmd: Sequence[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if not hits and match(cmd):
+            hits.append(list(cmd))
+            if run_first:
+                real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+            return subprocess.CompletedProcess(
+                list(cmd), 128, "", "fatal: unable to write new index file"
+            )
+        result: subprocess.CompletedProcess[str] = real_run(  # type: ignore[call-overload]
+            cmd, *args, **kwargs
+        )
+        return result
+
+    monkeypatch.setattr(task_control.subprocess, "run", fake_run)
+    return hits
+
+
+def _worktree_count(base_clone: Path) -> int:
+    listing = _git(base_clone, "worktree", "list", "--porcelain").stdout
+    return sum(line.startswith("worktree ") for line in listing.splitlines())
+
+
+def _assert_no_side_paths(sd: Path) -> None:
+    assert not (sd / ".worktree.next").exists()
+    assert not (sd / ".worktree.stale").exists()
+
+
+def _head(worktree: Path) -> str:
+    return _git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_advance_to_fix_failed_add_keeps_worktree_and_retry_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient ``git worktree add`` failure leaves .worktree on A, usable by
+    a rerun, and the retry lands on B (#1788)."""
+    from agents.handback.rerun import _rerun_sut_dir
+
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    source_before = (sd / "context" / "source.json").read_text(encoding="utf-8")
+    status_before = (sd / "status.json").read_text(encoding="utf-8")
+    hits = _inject_git_fault(
+        monkeypatch, lambda cmd: "worktree" in cmd and "add" in cmd, run_first=True
+    )
+
+    first = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert hits
+    assert first is not None and "worktree add" in first
+    assert (sd / ".worktree").is_dir()
+    assert _head(sd / ".worktree") == sha_a
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "build A\n"
+    assert _rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"
+    assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
+    assert (sd / "status.json").read_text(encoding="utf-8") == status_before
+    ref = _git(base_clone, "rev-parse", f"refs/tfactory/specs/{sd.name}")
+    assert ref.stdout.strip() == sha_a
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+    second = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert second is None
+    assert _head(sd / ".worktree") == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_failed_move_leaves_no_staging_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed ``git worktree move`` names the move and leaves no staging tree
+    or registry entry behind. The spec has no .worktree then: the accepted
+    window of #1788."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    _inject_git_fault(monkeypatch, lambda cmd: "worktree" in cmd and "move" in cmd)
+
+    err = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert err is not None and "worktree move" in err
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 1
+
+
+def test_advance_to_fix_partial_delete_parks_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old tree that cannot be deleted is parked at .worktree.stale, so
+    .worktree is the new tree and never a gutted directory."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    _inject_git_fault(
+        monkeypatch,
+        lambda cmd: "remove" in cmd and Path(cmd[-1]).name == ".worktree",
+    )
+    real_rmtree = shutil.rmtree
+
+    def keep_old_tree(path: Path, **kwargs: object) -> None:
+        if Path(path).name != ".worktree":
+            real_rmtree(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(task_control.shutil, "rmtree", keep_old_tree)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    stale = sd / ".worktree.stale"
+    assert (stale / "app.txt").read_text(encoding="utf-8") == "build A\n"
+    assert _worktree_count(base_clone) == 2
+
+    monkeypatch.undo()
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+    assert not stale.exists()
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_occupied_stale_parks_residue_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1804: when .worktree.stale already holds residue that cannot be deleted,
+    a partly deleted old tree is parked inside it and the swap still succeeds."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    stale = sd / ".worktree.stale"
+    stale.mkdir()
+    (stale / "old.txt").write_text("earlier residue\n", encoding="utf-8")
+    _inject_git_fault(
+        monkeypatch,
+        lambda cmd: "remove" in cmd and Path(cmd[-1]).name == ".worktree",
+    )
+    real_rmtree = shutil.rmtree
+
+    def keep_residue(path: Path, **kwargs: object) -> None:
+        if Path(path).name not in (".worktree", ".worktree.stale"):
+            real_rmtree(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(task_control.shutil, "rmtree", keep_residue)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    assert not (sd / ".worktree.next").exists()
+    assert _worktree_count(base_clone) == 2
+    assert (stale / "old.txt").is_file()
+    parked = list(stale.glob("residue-*"))
+    assert len(parked) == 1
+    assert (parked[0] / "app.txt").read_text(encoding="utf-8") == "build A\n"
+
+    monkeypatch.undo()
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+    assert not stale.exists()
+    assert _worktree_count(base_clone) == 2
+
+
+def test_park_residue_does_not_follow_a_symlinked_stale(tmp_path: Path) -> None:
+    """#1804: a .worktree.stale that is a symlink is never followed, so the
+    residue cannot leave the spec dir."""
+    worktree = tmp_path / "spec" / ".worktree"
+    worktree.mkdir(parents=True)
+    (worktree / "left.txt").write_text("residue\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "theirs.txt").write_text("x\n", encoding="utf-8")
+    (tmp_path / "spec" / ".worktree.stale").symlink_to(outside)
+
+    with pytest.raises(OSError):
+        task_control._park_residue(worktree)
+
+    assert (worktree / "left.txt").is_file()
+    assert sorted(p.name for p in outside.iterdir()) == ["theirs.txt"]
+
+
+def test_advance_to_fix_clears_locked_staging_and_stale_dirs(tmp_path: Path) -> None:
+    """A staging entry left locked by a killed ``worktree add`` and a stale
+    residue are cleared before the add."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    staged = sd / ".worktree.next"
+    added = _git(base_clone, "worktree", "add", "--detach", str(staged), sha_a)
+    assert added.returncode == 0, added.stderr
+    locked = _git(
+        base_clone, "worktree", "lock", "--reason", "initializing", str(staged)
+    )
+    assert locked.returncode == 0, locked.stderr
+    (sd / ".worktree.stale").mkdir()
+    (sd / ".worktree.stale" / "pom.xml").write_text("<x/>", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_waits_for_the_spec_lock(tmp_path: Path) -> None:
+    """Replacing a spec's worktree waits for .worktree.lock."""
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    results: list[str | None] = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+        )
+    )
+    with (sd / ".worktree.lock").open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        worker.start()
+        worker.join(timeout=1)
+        assert worker.is_alive()
+        assert _head(sd / ".worktree") == sha_a
+    worker.join(timeout=30)
+
+    assert results == [None]
+    assert _head(sd / ".worktree") == sha_b
+
+
+def test_advance_to_fix_two_concurrent_calls_leave_one_tree(tmp_path: Path) -> None:
+    """Two moves of one spec at once both succeed and leave one tree on B."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    results: list[str | None] = []
+    workers = [
+        threading.Thread(
+            target=lambda: results.append(
+                advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+            )
+        )
+        for _ in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+
+    assert results == [None, None]
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_no_worktree_returns_reason_without_writing(
+    tmp_path: Path,
+) -> None:
+    """Without a per-spec .worktree directory, advance_to_fix refuses cleanly
+    without touching the shared clone or writing metadata."""
+    branch = "aifactory/1767"
+    sd, base_clone, _, sha_b = _seed_fix_repo(
+        tmp_path, with_worktree=False, branch=branch
+    )
+    clone_head_before = _git(base_clone, "rev-parse", "HEAD").stdout.strip()
+    source_before = (sd / "context" / "source.json").read_text(encoding="utf-8")
+    status_before = (sd / "status.json").read_text(encoding="utf-8")
+
+    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+
+    assert err == "no per-spec worktree to move"
+    assert not (sd / ".worktree").exists()
+    assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
+    assert (sd / "status.json").read_text(encoding="utf-8") == status_before
+    assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before

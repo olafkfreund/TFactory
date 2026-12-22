@@ -1081,6 +1081,7 @@ def _apply_lane_attribution(spec_dir: Path, verdicts_path: Path) -> None:
     stamped, unmatched = _stamp_verdict_lanes(spec_dir, doc)
     measured, unmeasured = _stamp_verdict_coverage(spec_dir, doc)
     _stamp_unresolvable_import_reasons(spec_dir, doc)
+    _stamp_test_changes(spec_dir, doc)
     with contextlib.suppress(OSError):
         verdicts_path.write_text(json.dumps(doc, indent=2))
     _eval_log.info(
@@ -4310,22 +4311,34 @@ def _append_source_verdicts(
     return len(doc["verdicts"])
 
 
+def _stamp_test_changes(spec_dir: Path, doc: dict[str, Any]) -> None:
+    """Carry the test files a correction declared into verdicts.json (#1647)."""
+    try:
+        guard = json.loads(
+            (spec_dir / "findings" / "test_change_guard.json").read_text("utf-8")
+        )
+    except (OSError, ValueError):
+        return
+    if not isinstance(guard, dict):
+        return
+    declared = guard.get("declared")
+    if guard.get("status") == "accepted" and isinstance(declared, list) and declared:
+        doc["test_changes"] = declared
+
+
 def _write_deterministic_verdicts(
     spec_dir: Path, mode: str, rows: list[dict[str, Any]]
 ) -> None:
     path = spec_dir / "findings" / "verdicts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "evaluator_version": _VERDICTS_SCHEMA_VERSION,
-                "mode": mode,
-                "generated_at": _now_iso(),
-                "verdicts": rows,
-            },
-            indent=2,
-        )
-    )
+    doc = {
+        "evaluator_version": _VERDICTS_SCHEMA_VERSION,
+        "mode": mode,
+        "generated_at": _now_iso(),
+        "verdicts": rows,
+    }
+    _stamp_test_changes(spec_dir, doc)
+    path.write_text(json.dumps(doc, indent=2))
 
 
 async def _run_evaluator_session(
@@ -4414,6 +4427,8 @@ async def _run_evaluator_session(
             spec_dir, project_dir, verdicts_path, source_rows
         )
 
+    _maybe_stamp_red_proof(spec_dir, project_dir, bundles, verdicts_path)
+
     # Vote splits ride on status.json so the Triager's completion envelope
     # surfaces them (calibration hook, #649 step 5).
     _extra_fields: dict[str, object] = (
@@ -4443,6 +4458,59 @@ def _equivalence_lane_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+def _red_proof_enabled() -> bool:
+    return os.getenv("TFACTORY_RED_PROOF", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _maybe_stamp_red_proof(
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    verdicts_path: Path,
+) -> None:
+    """Label each verdict row with its red proof when enabled (#1647).
+
+    Additive metadata only: it never changes a verdict, and any failure leaves
+    verdicts.json as it was.
+    """
+    if not _red_proof_enabled():
+        return
+
+    def _drop_host_venv(base_dir: Path) -> None:
+        # The host runner caches one venv per project directory; the base
+        # checkout is a new directory, so it would leave one behind per run.
+        venv = _HOST_VENVS.pop(str(base_dir.resolve()), None)
+        if venv is not None:
+            shutil.rmtree(venv, ignore_errors=True)
+
+    try:
+        from agents import red_proof  # noqa: PLC0415 - only when enabled
+
+        doc = json.loads(verdicts_path.read_text())
+        stamped = red_proof.run_red_proof(
+            spec_dir,
+            project_dir,
+            doc["verdicts"],
+            _read_plan(spec_dir) or {},
+            bundles,
+            _resolve_runner_fn(spec_dir, project_dir),
+            cleanup=_drop_host_venv,
+        )
+        if stamped is None:
+            return
+        doc["red_proof"] = stamped
+        tmp = verdicts_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc, indent=2))
+        tmp.replace(verdicts_path)  # a failed write must not truncate the live file
+    except Exception as exc:  # noqa: BLE001 - red proof never fails the verify
+        _eval_log.warning("red proof skipped: %s", exc)
 
 
 def _record_equivalence_not_measured(
