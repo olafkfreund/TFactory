@@ -495,19 +495,12 @@ def test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     # The record lives outside the workspace, so giving the old workspace back
-    # must not leave it with the failed attempt's record (#1825, #1785).
+    # must give its record back too (#1825, #1785).
     from agents import source_identity
 
-    origin, _ = _origin_with_build(tmp_path)
-    clone = tmp_path / "clone"
-    _git(tmp_path, "clone", "-q", str(origin), str(clone))
-    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
-    _ingest(tmp_path, _MARKDOWN, **kw)
-    marker = _mark(tmp_path, **_STOPPED)
-    record = source_identity.record_path(_spec_dir(tmp_path))
+    kw, record = _stopped_git_spec(tmp_path)
+    marker = _spec_dir(tmp_path) / "marker.txt"
     before = record.read_bytes()
-    _git(origin, "checkout", "-q", "aifactory/999")
-    _git(origin, "commit", "-q", "--allow-empty", "-m", "moved")
 
     def _full(*_a: object, **_k: object) -> None:
         raise OSError("disk full")
@@ -522,6 +515,79 @@ def test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record(
     _ingest(tmp_path, _MARKDOWN, **kw)  # still replaceable, with its own record
     assert record.read_bytes() != before
     source_identity.check(_spec_dir(tmp_path))
+
+
+def _stopped_git_spec(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    """A stopped git-backed spec whose source branch has moved on since."""
+    from agents import source_identity
+
+    origin, _ = _origin_with_build(tmp_path)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
+    _ingest(tmp_path, _MARKDOWN, **kw)
+    _mark(tmp_path, **_STOPPED)
+    _git(origin, "checkout", "-q", "aifactory/999")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", "moved")
+    return kw, source_identity.record_path(_spec_dir(tmp_path))
+
+
+@pytest.mark.parametrize("dies_writing", ["source.json", "status.json"])
+def test_killed_reingest_is_never_paired_with_the_old_record(
+    tmp_path: Path, dies_writing: str
+) -> None:
+    import os
+
+    kw, record = _stopped_git_spec(tmp_path)
+    before = record.read_bytes()
+    pid = os.fork()
+    if pid == 0:  # no unwinding: the rollback never runs
+        write = Path.write_text
+
+        def _die(self: Path, *a: object, **k: object) -> int:
+            if self.name == dies_writing:
+                os._exit(9)
+            return write(self, *a, **k)
+
+        Path.write_text = _die
+        try:
+            _ingest(tmp_path, _MARKDOWN, **kw)
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    assert record.read_bytes() != before
+
+
+@pytest.mark.parametrize("record_state", ["mismatch", "missing"])
+def test_giving_back_does_not_check_out_an_unrecorded_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_state: str
+) -> None:
+    from agents.tools_pkg.tools import task_control
+
+    kw, record = _stopped_git_spec(tmp_path)
+    if record_state == "missing":
+        record.unlink()
+    else:
+        source_file = _spec_dir(tmp_path) / "context" / "source.json"
+        source = json.loads(source_file.read_text())
+        source_file.write_text(json.dumps({**source, "source_sha": "f" * 40}))
+    calls = []
+    add = task_control._add_spec_worktree
+
+    def _spy(*a: object, **k: object) -> object:
+        calls.append(k.get("sha"))
+        return add(*a, **k)
+
+    monkeypatch.setattr(task_control, "_add_spec_worktree", _spy)
+
+    def _full(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(task_control, "_status_file", _full)
+    with pytest.raises(OSError, match="disk full"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    assert len(calls) == 1  # the new attempt's own checkout only
+    assert record.exists() is (record_state == "mismatch")
 
 
 def test_reingest_lost_race_is_refused(

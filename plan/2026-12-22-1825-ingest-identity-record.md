@@ -356,7 +356,7 @@ or secret changes.
 - TFactory#1830 (agent credential policy) reached `dev` after the fifth diff
   review fixes and was merged in. `tests/test_ci_native_lane.py` conflicted
   where both sides add tests; both are kept. It reads no `context/source.json`.
-- Merge of `dev` after #1800 (re-ingest of a stopped task, conflict in `create_spec_ingest_workspace`): both sides kept. The identity record is now written last, after `status.json`, instead of right after `source.json`. It lives outside the workspace, so when a failed re-ingest gives the stopped workspace back, that task still has its own record. New test `test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record` in `tests/test_spec_ingest_workspace.py` (fails with the old order). A server death between the two writes leaves no matching record, which is refused.
+- Merge of `dev` after #1800 (re-ingest of a stopped task, conflict in `create_spec_ingest_workspace`): both sides kept. The identity record lives outside the workspace, so a replacing re-ingest now moves the old record aside and writes the new one before the new `source.json` and `status.json`; a killed ingest is therefore never paired with the replaced attempt's record. When the re-ingest fails, the old record is renamed back with the old workspace. `_restore_spec_worktree` (from #1800) takes the commit from the record and does nothing when the record is missing or does not match. Consequence: a stopped task from before this change keeps its files after a failed re-ingest, but its worktree is not checked out again. Tests in `tests/test_spec_ingest_workspace.py`: `test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record`, `test_killed_reingest_is_never_paired_with_the_old_record`, `test_giving_back_does_not_check_out_an_unrecorded_commit`.
 
 files:
   - tests/test_spec_ingest_workspace.py
@@ -516,3 +516,6 @@ F1 rejection.
 - noticed while fixing r5 F2, not blocking: an http(s) URL with an encoded path
   and the same scp text still normalise alike => not changed; follow-up is to
   refuse `%` in every recorded or compared remote
+- codex merge review of a87645a2: 2 findings
+- codex merge review F1 [blocker] giving a stopped workspace back checks out the commit named in `source.json`, not in the record => fixed (restore uses the record and declines without a matching one; test fails on a87645a2)
+- codex merge review F2 [blocker] a process death before the record is written pairs the new workspace with the old record, or with none, which `check` accepts => fixed (record written first; kill tests fail on a87645a2)
