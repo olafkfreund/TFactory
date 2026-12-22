@@ -12,6 +12,7 @@ files:
   - apps/backend/tools/runners/sandbox_credentials.py
   - apps/backend/tfactory_secrets/broker.py
   - tests/test_secrets_broker.py
+  - tests/test_ci_native_lane.py
   - guides/credentials.md
   - CHANGELOG.md
   - intent/2026-12-22-1826-agent-credential-policy.md
@@ -37,8 +38,9 @@ base branch once before finishing; no rebase, no force push.
   when `cloud:<provider>` is listed. A withheld one is never resolved. Log its
   name only, never its ref or value.
 - D2. With `TFACTORY_CI_NATIVE_LANE=1` an agent gets only the grant its own
-  evaluation obtained (held in a `ContextVar`), intersected with the shared
-  entry; anything else, including no spec directory and every client outside
+  evaluation obtained (a per-evaluation holder in a `ContextVar`, emptied when
+  the evaluation ends so that tasks which copied the context lose it),
+  intersected with the shared entry; anything else, including no spec directory and every client outside
   an evaluation (planner, generator, QA), gets nothing. A shared entry alone is
   not enough: an overlapping evaluation that found no policy can see another's.
   Accepted cost: with lane and egress on, repositories without a policy get no
@@ -67,16 +69,21 @@ base branch once before finishing; no rebase, no force push.
      the `1 red` line).
    - `apps/backend/tools/runners/sandbox_credentials.py`:
      - next to the mapping (lines 32-36) add
-       `_OWN_GRANT: ContextVar[tuple[str, frozenset[str]] | None]` with
+       `_OWN_GRANT: ContextVar[dict[str, frozenset[str]] | None]` with
        `default=None` (import from `contextvars`), and change the line 33
        comment "No entry = unrestricted" to say it holds for the sandbox
        resolvers, not for agent environments with the lane on;
-     - in `set_jobs_lane_policy` (lines 39-51), after computing `key`:
-       `_OWN_GRANT.set(None if refs is None else (key, frozenset(refs)))`;
-       the shared-mapping logic stays as it is;
+     - in `set_jobs_lane_policy` (lines 39-51), after computing `key`, write
+       the evaluation's holder if there is one:
+       `own = _OWN_GRANT.get()`; if `own is not None`: `own.pop(key, None)`
+       and, when `refs is not None`, `own[key] = frozenset(refs)`. `refs` may
+       be a one-shot iterable, so turn it into a frozenset once, first. The
+       shared-mapping logic stays as it is;
      - in the `jobs_lane_evaluation` wrapper (lines 59-69): just before the
-       `try`, `token = _OWN_GRANT.set(None)`; first in `finally`,
-       `_OWN_GRANT.reset(token)`;
+       `try`, `own: dict[str, frozenset[str]] = {}` and
+       `token = _OWN_GRANT.set(own)`; first in `finally`, `own.clear()` then
+       `_OWN_GRANT.reset(token)`. Both are needed: `clear` revokes the copies
+       held by tasks created during the evaluation;
      - after `_allowed_refs` (lines 74-77):
 
      ```python
@@ -86,10 +93,10 @@ base branch once before finishing; no rebase, no force push.
          if os.environ.get("TFACTORY_CI_NATIVE_LANE") != "1":
              return shared
          # Lane on: only what this evaluation was itself granted (#1826).
-         own = _OWN_GRANT.get()
-         if own is None or spec_dir is None or own[0] != os.path.abspath(spec_dir):  # noqa: PTH100
+         holder = _OWN_GRANT.get()
+         if holder is None or spec_dir is None or shared is None:
              return frozenset()
-         return own[1] if shared is None else own[1] & shared
+         return holder.get(os.path.abspath(spec_dir), frozenset()) & shared  # noqa: PTH100
      ```
 
      Add `agent_allowed_refs` to `__all__` (lines 305-313).
@@ -104,6 +111,7 @@ base branch once before finishing; no rebase, no force push.
      and `continue`. In the provider loop, call `resolve_cloud(provider)` only
      when `allowed is None or f"cloud:{provider}" in allowed`. Add one sentence
      about the gate to the docstring.
+   - `tests/test_ci_native_lane.py`: add the hand-off test listed under Tests.
    → verify by `pytest tests/test_secrets_broker.py tests/test_sandbox_credentials.py tests/test_resolve_test_target_credentials.py tests/test_ci_native_lane.py`
    Deps: none
    Traps: pass `spec_dir` to the gate as received, not `broker.spec_dir`, which
@@ -139,8 +147,11 @@ base branch once before finishing; no rebase, no force push.
 New tests in `tests/test_secrets_broker.py`. They set
 `TFACTORY_EGRESS_ENABLED=1`, use `env:` refs with values such as `fake-allowed`
 and `fake-denied`, set the gate with `set_jobs_lane_policy` and remove it on
-teardown with `set_jobs_lane_policy(spec_dir, None)`. The `cloud_config`
-fixture gets an optional `credentials` mapping written next to `cloud`.
+teardown with `set_jobs_lane_policy(spec_dir, None)`. With the lane flag on, a
+grant counts only inside a `jobs_lane_evaluation`-decorated coroutine, so
+those tests set the policy and inject inside one (run with `asyncio.run`). The
+`cloud_config` fixture gets an optional `credentials` mapping written next to
+`cloud`.
 
 - `test_inject_task_credentials_withholds_denied_ref`: lane flag `1`; operator
   credentials `ok` (listed ref) and `no` (unlisted ref); a project
@@ -160,12 +171,33 @@ fixture gets an optional `credentials` mapping written next to `cloud`.
   policy for the spec and one setting `None`, held with `asyncio.Event` so they
   overlap. Only the one with the policy gets the listed variable. While both
   run, an inject from the test's outer task gets nothing.
+- `test_inject_task_credentials_grant_ends_with_evaluation`: the granting
+  coroutine creates a child task that waits on an event, then returns while a
+  second evaluation of the same spec (no policy) is still running, so the
+  shared entry is still there. The child then injects and gets nothing.
 - `test_inject_task_credentials_empty_grant`: flag unset, entry with an empty
   set: the environment stays empty.
 - `test_inject_task_credentials_gate_error_injects_nothing`: a configured fake
   credential and `agent_allowed_refs` monkeypatched to raise: the given
   environment is returned unchanged and neither `resolve_ref` nor
   `resolve_cloud` is called.
+- In `tests/test_ci_native_lane.py`,
+  `test_evaluator_client_gets_only_listed_credentials`: use the `spec_dir`
+  fixture and the fake GitHub as
+  `test_overlapping_evaluation_never_lifts_the_restriction` does (wrap the real
+  `maybe_run_ci_native_lane` to pass the mock transport; patch
+  `repair_linked_worktree` and `halt_if_services_declared`), but not the
+  `real_gate` fixture, which fakes the broker. Set
+  `TFACTORY_EGRESS_ENABLED=1`, point `broker.CREDENTIALS_CONFIG_PATH` at a
+  temporary operator config with one credential whose ref the policy lists and
+  one it does not (reset the config cache before and after), and patch
+  `core.client.ClaudeSDKClient` (capture `options`) and
+  `core.client.require_auth_token` as `tests/test_remote_control_wiring.py`
+  does. Patch `agents.evaluator._load_plan_or_fail` with a probe that calls
+  `core.client.create_client(spec_dir, spec_dir,
+  "claude-sonnet-4-5-20250929")` and returns `None`, so `run_evaluator` returns
+  `False`. The captured `options.env` holds the listed variable and not the
+  other.
 
 The existing inject tests must delete `TFACTORY_CI_NATIVE_LANE`
 (`monkeypatch.delenv(..., raising=False)`) so a developer's shell cannot change
@@ -200,3 +232,6 @@ None yet.
 - codex r1 F3 guide understates the cost and leaves "limit ends" ambiguous => fixed (plan step 2)
 - codex r1 F4 D4 has no direct failure test => fixed (plan Tests: gate error test)
 - codex r1 F5 decisions called approved while intent and spec are draft => rejected: the approval commits for intent, spec and plan are made in that order once the review is clean; no code precedes them
+- codex r2: 2 findings
+- codex r2 F1 [blocker] a task created during the evaluation keeps a copy of the grant after it ends => fixed (spec D2 and plan step 1: the holder is emptied on exit and a live shared entry is required; child-task test)
+- codex r2 F2 [blocker] no test drives the grant from the real lane to a client => fixed (plan Tests: hand-off test through run_evaluator and create_client)

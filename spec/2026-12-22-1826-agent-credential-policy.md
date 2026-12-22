@@ -32,13 +32,18 @@ The #1649 mapping is keyed by spec path, and while evaluations of one spec
 overlap, an entry set by one is visible to the others, including one that
 found no policy. That is right for the sandbox resolvers (it can only
 restrict), but for D2 it would hand an agent a grant its evaluation never
-obtained. So the agent grant is also bound to the evaluation:
-`set_jobs_lane_policy` records `(spec key, refs)` in a `ContextVar`, and
-`jobs_lane_evaluation` clears it on entry and restores it on exit.
+obtained. So the agent grant is also bound to the evaluation.
+`jobs_lane_evaluation` gives each evaluation its own holder (a dict, spec key
+to refs) in a `ContextVar`, `set_jobs_lane_policy` writes into it, and the
+wrapper **empties** it when the evaluation ends. Emptying matters: a task
+created during the evaluation copies the context, and the triager is scheduled
+that way (`evaluator.py:2932`, `triager.py:2191`). Resetting the variable
+would leave that copy granted; an emptied holder does not.
 
-With `TFACTORY_CI_NATIVE_LANE=1`, `agent_allowed_refs(spec_dir)` returns this
-context's own grant for that spec, intersected with the shared entry if there
-is one, and the empty set otherwise. The sandbox resolvers do not change.
+With `TFACTORY_CI_NATIVE_LANE=1`, `agent_allowed_refs(spec_dir)` returns the
+grant in this context's holder for that spec, intersected with the shared
+entry; if either is missing, the empty set. The sandbox resolvers do not
+change.
 
 So planner, generator and QA agents, and any client outside a granted
 evaluation, get nothing: their "no entry" does not mean "no policy". The
@@ -98,7 +103,11 @@ raises, nothing is added to the environment and agent creation continues.
   present; `resolve_ref` is never called with the denied ref.
 - O2: tests: flag `1` with no grant and with `spec_dir=None`; two overlapping
   evaluations in both orders, where only the one with its own grant gets
-  anything; a client outside any evaluation while a grant exists.
+  anything; a client outside any evaluation while a grant exists; a child task
+  after its evaluation ended.
+- O1, hand-off: a test runs the real `run_evaluator` with the real lane against
+  the fake GitHub and builds a Claude client inside it; the SDK environment
+  holds the listed variable only.
 - O3: the existing `inject_task_credentials` tests pass, with the flag unset.
 - O4: review of the guide and CHANGELOG diff.
 - D4: test: the gate raises with a configured fake credential; nothing is
