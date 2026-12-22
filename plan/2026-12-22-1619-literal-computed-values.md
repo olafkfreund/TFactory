@@ -126,12 +126,6 @@ Risks:
    change the number. Waivers themselves are not counted:
    `gen_functional_warnings` is overwritten when generation completes.
 
-   A task counts only once generation has finished: its `status` is
-   `generated` or later. One that stopped (`generated_empty`,
-   `gen_functional_failed`, `planner_failed`, `failed`) counts only if it has
-   a literal rejection, which proves it reached the gate. Every other status
-   (`planned`, `planned_empty`, `generating`, `replan_needed`, ...) is dropped.
-
    `DEPLOY` is the UTC time the change went live, in the same ISO form as
    `created_at`. "before" is tasks last written before it, "after" is tasks
    created after it; a task that spans it is dropped. Run read-only against
@@ -142,10 +136,6 @@ Risks:
    import json, pathlib, re, sys
    lineage = lambda i: re.sub(r"(-r\d+)+$", "", i or "")
    root, deploy = pathlib.Path(sys.argv[1]), sys.argv[2]
-   done = {"generated", "evaluating", "evaluated", "evaluated_empty",
-           "evaluator_failed", "triaging", "triaged", "triaged_empty",
-           "triager_failed"}
-   stopped = {"generated_empty", "gen_functional_failed", "planner_failed", "failed"}
    rows = {"before": [], "after": []}
    for st in root.glob("workspaces/*/specs/*/status.json"):
        s = json.loads(st.read_text())
@@ -158,8 +148,6 @@ Risks:
            continue
        lit = {lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
               if r.get("phase") == "gen_functional_criterion_literal_rejected"}
-       if not (s.get("status") in done or (lit and s.get("status") in stopped)):
-           continue
        ids = lit | {lineage(t.get("id"))
                     for p in json.loads(plan.read_text()).get("phases", [])
                     for t in p.get("subtasks", [])}
@@ -192,10 +180,55 @@ Revert the commit. Prompt text only; no data or state changes.
 - Steps 1 and 2 are one commit, because the test fails without the prompt text.
 - The legacy (no-framework) prompt is its own test, not a row of the
   framework and step matrix.
-- Post-merge 1 (after diff review r1): the measurement counted tasks that had
-  a plan but never reached generation, so it could report success falsely.
-  It now counts by `status`, as described there. The test also loads the
-  framework registry once.
+- Post-merge 1 (after diff reviews r1 and r2): the approved measurement can
+  report success falsely, because it counts tasks that never reached
+  generation and source-suite subtasks, which the literal gate never runs on.
+  The approved text is left as it was. Run the script below instead. A task
+  counts only if its `status` is `generated` or later, or it stopped
+  (`generated_empty`, `gen_functional_failed`, `planner_failed`, `failed`)
+  with a literal rejection. Subtasks with `source_suite` are not lineages, and
+  a task with no lineage left is dropped before the 10 are taken. Cohorts, the
+  success rule and the 10-task minimum are unchanged.
+
+   ```bash
+   python3 - "$WORKSPACE_ROOT" "$DEPLOY" <<'EOF'
+   import json, pathlib, re, sys
+   lineage = lambda i: re.sub(r"(-r\d+)+$", "", i or "")
+   root, deploy = pathlib.Path(sys.argv[1]), sys.argv[2]
+   done = {"generated", "evaluating", "evaluated", "evaluated_empty",
+           "evaluator_failed", "triaging", "triaged", "triaged_empty",
+           "triager_failed"}
+   stopped = {"generated_empty", "gen_functional_failed", "planner_failed", "failed"}
+   rows = {"before": [], "after": []}
+   for st in root.glob("workspaces/*/specs/*/status.json"):
+       s = json.loads(st.read_text())
+       plan = st.with_name("test_plan.json")
+       made, last = s.get("created_at"), s.get("updated_at")
+       if not (plan.exists() and made and last):
+           continue
+       side = "before" if last < deploy else "after" if made >= deploy else None
+       if side is None:
+           continue
+       lit = {lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
+              if r.get("phase") == "gen_functional_criterion_literal_rejected"}
+       if not (s.get("status") in done or (lit and s.get("status") in stopped)):
+           continue
+       ids = lit | {lineage(t.get("id"))
+                    for p in json.loads(plan.read_text()).get("phases", [])
+                    for t in p.get("subtasks", [])
+                    if not t.get("source_suite")}
+       if not ids:
+           continue
+       rows[side].append((made, st.parent.name, len(lit), len(ids)))
+   for side, got in rows.items():
+       got = sorted(got)
+       got = got[-10:] if side == "before" else got[:10]
+       lit, ids = sum(r[2] for r in got), sum(r[3] for r in got)
+       print(side, f"tasks={len(got)} literal={lit} lineages={ids}",
+             f"share={lit / ids:.2f}" if ids else "share=n/a")
+   EOF
+   ```
+- The test loads the framework registry once (diff review r1).
 
 ## Evidence
 
@@ -217,3 +250,6 @@ Revert the commit. Prompt text only; no data or state changes.
 - codex diff r1: 2 findings
 - codex diff r1 F1 the measurement counts tasks that never reached generation, so it can report success falsely => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: count by `status`)
 - codex diff r1 F2 the test reloads the framework registry per case => fixed (`tests/test_gen_functional_prompts.py`: loaded once)
+- codex diff r2: 2 findings
+- codex diff r2 F1 source-suite subtasks dilute the literal-gate denominator, so the measure can report success falsely => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: script under Deviations leaves them out)
+- codex diff r2 F2 [blocker] Post-merge changed after approval without re-approval => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: Post-merge restored to the approved text)
