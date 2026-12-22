@@ -38,8 +38,9 @@ _KEYS = (
 _AI = "aifactory."
 _AI_KEYS = ("project_id", "spec_id", "task_id", "api_url")
 _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
-# ``[user@]host:path``, as git reads it: a colon before the first slash.
-_SCP_RE = re.compile(r"^(?:[^/@]*@)?([^/:@]{2,}):(.*)$")
+# ``[user@]host:path``, as git reads it: a colon before the first slash, and
+# the first colon ends the host, so a user part cannot hold one.
+_SCP_RE = re.compile(r"^(?:[^/@:]*@)?([^/:@]{2,}):(.*)$")
 
 
 class IdentityMismatchError(Exception):
@@ -63,8 +64,9 @@ def record_path(spec_dir: Path | str) -> Path:
 def normalize_remote(url: str | None) -> str | None:
     """``host/path`` of a git URL: no user info, scheme or ``.git``.
 
-    A local path (or ``file://``) stays an absolute path. The path is lower-cased
-    only for github.com, which ignores case there.
+    A local path (or ``file://``) stays an absolute path, suffix included; a
+    relative one is ``None``, so it never equals a repository on a host. The
+    path is lower-cased only for github.com, which ignores case there.
     """
     text = (url or "").strip()
     if not text:
@@ -75,7 +77,8 @@ def normalize_remote(url: str | None) -> str | None:
             port = parts.port
         except ValueError:
             return None
-        host = (parts.hostname or "").lower()
+        # git reads a ``file://`` path from the local disk, whatever the host.
+        host = "" if parts.scheme.lower() == "file" else (parts.hostname or "").lower()
         if host and port and port != _DEFAULT_PORTS.get(parts.scheme.lower()):
             host = f"{host}:{port}"
         path = parts.path
@@ -83,13 +86,13 @@ def normalize_remote(url: str | None) -> str | None:
         host, path = match.group(1).lower(), match.group(2)
     else:
         host, path = "", text
-    path = path.rstrip("/").removesuffix(".git").rstrip("/")
-    if host:
-        path = path.lstrip("/")
-        if host == "github.com":
-            path = path.lower()
-        return f"{host}/{path}" if path else None
-    return path or None
+    path = path.rstrip("/")
+    if not host:
+        return path if path.startswith("/") else None
+    path = path.removesuffix(".git").strip("/")
+    if host == "github.com":
+        path = path.lower()
+    return f"{host}/{path}" if path else None
 
 
 def _remote_urls(repo_dir: Path | str, *extra: str) -> list[str]:
@@ -281,7 +284,8 @@ def update(
     """A control-plane change: record first (old values kept), then the file.
 
     ``keys`` are identity values, dropped when there is no record (none is ever
-    created here); ``extra`` are non-identity fields for the file. Takes
+    created here); ``extra`` are non-identity fields for the file. A file that
+    exists but cannot be read is left alone and nothing is written. Takes
     ``worker_ref_lock``, which is not reentrant.
     """
     spec_dir = Path(spec_dir)
@@ -291,7 +295,14 @@ def update(
         except (OSError, ValueError):
             raise IdentityMismatchError(["record"]) from None
         source_path = spec_dir / "context" / "source.json"
-        source = _read_file(spec_dir)
+        try:
+            source = json.loads(source_path.read_text("utf-8"))
+        except FileNotFoundError:
+            source = {}
+        except (OSError, ValueError):
+            source = None
+        if not isinstance(source, dict):
+            raise IdentityMismatchError(["source.json"])
         if rec is not None and keys:
             for key, value in keys.items():
                 old = rec["values"].get(key)

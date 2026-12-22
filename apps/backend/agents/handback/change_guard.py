@@ -66,16 +66,8 @@ def _git(sut_dir: Path, *args: str) -> bytes | None:
 
 def resolve_base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
     """Read and validate the guard's baseline SHA and kind from ``context/source.json``."""
-    try:
-        src = json.loads(
-            (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(src, dict):
-        return None, None
-    # The one identity key here comes from the ingest record (#1825).
-    src["source_sha"] = source_identity.load(spec_dir).get("source_sha")
+    # ``source_sha`` is the recorded one, even when the file cannot be read (#1825).
+    src = source_identity.load(spec_dir)
     for key, kind in (
         ("handback_sha", "handback"),
         ("guard_base_sha", "handover"),

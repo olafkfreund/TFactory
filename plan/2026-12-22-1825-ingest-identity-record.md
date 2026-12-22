@@ -314,6 +314,18 @@ or secret changes.
 - The added gates and guards pushed several functions over the ratchet's
   statement, branch or return limits; each has a `noqa` with those codes.
 
+- Diff review fixes (D2 amended): only a repository on a host loses `.git`; a
+  local or `file://` path keeps its suffix, a `file://` host is ignored (git
+  reads the local disk), and a relative one records no origin and matches
+  none, so a task with a relative clone URL is refused its push. The scp form
+  now ends the host at the first colon, as git does; this variant was found
+  while fixing the first finding, not by the review.
+- Diff review fixes (D7): `update` writes nothing when `source.json` exists but
+  is not a readable JSON object; `attach_pr` answers 409 and the fix advance
+  returns the reason. A missing file is still written.
+- Diff review fixes: the change guard takes its baseline through `load`, so an
+  unreadable or missing `source.json` no longer drops the recorded commit.
+
 ## Evidence
 
 Local, on Python 3.12, temporary HOME, `authlib<1.10`:
@@ -380,3 +392,8 @@ F1 rejection.
 - codex r6 F2 [blocker] record and file were written by separate steps, so an attach and an advance could lose each other's fields => fixed (D7, steps 1 and 5)
 - codex r6 F3 the demo guard was checked for syntax only => fixed (step 2)
 - codex r7: 0 findings
+- codex diff r1 (run c369a061): 3 findings, checked against the code by the
+  review step
+- codex diff r1 F1 [P1] a relative remote URL normalised like a network origin, and local paths lost `.git` => fixed (Deviations)
+- codex diff r1 F2 [P1] `update` replaced an unreadable `source.json` => fixed (Deviations)
+- codex diff r1 F3 [P2] an unreadable `source.json` dropped the guard's recorded baseline => fixed (Deviations)

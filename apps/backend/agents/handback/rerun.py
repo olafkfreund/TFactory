@@ -157,7 +157,10 @@ def advance_to_fix(
     extra = {}
     if base_sha is not None and base_kind != "handback":
         extra["guard_base_sha"] = base_sha
-    source_identity.update(spec_dir, identity, extra)
+    try:
+        source_identity.update(spec_dir, identity, extra)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
     _update_json_file(
         spec_dir / "status.json",
         {"fix_shas": {"from": old or None, "to": head_sha}},

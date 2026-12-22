@@ -726,7 +726,10 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         if (bound_repo or "").lower() != str(repo_slug).lower():
             raise HTTPException(404, "Project not found")
     fill = {"repo_slug": req.repo_slug} if req.repo_slug and not recorded else {}
-    source_identity.update(spec_dir, fill, {"pr_number": req.pr_number})
+    try:
+        source_identity.update(spec_dir, fill, {"pr_number": req.pr_number})
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     # The request's repo, else the recorded one; never one only the file names.
     target = req.repo_slug or source_identity.comment_repo(source)
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from agents import source_identity as si
+from agents.handback.change_guard import resolve_base_sha
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -145,6 +146,31 @@ def test_update_records_first_and_keeps_the_old_value(spec: Path) -> None:
     assert si.load(spec)["source_sha"] == "b" * 40
 
 
+@pytest.mark.parametrize("text", ["{not json", "[1]"])
+def test_update_refuses_to_overwrite_an_unreadable_file(spec: Path, text: str) -> None:
+    _ingest(spec)
+    path = spec / "context" / "source.json"
+    path.write_text(text)
+    record = si.record_path(spec).read_text()
+    with pytest.raises(si.IdentityMismatchError):
+        si.update(spec, {"source_sha": "b" * 40}, {"pr_number": 9})
+    assert path.read_text() == text
+    assert si.record_path(spec).read_text() == record
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1]", None])
+def test_the_guard_baseline_survives_an_unreadable_file(
+    spec: Path, text: str | None
+) -> None:
+    _ingest(spec)
+    path = spec / "context" / "source.json"
+    if text is None:
+        path.unlink()
+    else:
+        path.write_text(text)
+    assert resolve_base_sha(spec) == ("a" * 40, "handover")
+
+
 def test_update_without_a_record_creates_none(spec: Path) -> None:
     _write(spec, {"repo_slug": "file/value"})
     si.update(spec, {"repo_slug": "acme/widgets"}, {"pr_number": 3})
@@ -206,8 +232,16 @@ def test_inside_a_job_a_planted_record_is_ignored(
         ("git@github.com:acme/widgets.git", "github.com/acme/widgets"),
         ("https://Git.Example.com/Group/Proj.git", "git.example.com/Group/Proj"),
         ("ssh://git@git.example.com:2222/g/p", "git.example.com:2222/g/p"),
-        ("/srv/repos/proj.git", "/srv/repos/proj"),
+        # A local path keeps its suffix: "p.git" and "p" are two directories.
+        ("/srv/repos/proj.git", "/srv/repos/proj.git"),
         ("file:///srv/repos/proj", "/srv/repos/proj"),
+        # git reads these from the checkout or the local disk, not from a host.
+        ("github.com/acme/widgets", None),
+        ("../widgets.git", None),
+        ("file://github.com/acme/widgets", "/acme/widgets"),
+        ("https::https://github.com/acme/widgets", None),
+        # A colon in the user part makes git connect to the first name.
+        ("other.invalid:x@github.com:a/b", "other.invalid/x@github.com:a/b"),
         ("", None),
         (None, None),
     ],
@@ -236,6 +270,18 @@ def test_push_target_is_every_url_of_origin(tmp_path: Path) -> None:
     with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, None)
     git("remote", "set-url", "--add", "--push", "origin", "git@github.com:o/r.git")
+    with pytest.raises(si.IdentityMismatchError):
+        si.check_push_target(tmp_path, "github.com/acme/widgets")
+
+
+def test_a_relative_remote_is_not_the_recorded_repository(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("remote", "add", "origin", "github.com/acme/widgets")
     with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, "github.com/acme/widgets")
 
@@ -616,3 +662,12 @@ def test_attach_pr_refuses_a_disagreeing_file_and_another_repo(
     refused = attach("acme/widgets")
     assert (refused.status_code, refused.detail) == (409, "identity_mismatch: branch")
     assert json.loads((spec / "context" / "source.json").read_text())["pr_number"] == 7
+
+    path = spec / "context" / "source.json"
+    path.write_text("{not json")
+    refused = attach("acme/widgets")
+    assert (refused.status_code, refused.detail) == (
+        409,
+        "identity_mismatch: source.json",
+    )
+    assert path.read_text() == "{not json"
