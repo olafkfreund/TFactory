@@ -10,6 +10,10 @@ Merged to `dev` since 0.14.8.
 
 ## Unreleased
 
+### Added
+
+- Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates the sandbox (Jobs lane) credentials by policy; the agent's own environment is not gated; with the flag off the triage report ignores earlier CI records (Part of #1649)
+
 ## 0.14.8 — top-bar project dropdown fix (2026-11-25)
 
 ### Fixed
