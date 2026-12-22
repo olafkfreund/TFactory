@@ -324,3 +324,9 @@ None yet.
 - codex r3 F2 [blocker] a `/p/` link that is one project's old name and another's current slug resolves instead of returning nothing => fixed (spec 2a.2, step 3)
 - codex r3 F3 [blocker] some task routes narrow the registry before resolving a reference, so an ambiguous one can look unique => fixed (spec 2a.3, step 4)
 - codex r3 F4 [blocker] spec ingest does not stop on an ambiguous reference before its registration fallback => fixed (spec 2a.4, step 4)
+- codex r4: 5 findings (NOT READY; the plan stays draft pending an owner decision on F1)
+- codex r4 F1 [blocker] the browser only sees the visible projects, so it cannot tell that an old link is contested => open, confirmed (cause: plan and spec 2a.2)
+- codex r4 F2 [blocker] the chooser would override an existing reservation => refuted: the chooser rule counts only projects that currently share the slug; wording to be made explicit
+- codex r4 F3 [blocker] a generated link can equal another project's old name => open, confirmed, needs an unusual name (cause: plan)
+- codex r4 F4 [blocker] an existing id-shaped name can give a link the new reader refuses => open, confirmed (cause: plan)
+- codex r4 F5 the release named for the production rename omits step 4 => open, wording
