@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 
+from agents import source_identity
 from agents.workspace_status import truthy as _truthy
 
 from .request import build_correction_request
@@ -65,9 +66,9 @@ def maybe_handback(spec_dir: Path | str, *, sender_fn=None) -> SendResult | None
         spec = Path(spec_dir)
         findings = spec / "findings"
         verdicts = _load_json(findings / "verdicts.json")
-        source = _load_json(spec / "context" / "source.json")
-        if not verdicts or not source:
+        if not verdicts or not _load_json(spec / "context" / "source.json"):
             return None
+        source = source_identity.load(spec)
         triage = _load_json(findings / "triage_report.json")
 
         request = build_correction_request(verdicts, triage, source)

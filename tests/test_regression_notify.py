@@ -18,6 +18,8 @@ from agents.regression import notify  # noqa: E402
 from agents.regression.diff import RegressionClass, RegressionDiff  # noqa: E402
 from agents.regression.models import RegressionRun  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 
 def _diff(regressed: bool) -> RegressionDiff:
     cls = RegressionClass.REGRESSION if regressed else RegressionClass.STABLE_PASS
@@ -120,3 +122,17 @@ def test_redirect_not_followed():
         req, None, 302, "Found", {}, "http://evil/"
     )
     assert result is None
+
+
+def test_nothing_is_sent_when_the_file_disagrees_with_the_record(env, monkeypatch):
+    """#1825: the callback address comes from the record, or nothing is sent."""
+    from agents import source_identity
+
+    spec = env[1]
+    recorded = {"values": {"aifactory.task_id": "p:001"}, "superseded": {}}
+    monkeypatch.setattr(source_identity, "_read_record", lambda _s: recorded)
+    got = []
+
+    assert _call(env, lambda u, b: got.append((u, b))) is False
+    assert got == []
+    assert source_identity.refusal(spec) == "identity_mismatch: aifactory.api_url"

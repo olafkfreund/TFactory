@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException, status as http_status
+from fastapi import APIRouter, Header, HTTPException
+from fastapi import status as http_status
 from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
@@ -262,6 +263,7 @@ async def _complete_task(
 async def _complete_task_locked(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents import source_identity  # noqa: PLC0415 - backend path
     from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
         check_correction,
         resolve_base_sha,
@@ -274,6 +276,14 @@ async def _complete_task_locked(
         record_cycle,
     )
     from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
+
+    # Before every early return: a rewritten workspace gets no answer but 409.
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatch as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
 
     status = _read_json(spec_dir / "status.json") or {}
     if status.get("status") in _ACTIVE_STATUSES:

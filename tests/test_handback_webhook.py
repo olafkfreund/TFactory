@@ -25,6 +25,7 @@ _WEB_SERVER = Path(__file__).parent.parent / "apps" / "web-server"
 if str(_WEB_SERVER) not in sys.path:
     sys.path.insert(0, str(_WEB_SERVER))
 
+from agents import source_identity  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from server.routes import handback as hb  # noqa: E402
@@ -58,6 +59,7 @@ def _seed(root: Path, *, status="triaged", failures=("t_bad",), source_extra=Non
     source = {"aifactory": {"project_id": "demo", "spec_id": "001-login"}}
     source.update(source_extra or {})
     (sd / "context" / "source.json").write_text(json.dumps(source))
+    source_identity.record(sd, source)
     return sd
 
 
@@ -812,6 +814,7 @@ async def test_webhook_reject_then_resend_still_rejects_same_undeclared_test_edi
     else:
         src.pop("handback_sha", None)
     src_path.write_text(json.dumps(src), encoding="utf-8")
+    source_identity.record(sd, src)
 
     # 1. Callback rejects the undeclared test edit (record_cycle does not run).
     first = await _call(head_sha=sha_bad, source_branch=branch)
@@ -849,3 +852,19 @@ async def test_webhook_reject_then_resend_still_rejects_same_undeclared_test_edi
         (sd / "findings" / "test_change_guard.json").read_text(encoding="utf-8")
     )
     assert guard["base_sha"] == sha_a
+
+
+@pytest.mark.parametrize("status", ["triaged", "planning"])
+def test_a_rewritten_file_is_refused_before_every_early_return(tmp_path, status):
+    """#1825: not "already_running", "passed" or "stuck" for a forged workspace."""
+    sd = _seed(tmp_path, status=status, source_extra={"repo_slug": "acme/widgets"})
+    path = sd / "context" / "source.json"
+    path.write_text(json.dumps({"repo_slug": "other/repo"}))
+    before = (sd / "status.json").read_text()
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(_call())
+
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "identity_mismatch: repo_slug"
+    assert (sd / "status.json").read_text() == before

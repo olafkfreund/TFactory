@@ -22,6 +22,8 @@ import pytest
 from agents import triager
 from agents.triager import _write_status_patch
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 
 def _seed_status(spec_dir: Path) -> None:
     (spec_dir / "findings").mkdir(parents=True, exist_ok=True)

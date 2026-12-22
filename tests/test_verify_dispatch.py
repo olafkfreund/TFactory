@@ -2534,3 +2534,35 @@ async def test_pack_failure_with_unchanged_workspace_from_other_job(
     assert (await store.get("new"))["lifecycle_state"] == "stuck"
     assert await store.get("old") == previous
     assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+
+
+# ── #1825: the Job gets identity from the control plane only ──────────────
+
+
+def test_manifest_always_sets_the_identity_variable() -> None:
+    env = _env_of(build_verify_job_manifest(_cfg()))
+    values = [e["value"] for e in env if e["name"] == "TFACTORY_SOURCE_IDENTITY"]
+    assert values == ["null"]
+
+
+async def test_an_unreadable_identity_record_submits_no_job(store, tmp_path) -> None:
+    from agents import source_identity
+
+    spec = tmp_path / "workspaces" / "proj" / "specs" / "046"
+    spec.mkdir(parents=True)
+    record = source_identity.record_path(spec)
+    record.parent.mkdir(parents=True)
+    record.write_text("{broken")
+    apply = _RecordingApply()
+
+    with pytest.raises(vd.VerifyWorkspacePackError):
+        await vd.dispatch_verify_job(
+            job_id="proj:046",
+            spec_dir=spec,
+            project_dir=spec,
+            sandbox=_FakeSandbox(namespace="factory"),
+            store=store,
+            apply_fn=apply,
+        )
+
+    assert apply.calls == []

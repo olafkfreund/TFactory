@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from agents import source_identity
 from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
 from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
@@ -184,6 +185,7 @@ def _seed_fix_repo(
         ),
         encoding="utf-8",
     )
+    source_identity.record(sd, json.loads((ctx_dir / "source.json").read_text()))
 
     if with_worktree:
         warn, landed = _add_spec_worktree(

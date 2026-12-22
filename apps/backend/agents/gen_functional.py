@@ -47,6 +47,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from agents import source_identity
 from agents.liveness_sweep import default_workspace_root
 from agents.source_suite import (
     generated_path_conflicts,
@@ -1445,6 +1446,9 @@ async def run_gen_functional(
     from agents.services_gate import (  # noqa: PLC0415 - lazy by design
         halt_if_services_declared,
     )
+
+    if source_identity.halt(spec_dir, "gen_functional"):
+        return False
 
     if halt_if_services_declared(spec_dir, project_dir):
         return True

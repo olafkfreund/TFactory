@@ -75,7 +75,7 @@ from types import EllipsisType
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from agents import completion_outbox
+from agents import completion_outbox, source_identity
 from agents.workspace_status import (
     TERMINAL_STATUSES,
     worker_ref_lock,
@@ -627,6 +627,8 @@ class VerifyJobConfig:
     # materialized into the project worktree (like the lane path), so the develop
     # ref must point there. Defaults to the project subpath.
     flake_subpath: str | None = None
+    # The ingest identity record for the Job, or "null" (#1825).
+    source_identity: str = "null"
 
 
 # -- file-auth CLI credential seeding (#481) --------------------------------- #
@@ -794,6 +796,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
     env = [
         {"name": "JOB_ID", "value": cfg.job_id},
         {"name": "FACTORY_SERVICE", "value": SERVICE},
+        # Always set: the Job reads no record file of its own (#1825).
+        {"name": source_identity.ENV, "value": cfg.source_identity},
     ]
     # PYTHONPATH so ``python -m agents.verify_pipeline`` imports the TFactory
     # backend (``agents``) AND the web-server (``server.*``, for the terminal store
@@ -978,6 +982,8 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
     they default to ``nix_runner_from_env()``, the durable store opened on a fresh
     engine bound to the calling loop, and the real ``create_namespaced_job`` apply.
     """
+    if await asyncio.to_thread(source_identity.halt, spec_dir, "gen_functional"):
+        raise VerifyWorkspacePackError("verify workspace identity mismatch")
     if sandbox is None:
         from agents.nix_env import nix_runner_from_env  # noqa: PLC0415 - lazy by design
 
@@ -1050,6 +1056,10 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
     spec_subpath = _pvc_subpath(spec_dir, sandbox)
     project_subpath = _pvc_subpath(project_dir, sandbox)
     verify_image = resolve_verify_image(getattr(sandbox, "image", ""))
+    try:
+        identity_env = await asyncio.to_thread(source_identity.job_env, spec_dir)
+    except (OSError, ValueError) as exc:
+        raise VerifyWorkspacePackError("verify identity record unreadable") from exc
     cfg = VerifyJobConfig(
         job_id=job_id,
         image=verify_image,
@@ -1063,6 +1073,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # image (it imports the backend); only the lanes it spawns nix-develop.
         nix_develop=False,
         workspace_uri=workspace_uri,
+        source_identity=identity_env,
     )
     manifest = build_verify_job_manifest(cfg)
     _log.info(
@@ -1905,7 +1916,11 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
-        src, status, event_id=retry.stem, job_succeeded=job_succeeded
+        src,
+        status,
+        event_id=retry.stem,
+        job_succeeded=job_succeeded,
+        identity_spec_dir=Path(ref["spec_dir"]),
     )
     if envelope is None:
         return None

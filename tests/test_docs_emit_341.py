@@ -115,7 +115,9 @@ def test_maybe_emit_docs_disabled_by_default(tmp_path: Path, monkeypatch):
     assert maybe_emit_docs(tmp_path, {"spec_id": "s"}) is None
 
 
-def test_maybe_emit_docs_publishes_when_enabled(tmp_path: Path, monkeypatch):
+def test_maybe_emit_docs_publishes_when_enabled(
+    tmp_path: Path, monkeypatch, seal_identity
+):
     from agents.docs_emit_trigger import maybe_emit_docs
 
     spec_dir = tmp_path / "spec"
@@ -125,6 +127,7 @@ def test_maybe_emit_docs_publishes_when_enabled(tmp_path: Path, monkeypatch):
     (spec_dir / "context" / "source.json").write_text(
         json.dumps({"issue_number": 99, "repo_slug": "o/r"})
     )
+    seal_identity(spec_dir)
 
     docs_dir = tmp_path / "docs-out"
     monkeypatch.setenv("TFACTORY_DOCS_EMIT", "1")

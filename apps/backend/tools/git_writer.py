@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from agents.source_identity import check_push_target
 from core.child_env import GITHUB_KEEP, git_env, merge_driver_pins
 
 # Remote git needs the gh token and, for ssh origins, the agent socket.
@@ -104,6 +105,8 @@ class GitWriteRequest:
     commit_msg: str = ""
     author_name: str | None = None
     author_email: str | None = None
+    # The recorded ``host/path`` a push may reach (#1825); None refuses a push.
+    expected_origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,7 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
         )
         argv_log.append(fetch_argv)
         if not dry_run:
+            check_push_target(request.repo_dir, request.expected_origin)
             res = _run(
                 runner,
                 _pinned(fetch_argv, list(_REMOTE_PINS)),
@@ -458,6 +462,8 @@ def write_tests_to_branch(
         )
         argv_log.append(push_argv)
         if not dry_run:
+            # Again: everything since the fetch could have moved the remote.
+            check_push_target(request.repo_dir, request.expected_origin)
             res = _run(
                 runner,
                 _pinned(push_argv, list(_REMOTE_PINS)),

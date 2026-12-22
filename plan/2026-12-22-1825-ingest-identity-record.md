@@ -290,11 +290,40 @@ or secret changes.
 
 ## Deviations
 
-None yet.
+- Step 4, handback: the check before sending is in
+  `handback/send.send_correction`, the one point both `trigger.py` and
+  `__main__.py` send through, not in each caller. The refusal is returned as a
+  failed send result.
+- TFactory#1824 (CI-native lane) reached `dev` after the plan:
+  `ci_native_lane._eligible_source` reads through `load`, and the lane is off
+  for a task without a record.
+- TFactory#1829 was still open, not in `dev`, so there is nothing of it to
+  cover. If it adds a reader of `context/source.json`, that reader needs `load`.
+- Tests: besides `seal_identity`, `tests/conftest.py` has
+  `trust_identity_file`, for modules whose subject is not identity and which
+  rewrite `source.json` mid-test. Identity behaviour is tested only against a
+  real record.
+- `apps/web-server/tests/test_task_source_sha.py` now records identity, as
+  ingest does.
+- Step 6 test "a real pack and restore publishes the canonical record's repo and
+  branch" is one test with the superseded and never-recorded cases.
 
 ## Evidence
 
-None yet.
+Local, on Python 3.12, temporary HOME, `authlib<1.10`:
+
+- `pytest tests -q -n 6 -m "not slow"`: 7515 passed, 2 failed
+  (`tests/docker/test_p0_multi_arch.py`, registry token refused on this host;
+  `tests/rmux/test_wrapper.py`, host temp directory). Both also fail on
+  `origin/dev`. Run before the last test additions; the files added to after it
+  were rerun and passed.
+- `pytest apps/web-server/tests -q -n 6`: 21 failures, the same set as on
+  `origin/dev`, after the `test_task_source_sha.py` update.
+- `ruff check` on the changed files: clean. On `apps tests` as a whole, the
+  findings left are all on `origin/dev` too.
+- `pre-commit run --all-files`: the whitespace, end-of-file and YAML hooks fail
+  on files this change does not touch (their edits were discarded); the pytest
+  hook stops at the same registry test.
 
 ## Review triage
 

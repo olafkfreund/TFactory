@@ -46,6 +46,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
 from agents.workspace_status import TERMINAL_STATUSES, worker_ref_lock
 from core.file_utils import write_json_atomic
 
@@ -429,6 +430,28 @@ def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | 
     return status
 
 
+def _refuse_archived_identity(
+    src: Path, spec_dir: Path, status: dict[str, Any] | None
+) -> None:
+    """Restore a disagreeing archive as failed, before the sentinel (#1825).
+
+    Marked in the unpacked copy, so the copy itself lands the failure.
+    """
+    try:
+        source_identity.check(src, record_of=spec_dir)
+    except source_identity.IdentityMismatch as exc:
+        failed = {
+            "status": "triager_failed",
+            "phase": "identity_mismatch",
+            "identity_error": ", ".join(exc.fields),
+        }
+        write_json_atomic(
+            src / "status.json", {**_read_json(src / "status.json"), **failed}
+        )
+        if status is not None:
+            status.update(failed)
+
+
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
@@ -513,6 +536,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                         reason=reason,
                     )
                     return False
+                _refuse_archived_identity(src, spec_dir, status)
                 copied = _copy_spec_tree(src, spec_dir, skip)
                 finish = None
                 if stage_completion is not None and status is not None:

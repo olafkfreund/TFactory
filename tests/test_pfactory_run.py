@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from agents import source_identity
 from integrations.pfactory import (
     Citation,
     PFactoryOracle,
@@ -86,6 +87,8 @@ def test_run_target_seeds_workspace_tied_to_plan_id(tmp_path: Path) -> None:
     assert source["issue_number"] == 412  # spine correlation key for report-back
     assert source["pfactory"] is True
     assert source["horizon"] == "next" and source["repo"] == "acme/orders"
+    recorded = source_identity.load(handle.spec_dir)  # #1825
+    assert recorded["repo"] == "acme/orders" and recorded["branch"] == "feat/auth"
 
     status = json.loads((handle.spec_dir / "status.json").read_text())
     assert status["status"] == "pending" and status["spec_id"] == "001-orders"

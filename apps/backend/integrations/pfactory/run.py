@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 from .oracle import PFactoryOracle, build_oracle
 from .pickup import classify_issue
 
@@ -101,6 +103,7 @@ def prepare_workspace(
     repo: str | None = None,
     branch: str | None = None,
     base_ref: str = "main",
+    project_dir: str | Path | None = None,
 ) -> Path:
     """Seed a TFactory spec workspace from a PFactory target + oracle.
 
@@ -134,6 +137,12 @@ def prepare_workspace(
         "base_ref": base_ref,
     }
     (spec_dir / "context" / "source.json").write_text(json.dumps(source, indent=2))
+    # A re-pickup rewrites file and record together (#1825).
+    source_identity.record(
+        spec_dir,
+        source,
+        source_identity.origin_url(project_dir) if project_dir else None,
+    )
     (spec_dir / "status.json").write_text(
         json.dumps(
             {
@@ -177,6 +186,7 @@ def run_target(
         repo=repo,
         branch=branch,
         base_ref=base_ref,
+        project_dir=project_dir,
     )
 
     # No automatic pushes by default. Only flip TFactory's existing Triager

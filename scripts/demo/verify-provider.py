@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path("apps/backend").resolve()))
+from agents import source_identity
 from agents.planner import schedule_planner
 from agents.tools_pkg.tools import task_control as TC
 from workspaces import snapshot_aifactory_spec  # type: ignore
@@ -44,6 +45,9 @@ def log(*a):
 async def main() -> int:
     log("model:", MODEL)
     spec_dir = TC._spec_dir(PROJECT_ID, SPEC_ID)
+    # A demo writes no identity record, so it must not inherit one (#1825).
+    if source_identity.record_path(spec_dir).exists():
+        sys.exit(f"an identity record exists for {PROJECT_ID}/{SPEC_ID}; not running")
     if spec_dir.exists():
         shutil.rmtree(spec_dir)
     spec_dir.mkdir(parents=True, exist_ok=True)

@@ -15,6 +15,8 @@ from agents.handback import build_correction_request
 from agents.handback.send import _tested_sha, send_correction
 from agents.handback.trigger import maybe_handback
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 SOURCE = {
     "aifactory": {
         "project_id": "demo",

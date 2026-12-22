@@ -14,6 +14,8 @@ from test_plan import ImplementationPlan, Lane, Phase, Subtask, SubtaskStatus
 from tools.runners.docker_runner import DockerRunResult
 from tools.runners.kube_sandbox import JobRunResult
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 REL = "checks/nested/test_wordfreq.py"
 CRITERION = f"`pytest -q` passes across `{REL}`."
 SUITE = """\

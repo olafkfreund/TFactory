@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from agents import source_identity
 from agents.contract_signature import (
     apply_overlay,
     check_repo_binding,
@@ -1140,6 +1141,14 @@ def create_spec_ingest_workspace(
         "agent_identity": agent_identity or None,
     }
     (context_dir / "source.json").write_text(json.dumps(source, indent=2))
+    # The authority for every later stage (#1825): without it, fail the ingest.
+    try:
+        source_identity.record(
+            spec_dir, source, clone_url or source_identity.origin_url(base_clone)
+        )
+    except (OSError, ValueError):
+        _rollback_handover(spec_dir, project_root, spec_id)
+        raise
 
     status: dict[str, Any] = {
         "task_id": spec_id,
@@ -1465,6 +1474,19 @@ def create_task_control_tools() -> list:
                     spec_id,
                     snap.sha_at_handover,
                 )
+                if setup_err is None:
+                    source_identity.record(
+                        spec_dir,
+                        snap.to_dict()
+                        | {
+                            "source_branch": branch,
+                            "source_sha": snap.sha_at_handover,
+                        },
+                        project_entry.get("clonedFrom")
+                        or source_identity.origin_url(
+                            Path(project_entry.get("root_path", ".")).expanduser()
+                        ),
+                    )
             except (SnapshotError, OSError, ValueError, TypeError) as exc:
                 setup_err = _setup_error(exc)
 
@@ -1673,6 +1695,7 @@ def create_task_control_tools() -> list:
                 project_root=project_entry.get("root_path", "."),
                 ref=ref,
                 pr_number=args.get("pr_number"),
+                clone_url=project_entry.get("clonedFrom"),
             )
         except (FileExistsError, ValueError) as exc:
             return _format_error(str(exc))

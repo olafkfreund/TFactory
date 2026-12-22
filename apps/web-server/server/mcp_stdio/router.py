@@ -37,13 +37,16 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+)
+from fastapi import (
     Request as FastAPIRequest,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
 from server.error_ref import client_error
-from server.routes import specs as specs_routes, tfactory_tasks as tfactory_tasks_routes
+from server.routes import specs as specs_routes
+from server.routes import tfactory_tasks as tfactory_tasks_routes
 from server.routes._specpath import allowed_project_path, safe_component
 from server.routes.project_authz import (
     creator_org,
@@ -422,9 +425,7 @@ async def proxy_get_spec_task(
         live = None
     if live is not None:
         status_doc["lane_progress"] = live
-    source_doc = (
-        tfactory_tasks_routes._read_json(spec_dir / "context" / "source.json") or {}
-    )
+    source_doc = importlib.import_module("agents.source_identity").load(spec_dir)
     result: dict[str, Any] = {
         "task_id": status_doc.get("task_id") or spec_id,
         "project_id": resolved_id,

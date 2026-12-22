@@ -18,6 +18,8 @@ from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from agents import source_identity
+
 _SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
 _DECL_RE = re.compile(
     r"^[ \t]*Test changed:[ \t]+(\S+)[ \t]+-[ \t]+(\S.*?)[ \t]*$", re.MULTILINE
@@ -72,6 +74,8 @@ def resolve_base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
         return None, None
     if not isinstance(src, dict):
         return None, None
+    # The one identity key here comes from the ingest record (#1825).
+    src["source_sha"] = source_identity.load(spec_dir).get("source_sha")
     for key, kind in (
         ("handback_sha", "handback"),
         ("guard_base_sha", "handover"),

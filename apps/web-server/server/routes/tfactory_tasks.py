@@ -65,6 +65,8 @@ from fastapi import (
     Response,
     WebSocket,
     WebSocketDisconnect,
+)
+from fastapi import (
     status as http_status,
 )
 from pydantic import BaseModel
@@ -159,6 +161,13 @@ async def _authorize_spec_request(
 # ─── Helpers ────────────────────────────────────────────────────────────
 
 
+def _load_identity(spec_dir: Path) -> dict[str, Any]:
+    """source.json with identity from the ingest record, never the file (#1825)."""
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    return source_identity.load(spec_dir)
+
+
 def _read_json(path: Path) -> dict | None:
     """Best-effort JSON read. None on missing / parse failure."""
     if not path.exists():
@@ -232,7 +241,7 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
     # RFC-0001 correlation: surface the upstream GitHub issue (captured into
     # source.json at ingest) so the cockpit threads this test task with its
     # PFactory plan + AIFactory build.
-    source_doc = _read_json(spec_dir / "context" / "source.json") or {}
+    source_doc = _load_identity(spec_dir)
     aifactory_src = (
         source_doc.get("aifactory") if isinstance(source_doc, dict) else None
     )
@@ -425,7 +434,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
         live = None
     if live is not None:
         status_doc["lane_progress"] = live
-    source_doc = _read_json(spec_dir / "context" / "source.json") or {}
+    source_doc = _load_identity(spec_dir)
     project_id = spec_dir.parent.parent.name
     return {
         "task_id": status_doc.get("task_id") or spec_id,
@@ -1176,7 +1185,13 @@ def merge_accepted_tests(  # noqa: PLR0912
     if not selected:
         raise HTTPException(status_code=400, detail="no accepted tests to merge")
 
-    source = _read_json(spec_dir / "context" / "source.json") or {}
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatch as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    source = source_identity.load(spec_dir)
     branch = (body.target_branch or source.get("branch") or "").strip()
     if not branch:
         raise HTTPException(

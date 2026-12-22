@@ -16,6 +16,7 @@ if str(_WEB) not in sys.path:
 
 pytest.importorskip("fastapi")
 
+from agents import source_identity  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from server.routes.specs import PrAttachRequest, attach_pr  # noqa: E402
 
@@ -32,6 +33,7 @@ def _make_spec(tmp_path: Path, monkeypatch, *, status: str | None = None) -> Pat
     (spec_dir / "context" / "source.json").write_text(
         json.dumps({"mode": "spec_ingest", "spec_id": "048-feat"})
     )
+    source_identity.record(spec_dir, {"provider": "github"})
     if status:
         (spec_dir / "status.json").write_text(json.dumps({"status": status}))
         (spec_dir / "findings" / "pr_comment_body.md").write_text("# Triage Report\n")

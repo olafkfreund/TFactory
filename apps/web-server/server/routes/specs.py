@@ -639,7 +639,9 @@ async def attach_pr(
     """
     import json
 
+    from agents import source_identity
     from agents.tools_pkg.tools.task_control import _spec_dir
+    from repo_ref import is_github
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -667,8 +669,17 @@ async def attach_pr(
             detail=f"no ingested spec {spec_id!r} for project {project_id!r}",
         )
 
-    source = json.loads(source_path.read_text())
-    repo_slug = req.repo_slug or source.get("repo_slug")
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatch as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    source = source_identity.load(spec_dir)
+    recorded = str(source.get("repo_slug") or "")
+    if req.repo_slug and recorded and recorded.lower() != req.repo_slug.lower():
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
+        )
+    repo_slug = req.repo_slug or recorded
     if repo_slug and request is not None:
         import asyncio  # noqa: PLC0415
 
@@ -681,10 +692,10 @@ async def attach_pr(
             bound_repo = await asyncio.to_thread(_get_repo_full_name, entry["path"])
         if (bound_repo or "").lower() != str(repo_slug).lower():
             raise HTTPException(404, "Project not found")
-    source["pr_number"] = req.pr_number
-    if req.repo_slug:
-        source["repo_slug"] = req.repo_slug
-    source_path.write_text(json.dumps(source, indent=2))
+    fill = {"repo_slug": req.repo_slug} if req.repo_slug and not recorded else {}
+    source_identity.update(spec_dir, fill, {"pr_number": req.pr_number})
+    # The request's repo, else the recorded one; never one only the file names.
+    target = req.repo_slug or source_identity.comment_repo(source)
 
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
@@ -694,7 +705,12 @@ async def attach_pr(
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
         body_path = spec_dir / "findings" / "pr_comment_body.md"
-        if st.get("status") in {"triaged", "triaged_empty"} and body_path.exists():
+        if (
+            st.get("status") in {"triaged", "triaged_empty"}
+            and body_path.exists()
+            and target
+            and is_github(source.get("provider"))
+        ):
             from agents.triager import _pr_comment_dry_run
             from tools.pr_comment import PRCommentRequest, post_pr_comment
 
@@ -703,7 +719,7 @@ async def attach_pr(
                     repo_dir=spec_dir,
                     pr_number=req.pr_number,
                     body=body_path.read_text(),
-                    repo_slug=req.repo_slug or None,
+                    repo_slug=target,
                 ),
                 dry_run=_pr_comment_dry_run(),
             )
