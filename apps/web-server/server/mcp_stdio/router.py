@@ -532,7 +532,8 @@ async def proxy_stop_task(
 ):
     from ..routes.execution import stop_task
 
-    result = await stop_task(task_id)
+    request.state.user = acw_principal(key)  # a bare id resolves against it
+    result = await stop_task(task_id, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_STOP,
