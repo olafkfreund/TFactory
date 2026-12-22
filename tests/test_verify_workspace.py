@@ -695,6 +695,44 @@ class _Rows:
         return self.rows.get(job_id)
 
 
+@pytest.mark.parametrize("job_dispatch_id", [None, "new", "old"])
+def test_a_push_back_is_restored_only_for_the_current_attempt(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    job_dispatch_id: str | None,
+) -> None:
+    # Unset is a Job on an older image: accepted.
+    if job_dispatch_id is None:
+        monkeypatch.delenv("TFACTORY_DISPATCH_ID", raising=False)
+    else:
+        monkeypatch.setenv("TFACTORY_DISPATCH_ID", job_dispatch_id)
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    ref = dict(_worker_ref(data_root, uri), dispatch_id="new")
+    vd._record_spec_worker_ref(spec, ref)
+    _job_runs(tmp_path, uri)
+
+    restored = vw.restore_spec_from_workspace(
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        job_id="job-1",
+        uri=uri,
+        data_root=str(data_root),
+        expected_ref=ref,
+    )
+
+    refused = job_dispatch_id == "old"
+    assert restored is not refused
+    expected = "planned" if refused else "triaged"
+    assert (spec / "status.json").read_text() == f'{{"status": "{expected}"}}\n'
+    sentinel = _sentinel(data_root)
+    assert sentinel["restored"] is not refused
+    if refused:
+        assert sentinel["reason"]
+
+
 def _worker_ref(
     data_root: Path, uri: str | None, job_id: str = "job-1"
 ) -> dict[str, Any]:

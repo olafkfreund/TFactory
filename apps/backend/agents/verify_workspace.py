@@ -340,9 +340,11 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
     """
+    marker = {"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}
+    if dispatch_id := os.environ.get("TFACTORY_DISPATCH_ID"):
+        marker["dispatch_id"] = dispatch_id
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
-        json.dumps({"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}),
-        encoding="utf-8",
+        json.dumps(marker), encoding="utf-8"
     )
 
 
@@ -491,6 +493,11 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
             reason = None
             if marker.get("job_id") != job_id:
                 reason = "no push-back: the object is still the dispatch-time pack"
+            elif marker.get("dispatch_id") not in (
+                None,
+                expected_ref.get("dispatch_id"),
+            ):
+                reason = "push-back is from a replaced attempt"
             elif (
                 stage_completion is not None
                 and (status := _archived_terminal_status(src, marker.get("pushed_at")))

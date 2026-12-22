@@ -608,6 +608,7 @@ class VerifyJobConfig:
     service_account: str = "tfactory-sandbox"
     nix_store_pvc: str | None = None
     correlation_key: str | int | None = None
+    dispatch_id: str | None = None
     database_url_env: str = "DATABASE_URL"
     mount: str = "/work"
     timeout: int = 3600
@@ -805,6 +806,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         env.append({"name": "PYTHONPATH", "value": _pythonpath_for(cfg.backend_path)})
     if cfg.correlation_key is not None:
         env.append({"name": "CORRELATION_KEY", "value": str(cfg.correlation_key)})
+    if cfg.dispatch_id:
+        env.append({"name": "TFACTORY_DISPATCH_ID", "value": cfg.dispatch_id})
     # WORKSPACE_URI is set by the sandbox builder; this says where to unpack it.
     # The pipeline needs both, because the --spec/--project arguments are absolute
     # paths under the mount, not relative to some implied cwd (#1159).
@@ -1060,6 +1063,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # image (it imports the backend); only the lanes it spawns nix-develop.
         nix_develop=False,
         workspace_uri=workspace_uri,
+        dispatch_id=worker_ref["dispatch_id"],
     )
     manifest = build_verify_job_manifest(cfg)
     _log.info(
