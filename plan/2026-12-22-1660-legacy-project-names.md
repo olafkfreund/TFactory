@@ -271,3 +271,8 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 [blocker] the read path is resolved again after authorization, so a removed id could match another project's alias => fixed (step 2 builds the path from the authorized id, no second lookup; not re-reviewed, 2-round limit)
 - codex r2 F2 [blocker] in-process status is keyed by the caller's spelling => fixed (step 2 asks is_running with the authorized id; not re-reviewed, 2-round limit)
+- codex r3: 4 findings (NOT READY; both r2 fixes confirmed; the plan stays draft pending an owner decision)
+- codex r3 F1 [blocker] a reference that is an id no longer registered is still tried as a name or alias => open, confirmed in code (cause: spec, the resolver design)
+- codex r3 F2 [blocker] a `/p/` link that is one project's old name and another's current slug resolves instead of returning nothing => open, confirmed (cause: spec, "after current slugs")
+- codex r3 F3 [blocker] some task routes narrow the registry before resolving a reference, so an ambiguous one can look unique => open, confirmed in code (cause: plan; the spec lists these routes as needing no change)
+- codex r3 F4 [blocker] spec ingest does not stop on an ambiguous reference before its registration fallback => open, confirmed in code (cause: plan)
