@@ -201,6 +201,10 @@ def test_the_application_installs_the_wheel_the_base_builds() -> None:
     assert len(install) == 1, install
     assert "--find-links /opt/wheels" in install[0]
     assert "--only-binary real-ladybug" in install[0]
+    # find-links does not prefer the local wheel: it must be installed by path,
+    # before the requirements can pick a newer release from the index.
+    by_path = re.search(r"pip install [^\n;]*/opt/wheels/real_ladybug-\*\.whl", app)
+    assert by_path and by_path.start() < app.index(install[0])
 
 
 def test_base_bumps_merge_themselves_only_while_the_required_job_builds_them() -> None:
