@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1660
 intent: intent/2026-12-22-1660-legacy-project-names.md
 ---
