@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1619
 tiers:
   1: "standard — prompt wording in three files; behaviour of the model has no deterministic check"
