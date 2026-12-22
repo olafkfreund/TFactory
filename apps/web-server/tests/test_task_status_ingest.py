@@ -283,3 +283,13 @@ def test_old_name_reports_the_in_process_run(ex: ModuleType, svc: MagicMock) -> 
     registry = {"uuid-1": {"name": "new", "aliases": ["old"]}}
     with patched, patch.object(ex, "load_projects", return_value=registry):
         assert TestClient(app).get("/api/tasks/old:s1/status").json()["is_running"]
+
+
+def test_status_reference_that_reads_two_ways_is_refused(
+    ex: ModuleType, tmp_path: Path
+) -> None:
+    _spec(tmp_path, "uuid-2", "west:run", status="generating", phase="other")
+    app, patched = _client(ex, AsyncMock())
+    registry = {"uuid-1": {"aliases": ["ops:west"]}, "uuid-2": {"aliases": ["ops"]}}
+    with patched, patch.object(ex, "load_projects", return_value=registry):
+        assert TestClient(app).get("/api/tasks/ops:west:run/status").status_code == 404

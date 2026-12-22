@@ -168,6 +168,9 @@ async def _status_access(
     if ":" in task_id:
         project_id, _, spec_id = task_id.partition(":")
         # One resolution: what is authorized here is what the handler reads.
+        # "a:b:c" can be split two ways unless "a" is itself a project id.
+        if ":" in spec_id and project_id not in load_projects():
+            raise HTTPException(404, "Task not found")
         key = _project_key(project_id)
         task_id = f"{key}:{spec_id}"
         request.state.ingest_task_id = task_id

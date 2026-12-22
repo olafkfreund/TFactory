@@ -25,6 +25,7 @@ for _root in (
         sys.path.insert(0, str(_root))
 
 from server.routes import project_authz, projects, specs, tfactory_tasks  # noqa: E402
+from server.services import project_workspace_service  # noqa: E402
 
 Write = Callable[..., Path]
 GONE = "11111111-1111-4111-8111-111111111111"
@@ -407,12 +408,13 @@ async def test_a_name_holding_an_id_is_refused(
 
 
 @pytest.mark.asyncio
-async def test_rename_drops_an_old_name_that_holds_an_id(registry: Write) -> None:
+async def test_rename_keeps_an_old_name_that_holds_an_id(registry: Write) -> None:
     registry(a={"name": f"demo-{GONE}"})
 
     await _put(A, "repo")
 
-    assert _stored()[A]["aliases"] == []
+    # Kept, so the browser still sees that the old link is taken.
+    assert _stored()[A]["aliases"] == [f"demo-{GONE}"]
 
 
 @pytest.mark.asyncio
@@ -429,3 +431,25 @@ async def test_ingest_stores_no_alias_that_could_be_another_link(
 
     (pid,) = set(_stored()) - {A}
     assert _stored()[pid]["aliases"] == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_of_a_removed_id_does_not_reuse_a_registered_clone(
+    registry: Write,
+    ingest: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://github.com/o/repo.git"
+    monkeypatch.setattr(
+        "server.services.project_workspace_service.workspace_root", lambda: tmp_path
+    )
+    file = registry(b={"name": "x"})
+    path = tmp_path / project_workspace_service.slug_from_git_url(url)
+    file.write_text(json.dumps({B: {"name": "x", "path": str(path.resolve())}}))
+    before = file.read_bytes()
+
+    await _refused(specs.ingest_spec(_ingest_request(GONE, git_url=url)), 404)
+
+    assert (ingest.clones, ingest.workspaces) == ([], [])
+    assert file.read_bytes() == before

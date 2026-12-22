@@ -40,6 +40,7 @@ from ._tenancy import resolve_tenant
 from .project_authz import (
     check_project_access,
     creator_org,
+    is_id_shaped,
     is_service_principal,
     project_matches,
     require_project_role,
@@ -273,6 +274,8 @@ async def _clone_and_register_project(  # noqa: PLR0913
                 or owned in candidate.parents
             ) and (
                 candidate != owned
+                # An unknown id must not land in the project now at this path.
+                or (alias and is_id_shaped(alias))
                 or (not service_access and pdata.get("org_id") != org_id)
             ):
                 raise HTTPException(404, "Project not found")

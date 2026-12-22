@@ -82,9 +82,18 @@ Decided during the diff review under the owner's instruction of 2026-12-22 to
 take the safest option (relayed to the implementing session; not recorded on
 #1660):
 
-- A name that **contains** an id is refused too, at rename, registration and
-  ingest, and no alias containing one is stored. Otherwise an old name could
-  equal the `<name>-<id>` link the browser builds for another, unseen project.
+- A new name that **contains** an id is refused too, at rename, registration
+  and ingest, and ingest stores no sender alias containing one. Otherwise an old
+  name could equal the `<name>-<id>` link the browser builds for another, unseen
+  project. A rename still keeps an existing old name that contains an id, so a
+  browser that sees the project knows that link is taken. For a project the
+  browser cannot see, such a name is a clash already in the data.
+- An unknown id never reuses the project registered at the clone path: ingest
+  answers as for an unknown project, before the clone.
+- The local MCP `project_create` refuses an old name as id or name, and a name
+  containing an id.
+- Task status refuses a reference that can be split two ways (`a:b:c` where `a`
+  is not a project id).
 - Ingest stores no sender alias whose slug is any project's id, current name or
   old name.
 

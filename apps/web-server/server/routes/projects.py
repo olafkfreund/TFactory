@@ -26,6 +26,7 @@ from server.routes.project_authz import (
     ProjectAccessChecker,
     contains_id,
     creator_org,
+    is_id_shaped,
     is_service_principal,
     require_project_role,
     visible_project_ids,
@@ -281,7 +282,7 @@ def _rename(
             raise HTTPException(status.HTTP_409_CONFLICT, detail=NAME_TAKEN)
         aliases = [*(record.get("aliases") or ()), old_name]
         record["aliases"] = [
-            a for a in dict.fromkeys(aliases) if a != new_name and not holds_id(a)
+            a for a in dict.fromkeys(aliases) if a != new_name and not is_id_shaped(a)
         ]
     if name:
         record["name"] = name

@@ -8,6 +8,7 @@ tiers:
   2: "heavy - the resolver feeds require_project_role, so it picks the project that is authorized"
   3: "standard - one response field and the link match, with regression tests"
   4: "heavy - decides which references resolve at all, before and after the visibility check"
+  5: "heavy - closes ways a reference could reach another project"
 reviewers:
   - codex          # plan review (agent-team mode)
   - codex (diff)   # diff review by a provider other than the implementer
@@ -17,6 +18,8 @@ files:
   - apps/web-server/server/routes/project_authz.py
   - apps/web-server/server/routes/specs.py
   - apps/web-server/server/routes/tfactory_tasks.py
+  - apps/backend/agents/tools_pkg/tools/task_control.py
+  - tests/test_mcp_project_create.py
   - apps/web-server/tests/test_project_rename_aliases.py
   - apps/web-server/tests/test_task_status_ingest.py
   - apps/web-server/tests/test_tfactory_tasks_scope.py
@@ -255,6 +258,15 @@ use its helpers. Line numbers are at
    non-UUID aliases.
    Skills: none
 
+5. Diff review fixes (spec, "Decided during the diff review").
+   - `apps/backend/agents/tools_pkg/tools/task_control.py` `project_create`:
+     refuse an old name as id or name, and a name containing an id.
+   - `routes/specs.py`: an id-shaped unknown ref is 404 before the clone when
+     its path is registered. `routes/execution.py`: refuse `a:b:c` unless `a`
+     is an id.
+   → verify by `python -m pytest tests/test_mcp_project_create.py apps/web-server/tests/test_project_rename_aliases.py apps/web-server/tests/test_task_status_ingest.py`
+   Deps: 1, 2, 4
+
 ## Post-merge
 
 1. Wait for a release containing steps 1-4 to be deployed, and get a separate
@@ -335,6 +347,8 @@ use `--no-verify` and record it under Deviations.
 
 ## Deviations
 
+- The second review-fix commit used `--no-verify`: the pre-commit test lane
+  stopped only on `test_mcp_remote_session_key` (stale local `mcp` package).
 - Step 4: `tests/test_tfactory_tasks_scope.py` (#1661) asserted that a name
   shared with a hidden project resolved to the visible one. Spec 2a.3 reverses
   that, so its three tests now expect a refusal or use an unshared name; the
@@ -342,8 +356,10 @@ use `--no-verify` and record it under Deviations.
 
 - Diff review round 1: the step 1 test that expected 409 for `"<id>!"` is
   dropped, since such a name is now refused with 400.
-- Diff review round 1: names and aliases that contain an id are refused (not
-  only id-shaped ones); ingest drops a sender alias matching any current name;
+- Diff review round 2: a rename keeps an old name that merely contains an id
+  (round 1 dropped it); step 5 added.
+- Diff review round 1: new names and sender aliases that contain an id are
+  refused (not only id-shaped ones); ingest drops a sender alias matching any current name;
   the chooser ignores UUID refs; slug reservations have no prototype.
 
 ## Evidence
@@ -391,3 +407,8 @@ use `--no-verify` and record it under Deviations.
 - codex diff r1 F2 [blocker] ingest can store a sender alias matching another project's current name => fixed
 - codex diff r1 F3 a removed id can still show a chooser => fixed
 - codex diff r1 F4 an old name equal to an object property name is not followed => fixed
+- codex diff r2: 4 findings (NOT READY; round 1 F2-F4 confirmed fixed)
+- codex diff r2 F1 [blocker] a built link can still equal the old name of an unseen project => partly fixed (the old name is kept); the rest needs an existing name holding another project's id, deferred: a clash already in the data
+- codex diff r2 F2 [blocker] an unknown id with a clone URL can reuse a registered project => fixed (step 5)
+- codex diff r2 F3 [blocker] the local MCP registration ignores old names => fixed (step 5)
+- codex diff r2 F4 [blocker] a status reference with two separators can read two ways => fixed (step 5)

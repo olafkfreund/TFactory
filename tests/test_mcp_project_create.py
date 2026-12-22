@@ -112,3 +112,26 @@ async def test_project_create_rejects_duplicate_id(isolated_workspace):
     second = await tool.handler(args)
     assert second.get("isError") is True
     assert "already registered" in second["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pid,name",
+    [
+        ("factory", "Other"),
+        ("new-id", "Factory"),
+        ("new-id", "x-" + "1" * 8 + "-1111" * 3 + "-" + "1" * 12),
+    ],
+)
+async def test_project_create_refuses_an_old_name(isolated_workspace, pid, name):
+    """An old name is never issued again, as an id or a name (#1660)."""
+    registry = isolated_workspace / "projects.json"
+    registry.write_text(json.dumps({"u1": {"name": "new", "aliases": ["factory"]}}))
+    before = registry.read_bytes()
+
+    result = await _get_project_create_tool().handler(
+        {"id": pid, "name": name, "root_path": "/tmp/checkout"}
+    )
+
+    assert result.get("isError") is True
+    assert registry.read_bytes() == before
