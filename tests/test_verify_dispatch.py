@@ -2097,7 +2097,11 @@ async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
             store, str(tmp_path), publish_completion=True
         )
 
-    await attempt(1, "triaged")
+    def event_id(ref):
+        name = f"/tfactory/verify-jobs/{job_id}/{ref['dispatch_id']}"
+        return str(uuid5(NAMESPACE_URL, name))
+
+    first, _ = await attempt(1, "triaged")
     assert await sweep() == 1
     queued = [e.id for e in ob.pending(outbox)]
     assert len(queued) == 1
@@ -2107,10 +2111,27 @@ async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
         json.dumps({"job_id": job_id, "attempts": 20})
     )
 
-    _, left = await attempt(2, "triager_failed")
+    second, left = await attempt(2, "triager_failed")
     assert left == []
-    assert await sweep() == 1
+
+    sent = []
+
+    def refuse(envelope, **_):
+        sent.append(envelope["id"])
+        raise OSError("outbox volume unavailable")
+
+    with monkeypatch.context() as down:
+        down.setattr(vd.completion_outbox, "enqueue", refuse)
+        await sweep()
+    assert [e.id for e in ob.pending(outbox)] == queued
+    (pending,) = (tmp_path / vd._PACKED_COMPLETIONS / spec_rel).glob("*.json")
+    assert sent == [json.loads(pending.read_text())["event"]["id"]]
+
+    await sweep()
     assert json.loads((spec / "status.json").read_text())["status"] == "triager_failed"
+    assert queued == [event_id(first)]
+    assert {e.id for e in ob.pending(outbox)} == {event_id(first), event_id(second)}
+    assert sent == [event_id(second)]
 
 
 async def test_two_projects_with_the_same_slug_keep_both_packed_receipts(
@@ -2179,7 +2200,8 @@ async def test_two_projects_with_the_same_slug_keep_both_packed_receipts(
             == uri
         )
         await store.update_status(job_id, service_status="triaged", has_verdict=True)
-        events[str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))] = key
+        name = f"/tfactory/verify-jobs/{job_id}/{result.worker_ref['dispatch_id']}"
+        events[str(uuid5(NAMESPACE_URL, name))] = key
 
     assert len({manifest["metadata"]["name"] for _, manifest in apply.calls}) == 2
     assert len({job_id for job_id, _ in jobs}) == len(set(archives)) == len(events) == 2

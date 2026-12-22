@@ -1874,9 +1874,16 @@ def _restore_current_packed_spec(
     from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
     job_id = ref["job_id"]
-    event_id = str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))
+    name = f"/tfactory/verify-jobs/{job_id}"
+    # The pending file is named by job alone, so one written before #1823 is found.
+    pending_id = str(uuid5(NAMESPACE_URL, name))
+    event_id = pending_id
+    if dispatch_id := ref.get("dispatch_id"):
+        event_id = str(uuid5(NAMESPACE_URL, f"{name}/{dispatch_id}"))
     root = Path(data_root)
-    retry = root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{event_id}.json"
+    retry = (
+        root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{pending_id}.json"
+    )
     if retry.exists():
         return None  # evidence was copied; the publication sweep owns the retry
     return vw.restore_spec_from_workspace(
@@ -1890,6 +1897,7 @@ def _restore_current_packed_spec(
         stage_completion=partial(
             _stage_packed_completion,
             retry=retry,
+            event_id=event_id,
             ref=ref,
             job_id=job_id,
             job_succeeded=job_succeeded,
@@ -1905,6 +1913,7 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     copied: int,
     *,
     retry: Path,
+    event_id: str,
     ref: dict[str, Any],
     job_id: str,
     job_succeeded: bool,
@@ -1912,7 +1921,7 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
-        src, status, event_id=retry.stem, job_succeeded=job_succeeded
+        src, status, event_id=event_id, job_succeeded=job_succeeded
     )
     if envelope is None:
         return None
