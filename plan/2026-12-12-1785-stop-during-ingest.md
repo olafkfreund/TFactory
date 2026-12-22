@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1785
 spec: spec/2026-12-12-1785-stop-during-ingest.md
 tiers:
