@@ -117,20 +117,30 @@ Write each step's test first and see it fail. Line numbers are at
      `resolve_project_id` from `.project_authz` (lines 23-27). One intended
      change: a name two projects share now resolves to no project instead of
      the first.
-   - The status route resolves the reference twice, with an `await` between:
-     `_status_access` (line 167) authorizes, `_ingest_status` (line 233)
-     resolves again to read. In the `:` branch of `_status_access`, also set
-     `request.state.ingest_task_id = task_id` (the resolved form), and in
-     `get_task_status` call
-     `_ingest_status(getattr(getattr(request, "state", None), "ingest_task_id", task_id), path)`.
-     The status read is then from the authorized project. The response keeps
-     the caller's `task_id`.
+   - The status route must use one resolution. Today `_status_access`
+     authorizes the resolved id (line 167) and the handler resolves the
+     caller's reference again after an `await` (lines 194 and 147), and asks
+     `is_running` with the caller's spelling (line 234).
+     - Move the path construction at lines 145-151 into
+       `_status_file(project_id: str, spec_id: str) -> Path` (both parts through
+       `safe_component`, no registry lookup); `_ingest_path` calls it with
+       `_project_key(project_id)`.
+     - In the `:` branch of `_status_access` (lines 165-167) also set
+       `request.state.ingest_task_id = task_id` (now `<id>:<spec>`) and
+       `request.state.ingest_path = _status_file(<id>, spec_id)`. The handler
+       already reads `ingest_path`, and a missing file there gives `{}`.
+     - In `get_task_status`, call
+       `is_running(getattr(getattr(request, "state", None), "ingest_task_id", task_id))`.
+       The response keeps the caller's `task_id`. Bare ids are unchanged.
    - Tests in `apps/web-server/tests/test_task_status_ingest.py`, following
-     lines 121-150: `<old name>:<spec>` reads the workspace of, and is
+     lines 131-148 (`TestClient`, patched `require_task_access` and
+     `load_projects`): `<old name>:<spec>` reads the workspace of, and is
      authorized as, the project that lists the alias; a shared name returns
-     neither project's status; if the alias moves to another project between
-     `_status_access` and `get_task_status`, the response still comes from the
-     authorized one. Use a `SimpleNamespace` request with a `state`.
+     neither project's status; when the fake access check removes the
+     authorized id from the registry and gives another project that id as an
+     alias, the response still comes from the authorized workspace; with only
+     the in-process registry running `<id>:<spec>` (no `status.json`), the old
+     name reports `is_running` true.
    → verify by `python -m pytest apps/web-server/tests/test_task_status_ingest.py`
    Deps: none
    Traps: the tests patch `ex.load_projects`, so pass `load_projects()`
@@ -258,3 +268,6 @@ None yet.
 - codex r1 F3 [blocker] the runbook pre-check and backup can see different registries => fixed (Post-merge 2.3 repeats the pre-check on the backup; 2.5 limits the diff to name, aliases, updated_at)
 - codex r1 F4 [blocker] the private-window acceptance condition was missing => fixed (O1, O2 and Post-merge 2.5)
 - codex r1 F5 test fixtures imprecise (projects file path, ingest target) => fixed (step 1)
+- codex r2: 2 findings
+- codex r2 F1 [blocker] the read path is resolved again after authorization, so a removed id could match another project's alias => fixed (step 2 builds the path from the authorized id, no second lookup; not re-reviewed, 2-round limit)
+- codex r2 F2 [blocker] in-process status is keyed by the caller's spelling => fixed (step 2 asks is_running with the authorized id; not re-reviewed, 2-round limit)
