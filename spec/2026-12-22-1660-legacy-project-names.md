@@ -78,6 +78,20 @@ These four rules override anything above that reads otherwise.
 Rules 3 and 4 change `routes/tfactory_tasks.py` and `routes/specs.py`, which
 section 2 listed as needing no change.
 
+### 2b. An old name is never issued again (amendment, owner decision 2026-12-22)
+
+- Registration and rename refuse (409) a name whose slug is that of another
+  project's alias. The message says only that the name is taken.
+- Automatic registration during ingest takes a suffixed name (`<repo>-2`, ...)
+  instead of refusing, so fork handovers keep working. It stores no sender
+  alias that is another project's alias.
+- The check and the write happen under one registry lock.
+
+Accepted limits: clashes that already exist in the data (including two projects
+that already share a name when one is renamed), and reuse of a removed
+project's old name. Under them, a browser that sees only one of two clashing
+projects can open that one from the old link.
+
 ### 3. Production rename (runbook, owner action, not part of the PR)
 
 Runs only after a release with sections 1 and 2 is deployed, and only with a
@@ -133,11 +147,10 @@ when giving the OK; the steps are the same.
 - **Production data (`factory`/`tfactory`).** A bad write loses registrations.
   Covered by the backup, the quiet window and the comparison. The quiet window is
   procedure only; there is no lock, as today.
-- **A later registration** can still take `aifactory-demo` or the old name (for
-  example a fork with the same repository basename). That reference is then
-  refused everywhere (section 2a) until a rename removes the clash, so it can
-  be made unusable but not redirected. A `/p/` slug this browser already
-  reserved keeps opening its project.
+- **Clashes and removed names** (section 2b): a new registration or rename
+  cannot take another project's old name. It can still take another project's
+  current name, which is refused as shared everywhere (section 2a). Clashes
+  already in the data and reuse of a removed project's old name are accepted.
 - **A refused spec ingest differs from an unknown one that would have
   registered**, so a caller who may register can tell a name is shared. No id
   or owner is revealed.
