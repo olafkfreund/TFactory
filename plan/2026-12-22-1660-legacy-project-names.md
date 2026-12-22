@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1660
 spec: spec/2026-12-22-1660-legacy-project-names.md
 # coders: none. The steps are small and sequential; one session does them all.
@@ -366,3 +366,4 @@ None yet.
 - codex r5 F2 [blocker] step 4 needs a lock and tests that step 1 owns => fixed (lock moved to step 4, assertions to step 1)
 - codex r5 F3 [blocker] one test expects two different statuses => fixed (step 1)
 - codex r5 F4 [blocker] no assertion that a conflicting sender alias is dropped => fixed (step 4)
+- codex r6: 0 findings (confirmation of r5; READY)
