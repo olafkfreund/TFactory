@@ -22,6 +22,13 @@ from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
 
 
+def _register(root, project_id="proj"):
+    """List the project in projects.json: a rerun needs a base clone (#1798)."""
+    (root / "projects.json").write_text(
+        json.dumps({project_id: {"name": project_id, "path": str(root / project_id)}})
+    )
+
+
 def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
     sd = spec_dir_for(project_id, spec_id, root)
     sd.mkdir(parents=True)
@@ -40,6 +47,7 @@ def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
 
 def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")  # don't fire the Planner
+    _register(tmp_path)
     sd = _seed(tmp_path)
     result = rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
 
@@ -62,6 +70,7 @@ def test_rerun_missing_status_raises(tmp_path):
 
 def test_rerun_creates_lane_progress_when_absent(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
     sd = spec_dir_for("proj", "002-y", tmp_path)
     sd.mkdir(parents=True)
     (sd / "status.json").write_text(
@@ -557,6 +566,31 @@ def test_advance_to_fix_two_concurrent_calls_leave_one_tree(tmp_path: Path) -> N
     assert _head(sd / ".worktree") == sha_b
     _assert_no_side_paths(sd)
     assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_passes_git_env_to_the_fetch(tmp_path: Path) -> None:
+    """The fix commit is only fetchable with the environment the caller passes
+    (#1797): without it the move fails and .worktree stays on A."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    private = "file:///nonexistent-1797/o/r.git"
+    assert _git(base_clone, "remote", "set-url", "origin", private).returncode == 0
+    git_env = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'origin'}.insteadOf",
+        "GIT_CONFIG_VALUE_0": private,
+    }
+
+    without = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert without is not None
+    assert _head(sd / ".worktree") == sha_a
+
+    with_env = advance_to_fix(
+        sd, "proj", sha_b, _BRANCH, root=tmp_path, git_env=git_env
+    )
+
+    assert with_env is None
+    assert _head(sd / ".worktree") == sha_b
 
 
 def _set_status(sd: Path, **fields: object) -> None:

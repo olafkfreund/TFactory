@@ -20,7 +20,7 @@ import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 from agents import completion_outbox as ob
@@ -695,6 +695,44 @@ class _Rows:
         return self.rows.get(job_id)
 
 
+@pytest.mark.parametrize("job_dispatch_id", [None, "new", "old"])
+def test_a_push_back_is_restored_only_for_the_current_attempt(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    job_dispatch_id: str | None,
+) -> None:
+    # Unset is a Job on an older image: accepted.
+    if job_dispatch_id is None:
+        monkeypatch.delenv("TFACTORY_DISPATCH_ID", raising=False)
+    else:
+        monkeypatch.setenv("TFACTORY_DISPATCH_ID", job_dispatch_id)
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    ref = dict(_worker_ref(data_root, uri), dispatch_id="new")
+    vd._record_spec_worker_ref(spec, ref)
+    _job_runs(tmp_path, uri)
+
+    restored = vw.restore_spec_from_workspace(
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        job_id="job-1",
+        uri=uri,
+        data_root=str(data_root),
+        expected_ref=ref,
+    )
+
+    refused = job_dispatch_id == "old"
+    assert restored is not refused
+    expected = "planned" if refused else "triaged"
+    assert (spec / "status.json").read_text() == f'{{"status": "{expected}"}}\n'
+    sentinel = _sentinel(data_root)
+    assert sentinel["restored"] is not refused
+    if refused:
+        assert sentinel["reason"]
+
+
 def _worker_ref(
     data_root: Path, uri: str | None, job_id: str = "job-1"
 ) -> dict[str, Any]:
@@ -803,6 +841,33 @@ _TERMINAL = {
 }
 
 
+def test_a_pending_completion_keeps_the_id_it_was_saved_with(
+    fake_s3, data_root, tmp_path, packed_completion
+):
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    ref = dict(_worker_ref(data_root, uri), dispatch_id="new")
+    vd._record_spec_worker_ref(spec, ref)
+    old_id = str(uuid5(NAMESPACE_URL, "/tfactory/verify-jobs/job-1"))
+    _write(
+        data_root / vd._PACKED_COMPLETIONS / _SPEC_REL / f"{old_id}.json",
+        json.dumps(
+            {
+                "job_id": "job-1",
+                "worker_ref": ref,
+                "files": 1,
+                "event": {"id": old_id},
+            }
+        ),
+    )
+
+    _sweep(data_root, _packed_rows(ref), publish=True)
+
+    assert [e.id for e in ob.pending(packed_completion)] == [old_id]
+    assert _sentinel(data_root)["restored"] is True
+
+
 def test_sweep_relays_the_archived_receipt_with_web_auth(
     fake_s3, data_root, tmp_path, packed_completion, monkeypatch
 ):
@@ -824,6 +889,8 @@ def test_sweep_relays_the_archived_receipt_with_web_auth(
     monkeypatch.setattr(vw, "_copy_spec_tree", copy_then_change_pvc)
     assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
     (entry,) = ob.pending(packed_completion)
+    # A ref without dispatch_id keeps the id it had before #1823.
+    assert entry.id == str(uuid5(NAMESPACE_URL, "/tfactory/verify-jobs/job-1"))
     assert entry.envelope["task_id"] == "spec-task-7"
     assert entry.envelope["time"] == _EVENT_TIME
     assert entry.envelope["correlation_key"] == "owner/repo#3939"
