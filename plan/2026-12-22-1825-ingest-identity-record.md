@@ -352,6 +352,11 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
   73 passed; `pytest tests -q -n 6 -m "not slow"` 7580 passed, the same 2 host
   failures; `pytest apps/web-server/tests` 597 passed, 21 failures as before;
   `ruff check`, `ruff format --check` and the ratchet pass.
+- After merging `dev` with #1806 (it adds no reader of `context/source.json`):
+  `pytest tests -q -n 6 -m "not slow"` 7585 passed, 3 failed: the 2 host
+  failures and `test_full_lifecycle_round_trip` (rmux), which passed twice run
+  alone. `apps/web-server/tests` 597 passed, 21 failures as before; ruff, format
+  and the ratchet pass.
 
 ## Review triage
 
