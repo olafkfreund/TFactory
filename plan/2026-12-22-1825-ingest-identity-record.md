@@ -297,8 +297,10 @@ or secret changes.
 - TFactory#1824 (CI-native lane) reached `dev` after the plan:
   `ci_native_lane._eligible_source` reads through `load`, and the lane is off
   for a task without a record.
-- TFactory#1829 was still open, not in `dev`, so there is nothing of it to
-  cover. If it adds a reader of `context/source.json`, that reader needs `load`.
+- TFactory#1829 (rerun restore) reached `dev` while this was being built and
+  was merged in. It adds no reader of `context/source.json`; the packed restore
+  keeps its new attempt marker and `event_id`, with the identity check still
+  last before the copy.
 - Tests: besides `seal_identity`, `tests/conftest.py` has
   `trust_identity_file`, for modules whose subject is not identity and which
   rewrite `source.json` mid-test. Identity behaviour is tested only against a

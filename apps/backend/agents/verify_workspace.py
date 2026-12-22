@@ -341,9 +341,11 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
     """
+    marker = {"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}
+    if dispatch_id := os.environ.get("TFACTORY_DISPATCH_ID"):
+        marker["dispatch_id"] = dispatch_id
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
-        json.dumps({"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}),
-        encoding="utf-8",
+        json.dumps(marker), encoding="utf-8"
     )
 
 
@@ -452,6 +454,18 @@ def _refuse_archived_identity(
             status.update(failed)
 
 
+def _marker_refusal(
+    marker: dict[str, Any], job_id: str, expected_ref: dict[str, Any]
+) -> str | None:
+    """Why the push-back marker does not vouch for this attempt, or None."""
+    if marker.get("job_id") != job_id:
+        return "no push-back: the object is still the dispatch-time pack"
+    # A marker without dispatch_id is a Job on an older image: accepted.
+    if marker.get("dispatch_id") not in (None, expected_ref.get("dispatch_id")):
+        return "push-back is from a replaced attempt"
+    return None
+
+
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
@@ -511,11 +525,10 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
             src = Path(tmp) / rel
             marker = _read_json(src / PUSHED_BACK_MARKER)
             status = None
-            reason = None
-            if marker.get("job_id") != job_id:
-                reason = "no push-back: the object is still the dispatch-time pack"
-            elif (
-                stage_completion is not None
+            reason = _marker_refusal(marker, job_id, expected_ref)
+            if (
+                reason is None
+                and stage_completion is not None
                 and (status := _archived_terminal_status(src, marker.get("pushed_at")))
                 is None
             ):
