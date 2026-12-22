@@ -18,6 +18,12 @@ import pytest
 from agents import ci_native_lane as lane
 from tools.runners import sandbox_credentials
 
+from tests.test_evaluator import (
+    _install_runner_mock,
+    _make_test_plan,
+    _write_test_file,
+)
+
 SHA = "a" * 40
 REPO = "o/r"
 TOKEN = "ghs_test_token_value"  # noqa: S105 - fake
@@ -896,3 +902,82 @@ async def test_inconsistent_job_count_is_blocked(spec_dir, gate_calls, total):
     doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
     assert doc["ci_run"]["status"] == "blocked"
     assert doc["ci_run"]["reason"] == "job list invalid"
+
+
+@pytest.mark.parametrize(
+    ("github", "listed"),
+    [
+        ({}, {"AGENT_OK"}),
+        ({"policy": None}, set()),
+        ({f"/repos/{REPO}/contents/.factory.yml": httpx.ConnectError("x")}, set()),
+    ],
+    ids=["listed", "missing-policy", "unreadable-policy"],
+)
+async def test_evaluator_client_gets_only_listed_credentials(
+    spec_dir, monkeypatch, tmp_path, github, listed
+):
+    """#1826: the grant of the real lane reaches the agent client it covers."""
+    import tfactory_secrets.broker as broker_mod
+    from agents import evaluator, services_gate, utils
+    from core import client as client_mod
+
+    config = tmp_path / "credentials.json"
+    config.write_text(
+        json.dumps(
+            {
+                "credentials": {
+                    "ok": {"ref": "env:A", "as": "AGENT_OK"},
+                    "no": {"ref": "env:B", "as": "AGENT_NO"},
+                }
+            }
+        )
+    )
+    config.chmod(0o600)
+    monkeypatch.setattr(broker_mod, "CREDENTIALS_CONFIG_PATH", config)
+    monkeypatch.setenv("TFACTORY_EGRESS_ENABLED", "1")
+    monkeypatch.setenv("A", "fake-allowed")
+    monkeypatch.setenv("B", "fake-denied")
+
+    real_lane = lane.maybe_run_ci_native_lane
+
+    async def mocked_lane(path):
+        gh = httpx.MockTransport(FakeGitHub(**github))
+        await real_lane(path, transport=gh, sleep=_noop)
+
+    monkeypatch.setattr(lane, "maybe_run_ci_native_lane", mocked_lane)
+    monkeypatch.setattr(utils, "repair_linked_worktree", lambda *_: None)
+    monkeypatch.setattr(services_gate, "halt_if_services_declared", lambda *_: False)
+
+    options: list[Any] = []
+    monkeypatch.setattr(
+        client_mod, "ClaudeSDKClient", lambda **k: options.append(k["options"])
+    )
+    monkeypatch.setattr(client_mod, "require_auth_token", lambda: "fake-token")
+    # create_client writes this into os.environ; setenv makes teardown restore it.
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake-token")
+    # The assertion below reads these names, so the runner's own must not leak in.
+    for dest in ("AGENT_OK", "AGENT_NO"):
+        monkeypatch.delenv(dest, raising=False)
+
+    # Only the session is faked: the judge resolves its client for real.
+    async def no_session(*_args):
+        return "complete", "ok", {}
+
+    monkeypatch.setattr(evaluator, "_invoke_session", no_session)
+    _install_runner_mock(monkeypatch)
+    (spec_dir / "test_plan.json").write_text(json.dumps(_make_test_plan(1)))
+    _write_test_file(spec_dir, "tests/test_0.py")
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+
+    broker_mod.reset_config_cache()
+    try:
+        # False: the faked session writes no verdicts.
+        assert await evaluator.run_evaluator(spec_dir, project_dir) is False
+    finally:
+        broker_mod.reset_config_cache()
+    assert options
+    for opts in options:
+        # by name: CI runners export their own AGENT_* variables
+        assert opts.env.keys() & {"AGENT_OK", "AGENT_NO"} == listed
+        assert opts.env.get("AGENT_OK", "fake-allowed") == "fake-allowed"

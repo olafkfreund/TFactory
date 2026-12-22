@@ -288,25 +288,44 @@ def inject_task_credentials(
 
     Materialised cred files are wiped at process exit; the agent subprocess
     inherits ``env`` (and reads any cred files it points to) during the run.
+
+    The Jobs-lane credential policy (#1826) limits which refs and cloud
+    providers are resolved; if it cannot be read, nothing is injected.
     """
     from tfactory_secrets.egress import egress_enabled
 
     if not egress_enabled(project_dir):
         return env
     try:
+        from tools.runners.sandbox_credentials import (  # noqa: PLC0415
+            agent_allowed_refs,
+        )
+
+        allowed = agent_allowed_refs(spec_dir)
         broker = CredentialBroker(project_dir, spec_dir, egress_allowed=True)
         # 1. Operator-level named `credentials:` (~/.tfactory/credentials.json),
         #    then per-project `.tfactory.yml` `credentials:` — project wins on
         #    name collisions (applied last).
         named: dict = {**_operator_credentials(), **_project_credentials(project_dir)}
         for name, entry in named.items():
+            ref = (
+                entry.get("ref")
+                if isinstance(entry, dict)
+                else getattr(entry, "ref", None)
+            )
+            if allowed is not None and ref not in allowed:
+                logger.warning(
+                    "credential %r withheld from the agent by jobs lane policy", name
+                )
+                continue
             try:
                 broker.materialise_credential(name, entry)
             except SecretsError as exc:
                 logger.warning("CredentialBroker: credential %r skipped: %s", name, exc)
         # 2. Cloud-provider creds from the operator config (backend-fetch head).
         for provider in _CLOUD_PROVIDERS:
-            broker.resolve_cloud(provider)
+            if allowed is None or f"cloud:{provider}" in allowed:
+                broker.resolve_cloud(provider)
         broker.apply_to_env(env)
     except Exception as exc:  # noqa: BLE001 - never break the agent on creds
         logger.warning("CredentialBroker: credential injection skipped: %s", exc)
