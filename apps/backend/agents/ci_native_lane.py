@@ -155,6 +155,7 @@ def _eligible_source(spec_dir: Path) -> tuple[str, str] | None:
         return None
     if not _SLUG_RE.fullmatch(slug) or slug.split("/")[1] in (".", ".."):
         return None
+    sha = sha.lower()
     return (slug, sha) if _SHA_RE.fullmatch(sha) else None
 
 
@@ -226,7 +227,11 @@ async def _load_policy(api: httpx.AsyncClient, repo: str) -> dict[str, Any] | No
     listing = resp.json()
     if not isinstance(listing, list):
         raise _BlockedError("policy invalid")
-    if not any(isinstance(e, dict) and e.get("name") == _POLICY_FILE for e in listing):
+    names = [e.get("name") if isinstance(e, dict) else None for e in listing]
+    # An unnamed entry could be the policy file, so it cannot prove absence.
+    if not all(isinstance(name, str) and name for name in names):
+        raise _BlockedError("policy invalid")
+    if _POLICY_FILE not in names:
         if len(listing) >= _LISTING_CAP:  # GitHub truncates here: absence is unproven
             raise _BlockedError("policy invalid")
         return None
@@ -489,14 +494,30 @@ async def _phase_b(
         return jobs_lane
 
 
+def _deny(spec_dir: Path, ci_run: dict[str, Any], exc: Exception) -> dict[str, Any]:
+    """Fail closed: empty grant, ``blocked`` record; return the Jobs lane entry."""
+    reason = (
+        str(exc)
+        if isinstance(exc, _BlockedError)
+        else f"lane error: {type(exc).__name__}"
+    )
+    logger.warning("ci-native lane blocked: %s", reason)
+    _set_gate(spec_dir, frozenset())
+    ci_run.update(status="blocked", reason=reason)
+    return {"allowed": False, "secrets": [], "reason": reason}
+
+
 def _finish(
     spec_dir: Path, ci_run: dict[str, Any], jobs_lane: dict[str, Any]
 ) -> dict[str, Any]:
     document = {"ci_run": ci_run, "jobs_lane": jobs_lane}
     _CI_RUNS[_key(spec_dir)] = ci_run
     findings = spec_dir / "findings"
-    findings.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(findings / "ci_lane.json", document)
+    try:
+        findings.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(findings / "ci_lane.json", document)
+    except Exception as exc:  # noqa: BLE001 - no record on disk: no grant
+        document["jobs_lane"] = _deny(spec_dir, ci_run, exc)
     try:
         from agents.workspace_status import write_status_patch  # noqa: PLC0415
 
@@ -535,15 +556,7 @@ async def maybe_run_ci_native_lane(
             if jobs_lane is None:
                 return None
         except Exception as exc:  # noqa: BLE001 - fail closed from here on
-            reason = (
-                str(exc)
-                if isinstance(exc, _BlockedError)
-                else f"lane error: {type(exc).__name__}"
-            )
-            logger.warning("ci-native lane blocked: %s", reason)
-            _set_gate(spec_dir, frozenset())
-            ci_run.update(status="blocked", reason=reason)
-            jobs_lane = {"allowed": False, "secrets": [], "reason": reason}
+            jobs_lane = _deny(spec_dir, ci_run, exc)
         return _finish(spec_dir, ci_run, jobs_lane)
     except Exception:  # noqa: BLE001 - the lane never breaks the evaluator
         logger.warning("ci-native lane: could not record the result", exc_info=True)

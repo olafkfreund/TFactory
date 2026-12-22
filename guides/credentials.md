@@ -163,11 +163,11 @@ for approval) and `timeout`. The evidence is `ci_run` in
 at the top of the triage report.
 
 Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
-`cloud:<provider>`, ...), not names. With the flag on, the two sandbox
+`cloud:<provider>`, ...), not names. With both opt-ins on, the two sandbox
 credential resolvers (the Jobs lane: `resolve_sandbox_credentials` and
 `resolve_test_target_credentials`) hand out only those refs for that verify. A
-policy that does not list `jobs` (or lists it with no secrets) means they give
-no Jobs credentials.
+policy that lists `ci` but not `jobs` (or lists `jobs` with no secrets) means
+they give no Jobs credentials.
 
 **Not limited: the agent's own environment.** When egress is opted in, TFactory
 still puts the broker's named and cloud credentials into the environment of the

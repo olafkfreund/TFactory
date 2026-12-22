@@ -652,7 +652,32 @@ Owner decision 2026-12-22 (issue #1649, option A), applied to steps 1 and 2:
   only failure was `test_mcp_remote_session_key.py` (stale local `mcp`
   package). The critical lane without that file passed: 849 passed, 1 skipped.
 
+Hardening after PR #1824 diff review r2 (all tighten fail-closed behaviour; no
+approved decision changes):
+
+- Step 1: a failed write of `findings/ci_lane.json` (or of its directory) now
+  gives a `blocked` record and an empty allowlist, as the approved decisions
+  require for an unexpected exception after the eligibility checks. The record
+  is returned and kept in memory; an older file may remain on disk.
+- Step 1: a root listing with an entry that has no non-empty string `name` is
+  malformed: `blocked`, reason `policy invalid`, even if another entry names the
+  policy file.
+- Step 1: `source_sha` is lowercased before validation; the lowercase value is
+  dispatched and recorded.
+- Guide: the Jobs lane rule names both opt-ins, and the sentence about a policy
+  without `jobs` is limited to policies that list `ci`.
+- The review r2 fix was committed with `--no-verify`: the hook's only failure
+  was `test_mcp_remote_session_key.py` (stale local `mcp` package). The
+  critical lane without that file passed: 865 passed, 1 skipped.
+
 ## Evidence
+
+Hardening after review r2, `tests/test_ci_native_lane.py`, one process,
+temporary HOME: the eight new cases (two write failures, five malformed
+entries, one uppercase SHA) failed before the change (8 failed, 79 passed) and
+pass after it (87 passed). The nine touched suites, one process per file: 451
+passed. `ruff check`, `ruff format --check`, `git diff --check`, the lint
+ratchet against `origin/dev`, schema drift and the CLI import guard pass.
 
 Overlap fix (steps 2 and 3), 2026-12-22, `tests/test_ci_native_lane.py -k
 overlapping`: 3 of 3 cases failed before the change (the second evaluation
@@ -711,3 +736,10 @@ at 7f40233b:
 - PR #1824 diff review r1 F6 [P2] the 64 KiB policy cap applies after buffering => deferred: only the repository owner writes that file, and an oversize one is still `blocked`
 - PR #1824 diff review r1 F7 [P2] no poll after the last sleep => deferred: the plan prescribes `ceil(timeout / interval)` polls; fails closed
 - PR #1824 diff review r1 F8 [P3] untested set-side symlink fix; a removed lane call hangs the test => fixed (steps 2 and 3: new test, 10 s timeout)
+- PR #1824 diff review r2: 6 findings
+- PR #1824 diff review r2 F1 [blocker] a findings-file write failure keeps the policy grant => fixed (step 1: `blocked`, empty allowlist)
+- PR #1824 diff review r2 F2 [blocker] a listing entry without `name` reads as no policy => fixed (step 1: `blocked`, `policy invalid`)
+- PR #1824 diff review r2 F3 [blocker] an uppercase `source_sha` skips the lane => fixed (step 1: lowercased before validation)
+- PR #1824 diff review r2 F4 overlapping evaluations share the run slot => deferred (same as r1 F4)
+- PR #1824 diff review r2 F5 no poll after the last sleep => deferred (same as r1 F7)
+- PR #1824 diff review r2 F6 the guide says "With the flag on" where both opt-ins are needed => fixed (guide)

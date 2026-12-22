@@ -759,3 +759,50 @@ async def test_negative_junit_counter_is_unreadable(spec_dir, gate_calls):
     gh = FakeGitHub(**{"/a.zip": httpx.Response(200, content=_zip(xml))})
     doc = await _go(spec_dir, gh)
     assert doc["ci_run"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("broken", ["mkdir", "write"])
+async def test_record_write_failure_is_blocked(
+    spec_dir, gate_calls, monkeypatch, broken
+):
+    if broken == "mkdir":
+        (spec_dir / "findings").write_text("not a directory")
+    else:
+
+        def fail(*_a: Any, **_k: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(lane, "write_json_atomic", fail)
+    doc = await _go(spec_dir, FakeGitHub())
+    assert doc["ci_run"]["status"] == "blocked"
+    assert doc["ci_run"]["reason"].startswith("lane error: ")
+    assert doc["jobs_lane"] == {
+        "allowed": False,
+        "secrets": [],
+        "reason": doc["ci_run"]["reason"],
+    }
+    assert gate_calls[-1] == (spec_dir, frozenset())
+    assert lane.read_ci_run(spec_dir, memory_only=True) == doc["ci_run"]
+
+
+@pytest.mark.parametrize(
+    "entry", [{}, {"name": None}, {"name": ""}, {"name": 7}, "README.md"]
+)
+async def test_malformed_listing_is_blocked(spec_dir, gate_calls, entry):
+    gh = FakeGitHub(**{f"/repos/{REPO}/contents": [{"name": "README.md"}, entry]})
+    doc = await _go(spec_dir, gh)
+    assert doc is not None and doc["ci_run"]["reason"] == "policy invalid"
+    assert gate_calls[-1] == (spec_dir, frozenset())
+    assert gh.paths("POST") == []
+
+
+async def test_uppercase_source_sha_does_not_skip_the_lane(spec_dir, gate_calls):
+    path = spec_dir / "context" / "source.json"
+    source = json.loads(path.read_text())
+    path.write_text(json.dumps({**source, "source_sha": SHA.upper()}))
+    gh = FakeGitHub()
+    doc = await _go(spec_dir, gh)
+    assert doc is not None and doc["ci_run"]["sha"] == SHA
+    assert doc["ci_run"]["status"] == "passed"
+    (post,) = [r for r in gh.requests if r.method == "POST"]
+    assert json.loads(post.content)["inputs"] == {"candidate_sha": SHA}
