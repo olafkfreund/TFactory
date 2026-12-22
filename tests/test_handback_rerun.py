@@ -7,13 +7,18 @@ and honor ``TFACTORY_AUTO_PLAN=0`` (no Planner fired in tests).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
 import subprocess
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
+from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
 
 
@@ -238,6 +243,320 @@ def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(
     assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
     assert (sd / "status.json").read_text(encoding="utf-8") == status_before
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+# --- #1788: a failed replacement must not strand the spec -------------------
+
+_BRANCH = "aifactory/1767"
+
+
+def _inject_git_fault(
+    monkeypatch: pytest.MonkeyPatch,
+    match: Callable[[Sequence[str]], bool],
+    *,
+    run_first: bool = False,
+) -> list[list[str]]:
+    """Make the first ``subprocess.run`` call that ``match`` accepts report exit
+    128; every other call is real git. ``run_first`` runs the real command before
+    reporting the failure, so its side effects exist."""
+    real_run = subprocess.run
+    hits: list[list[str]] = []
+
+    def fake_run(
+        cmd: Sequence[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if not hits and match(cmd):
+            hits.append(list(cmd))
+            if run_first:
+                real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+            return subprocess.CompletedProcess(
+                list(cmd), 128, "", "fatal: unable to write new index file"
+            )
+        result: subprocess.CompletedProcess[str] = real_run(  # type: ignore[call-overload]
+            cmd, *args, **kwargs
+        )
+        return result
+
+    monkeypatch.setattr(task_control.subprocess, "run", fake_run)
+    return hits
+
+
+def _worktree_count(base_clone: Path) -> int:
+    listing = _git(base_clone, "worktree", "list", "--porcelain").stdout
+    return sum(line.startswith("worktree ") for line in listing.splitlines())
+
+
+def _assert_no_side_paths(sd: Path) -> None:
+    assert not (sd / ".worktree.next").exists()
+    assert not (sd / ".worktree.stale").exists()
+
+
+def _head(worktree: Path) -> str:
+    return _git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_advance_to_fix_failed_add_keeps_worktree_and_retry_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient ``git worktree add`` failure leaves .worktree on A, usable by
+    a rerun, and the retry lands on B (#1788)."""
+    from agents.handback.rerun import _rerun_sut_dir
+
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    source_before = (sd / "context" / "source.json").read_text(encoding="utf-8")
+    status_before = (sd / "status.json").read_text(encoding="utf-8")
+    hits = _inject_git_fault(
+        monkeypatch, lambda cmd: "worktree" in cmd and "add" in cmd, run_first=True
+    )
+
+    first = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert hits
+    assert first is not None and "worktree add" in first
+    assert (sd / ".worktree").is_dir()
+    assert _head(sd / ".worktree") == sha_a
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "build A\n"
+    assert _rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"
+    assert (sd / "context" / "source.json").read_text(encoding="utf-8") == source_before
+    assert (sd / "status.json").read_text(encoding="utf-8") == status_before
+    ref = _git(base_clone, "rev-parse", f"refs/tfactory/specs/{sd.name}")
+    assert ref.stdout.strip() == sha_a
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+    second = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert second is None
+    assert _head(sd / ".worktree") == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_failed_move_leaves_no_staging_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed ``git worktree move`` names the move and leaves no staging tree
+    or registry entry behind. The spec has no .worktree then: the accepted
+    window of #1788."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    _inject_git_fault(monkeypatch, lambda cmd: "worktree" in cmd and "move" in cmd)
+
+    err = advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+
+    assert err is not None and "worktree move" in err
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 1
+
+
+def test_advance_to_fix_replaces_a_tree_git_cannot_remove(tmp_path: Path) -> None:
+    """Git refuses to remove the old tree but its directory can be deleted: the
+    entry git still lists must not block the move (#1802)."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    (sd / ".worktree" / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    assert (sd / ".worktree" / "app.txt").read_text(encoding="utf-8") == "fix B\n"
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_partial_delete_parks_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old tree that cannot be deleted is parked at .worktree.stale, so
+    .worktree is the new tree and never a gutted directory."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    _inject_git_fault(
+        monkeypatch,
+        lambda cmd: "remove" in cmd and Path(cmd[-1]).name == ".worktree",
+    )
+    real_rmtree = shutil.rmtree
+
+    def keep_old_tree(path: Path, **kwargs: object) -> None:
+        if Path(path).name != ".worktree":
+            real_rmtree(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(task_control.shutil, "rmtree", keep_old_tree)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    stale = sd / ".worktree.stale"
+    assert (stale / "app.txt").read_text(encoding="utf-8") == "build A\n"
+    assert _worktree_count(base_clone) == 2
+
+    monkeypatch.undo()
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+    assert not stale.exists()
+    assert _worktree_count(base_clone) == 2
+
+
+def test_advance_to_fix_occupied_stale_parks_residue_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1804: when .worktree.stale already holds residue that cannot be deleted,
+    a partly deleted old tree is parked inside it and the swap still succeeds."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    stale = sd / ".worktree.stale"
+    stale.mkdir()
+    (stale / "old.txt").write_text("earlier residue\n", encoding="utf-8")
+    _inject_git_fault(
+        monkeypatch,
+        lambda cmd: "remove" in cmd and Path(cmd[-1]).name == ".worktree",
+    )
+    real_rmtree = shutil.rmtree
+
+    def keep_residue(path: Path, **kwargs: object) -> None:
+        if Path(path).name not in (".worktree", ".worktree.stale"):
+            real_rmtree(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(task_control.shutil, "rmtree", keep_residue)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    assert not (sd / ".worktree.next").exists()
+    assert _worktree_count(base_clone) == 2
+    assert (stale / "old.txt").is_file()
+    parked = list(stale.glob("residue-*"))
+    assert len(parked) == 1
+    assert (parked[0] / "app.txt").read_text(encoding="utf-8") == "build A\n"
+
+    monkeypatch.undo()
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+    assert not stale.exists()
+    assert _worktree_count(base_clone) == 2
+
+
+def test_park_residue_does_not_follow_a_symlinked_stale(tmp_path: Path) -> None:
+    """#1804: a .worktree.stale that is a symlink is never followed, so the
+    residue cannot leave the spec dir."""
+    worktree = tmp_path / "spec" / ".worktree"
+    worktree.mkdir(parents=True)
+    (worktree / "left.txt").write_text("residue\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "theirs.txt").write_text("x\n", encoding="utf-8")
+    (tmp_path / "spec" / ".worktree.stale").symlink_to(outside)
+
+    with pytest.raises(OSError):
+        task_control._park_residue(worktree)
+
+    assert (worktree / "left.txt").is_file()
+    assert sorted(p.name for p in outside.iterdir()) == ["theirs.txt"]
+
+
+def test_advance_to_fix_clears_locked_staging_and_stale_dirs(tmp_path: Path) -> None:
+    """A staging entry left locked by a killed ``worktree add`` and a stale
+    residue are cleared before the add."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    staged = sd / ".worktree.next"
+    added = _git(base_clone, "worktree", "add", "--detach", str(staged), sha_a)
+    assert added.returncode == 0, added.stderr
+    locked = _git(
+        base_clone, "worktree", "lock", "--reason", "initializing", str(staged)
+    )
+    assert locked.returncode == 0, locked.stderr
+    (sd / ".worktree.stale").mkdir()
+    (sd / ".worktree.stale" / "pom.xml").write_text("<x/>", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "link"),
+    [(".worktree.next", False), (".worktree.stale", False), (".worktree.next", True)],
+    ids=["file-at-next", "file-at-stale", "dangling-link-at-next"],
+)
+def test_advance_to_fix_clears_a_file_or_link_at_a_side_path(
+    tmp_path: Path, name: str, link: bool
+) -> None:
+    """rmtree skips a file or a link, which then blocked every add (#1808)."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    if link:
+        (sd / name).symlink_to(tmp_path / "nowhere")
+    else:
+        (sd / name).write_text("junk", encoding="utf-8")
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert not (sd / name).is_symlink()
+    assert _worktree_count(base_clone) == 2
+
+
+@pytest.mark.parametrize("name", [".worktree.next", ".worktree.stale"])
+def test_advance_to_fix_keeps_the_worktree_behind_a_link_at_a_side_path(
+    tmp_path: Path, name: str
+) -> None:
+    """``git worktree remove`` follows a link, so the link goes first (#1808)."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    other = tmp_path / "other"
+    added = _git(base_clone, "worktree", "add", "--detach", str(other), sha_a)
+    assert added.returncode == 0, added.stderr
+    (other / "uncommitted.txt").write_text("theirs\n", encoding="utf-8")
+    (sd / name).symlink_to(other)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert (other / "uncommitted.txt").is_file()
+    assert _head(other) == sha_a
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert not (sd / name).is_symlink()
+    assert _worktree_count(base_clone) == 3
+
+
+def test_advance_to_fix_waits_for_the_spec_lock(tmp_path: Path) -> None:
+    """Replacing a spec's worktree waits for .worktree.lock."""
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    results: list[str | None] = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+        )
+    )
+    with (sd / ".worktree.lock").open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        worker.start()
+        worker.join(timeout=1)
+        assert worker.is_alive()
+        assert _head(sd / ".worktree") == sha_a
+    worker.join(timeout=30)
+
+    assert results == [None]
+    assert _head(sd / ".worktree") == sha_b
+
+
+def test_advance_to_fix_two_concurrent_calls_leave_one_tree(tmp_path: Path) -> None:
+    """Two moves of one spec at once both succeed and leave one tree on B."""
+    sd, base_clone, _, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    results: list[str | None] = []
+    workers = [
+        threading.Thread(
+            target=lambda: results.append(
+                advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path)
+            )
+        )
+        for _ in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+
+    assert results == [None, None]
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert _worktree_count(base_clone) == 2
 
 
 def test_advance_to_fix_no_worktree_returns_reason_without_writing(

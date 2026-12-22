@@ -27,8 +27,14 @@ USER root
 #
 # SECURITY_REFRESH busts THIS layer's cache on scheduled and manual base builds.
 # Without it, the upgrade layer would be reused indefinitely.
+#
+# The base image's /etc/apk/world pins exact versions (`libcrypt1-2.44=2.44-r7`),
+# and `apk upgrade` honours a pin, so nothing the image shipped would move
+# (glibc stayed on 2.44-r7; CVE-2026-136270 is fixed in 2.44-r34). The sed drops
+# the constraint and keeps the name, so `glibc-2.44` stays on its 2.44 stream.
 ARG SECURITY_REFRESH=0
 RUN echo "security refresh: ${SECURITY_REFRESH}" \
+    && sed -i -E 's/[=<>~].*$//' /etc/apk/world \
     && apk upgrade --no-cache
 
 # System packages from Wolfi APK index. Build tools come bundled in :latest-dev.

@@ -366,6 +366,7 @@ is a fallback (and is never forwarded to verify Jobs, to avoid silent billing).
 | `DEBUG_LOG_FILE` | unset | No | — | Path to write the debug log file. | `core/debug.py` |
 | `QUICK_MODE` | off | No | Default OFF | Use shorter/faster prompts (`true` to enable). | `prompts_pkg/prompts.py` |
 | `USE_CLAUDE_MD` | off | No | Default OFF | Load repo `CLAUDE.md` into the agent context (`true` to enable). | `core/client.py` |
+| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. No effect in a process that cannot import `factory_common` (a backend run without `apps/web-server` on its import path). | `core/client.py` |
 | `ENABLE_FANCY_UI` | `true` | No | Default ON | Enable the rich terminal UI. | `ui/capabilities.py` |
 | `NO_COLOR` | unset | No | — | Standard: disable colored output when set. | `ui/capabilities.py`, `cli/mcp_commands.py` |
 | `FORCE_COLOR` | unset | No | — | Standard: force colored output when set. | `ui/capabilities.py` |
