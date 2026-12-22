@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github/workflows"
 _STEP = re.compile(r"^(\s*)- (?:name|id|uses):.*$", re.M)
@@ -227,6 +229,9 @@ def test_base_bumps_merge_themselves_only_while_the_required_job_builds_them() -
     following = re.search(r"^  [A-Za-z0-9_-]+:\s*$", job[1:], re.M)
     job = job[: following.start() + 1] if following else job
     assert "name: docker (P0 acceptance)" in job  # the required check's name
+    # A skipped or forgiven job also satisfies a required check.
+    header = yaml.safe_load(ci)["jobs"]["docker-acceptance"]
+    assert not {"if", "needs", "continue-on-error"} & header.keys()
     assert "fetch-depth: 2" in job
     # The whole step is pinned: a dropped build or import, an `|| true`, an
     # early exit, an `if:` or a `continue-on-error` must each fail this test.
