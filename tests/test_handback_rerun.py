@@ -22,6 +22,13 @@ from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
 
 
+def _register(root, project_id="proj"):
+    """List the project in projects.json: a rerun needs a base clone (#1798)."""
+    (root / "projects.json").write_text(
+        json.dumps({project_id: {"name": project_id, "path": str(root / project_id)}})
+    )
+
+
 def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
     sd = spec_dir_for(project_id, spec_id, root)
     sd.mkdir(parents=True)
@@ -40,6 +47,7 @@ def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
 
 def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")  # don't fire the Planner
+    _register(tmp_path)
     sd = _seed(tmp_path)
     result = rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
 
@@ -62,6 +70,7 @@ def test_rerun_missing_status_raises(tmp_path):
 
 def test_rerun_creates_lane_progress_when_absent(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
     sd = spec_dir_for("proj", "002-y", tmp_path)
     sd.mkdir(parents=True)
     (sd / "status.json").write_text(
