@@ -31,18 +31,20 @@ from tests.test_handback_webhook import (
     _seed as _seed_route_task,
 )
 
-CASES = ("unreadable", "unlisted", "no-path")
+CASES = ("unreadable", "not-utf8", "unlisted", "no-path")
 REASON = "no base clone for project"
 
 
 def _write_registry(root: Path, case: str, project_id: str) -> None:
-    if case == "unreadable":
+    if case in ("unreadable", "not-utf8"):
         text = "{not json"
     elif case == "unlisted":
         text = json.dumps({"other": {"name": "other", "path": str(root / "other")}})
     else:
         text = json.dumps({project_id: {"name": project_id}})
     (root / "projects.json").write_text(text, encoding="utf-8")
+    if case == "not-utf8":
+        (root / "projects.json").write_bytes(b"\xff\xfe")
 
 
 def _seed(root: Path, *, worktree: bool) -> Path:
@@ -123,7 +125,10 @@ def test_spec_with_its_own_worktree_reruns_without_the_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    _write_registry(tmp_path, "unreadable", "proj")
+    monkeypatch.setattr(
+        "agents.tools_pkg.tools.task_control._load_projects",
+        _forbid("_load_projects"),
+    )
     sd = _seed(tmp_path, worktree=True)
 
     assert _rerun_sut_dir(sd, "proj", tmp_path) == sd / ".worktree"

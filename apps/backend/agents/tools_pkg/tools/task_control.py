@@ -193,7 +193,7 @@ def _load_projects(root: Path | None = None) -> dict[str, Any]:
         return {"projects": []}
     try:
         raw = json.loads(pf.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:  # ValueError: bad JSON or bad UTF-8
         raise ProjectsFileError(
             f"cannot read {pf}: {type(exc).__name__}: {exc}"
         ) from exc

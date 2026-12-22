@@ -846,28 +846,28 @@ async def test_task_rerun_refused_without_a_base_clone(
 ) -> None:
     """No worktree and no base clone: an error, nothing written (#1798)."""
     monkeypatch.chdir(workspace.parent)  # the workspace dir does not exist yet
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
             "confirm": True,
         }
     )
-    spec = workspace / "workspaces" / "demo" / "specs" / "001"
+    spec = workspace / "workspaces" / DEMO / "specs" / "001"
     shutil.rmtree(spec / ".worktree", ignore_errors=True)
     # Listed without a path: the tool's own task lookup needs the project listed.
-    (workspace / "projects.json").write_text(json.dumps({"demo": {"name": "Demo"}}))
+    (workspace / "projects.json").write_text(json.dumps({DEMO: {"name": "Demo"}}))
     before = (spec / "status.json").read_bytes()
 
     res = await tools["task_rerun"]({"task_id": "001", "lane": "functional"})
 
     assert res.get("isError") is True
-    assert "no base clone for project 'demo'" in _content(res)
+    assert f"no base clone for project '{DEMO}'" in _content(res)
     assert (spec / "status.json").read_bytes() == before
 
 

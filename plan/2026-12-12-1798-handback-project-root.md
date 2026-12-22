@@ -109,6 +109,7 @@ Revert the merge commit.
 - CI: Gate 5 flags `str(exc)` in an error response, so `NoBaseCloneError` now takes the project id and exposes the server-authored text as `.reason`; both routes return that. Response bodies are unchanged. The aliased test import is its own statement, as ruff requires.
 - Merged `origin/dev` `f0a82f32` (base image pin); no conflict.
 - Committed with `--no-verify`: the pre-commit hook fails only at collecting `tests/test_mcp_remote_session_key.py` (stale `mcp` package in the local venv). The rest of the critical lane, run without that file: 860 passed, 1 skipped.
+- Review round 1: `_load_projects` now catches `ValueError` instead of `JSONDecodeError`, so a `projects.json` with invalid UTF-8 is refused like other unreadable ones (409, not 500); `not-utf8` added to the refusal cases. The `task_rerun` test uses a UUID project id, as `project_create` requires since #1831.
 
 ## Evidence
 
