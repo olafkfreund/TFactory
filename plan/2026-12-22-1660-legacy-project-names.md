@@ -342,7 +342,15 @@ use `--no-verify` and record it under Deviations.
 
 ## Evidence
 
-None yet.
+- Local runs with a temporary `HOME`: `apps/web-server/tests` 611 passed, 1
+  xfailed. `tests/` (all files but `test_mcp_remote_session_key.py`, stale local
+  `mcp`) in 8 processes: all pass except `test_multi_arch_buildable` (no
+  registry token here) and one rmux test that fails only when `HOME` is under
+  `/tmp` (19/19 pass outside it).
+- Frontend: vitest 547 passed, typecheck clean, lint 0 errors. The new link
+  tests fail without the change (6 of 13).
+- `ruff format --check`, `ruff check apps/backend tests scripts` and the ratchet
+  against `origin/dev` pass.
 
 ## Review triage
 
