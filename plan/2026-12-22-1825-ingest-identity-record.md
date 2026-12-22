@@ -30,6 +30,9 @@ files:
   - apps/backend/cli/tfactory_migrate.py
   - apps/backend/agents/ci_native_lane.py # only if #1824 has merged
   - apps/backend/agents/verify_dispatch.py
+  - apps/backend/agents/verify_workspace.py
+  - scripts/demo/full-pipeline.py
+  - scripts/demo/verify-provider.py
   - apps/web-server/server/routes/specs.py
   - apps/web-server/server/routes/handback.py
   - apps/web-server/server/routes/tfactory_tasks.py
@@ -70,18 +73,20 @@ worktree). No `coders:`.
   record, so an update in between cannot look forged (no extra lock).
 - **D4** `load(spec_dir, record_of=None)` = file with identity keys replaced by
   the record of `record_of or spec_dir`; no or unreadable record: keys removed,
-  `identity_missing: True`. Never raises. A packed completion whose archived
-  file fails `check` against the canonical record is published as a failure.
+  `identity_missing: True`. Never raises. Any completion event built while
+  `check` fails, in-process or packed (checked against the canonical
+  record), reports outcome failure, reason `identity_mismatch`.
 - **D5** Stage gate: `<stage>_failed`, phase `identity_mismatch`, field names
   only in `identity_error`. Every other action point calls `check` itself:
   handback webhook, `attach_pr` and merge route 409; handback sender (pipeline
   and CLI) and revert request do not send; dispatch submits no Job. A push
   target mismatch fails the Triager with phase `identity_mismatch`, field
   `origin`, and no comment or status call. The Triager calls `check` again
-  right before its first outward action, because build steps run after its
-  stage gate. A packed restore that brings back a disagreeing file marks the
-  spec `triager_failed`, `identity_mismatch`, whether or not completion is
-  published. Nothing is deleted or repaired.
+  after its last step that runs repository code, before either of its two
+  ways to finish, because build steps run after its stage gate. A packed
+  restore of a disagreeing file restores the spec as `triager_failed`,
+  `identity_mismatch`, whether or not completion is published. Nothing is
+  deleted or repaired.
 - **D6** Job env `TFACTORY_SOURCE_IDENTITY` = `{project_id, spec_id, record}`
   or `null`. When it or `WORKSPACE_URI` is set, no record file is read. `null`
   only for confirmed absence; `job_env` raises on an unreadable record.
@@ -99,8 +104,8 @@ worktree). No `coders:`.
   send or revert request; merge needs `target_branch`; completion event without
   repo or branch; `attach_pr` posts only to the request's `repo_slug`. No
   adoption, no backfill. `scripts/demo/*.py` call the snapshotter directly
-  and are not ingest paths: their tasks stay record-less and take no
-  repository action.
+  and are not ingest paths: they write no record, and refuse to run when one
+  already exists for their fixed ids.
 - `tfactory_migrate` stops reading `repo_path`/`repo_root` from
   `source.json` (no code writes them); the project directory is the
   destination.
@@ -125,7 +130,7 @@ worktree). No `coders:`.
    `check` (raises
    `IdentityMismatch`), `update(spec_dir, **keys)`, `halt(spec_dir, stage)`
    (through `workspace_status.write_status_patch`), `job_env(spec_dir)`,
-   `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
+   `record_path(spec_dir)`, `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
    needs the `<root>/workspaces/<p>/specs/<s>` layout; `record` raises
    otherwise. `update` takes `worker_ref_lock`; `halt` takes it through
    `write_status_patch`, and the lock is not reentrant, so never call either
@@ -144,7 +149,11 @@ worktree). No `coders:`.
    `_pin_handover_worktree` succeeds (`:1461-1474`) from `snap.to_dict()` plus
    `source_branch` and `source_sha`, inside the existing rollback;
    `integrations/pfactory/run.py:95-149` gains `project_dir`, passed by
-   `run_target` (`:172`). Each before any Planner is scheduled → verify by
+   `run_target` (`:172`). Each before any Planner is scheduled.
+   `scripts/demo/full-pipeline.py:60` and `scripts/demo/verify-provider.py:46`
+   exit with a message, before removing the workspace, when
+   `record_path(spec_dir)` exists → verify by
+   `python -m py_compile scripts/demo/full-pipeline.py scripts/demo/verify-provider.py` and
    `pytest tests/test_spec_ingest_workspace.py tests/test_handover_worktree.py tests/test_pfactory_run.py tests/test_tfactory_mcp_tools.py tests/test_verify_branch_ingest.py`
    Deps: 1
    Traps: a failed record write must roll back or fail the ingest, not warn
@@ -170,12 +179,13 @@ worktree). No `coders:`.
    `handback/trigger.py` and `handback/__main__.py`.
    `build_archived_completion` (`:997`) gains `identity_spec_dir`, passed as
    `Path(ref["spec_dir"])` by `verify_dispatch._stage_packed_completion`; it
-   goes through the envelope's `_load_source_meta` (`:870`), and a `check` of
-   the extracted file against that record forces `outcome: failure`, reason
-   `identity_mismatch`.
-   `run_triager` calls `check` immediately before the `_load_source_meta`
-   that feeds the side effects (`:1966`), under the same
-   `IdentityMismatch` handler as below.
+   goes through the envelope's `_load_source_meta` (`:870`). There the
+   builder, for every caller, runs `check(spec_dir, record_of=...)` and on a
+   mismatch forces `outcome: failure`, reason `identity_mismatch`.
+   `run_triager` calls `check` right after `_build_candidates` (`:1924`),
+   before the `triaged_empty` branch (`:1938`), inside the `try` and under the
+   same `IdentityMismatch` handler as below. One call covers the empty and
+   the side-effect path.
    `cli/tfactory_migrate.py:_resolve_repo_root_for_project` (`:55`) is
    removed and the project directory used.
    `_run_git_side_effect` (`:1615`): skip when `identity_missing`; else pass the
@@ -191,7 +201,8 @@ worktree). No `coders:`.
    `identity_missing` (artifacts still written). Add a `seal_identity` fixture
    in `tests/conftest.py` (sets the D6 env) and use it in tests that expect
    identity. New cases: a file changed after the Triager's stage gate, remote
-   still right, gives `identity_mismatch` with no git or `gh` call; a planted
+   still right, gives `identity_mismatch` with no git or `gh` call, both with
+   candidates and with none; a planted
    `repo_path` does not move the migrated catalog; notifier and CLI with a
    present, disagreeing file send
    nothing (sender spy); through `run_triager`, a remote wrong before the fetch
@@ -226,12 +237,19 @@ worktree). No `coders:`.
    (`:792`); `dispatch_verify_job` first calls `halt(spec_dir,
    "gen_functional")` (mismatch or unreadable record: raise
    `VerifyWorkspacePackError`, no Job) and fills the field from
-   `job_env(spec_dir)` (`:1050`). `_restore_current_packed_spec` calls
-   `halt(spec_dir, "triager")` on every return path, after
-   `restore_spec_from_workspace` has released its lock and regardless of
-   `publish`. Tests: unreadable record submits no Job; a restored
+   `job_env(spec_dir)` (`:1050`).
+   `verify_workspace.restore_spec_from_workspace` (`:483-500`): right after
+   the archive is unpacked and its push-back marker accepted, before
+   `_archived_terminal_status`, run `check(src, record_of=spec_dir)`; on a
+   mismatch or unreadable record set `status: triager_failed`, `phase:
+   identity_mismatch`, `identity_error` in `src/status.json` (the temporary
+   copy, written with `write_json_atomic`, keeping `updated_at`). The existing
+   copy then restores the failure under its lock and ownership check, before
+   the sentinel. Do not call `write_status_patch` or `halt` there. Tests: unreadable record submits no Job; a restored
    disagreeing file leaves status `triager_failed`, `identity_mismatch`, and
-   no success outcome, with publication on and off; a
+   no success outcome, with publication on (one event, a failure) and off (no
+   event); the same when writing the sentinel raises; a restore that lost
+   ownership changes no status; a
    real pack and restore publishes the canonical record's repo and branch; a
    successful Job with a never-recorded file value publishes a failure; one with
    a superseded value keeps its own outcome
@@ -298,3 +316,8 @@ Round 3 ran against the spec's round 2 edits before the matching plan edits
 had been written (the edit script stopped part way), so its F2 and F3 are the
 round 2 findings seen again. Round 4 was one extra round beyond the usual
 three and also confirmed the round 3 F1 rejection.
+- codex r5: 4 findings
+- codex r5 F1 [blocker] a halt after the restore is lost if the process stops once the sentinel is written => fixed (step 6, the extracted status is marked before the copy)
+- codex r5 F2 [blocker] that halt would also send its own completion and could patch a run the restore no longer owns => fixed (step 6)
+- codex r5 F3 [blocker] the Triager re-check missed the `triaged_empty` path => fixed (D5, step 4)
+- codex r5 F4 [blocker] a demo script could inherit a record left under its fixed ids => fixed (D9, step 2)

@@ -76,8 +76,8 @@ identity.
   record's. With no record, or an unreadable one, the keys are removed and
   `identity_missing` is set. It never raises. The record can be named apart
   from the file read: packed completion reads an extracted temporary tree but
-  takes identity from the record of the canonical spec directory, and a
-  disagreeing archived file turns that completion event into a failure.
+  takes identity from the record of the canonical spec directory. Any
+  completion event built while the file disagrees reports failure.
 - **D5. Gate.** At the start of the Planner, Generator, Evaluator and Triager a
   disagreement, or an unreadable record, writes `<stage>_failed`, phase
   `identity_mismatch`, and names the fields. Every other place that acts makes
@@ -85,9 +85,10 @@ identity.
   answer 409; the handback sender (pipeline and CLI) and the revert request do
   not send; dispatch submits no Job. A push-target mismatch found by the git
   writer fails the Triager the same way, with field `origin`, before any comment
-  or status. The Triager checks again right before its first outward action.
-  A packed restore that brings back a disagreeing file marks the spec failed
-  whether or not completion is published. Nothing is deleted or repaired.
+  or status. The Triager checks again after its last step that runs repository
+  code, before either way of finishing. A packed restore of a disagreeing file
+  restores the spec as failed, whether or not completion is published.
+  Nothing is deleted or repaired.
 - **D6. Verify Job.** Dispatch puts the record (or `null`) in the Job env
   `TFACTORY_SOURCE_IDENTITY`, bound to project and spec id. When that variable
   or `WORKSPACE_URI` is set, no record file is read. `null` means confirmed
@@ -115,7 +116,8 @@ identity.
 
 Also: `tfactory_migrate` no longer takes its destination from
 `source.json` (`repo_path`/`repo_root`, which no code writes), and
-`scripts/demo/*.py`, which snapshot directly, stay record-less.
+`scripts/demo/*.py`, which snapshot directly, write no record and refuse to
+run when one already exists for their ids.
 
 ## Alternatives rejected
 
