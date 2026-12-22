@@ -174,12 +174,16 @@ credential resolvers (the Jobs lane: `resolve_sandbox_credentials` and
 policy that lists `ci` but not `jobs` (or lists `jobs` with no secrets) means
 they give no Jobs credentials.
 
-**Not limited: the agent's own environment.** When egress is opted in, TFactory
-still puts the broker's named and cloud credentials into the environment of the
-agents it starts for the verify (`inject_task_credentials`), whatever the
-policy says. Do not rely on `.factory.yml` to keep a credential away from them.
+**The agent environment.** The same refs and providers limit which broker
+credentials `inject_task_credentials` adds to the environment of the agents
+TFactory starts. With `TFACTORY_CI_NATIVE_LANE=1` an agent gets broker
+credentials only inside a verify whose own policy lists them. Planner, generator
+and QA agents therefore get none, even for a repository with a policy, and
+repositories without a policy get none. Values the backend process already has
+in its environment, and MCP server credentials, are not affected.
 
-The limit ends when no verify of that spec is still running in the process. Two
+The limit on the two sandbox resolvers ends when no verify of that spec is still
+running in the process (agent environments go back to getting nothing). Two
 overlapping verifies of one spec can only narrow it (both allowlists are
 intersected), so one of them may be denied a credential its own policy allows;
 rerun it after the other finishes.

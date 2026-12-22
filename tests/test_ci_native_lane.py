@@ -896,3 +896,67 @@ async def test_inconsistent_job_count_is_blocked(spec_dir, gate_calls, total):
     doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
     assert doc["ci_run"]["status"] == "blocked"
     assert doc["ci_run"]["reason"] == "job list invalid"
+
+
+@pytest.mark.parametrize(
+    ("github", "listed"),
+    [
+        ({}, {"AGENT_OK"}),
+        ({"policy": None}, set()),
+        ({f"/repos/{REPO}/contents/.factory.yml": httpx.ConnectError("x")}, set()),
+    ],
+    ids=["listed", "missing-policy", "unreadable-policy"],
+)
+async def test_evaluator_client_gets_only_listed_credentials(
+    spec_dir, monkeypatch, tmp_path, github, listed
+):
+    """#1826: the grant of the real lane reaches the agent client it covers."""
+    import tfactory_secrets.broker as broker_mod
+    from agents import evaluator, services_gate, utils
+    from core import client as client_mod
+
+    config = tmp_path / "credentials.json"
+    config.write_text(
+        json.dumps(
+            {
+                "credentials": {
+                    "ok": {"ref": "env:A", "as": "AGENT_OK"},
+                    "no": {"ref": "env:B", "as": "AGENT_NO"},
+                }
+            }
+        )
+    )
+    config.chmod(0o600)
+    monkeypatch.setattr(broker_mod, "CREDENTIALS_CONFIG_PATH", config)
+    monkeypatch.setenv("TFACTORY_EGRESS_ENABLED", "1")
+    monkeypatch.setenv("A", "fake-allowed")
+    monkeypatch.setenv("B", "fake-denied")
+
+    real_lane = lane.maybe_run_ci_native_lane
+
+    async def mocked_lane(path):
+        gh = httpx.MockTransport(FakeGitHub(**github))
+        await real_lane(path, transport=gh, sleep=_noop)
+
+    monkeypatch.setattr(lane, "maybe_run_ci_native_lane", mocked_lane)
+    monkeypatch.setattr(utils, "repair_linked_worktree", lambda *_: None)
+    monkeypatch.setattr(services_gate, "halt_if_services_declared", lambda *_: False)
+
+    options: list[Any] = []
+    monkeypatch.setattr(
+        client_mod, "ClaudeSDKClient", lambda **k: options.append(k["options"])
+    )
+    monkeypatch.setattr(client_mod, "require_auth_token", lambda: "fake-token")
+
+    def probe(path):
+        client_mod.create_client(path, path, "claude-sonnet-4-5-20250929")
+
+    monkeypatch.setattr(evaluator, "_load_plan_or_fail", probe)
+
+    broker_mod.reset_config_cache()
+    try:
+        assert await evaluator.run_evaluator(spec_dir, spec_dir) is False
+    finally:
+        broker_mod.reset_config_cache()
+    assert {k for k in options[0].env if k.startswith("AGENT_")} == listed
+    assert options[0].env.get("AGENT_OK", "fake-allowed") == "fake-allowed"

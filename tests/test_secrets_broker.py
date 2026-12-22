@@ -5,6 +5,7 @@ cloud resolution (backend-fetch head + ambient fallback), ephemeral file
 materialisation (0600 + wiped on close).
 """
 
+import asyncio
 import json
 import os
 import stat
@@ -23,9 +24,9 @@ def cloud_config(monkeypatch, tmp_path):
     """Write a temp ~/.tfactory/credentials.json and point the broker at it."""
     import tfactory_secrets.broker as broker
 
-    def _write(mapping: dict):
+    def _write(mapping: dict, credentials: dict | None = None):
         cfg = tmp_path / "credentials.json"
-        cfg.write_text(json.dumps({"cloud": mapping}))
+        cfg.write_text(json.dumps({"cloud": mapping, "credentials": credentials or {}}))
         cfg.chmod(0o600)
         monkeypatch.setattr(broker, "CREDENTIALS_CONFIG_PATH", cfg)
         broker.reset_config_cache()
@@ -180,6 +181,7 @@ def test_materialise_file_mode_and_wipe(tmp_path):
 def test_inject_task_credentials_noop_by_default(monkeypatch, cloud_config, tmp_path):
     from tfactory_secrets.broker import inject_task_credentials
 
+    monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE", raising=False)
     monkeypatch.delenv("TFACTORY_EGRESS_ENABLED", raising=False)
     monkeypatch.setenv("TK2", "v")
     cloud_config({"aws": {"ref": "env:TK2", "as": "AWS_SESSION_TOKEN"}})
@@ -191,6 +193,7 @@ def test_inject_task_credentials_noop_by_default(monkeypatch, cloud_config, tmp_
 def test_inject_task_credentials_when_enabled(monkeypatch, cloud_config, tmp_path):
     from tfactory_secrets.broker import inject_task_credentials
 
+    monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE", raising=False)
     monkeypatch.setenv("TFACTORY_EGRESS_ENABLED", "1")
     monkeypatch.setenv("TK3", "tok")
     cloud_config({"aws": {"ref": "env:TK3", "as": "AWS_SESSION_TOKEN"}})
@@ -202,10 +205,230 @@ def test_inject_task_credentials_when_enabled(monkeypatch, cloud_config, tmp_pat
 def test_inject_task_credentials_never_raises(monkeypatch, tmp_path):
     from tfactory_secrets.broker import inject_task_credentials
 
+    monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE", raising=False)
     monkeypatch.setenv("TFACTORY_EGRESS_ENABLED", "true")
     # No config file at all -> ambient fallback may run; must not raise.
     env: dict[str, str] = {}
     assert inject_task_credentials(env, spec_dir=tmp_path) is env
+
+
+# ── the Jobs-lane credential policy covers the agent environment (#1826) ────
+
+
+@pytest.fixture
+def policy(monkeypatch, tmp_path):
+    """Egress on, lane flag unset; yields the policy setter for ``tmp_path``."""
+    from tools.runners.sandbox_credentials import set_jobs_lane_policy
+
+    monkeypatch.setenv("TFACTORY_EGRESS_ENABLED", "1")
+    monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE", raising=False)
+    for name in ("OK", "NO", "PROJ_OK", "PROJ_NO", "CLOUD"):
+        monkeypatch.setenv(f"BROKER_{name}", f"fake-{name.lower()}")
+    yield lambda refs: set_jobs_lane_policy(tmp_path, refs)
+    set_jobs_lane_policy(tmp_path, None)
+
+
+def _entry(name: str) -> dict:
+    return {"ref": f"env:BROKER_{name}", "as": f"AGENT_{name}"}
+
+
+_CLOUD = {"aws": {"ref": "env:BROKER_CLOUD", "as": "AWS_SESSION_TOKEN"}}
+
+
+def _inject(spec_dir, project_dir=None) -> dict:
+    from tfactory_secrets.broker import inject_task_credentials
+
+    return inject_task_credentials({}, project_dir, spec_dir)
+
+
+def _evaluate(spec_dir, body):
+    """Run ``body`` as an evaluation of ``spec_dir``."""
+    from tools.runners.sandbox_credentials import jobs_lane_evaluation
+
+    @jobs_lane_evaluation
+    async def run(_spec_dir):
+        return await body()
+
+    return run(spec_dir)
+
+
+def _spy_resolvers(monkeypatch) -> tuple[list, list]:
+    from tfactory_secrets.broker import CredentialBroker
+
+    refs: list[str] = []
+    providers: list[str] = []
+    real_ref, real_cloud = CredentialBroker.resolve_ref, CredentialBroker.resolve_cloud
+
+    def resolve_ref(self, ref):
+        refs.append(ref)
+        return real_ref(self, ref)
+
+    def resolve_cloud(self, provider):
+        providers.append(provider)
+        return real_cloud(self, provider)
+
+    monkeypatch.setattr(CredentialBroker, "resolve_ref", resolve_ref)
+    monkeypatch.setattr(CredentialBroker, "resolve_cloud", resolve_cloud)
+    return refs, providers
+
+
+def test_inject_task_credentials_withholds_denied_ref(
+    monkeypatch, cloud_config, policy, tmp_path
+):
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    cloud_config(_CLOUD, {"ok": _entry("OK"), "no": _entry("NO")})
+    (tmp_path / ".tfactory.yml").write_text(
+        json.dumps(  # JSON is valid YAML
+            {
+                "version": 1,
+                "targets": [],
+                "egress": {"enabled": True},
+                "credentials": {
+                    "proj_ok": _entry("PROJ_OK"),
+                    "proj_no": _entry("PROJ_NO"),
+                },
+            }
+        )
+    )
+    refs, providers = _spy_resolvers(monkeypatch)
+
+    async def body():
+        policy({"env:BROKER_OK", "env:BROKER_PROJ_OK"})
+        return _inject(tmp_path, tmp_path)
+
+    env = asyncio.run(_evaluate(tmp_path, body))
+    assert env == {"AGENT_OK": "fake-ok", "AGENT_PROJ_OK": "fake-proj_ok"}
+    assert sorted(refs) == ["env:BROKER_OK", "env:BROKER_PROJ_OK"]
+    assert providers == []
+
+
+def test_inject_task_credentials_grants_listed_cloud(
+    monkeypatch, cloud_config, policy, tmp_path
+):
+    cloud_config(_CLOUD, {"no": _entry("NO")})
+    _, providers = _spy_resolvers(monkeypatch)
+    policy({"cloud:aws"})
+    assert _inject(tmp_path) == {"AWS_SESSION_TOKEN": "fake-cloud"}
+    assert providers == ["aws"]
+
+
+@pytest.mark.parametrize("has_spec_dir", [True, False])
+def test_inject_task_credentials_lane_on_without_grant(
+    monkeypatch, cloud_config, policy, tmp_path, has_spec_dir
+):
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    cloud_config(_CLOUD, {"ok": _entry("OK")})
+    assert _inject(tmp_path if has_spec_dir else None) == {}
+
+
+@pytest.mark.parametrize("granted_first", [True, False])
+def test_inject_task_credentials_needs_own_grant(
+    monkeypatch, cloud_config, policy, tmp_path, granted_first
+):
+    """Overlapping evaluations of one spec: only the one with a policy gets it."""
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    cloud_config({}, {"ok": _entry("OK")})
+
+    async def scenario():
+        both_set, release = asyncio.Event(), asyncio.Event()
+        envs: dict[bool, dict] = {}
+        waiting = 0
+
+        async def evaluation(granted: bool, ready: asyncio.Event):
+            async def body():
+                nonlocal waiting
+                policy({"env:BROKER_OK"} if granted else None)
+                waiting += 1
+                ready.set()
+                if waiting == 2:
+                    both_set.set()
+                await release.wait()
+                envs[granted] = _inject(tmp_path)
+                return True
+
+            return await _evaluate(tmp_path, body)
+
+        tasks = []
+        for granted in (granted_first, not granted_first):
+            ready = asyncio.Event()
+            tasks.append(asyncio.create_task(evaluation(granted, ready)))
+            await asyncio.wait_for(ready.wait(), 10)
+        await asyncio.wait_for(both_set.wait(), 10)
+        outside = _inject(tmp_path)
+        release.set()
+        await asyncio.gather(*tasks)
+        return envs, outside
+
+    envs, outside = asyncio.run(scenario())
+    assert outside == {}
+    assert envs == {True: {"AGENT_OK": "fake-ok"}, False: {}}
+
+
+def test_inject_task_credentials_grant_ends_with_evaluation(
+    monkeypatch, cloud_config, policy, tmp_path
+):
+    """A task created inside the evaluation copied its context; it keeps nothing."""
+    from tools.runners.sandbox_credentials import _allowed_refs
+
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    cloud_config({}, {"ok": _entry("OK")})
+
+    async def scenario():
+        second_running, release_second = asyncio.Event(), asyncio.Event()
+        release_child = asyncio.Event()
+        child: list[asyncio.Task] = []
+
+        async def late():
+            await release_child.wait()
+            return _inject(tmp_path)
+
+        async def second_body():
+            policy(None)
+            second_running.set()
+            await release_second.wait()
+            return True
+
+        async def first_body():
+            policy({"env:BROKER_OK"})
+            child.append(asyncio.create_task(late()))
+            second = asyncio.create_task(_evaluate(tmp_path, second_body))
+            await asyncio.wait_for(second_running.wait(), 10)
+            child.append(second)
+            return True
+
+        await _evaluate(tmp_path, first_body)
+        # the shared entry is still there, so it is not why the child gets nothing
+        assert "env:BROKER_OK" in _allowed_refs(tmp_path)
+        release_child.set()
+        env = await child[0]
+        release_second.set()
+        await child[1]
+        return env
+
+    assert asyncio.run(scenario()) == {}
+
+
+def test_inject_task_credentials_empty_grant(cloud_config, policy, tmp_path):
+    cloud_config(_CLOUD, {"ok": _entry("OK")})
+    policy(set())
+    assert _inject(tmp_path) == {}
+
+
+def test_inject_task_credentials_gate_error_injects_nothing(
+    monkeypatch, cloud_config, policy, tmp_path
+):
+    from tfactory_secrets.broker import inject_task_credentials
+    from tools.runners import sandbox_credentials
+
+    def broken(_spec_dir):
+        raise RuntimeError("policy unreadable")
+
+    cloud_config(_CLOUD, {"ok": _entry("OK")})
+    refs, providers = _spy_resolvers(monkeypatch)
+    monkeypatch.setattr(sandbox_credentials, "agent_allowed_refs", broken)
+    env = {"A": "1"}
+    assert inject_task_credentials(env, spec_dir=tmp_path) == {"A": "1"}
+    assert refs == [] and providers == []
 
 
 def test_apply_to_env_merges(monkeypatch, cloud_config, tmp_path):
