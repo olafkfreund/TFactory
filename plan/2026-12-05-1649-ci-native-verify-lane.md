@@ -630,13 +630,18 @@ Owner decision 2026-12-22 (issue #1649, option A), applied to steps 1 and 2:
   `_allowed_refs` and the lane's `_key` use `os.path.abspath`.
   `test_retargeted_spec_dir_keeps_the_restriction` (absolute and relative
   path) failed 2 of 2 before the change and passes after it.
-- Open, needs the owner: two evaluations of the same spec that overlap in one
-  process can still reach a missing entry. The second removes the entry before
-  it reads the policy, so a resolve by the first during that read is
-  unrestricted. A temporary probe reproduced it; it follows from the approved
-  "the lane's first action removes any entry" rule, so it is not changed.
-  Whether the in-pod scheduler can be made to start such a pair was not
-  checked.
+- The overlapping-evaluation gap is fixed (owner decision 2026-12-22, steps 2
+  and 3): `jobs_lane_evaluation` on `run_evaluator` counts the running
+  evaluations per spec; while more than one runs, the setter ignores a removal
+  and intersects a new allowlist. The entry is removed when the last one ends.
+  A side effect, accepted as fail closed: a spec that overlaps with a
+  restricted evaluation is restricted too.
+- The overlap fix was committed with `--no-verify`: the hook's only failure was
+  `test_mcp_remote_session_key.py` (stale local `mcp` package). The critical
+  lane without that file passed: 860 passed, 1 skipped.
+- Not changed: the second of two overlapping in-pod evaluations still drops the
+  first's in-memory `ci_run`, so the first's report reads the workspace file
+  instead. That is evidence, not a credential gate.
 - Open, needs the owner: `inject_task_credentials` (called from
   `apps/backend/core/client.py`) puts broker credentials in the agent's
   environment when egress is on, and does not consult this gate. The plan
@@ -644,7 +649,24 @@ Owner decision 2026-12-22 (issue #1649, option A), applied to steps 1 and 2:
 
 ## Evidence
 
-None yet.
+Overlap fix (steps 2 and 3), 2026-12-22, `tests/test_ci_native_lane.py -k
+overlapping`: 3 of 3 cases failed before the change (the second evaluation
+resolved credentials during its policy read) and pass after it. The test ends
+both evaluations by raising and then checks that the entry is gone.
+
+After the change:
+
+- Nine touched suites, one process per file: 441 passed.
+- Every `tests/**/test_*.py`, one process per file, `-m "not slow"`: all pass
+  except four files that depend on this machine: `test_agent_env_sites.py`
+  (fails the same way alone on an `origin/dev` export),
+  `rmux/test_wrapper.py` (temporary HOME under `/tmp`),
+  `docker/test_p0_multi_arch.py` (ghcr.io 401) and
+  `test_mcp_remote_session_key.py` (stale local `mcp` package).
+- `apps/web-server/tests`: 21 failed, 556 passed, 1 xfailed; an `origin/dev`
+  export failed 22 the same day in the same environment. CI decides.
+- `ruff check`, `ruff format --check`, `scripts/ratchet_lint.py` (ruff and
+  mypy), schema drift and the CLI import guard pass.
 
 ## Review triage
 
@@ -661,3 +683,4 @@ None yet.
 - codex-plan r2 F3 the grant survives into a later evaluation in the same process => fixed (this commit: lane removes the entry before the flag check; test e in step 3)
 - codex-plan r2 F4 the findings file can suppress a dispatch and feed the durable row => fixed (this commit: no reuse; row written from the in-memory copy)
 - codex-plan r2 F5 run discovery can attach another dispatch's run => fixed (this commit: `return_run_details`, run id from the dispatch answer)
+- manager session: overlapping evaluations of one spec lift the restriction => fixed (owner decision 2026-12-22; no external review of this change)

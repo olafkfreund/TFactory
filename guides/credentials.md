@@ -166,6 +166,10 @@ Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
 `cloud:<provider>`, ...), not names. With the flag on, TFactory's own
 credential injection for that verify is limited to those refs. A policy that
 does not list `jobs` (or lists it with no secrets) means no Jobs credentials.
+The limit ends when no verify of that spec is still running in the process. Two
+overlapping verifies of one spec can only narrow it (both allowlists are
+intersected), so one of them may be denied a credential its own policy allows;
+rerun it after the other finishes.
 
 Fail-closed rule: with the flag on, the backend `GITHUB_TOKEN` must be able to
 read every GitHub repository TFactory verifies; otherwise those runs get

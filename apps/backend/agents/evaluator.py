@@ -128,6 +128,7 @@ from agents.workspace_status import (
 )
 from core.child_env import child_env
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
+from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
 _eval_log = _logging.getLogger(__name__)
 
@@ -4608,6 +4609,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
     return True
 
 
+@jobs_lane_evaluation
 async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
     spec_dir: Path,
     project_dir: Path,

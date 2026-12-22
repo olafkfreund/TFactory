@@ -6,6 +6,7 @@ no waiting (``sleep`` is a no-op and the deadline is counted in polls).
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import zipfile
@@ -601,6 +602,51 @@ async def test_retargeted_spec_dir_keeps_the_restriction(
     assert _denied(path, real_gate)
     assert _denied(spec_dir, real_gate)  # either spelling finds the entry
     assert lane.read_ci_run(path, memory_only=True) == doc["ci_run"]
+
+
+@pytest.mark.parametrize(
+    "second_policy", [None, CI_ONLY, POLICY], ids=["no-policy", "ci-only", "grants"]
+)
+async def test_overlapping_evaluation_never_lifts_the_restriction(
+    spec_dir, real_gate, monkeypatch, second_policy
+):
+    """Owner decision 2026-12-22: an overlap may narrow the restriction, not lift it."""
+    from agents import services_gate, utils
+    from agents.evaluator import run_evaluator
+
+    restricted, finish_first = asyncio.Event(), asyncio.Event()
+    during_second: list[bool] = []
+    real_lane = lane.maybe_run_ci_native_lane
+    first_gh, second_gh = FakeGitHub(policy=CI_ONLY), FakeGitHub(policy=second_policy)
+
+    def probe(request: httpx.Request) -> httpx.Response:
+        during_second.append(_denied(spec_dir, real_gate))
+        return second_gh(request)
+
+    handlers = iter([first_gh, probe])
+
+    async def lane_then_fail(path):
+        handler = next(handlers)
+        await real_lane(path, transport=httpx.MockTransport(handler), sleep=_noop)
+        if handler is first_gh:
+            restricted.set()
+            await finish_first.wait()
+        raise RuntimeError("evaluation failed")
+
+    monkeypatch.setattr(lane, "maybe_run_ci_native_lane", lane_then_fail)
+    monkeypatch.setattr(utils, "repair_linked_worktree", lambda *_: None)
+    monkeypatch.setattr(services_gate, "halt_if_services_declared", lambda *_: False)
+
+    first = asyncio.create_task(run_evaluator(spec_dir, spec_dir))
+    await restricted.wait()
+    with pytest.raises(RuntimeError):
+        await run_evaluator(spec_dir, spec_dir)
+    assert during_second and all(during_second)
+    assert _denied(spec_dir, real_gate)  # the first is still running
+    finish_first.set()
+    with pytest.raises(RuntimeError):
+        await first
+    assert not _denied(spec_dir, real_gate)  # removed, though both raised
 
 
 async def test_triage_report_leads_with_ci_section(spec_dir):

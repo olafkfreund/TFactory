@@ -513,7 +513,7 @@ async def maybe_run_ci_native_lane(
     """
     spec_dir = Path(spec_dir)
     try:
-        # Scoped to one evaluation: drop what an earlier one left, flag or not.
+        # Drop a leftover entry, flag or not (ignored while evaluations overlap).
         _set_gate(spec_dir, None)
         _CI_RUNS.pop(_key(spec_dir), None)
         source = _eligible_source(spec_dir)

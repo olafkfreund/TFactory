@@ -12,11 +12,14 @@ This keeps the default path (unit lane, egress off) completely credential-free.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +32,43 @@ _CLOUD_PROVIDERS = ("gcp", "aws", "azure", "kubernetes")
 #: Per-spec-dir allowlist of credential refs set by the CI-native lane (#1649).
 #: Process memory only, never read from the workspace. No entry = unrestricted.
 _JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}
+#: Running evaluations per spec dir; its entry outlives all of them.
+_EVALUATIONS: Counter[str] = Counter()
 
 
 def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None:
     """Set (or with ``None`` remove) the allowed credential refs for a spec dir."""
     # abspath, not resolve(): a build step can retarget spec_dir to a symlink.
     key = os.path.abspath(spec_dir)  # noqa: PTH100
-    if refs is None:
+    # Overlapping evaluations of one spec may narrow the restriction, never lift it.
+    overlap = _EVALUATIONS[key] > 1
+    if refs is not None:
+        new = frozenset(refs)
+        _JOBS_LANE_POLICY[key] = (
+            new & _JOBS_LANE_POLICY.get(key, new) if overlap else new
+        )
+    elif not overlap:
         _JOBS_LANE_POLICY.pop(key, None)
-    else:
-        _JOBS_LANE_POLICY[key] = frozenset(refs)
+
+
+def jobs_lane_evaluation(
+    run: Callable[..., Awaitable[bool]],
+) -> Callable[..., Awaitable[bool]]:
+    """Count an evaluation; drop its spec's entry when the last one ends."""
+
+    @functools.wraps(run)
+    async def wrapper(spec_dir: Path, *args: Any, **kwargs: Any) -> bool:
+        key = os.path.abspath(spec_dir)  # noqa: PTH100, ASYNC240 - no I/O
+        _EVALUATIONS[key] += 1
+        try:
+            return await run(spec_dir, *args, **kwargs)
+        finally:
+            _EVALUATIONS[key] -= 1
+            if not _EVALUATIONS[key]:
+                del _EVALUATIONS[key]
+                _JOBS_LANE_POLICY.pop(key, None)
+
+    return wrapper
 
 
 def _allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
@@ -276,6 +306,7 @@ __all__ = [
     "SandboxCredentials",
     "TargetCredentialSpec",
     "config_to_credential_specs",
+    "jobs_lane_evaluation",
     "resolve_sandbox_credentials",
     "resolve_test_target_credentials",
     "set_jobs_lane_policy",
