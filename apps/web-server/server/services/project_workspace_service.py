@@ -329,6 +329,7 @@ async def clone_or_update(
             git's config (the workspace dir gets a sanitized origin
             via ``git remote set-url`` after the fetch). Use this with
             credentials from the ``git_credentials`` table (#82 PR-C).
+            For any other URL the credential is not used (#1810).
 
     Returns:
         Absolute path to the local clone.
@@ -341,6 +342,10 @@ async def clone_or_update(
     git_url = validate_git_url(git_url)
     if branch is not None:
         branch = _validate_git_ref(branch)
+    if credential is not None and not git_url.startswith("https://"):
+        # The askpass helper would answer any prompt, in cleartext over http (#1810).
+        logger.warning("git credential not used: clone URL is not https")
+        credential = None
     # The directory name derives from the request-supplied git URL (or an
     # explicit slug override); confirm it is a single literal path component so
     # it can't escape the workspace root (py/path-injection).
