@@ -710,9 +710,10 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     recorded = str(source.get("repo_slug") or "")
     # The recorded slug, else the repository `origin` names: the project's
     # registration can change after ingest, so it alone cannot fill an empty slug.
+    # A record with neither refuses the fill; only a task with no record skips this.
     if (
         req.repo_slug
-        and (recorded or source.get("origin"))
+        and not source.get("identity_missing")
         and (source_identity.comment_repo(source) or "").lower()
         != req.repo_slug.lower()
     ):

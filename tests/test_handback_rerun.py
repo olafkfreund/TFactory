@@ -234,16 +234,21 @@ def test_advance_to_fix_fetches_and_updates_worktree_and_metadata(
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
 
 
-def test_advance_to_fix_keeps_an_unreadable_source_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+def test_advance_to_fix_keeps_an_unreadable_source_file(
+    tmp_path: Path, content: str
+) -> None:
+    """Refused before the checkout moves, so it still matches the record."""
     branch = "aifactory/1767"
-    sd, _, _, sha_b = _seed_fix_repo(tmp_path, branch=branch)
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=branch)
     source = sd / "context" / "source.json"
-    source.write_text("{not json", encoding="utf-8")
+    source.write_text(content, encoding="utf-8")
 
     err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
 
     assert err == "identity_mismatch: source.json"
-    assert source.read_text(encoding="utf-8") == "{not json"
+    assert source.read_text(encoding="utf-8") == content
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
 
 
 def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(

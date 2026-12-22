@@ -342,6 +342,17 @@ or secret changes.
   host) or an SSH host alias now refuses the fill.
 - Fourth diff review fixes (D8 amended): a remote URL with leading or trailing
   whitespace is refused, never trimmed; git's output is split on `\n` only.
+- Fifth diff review fixes (D7 amended): only a task with no ingest record skips
+  the `origin` comparison in `attach_pr`. A record with neither `repo_slug` nor
+  `origin` now answers 409. Fail closed: a task ingested with no repository at
+  all can no longer have its slug back-filled. `test_specs_attach_pr.py` now
+  records an `origin`, as ingest does with a clone URL.
+- Fifth diff review fixes (D2 amended): a non-http(s) scheme URL with `%`
+  anywhere, not only before the path, is refused. Fail closed: an `ssh://` or
+  `git://` remote with an encoded path (such as a space) cannot be pushed to.
+  The scp form is unchanged; git sends its `%` literally.
+- Fifth diff review fixes: the fix advance refuses a `source.json` that is not
+  a readable JSON object before it moves the checkout, not only afterwards.
 
 ## Evidence
 
@@ -390,6 +401,12 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
   `test_task_source_sha` also failed once; it passes with a fresh HOME. `ruff
   check`, `ruff format --check`, the ratchet, the schema drift check and the
   pre-commit hooks pass.
+- After the fifth diff review fixes (`dev` unchanged; #1830, #1801 and #1800
+  still open): 5 new cases failed before the fix; the identity, handback,
+  git writer and `attach_pr` modules 215 passed. `pytest tests -q -n 6 -m "not
+  slow"` 7621 passed, the same 2 host failures. `pytest apps/web-server/tests`
+  598 passed, 21 failures, the same set as the fourth round. `ruff check`,
+  `ruff format --check`, the ratchet and the schema drift check pass.
 
 ## Review triage
 
@@ -474,3 +491,16 @@ F1 rejection.
 - review step, not blocking: with no record the outcome is not marked as a
   delivery failure although the warning says delivery failed => not changed (D9:
   an old task reports without failing)
+- fifth diff review (head `f9b29393`), the last round: 3 findings
+- r5 F1 [P1] a record with neither `repo_slug` nor `origin` skipped the
+  comparison, so the request's slug was recorded on the project registration
+  alone => fixed (Deviations)
+- r5 F2 [P1] an `ssh://` URL and an scp URL that git sends as different paths
+  normalised alike => fixed (Deviations)
+- r5 F3 [P2] a malformed `source.json` made the fix advance refuse after it had
+  moved the checkout => fixed (Deviations)
+- review step, not blocking: with an empty slug and `origin` on another host or
+  an SSH alias, `attach_pr` always answers 409 => not changed (fails closed)
+- noticed while fixing r5 F2, not blocking: an http(s) URL with an encoded path
+  and the same scp text still normalise alike => not changed; follow-up is to
+  refuse `%` in every recorded or compared remote

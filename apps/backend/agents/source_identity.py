@@ -92,9 +92,9 @@ def normalize_remote(url: str | None) -> str | None:
         except ValueError:
             return None
         # Only for http(s) does git leave the URL alone. Elsewhere it decodes
-        # "%" before finding the host, and keeps "?" and "#" in the path.
+        # "%", in the host and the path, and keeps "?" and "#" in the path.
         if scheme not in ("http", "https") and (
-            "%" in parts.netloc or "?" in text or "#" in text
+            "%" in text or "?" in text or "#" in text
         ):
             return None
         host, path = (parts.hostname or "").lower(), parts.path
@@ -295,6 +295,25 @@ def refusal(spec_dir: Path | str) -> str | None:
     return None
 
 
+def read_for_update(spec_dir: Path | str) -> dict[str, Any]:
+    """``source.json`` as :func:`update` rewrites it: ``{}`` when absent.
+
+    Raises :class:`IdentityMismatchError` unless it is a readable JSON object, so
+    a caller that acts before updating can refuse first.
+    """
+    try:
+        source = json.loads(
+            (Path(spec_dir) / "context" / "source.json").read_text("utf-8")
+        )
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        source = None
+    if not isinstance(source, dict):
+        raise IdentityMismatchError(["source.json"])
+    return source
+
+
 def update(
     spec_dir: Path | str,
     keys: dict[str, Any],
@@ -314,14 +333,7 @@ def update(
         except (OSError, ValueError):
             raise IdentityMismatchError(["record"]) from None
         source_path = spec_dir / "context" / "source.json"
-        try:
-            source = json.loads(source_path.read_text("utf-8"))
-        except FileNotFoundError:
-            source = {}
-        except (OSError, ValueError):
-            source = None
-        if not isinstance(source, dict):
-            raise IdentityMismatchError(["source.json"])
+        source = read_for_update(spec_dir)
         if rec is not None and keys:
             for key, value in keys.items():
                 old = rec["values"].get(key)

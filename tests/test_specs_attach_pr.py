@@ -33,7 +33,10 @@ def _make_spec(tmp_path: Path, monkeypatch, *, status: str | None = None) -> Pat
     (spec_dir / "context" / "source.json").write_text(
         json.dumps({"mode": "spec_ingest", "spec_id": "048-feat"})
     )
-    source_identity.record(spec_dir, {"provider": "github"})
+    # As ingest does: the project's clone URL is the recorded origin.
+    source_identity.record(
+        spec_dir, {"provider": "github"}, "https://github.com/o/r.git"
+    )
     if status:
         (spec_dir / "status.json").write_text(json.dumps({"status": status}))
         (spec_dir / "findings" / "pr_comment_body.md").write_text("# Triage Report\n")

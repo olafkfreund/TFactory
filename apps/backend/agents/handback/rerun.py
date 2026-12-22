@@ -169,6 +169,12 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
         _add_spec_worktree,
     )
 
+    # Refuse before the checkout moves: update() below would refuse after it.
+    try:
+        source_identity.read_for_update(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
+
     warning, _ = _add_spec_worktree(
         base_clone,
         worktree,

@@ -275,6 +275,9 @@ def test_inside_a_job_a_planted_record_is_ignored(
         ("ssh://other.invalid%2F@github.com/acme/widgets", None),
         ("git+ssh://other.invalid%2F@github.com/acme/widgets", None),
         ("ssh://git@github.com/acme/widgets?x", None),
+        ("ssh://host.invalid/abs/a%20b", None),
+        ("git://host.invalid/abs/a%20b", None),
+        ("host.invalid:abs/a%20b", "host.invalid/abs/a%20b"),
         ("ssh://git@github.com/acme/widgets#x", None),
         ("https://user:p%40ss@github.com/acme/widgets", "github.com/acme/widgets"),
         # Not parseable: refused, not raised.
@@ -786,13 +789,14 @@ def test_attach_pr_refuses_a_disagreeing_file_and_another_repo(
         ("https://github.com/acme/before-re-registration", False),
         ("https://ghe.example.invalid/acme/widgets", False),
         ("/srv/repos/widgets", False),
+        (None, False),
     ],
 )
 def test_attach_pr_fills_an_empty_slug_only_with_the_origin_repository(
     spec: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    origin: str,
+    origin: str | None,
     allowed: bool,
 ) -> None:
     import asyncio
