@@ -221,7 +221,11 @@ the lane off).
 
 ## Deviations
 
-None yet.
+- Planning: PR #1824's branch moved to `6e1a20c5` during the plan review and was
+  merged into this branch after the approvals. It changes `ci_native_lane.py`
+  (policy key and job-count checks) and appends tests to
+  `tests/test_ci_native_lane.py`; `sandbox_credentials.py`, `broker.py` and the
+  lines this plan cites are unchanged, so no step changes.
 
 ## Evidence
 
