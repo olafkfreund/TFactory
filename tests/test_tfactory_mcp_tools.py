@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -833,6 +834,41 @@ async def test_task_rerun_unknown_task(tools: dict) -> None:
     res = await tools["task_rerun"]({"task_id": "ghost", "lane": "functional"})
     assert res.get("isError") is True
     assert "unknown task_id" in _content(res)
+
+
+@pytest.mark.asyncio
+async def test_task_rerun_refused_without_a_base_clone(
+    tools: dict,
+    workspace: Path,
+    aifactory_root: Path,
+    make_git_repo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No worktree and no base clone: an error, nothing written (#1798)."""
+    monkeypatch.chdir(workspace.parent)  # the workspace dir does not exist yet
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
+    await tools["task_create_and_run"](
+        {
+            "project_id": DEMO,
+            "spec_id": "001",
+            "branch": "f",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    spec = workspace / "workspaces" / DEMO / "specs" / "001"
+    shutil.rmtree(spec / ".worktree", ignore_errors=True)
+    # Listed without a path: the tool's own task lookup needs the project listed.
+    (workspace / "projects.json").write_text(json.dumps({DEMO: {"name": "Demo"}}))
+    before = (spec / "status.json").read_bytes()
+
+    res = await tools["task_rerun"]({"task_id": "001", "lane": "functional"})
+
+    assert res.get("isError") is True
+    assert f"no base clone for project '{DEMO}'" in _content(res)
+    assert (spec / "status.json").read_bytes() == before
 
 
 @pytest.mark.asyncio
