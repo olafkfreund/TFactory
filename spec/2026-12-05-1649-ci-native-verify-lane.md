@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1649
 intent: intent/2026-12-05-1649-ci-native-verify-lane.md
 ---
@@ -308,8 +308,13 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
 - With the flag on, a GitHub repository the token cannot read gets a
   `blocked` record and no Jobs credentials, even if it never opted in. This
   is the fail-closed rule; the guide tells the operator.
-- A triage report written while the flag was on keeps its CI section after
-  the flag is turned off. It is evidence, not a gate.
+- Rollback (owner decision 2026-12-22, PR #1824): with the flag off the
+  triage report ignores `findings/ci_lane.json`, using the same flag check
+  that decides whether the lane runs. A report already written keeps its
+  text; one regenerated after switching the flag off has no CI section, so it
+  no longer shows the real CI result of an earlier run. Accepted: a file the
+  repository's build steps can write must not lead a report while the feature
+  is off.
 - `status.json` gains a key. Readers that copy the whole file forward it;
   none is known to reject unknown keys, and step 3's tests run the status and
   triager suites to confirm.
