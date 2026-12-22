@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import traceback
+import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -66,7 +67,23 @@ def _read_status(spec_dir: Path) -> dict:
     return read_status(spec_dir)
 
 
+# Planners whose stop was answered "stopping" (202): the stop stands, so nothing
+# they produce later is recorded or starts a stage (#1785).
+_STOP_ACCEPTED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
+
+def _stop_accepted() -> bool:
+    """Whether the caller is a planner that outlived an accepted stop."""
+    try:
+        return asyncio.current_task() in _STOP_ACCEPTED
+    except RuntimeError:  # no running loop, so not a planner task
+        return False
+
+
 def _write_status_patch(spec_dir: Path, **fields: object) -> None:
+    if _stop_accepted():
+        _planner_log.info("[planner] stopped, write dropped spec=%s", spec_dir.name)
+        return
     write_status_patch(spec_dir, "planner", **fields)
 
 
@@ -1435,6 +1452,8 @@ def _advance_to_gen_functional(spec_dir: Path, project_dir: Path) -> None:
     the operator can drive Gen-Functional manually if the auto-fire
     path is unavailable.
     """
+    if _stop_accepted():
+        return
     try:
         from agents.gen_functional import schedule_gen_functional
 
@@ -1470,6 +1489,8 @@ def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
     dispatch behaviour is identical. Best-effort + lazy import (same shape as
     ``_advance_to_gen_functional``).
     """
+    if _stop_accepted():
+        return
     try:
         # lazy import avoids the planner<->gen_functional cycle
         from agents.gen_functional import (  # noqa: PLC0415
@@ -1550,7 +1571,8 @@ async def stop_planner(spec_dir: Path) -> str | None:
 
     Returns ``"stopped"`` once the planner has unwound, ``"stopping"`` when it
     has not ended within ``_STOP_TIMEOUT_S`` (the status then carries
-    ``stop_state: cancel_pending`` until it does), and ``None`` when no planner
+    ``stop_state: cancel_pending`` until it does; the stop stands, and a plan it
+    finishes later is discarded), and ``None`` when no planner
     is running for this spec or it finished its plan before the cancel landed:
     the status is then the planner's and nothing is written.
     """
@@ -1581,20 +1603,19 @@ async def stop_planner(spec_dir: Path) -> str | None:
         return "stopped"
 
     def _settle(_t: asyncio.Task[Any]) -> None:
-        # The cancelled session's cleanup can end as an error that run_planner
-        # records as its own failure: the accepted stop still names the outcome.
+        # The planner has ended: nothing is pending, so a re-ingest may replace it.
         try:
             write_status_patch(
                 spec_dir,
                 "planner",
-                condition=lambda s: s.get("status") == "planner_failed",
-                status="planner_failed",
-                phase="stopped",
-                planner_error="stopped by request",
+                condition=lambda s: (
+                    s.get("status") == "planner_failed" and s.get("phase") == "stopped"
+                ),
                 stop_state=None,
             )
         except Exception:  # noqa: BLE001 - a done-callback must never raise
-            _planner_log.exception("[planner] could not settle the stopped status")
+            _planner_log.exception("[planner] could not clear the pending stop mark")
 
+    _STOP_ACCEPTED.add(task)
     task.add_done_callback(_settle)
     return "stopping"

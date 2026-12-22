@@ -318,6 +318,70 @@ async def test_late_cleanup_error_after_202_keeps_the_stop_and_blocks_rerun(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("subtasks", "follow_up"), [(1, "rerun"), (0, "reingest")])
+async def test_plan_that_arrives_after_an_accepted_stop_is_discarded(
+    workspace: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subtasks: int,
+    follow_up: str,
+) -> None:
+    release = asyncio.Event()
+    scheduled: list[str] = []
+    monkeypatch.setattr(
+        "agents.gen_functional.schedule_gen_functional",
+        lambda *_a, **_k: scheduled.append("generate"),
+    )
+    monkeypatch.setattr(
+        "agents.gen_functional._advance_to_evaluator",
+        lambda *_a: scheduled.append("verify"),
+    )
+
+    async def _outlives(
+        spec_dir: Path, *_a: object, **_k: object
+    ) -> tuple[bool, object]:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await release.wait()
+        # What a retry and the replan's verify path do before the plan is in.
+        planner._write_status_patch(spec_dir, status="planning", phase="retry")
+        planner._advance_to_evaluator(spec_dir, spec_dir)
+        (spec_dir / "test_plan.json").write_text("late plan")
+        return True, object()
+
+    monkeypatch.setattr(planner, "_STOP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(planner, "_apply_auth_and_truncate", lambda *_a: ([], subtasks))
+    spec_dir = workspace()
+    task = await _start(monkeypatch, spec_dir, _outlives)
+    try:
+        assert await planner.stop_planner(spec_dir) == "stopping"
+        release.set()
+        await asyncio.wait({task}, timeout=5)
+        await asyncio.sleep(0)
+        assert task.done() and task.result() is True
+        status = _status(spec_dir)
+        assert (status["status"], status["phase"]) == ("planner_failed", "stopped")
+        assert status["planner_error"] == "stopped by request"
+        assert not status.get("stop_state")
+        assert scheduled == []
+
+        if follow_up == "reingest":
+            assert _status(workspace())["status"] == "pending"
+        else:
+            monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+            (tmp_path / "projects.json").write_text(
+                json.dumps({"proj": {"name": "proj", "path": str(tmp_path / "sut")}})
+            )
+            assert rerun_pipeline("proj", "spec1", root=tmp_path)["status"] == "pending"
+            # The new planner must write its own: the discarded one cannot pass.
+            assert not (spec_dir / "test_plan.json").exists()
+            assert (spec_dir / "test_plan.stopped.json").read_text() == "late plan"
+    finally:
+        await _end(task)
+
+
+@pytest.mark.asyncio
 async def test_stop_without_a_planner_module_is_404(
     workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

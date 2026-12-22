@@ -231,6 +231,11 @@ def rerun_pipeline(
         raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
     project_dir = _rerun_sut_dir(spec_dir, project_id, root)
     status = json.loads(status_file.read_text())
+    # A stopped attempt's plan is discarded (#1785): move it aside, so the new
+    # planner's result is never that file.
+    plan_file = spec_dir / "test_plan.json"
+    if status.get("phase") == "stopped" and plan_file.exists():
+        plan_file.replace(spec_dir / "test_plan.stopped.json")
 
     rerun_count = int(status.get("rerun_count", 0)) + 1
     status["rerun_count"] = rerun_count
