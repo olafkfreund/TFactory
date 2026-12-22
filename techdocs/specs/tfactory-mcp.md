@@ -21,7 +21,7 @@ Machine-readable definition rendered on the `tfactory-mcp` Backstage API entity.
 | `task_rerun` | Re-execute a single lane against an existing task. |
 | `report_get` | Fetch the final triage report (`format`: `md` or `json`). |
 | `project_list` | List registered AIFactory projects. |
-| `project_create` | Register an AIFactory project for handover. |
+| `project_create` | Register an AIFactory project for handover. A new project's `id` must be a UUID (the AIFactory project id). |
 
 ### Spec-internal (in-process agent + standalone)
 
