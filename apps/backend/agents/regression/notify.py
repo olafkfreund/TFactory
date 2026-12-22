@@ -18,6 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 from .diff import RegressionDiff
 from .models import RegressionRun
 
@@ -73,10 +75,11 @@ def notify_aifactory(
         diff.has_regressions and commit and spec_dir and public.startswith("https://")
     ):
         return False
+    if reason := source_identity.refusal(spec_dir):
+        logger.warning("regression notify skipped: %s", reason)
+        return False
     try:
-        env = json.loads((Path(spec_dir) / "context" / "source.json").read_text())[
-            "aifactory"
-        ]
+        env = source_identity.load(spec_dir)["aifactory"]
         task_id, api_url = env["task_id"], env["api_url"].rstrip("/")
         if not _head(Path(repo_root)).startswith(commit.lower()):
             logger.warning("regression notify skipped: checkout is not at %s", commit)

@@ -42,6 +42,9 @@ from prompts_pkg.prompts import (  # noqa: E402
 # ── Path injection ──────────────────────────────────────────────────────
 
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
+
 def test_initial_includes_spec_dir() -> None:
     p = get_tfactory_planner_prompt(Path("/ws/demo/001"), Path("/proj"))
     assert "/ws/demo/001" in p

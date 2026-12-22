@@ -38,6 +38,9 @@ from agents.planner import (
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
+
 @pytest.fixture(autouse=True)
 def _disable_auto_generate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin TFACTORY_AUTO_GENERATE=0 for the whole module.

@@ -17,6 +17,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 from .project_context import (
     detect_project_capabilities,
     get_mcp_tools_for_project,
@@ -651,13 +653,7 @@ def _source_branch_changed_files(spec_dir: Path, project_dir: Path) -> list[str]
     candidate order, and a candidate identical to HEAD scores 0 — correctly
     yielding "this build changed nothing".
     """
-    try:
-        src = json.loads(
-            (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
-        )
-        if not src.get("source_branch"):
-            return []
-    except Exception:  # noqa: BLE001 — missing/unreadable source.json is fine
+    if not source_identity.load(spec_dir).get("source_branch"):
         return []
 
     def _git(*args: str) -> "subprocess.CompletedProcess[str]":

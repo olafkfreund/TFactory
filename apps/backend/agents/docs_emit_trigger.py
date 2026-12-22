@@ -17,6 +17,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,7 +46,7 @@ def maybe_emit_docs(spec_dir: Path, status: dict[str, Any]) -> list[dict] | None
         if not triage:
             return None  # nothing rendered (e.g. triaged_empty / triager_failed)
 
-        source = _load_json(spec_dir / "context" / "source.json") or {}
+        source = source_identity.load(spec_dir)
 
         # Canonical correlation-key precedence (#249): reuse the Triager's helper.
         from agents.triager import _correlation_key

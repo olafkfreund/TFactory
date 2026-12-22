@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from agents import source_identity
 from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
 from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
@@ -61,6 +62,22 @@ def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     assert status["phase"] == "created"
     assert status["rerun_count"] == 1
     assert status["lane_progress"]["unit"] == "pending"
+
+
+def test_rerun_clears_stop_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rerun attempt must not look stopped to a later re-ingest (#1785).
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path, status="planner_failed")
+    status = json.loads((sd / "status.json").read_text())
+    status.update(stopped_at="2026-12-12T10:00:00Z", stop_state="cancel_pending")
+    (sd / "status.json").write_text(json.dumps(status))
+    rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
+    after = json.loads((sd / "status.json").read_text())
+    assert "stopped_at" not in after
+    assert "stop_state" not in after
 
 
 def test_rerun_missing_status_raises(tmp_path):
@@ -193,6 +210,7 @@ def _seed_fix_repo(
         ),
         encoding="utf-8",
     )
+    source_identity.record(sd, json.loads((ctx_dir / "source.json").read_text()))
 
     if with_worktree:
         warn, landed = _add_spec_worktree(
@@ -230,6 +248,23 @@ def test_advance_to_fix_fetches_and_updates_worktree_and_metadata(
     assert status["status"] == "triaged"
 
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+def test_advance_to_fix_keeps_an_unreadable_source_file(
+    tmp_path: Path, content: str
+) -> None:
+    """Refused before the checkout moves, so it still matches the record."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=branch)
+    source = sd / "context" / "source.json"
+    source.write_text(content, encoding="utf-8")
+
+    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+
+    assert err == "identity_mismatch: source.json"
+    assert source.read_text(encoding="utf-8") == content
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
 
 
 def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(

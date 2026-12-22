@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from agents import source_identity
 from tools.runners.net_guard import assert_safe_target_url
 from workspaces.snapshotter import _default_api_url
 
@@ -235,7 +236,7 @@ def _correlation_key_for(spec_dir: Path) -> str | None:
     except Exception:  # noqa: BLE001
         pass
     try:
-        source = json.loads((spec_dir / "context" / "source.json").read_text())
+        source = source_identity.load(spec_dir)
         handoff_key = source.get("correlation_key")
         if isinstance(handoff_key, str) and handoff_key.strip():
             return handoff_key.strip()
@@ -417,6 +418,12 @@ def send_correction(
 
     if not (not dry_run and confirm):
         return result  # prepared only — the dry-run / unconfirmed path
+
+    # The one send point for pipeline and CLI (#1825).
+    if reason := source_identity.refusal(spec):
+        result.ok = False
+        result.error = reason
+        return result
 
     payload = {
         "api_url": (request.aifactory or {}).get("api_url"),

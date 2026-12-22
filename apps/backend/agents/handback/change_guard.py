@@ -18,6 +18,8 @@ from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from agents import source_identity
+
 _SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
 _DECL_RE = re.compile(
     r"^[ \t]*Test changed:[ \t]+(\S+)[ \t]+-[ \t]+(\S.*?)[ \t]*$", re.MULTILINE
@@ -64,14 +66,8 @@ def _git(sut_dir: Path, *args: str) -> bytes | None:
 
 def resolve_base_sha(spec_dir: Path) -> tuple[str | None, str | None]:
     """Read and validate the guard's baseline SHA and kind from ``context/source.json``."""
-    try:
-        src = json.loads(
-            (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(src, dict):
-        return None, None
+    # ``source_sha`` is the recorded one, even when the file cannot be read (#1825).
+    src = source_identity.load(spec_dir)
     for key, kind in (
         ("handback_sha", "handback"),
         ("guard_base_sha", "handover"),

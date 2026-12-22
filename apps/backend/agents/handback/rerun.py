@@ -22,6 +22,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 _DEFAULT_ROOT = Path.home() / ".tfactory"
 
 
@@ -167,6 +169,12 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
         _add_spec_worktree,
     )
 
+    # Refuse before the checkout moves: update() below would refuse after it.
+    try:
+        source_identity.read_for_update(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
+
     warning, _ = _add_spec_worktree(
         base_clone,
         worktree,
@@ -181,15 +189,35 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
     base_sha, base_kind = resolve_base_sha(spec_dir)
-    source_updates: dict[str, Any] = {"source_sha": head_sha, "source_branch": branch}
+    identity = {"source_sha": head_sha, "source_branch": branch}
+    # The Triager prefers ``branch``, so a recorded one moves with the fix.
+    if source_identity.load(spec_dir).get("branch"):
+        identity["branch"] = branch
+    extra = {}
     if base_sha is not None and base_kind != "handback":
-        source_updates["guard_base_sha"] = base_sha
-    _update_json_file(spec_dir / "context" / "source.json", source_updates)
+        extra["guard_base_sha"] = base_sha
+    try:
+        source_identity.update(spec_dir, identity, extra)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
     _update_json_file(
         spec_dir / "status.json",
         {"fix_shas": {"from": old or None, "to": head_sha}},
     )
     return None
+
+
+class PlannerBusyError(RuntimeError):
+    """A stopped planner of this spec has not ended yet (#1785)."""
+
+
+def planner_running(spec_dir: Path) -> bool:
+    """Whether this process still runs a planner for ``spec_dir``."""
+    try:
+        from agents.planner import live_planner  # noqa: PLC0415
+    except ImportError:  # minimal venv: no planner can be running
+        return False
+    return live_planner(spec_dir) is not None
 
 
 def rerun_pipeline(
@@ -201,9 +229,10 @@ def rerun_pipeline(
 ) -> dict[str, Any]:
     """Reset a task's lane + status to pending and re-fire the Planner.
 
-    Raises ``FileNotFoundError`` if the task has no ``status.json``, and
-    ``NoBaseCloneError`` before anything is written when the spec has no
-    worktree and its project has no base clone. Returns a
+    Raises ``FileNotFoundError`` if the task has no ``status.json``,
+    ``PlannerBusyError`` while a planner for it is still running, and
+    ``NoBaseCloneError`` when the spec has no worktree and its project has no
+    base clone; all three before anything is written. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
@@ -213,8 +242,15 @@ def rerun_pipeline(
     status_file = spec_dir / "status.json"
     if not status_file.exists():
         raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
+    if planner_running(spec_dir):
+        raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
     project_dir = _rerun_sut_dir(spec_dir, project_id, root)
     status = json.loads(status_file.read_text())
+    # A stopped attempt's plan is discarded (#1785): move it aside, so the new
+    # planner's result is never that file.
+    plan_file = spec_dir / "test_plan.json"
+    if status.get("phase") == "stopped" and plan_file.exists():
+        plan_file.replace(spec_dir / "test_plan.stopped.json")
 
     rerun_count = int(status.get("rerun_count", 0)) + 1
     status["rerun_count"] = rerun_count
@@ -223,6 +259,8 @@ def rerun_pipeline(
     status["phase"] = "created"
     status.pop("dismissed", None)
     status.pop("dismissed_at", None)
+    status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
+    status.pop("stop_state", None)
     status["updated_at"] = _now_iso()
     status_file.write_text(json.dumps(status, indent=2))
 

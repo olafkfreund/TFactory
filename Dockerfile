@@ -59,7 +59,7 @@ RUN mkdir -p apps/web-server/static \
 # digest as frontend-build, so both move together in one Dependabot bump.
 FROM docker.io/node:26-bookworm-slim@sha256:c8fedd782bcd1b68d8a7d1ed2577b5f820eba820871323f605292651ff11e3c6 AS node-runtime
 
-FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261221-5b3ce35@sha256:f44b623f550a2452659d39f6aef0db8fe9e0f7a9d9ecd68344360b25b86beb1f AS runtime
+FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261222-163a3f9@sha256:02a3ce7d1427f0a5030b343b8bd5bbd915adde195832953f09a72c897bf293f0 AS runtime
 
 USER root
 
@@ -271,7 +271,15 @@ RUN python3 -m venv /home/projects/MagesticAI/.venv
 # anyway. `provider_runtime.install_argv` has a `sys.executable -m pip install`
 # branch for the claude-agent-sdk; PFactory carries that identical branch and
 # still removes pip, so this keeps the three services consistent.
+# real_ladybug has no cp315 wheel: docker/base.Dockerfile builds one into
+# /opt/wheels, and --only-binary keeps the compile out of this image (Factory#4000).
+# Install that wheel by path first: --find-links alone would let a newer PyPI
+# release win over the hash-pinned build. A 3.14 base has none and uses PyPI.
+RUN if ls /opt/wheels/real_ladybug-*.whl >/dev/null 2>&1; then \
+      /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir /opt/wheels/real_ladybug-*.whl; \
+    fi
 RUN /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir \
+        --find-links /opt/wheels --only-binary real-ladybug \
         -r /home/projects/MagesticAI/apps/web-server/requirements.txt \
         -r /home/projects/MagesticAI/apps/backend/requirements.txt \
  && /home/projects/MagesticAI/.venv/bin/pip uninstall -y pip
