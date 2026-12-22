@@ -297,7 +297,9 @@ def inject_task_credentials(
     if not egress_enabled(project_dir):
         return env
     try:
-        from tools.runners.sandbox_credentials import agent_allowed_refs
+        from tools.runners.sandbox_credentials import (
+            agent_allowed_refs,  # noqa: PLC0415
+        )
 
         allowed = agent_allowed_refs(spec_dir)
         broker = CredentialBroker(project_dir, spec_dir, egress_allowed=True)

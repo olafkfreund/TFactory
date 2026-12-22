@@ -226,10 +226,23 @@ the lane off).
   (policy key and job-count checks) and appends tests to
   `tests/test_ci_native_lane.py`; `sandbox_credentials.py`, `broker.py` and the
   lines this plan cites are unchanged, so no step changes.
+- Step 1: the hand-off test is parametrized over a granting, a missing and an
+  unreadable policy, so both denial cases are proven from the real lane to the
+  client.
+- Step 1: the lazy import in `inject_task_credentials` carries
+  `# noqa: PLC0415`, which the lint ratchet requires.
+- Step 2: the end-of-file hook added the missing final newline to `CHANGELOG.md`.
 
 ## Evidence
 
-None yet.
+Local, 2026-12-22, Python 3.12, temporary `HOME`.
+
+- 1 red: `pytest tests/test_secrets_broker.py tests/test_ci_native_lane.py` before the code change → 10 failed (the new tests), 118 passed
+- 1: the plan's six test files → 170 passed
+- 1: `pytest tests/ -m "not slow" -n 6` → 7410 passed, 2 failed; both fail the same way on the base branch (`test_multi_arch_buildable`, no registry access; `test_never_returns_slash_tmp`, temporary `HOME`)
+- 1: `pytest apps/web-server/tests/ -m "not slow" -n 6` → 577 passed, 1 xfailed
+- 1: `ruff check apps/backend tests scripts`, `ruff format --check`, `scripts/ratchet_lint.py` against the base branch, CLI import guard → all pass
+- 2: `pre-commit` hooks on commit → all passed
 
 ## Review triage
 
