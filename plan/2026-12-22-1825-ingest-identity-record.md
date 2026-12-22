@@ -318,12 +318,15 @@ or secret changes.
 
 Local, on Python 3.12, temporary HOME, `authlib<1.10`:
 
-- `pytest tests -q -n 6 -m "not slow"`: 7529 passed, 4 failed.
+- `pytest tests -q -n 6 -m "not slow"`, after merging `dev` with #1829:
+  7536 passed, 2 failed.
   `tests/docker/test_p0_multi_arch.py` (registry token refused on this host) and
   `tests/rmux/test_wrapper.py` (host temp directory) also fail on `origin/dev`.
   Two `TestGitCommitValidator` tests in `tests/test_security.py` scan whatever is
-  staged in the checkout, and flag two older lines of `verify_dispatch.py` while
-  that file is staged; they passed once it was committed.
+  staged in the checkout, and fail on two older lines of `verify_dispatch.py`
+  only while that file is staged.
+- A diff review by Codex, listed under `reviewers:`, has not been run by the
+  implementer.
 - `pytest apps/web-server/tests -q -n 6`: 21 failures, the same set as on
   `origin/dev`, after the `test_task_source_sha.py` update.
 - `ruff check apps/backend tests scripts` (CI's), `ruff format --check`,
