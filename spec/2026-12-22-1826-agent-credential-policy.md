@@ -26,21 +26,29 @@ and calls `resolve_cloud(provider)` only when `cloud:<provider>` is in the set.
 A withheld credential is never resolved, so no secret file is written for it.
 Its name is logged, its ref and value are not.
 
-### D2. Lane on and no grant known: nothing
+### D2. Lane on: only the evaluation's own grant
 
-With `TFACTORY_CI_NATIVE_LANE=1` and no entry for the spec directory (or no
-spec directory), `agent_allowed_refs` returns the empty set.
+The #1649 mapping is keyed by spec path, and while evaluations of one spec
+overlap, an entry set by one is visible to the others, including one that
+found no policy. That is right for the sandbox resolvers (it can only
+restrict), but for D2 it would hand an agent a grant its evaluation never
+obtained. So the agent grant is also bound to the evaluation:
+`set_jobs_lane_policy` records `(spec key, refs)` in a `ContextVar`, and
+`jobs_lane_evaluation` clears it on entry and restores it on exit.
 
-The entry exists only in the evaluator's process while an evaluation of an
-opted-in (or fail-closed) spec runs. The planner and the generator run before
-the lane has read the policy, possibly in another process, and their Claude
-sessions are created with the default `coder` agent type, which includes Bash.
-"No entry" there does not mean "no policy", so it grants nothing.
+With `TFACTORY_CI_NATIVE_LANE=1`, `agent_allowed_refs(spec_dir)` returns this
+context's own grant for that spec, intersected with the shared entry if there
+is one, and the empty set otherwise. The sandbox resolvers do not change.
+
+So planner, generator and QA agents, and any client outside a granted
+evaluation, get nothing: their "no entry" does not mean "no policy". The
+planner and generator run before the lane has read the policy, possibly in
+another process, with the default `coder` agent type, which includes Bash.
 
 Cost, accepted: with the lane on and egress on, agents get broker credentials
-only during an evaluation whose repository policy lists them. Repositories
-without a policy get none in the agent environment. The sandbox (Jobs lane)
-resolvers are unchanged.
+only during an evaluation whose repository policy lists them, even for a
+repository that has a policy. Repositories without a policy get none in the
+agent environment.
 
 ### D3. Lane off
 
@@ -72,6 +80,12 @@ raises, nothing is added to the environment and agent creation continues.
   guide; switching the lane off restores them. Nothing is deleted.
 - While two evaluations of one spec overlap, the allowlists are intersected
   (#1649), so an agent may be denied a ref its own policy allows.
+- A client created in a new thread that does not copy the context would get
+  nothing. The evaluator creates its clients on its own task
+  (`evaluator.py:187`, `_resolve_evaluator_client`).
+- Not covered: the MCP server credentials that `create_client` takes from
+  `core.mcp_credentials` (`apps/backend/core/client.py:985-1000`). That is a
+  separate mechanism, not the broker injection this issue names.
 - Not covered: values an agent already inherits from the backend process
   environment, and files the same OS user can read. This change limits what
   TFactory's broker adds, not what the host exposes.
@@ -82,6 +96,10 @@ raises, nothing is added to the environment and agent creation continues.
 - O1: tests in `tests/test_secrets_broker.py`: a denied operator ref, a denied
   project ref and an unlisted cloud provider are absent; listed ones are
   present; `resolve_ref` is never called with the denied ref.
-- O2: test: flag `1`, no entry, and `spec_dir=None`: environment unchanged.
+- O2: tests: flag `1` with no grant and with `spec_dir=None`; two overlapping
+  evaluations in both orders, where only the one with its own grant gets
+  anything; a client outside any evaluation while a grant exists.
 - O3: the existing `inject_task_credentials` tests pass, with the flag unset.
 - O4: review of the guide and CHANGELOG diff.
+- D4: test: the gate raises with a configured fake credential; nothing is
+  resolved or added.

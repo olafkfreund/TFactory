@@ -36,12 +36,15 @@ base branch once before finishing; no rebase, no force push.
   (operator or project) only when its `ref` is listed, a cloud provider only
   when `cloud:<provider>` is listed. A withheld one is never resolved. Log its
   name only, never its ref or value.
-- D2. `TFACTORY_CI_NATIVE_LANE=1` and no entry for the spec directory, or no
-  spec directory: inject nothing. Planner and generator agents run before the
-  policy is read, so "no entry" is not "no policy". Accepted cost: with lane and
-  egress on, repositories without a policy get no broker credentials in the
-  agent environment. Do not fetch the policy at client creation, and do not
-  read `context/source.json` or any other workspace file to loosen this.
+- D2. With `TFACTORY_CI_NATIVE_LANE=1` an agent gets only the grant its own
+  evaluation obtained (held in a `ContextVar`), intersected with the shared
+  entry; anything else, including no spec directory and every client outside
+  an evaluation (planner, generator, QA), gets nothing. A shared entry alone is
+  not enough: an overlapping evaluation that found no policy can see another's.
+  Accepted cost: with lane and egress on, repositories without a policy get no
+  broker credentials in the agent environment. The sandbox resolvers do not
+  change. Do not fetch the policy at client creation, and do not read
+  `context/source.json` or any other workspace file to loosen this.
 - D3. Lane off: behaviour unchanged.
 - D4. The gate is read inside the existing `try`; if it raises, nothing is
   injected and agent creation continues.
@@ -51,7 +54,7 @@ base branch once before finishing; no rebase, no force push.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 under a policy the agent gets only listed refs and providers | step 1 tests for denied operator ref, denied project ref, unlisted provider | pre-merge |
-| O2 lane on and no grant known: no broker credentials | step 1 test with flag set, no entry and no spec directory | pre-merge |
+| O2 lane on: only the evaluation's own grant | step 1 tests for no grant, no spec directory, overlap in both orders and a client outside the evaluation | pre-merge |
 | O3 lane off: unchanged | existing `inject_task_credentials` tests pass | pre-merge |
 | O4 guide and CHANGELOG describe the behaviour | step 2 diff | pre-merge |
 
@@ -62,22 +65,34 @@ base branch once before finishing; no rebase, no force push.
      `test_inject_task_credentials_never_raises` (line 202). Run them before
      the code change; the denied and no-grant cases must fail (record this as
      the `1 red` line).
-   - `apps/backend/tools/runners/sandbox_credentials.py`, after `_allowed_refs`
-     (lines 74-77):
+   - `apps/backend/tools/runners/sandbox_credentials.py`:
+     - next to the mapping (lines 32-36) add
+       `_OWN_GRANT: ContextVar[tuple[str, frozenset[str]] | None]` with
+       `default=None` (import from `contextvars`), and change the line 33
+       comment "No entry = unrestricted" to say it holds for the sandbox
+       resolvers, not for agent environments with the lane on;
+     - in `set_jobs_lane_policy` (lines 39-51), after computing `key`:
+       `_OWN_GRANT.set(None if refs is None else (key, frozenset(refs)))`;
+       the shared-mapping logic stays as it is;
+     - in the `jobs_lane_evaluation` wrapper (lines 59-69): just before the
+       `try`, `token = _OWN_GRANT.set(None)`; first in `finally`,
+       `_OWN_GRANT.reset(token)`;
+     - after `_allowed_refs` (lines 74-77):
 
      ```python
      def agent_allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
          """The Jobs allowlist for agent environments; ``None`` = unrestricted."""
-         allowed = _allowed_refs(spec_dir)
-         # Lane on and no grant known (planner, generator, no policy): nothing.
-         if allowed is None and os.environ.get("TFACTORY_CI_NATIVE_LANE") == "1":
+         shared = _allowed_refs(spec_dir)
+         if os.environ.get("TFACTORY_CI_NATIVE_LANE") != "1":
+             return shared
+         # Lane on: only what this evaluation was itself granted (#1826).
+         own = _OWN_GRANT.get()
+         if own is None or spec_dir is None or own[0] != os.path.abspath(spec_dir):  # noqa: PTH100
              return frozenset()
-         return allowed
+         return own[1] if shared is None else own[1] & shared
      ```
 
-     Add it to `__all__` (lines 305-313) and change the comment at line 33 from
-     "No entry = unrestricted" to say that agent environments get nothing
-     without an entry while the lane is on.
+     Add `agent_allowed_refs` to `__all__` (lines 305-313).
    - `apps/backend/tfactory_secrets/broker.py`, `inject_task_credentials`
      (lines 276-313): inside the `try`, before the broker is used,
      `from tools.runners.sandbox_credentials import agent_allowed_refs` (lazy
@@ -99,9 +114,12 @@ base branch once before finishing; no rebase, no force push.
    "**Not limited: the agent's own environment.**" with one that says: the same
    refs and providers limit what `inject_task_credentials` adds to agent
    environments; with `TFACTORY_CI_NATIVE_LANE=1` an agent gets broker
-   credentials only during a verify whose policy lists them, so planner and
-   generator agents, and repositories without a policy, get none; values the
-   backend process already has in its environment are not removed.
+   credentials only inside a verify whose own policy lists them, so planner,
+   generator and QA agents get none even for a repository with a policy, and
+   repositories without a policy get none; values the backend process already
+   has in its environment, and MCP server credentials, are not affected.
+   In the next paragraph (lines 182-185) say that "The limit ends ..." is about
+   the two sandbox resolvers; agent environments go back to getting nothing.
    `CHANGELOG.md` line 15: replace "the agent's own environment is not gated"
    with "the same policy limits broker credentials in agent environments, which
    get none while the lane is on and no policy grant is known", and add
@@ -125,18 +143,29 @@ teardown with `set_jobs_lane_policy(spec_dir, None)`. The `cloud_config`
 fixture gets an optional `credentials` mapping written next to `cloud`.
 
 - `test_inject_task_credentials_withholds_denied_ref`: lane flag `1`; operator
-  credentials `ok` (listed ref) and `no` (unlisted ref), a project
-  `.tfactory.yml` (`version: 1`, `targets: []`, `egress`, one unlisted
-  `credentials` entry) and a cloud `aws` entry with an unlisted provider.
-  Policy lists only the `ok` ref. The environment equals exactly
-  `{OK_VAR: "fake-allowed"}`, and a spy on `CredentialBroker.resolve_ref` sees
-  only the listed ref.
+  credentials `ok` (listed ref) and `no` (unlisted ref); a project
+  `.tfactory.yml` (`version: 1`, `targets: []`, `egress`, `credentials` with
+  `proj_ok` on a second listed ref and `proj_no` on an unlisted one, all refs
+  distinct); a cloud `aws` entry with the provider unlisted. The policy lists
+  the two `ok` refs. The environment equals exactly the two listed variables
+  (`proj_ok` present proves the project file was loaded). Spies show
+  `resolve_ref` saw only the listed refs and `resolve_cloud` was never called.
 - `test_inject_task_credentials_grants_listed_cloud`: policy `{"cloud:aws"}`
-  yields the AWS variable and no named credential.
-- `test_inject_task_credentials_lane_on_without_grant`: flag `1`, no entry;
+  yields the AWS variable and no named credential; `resolve_cloud` is called
+  for `aws` only.
+- `test_inject_task_credentials_lane_on_without_grant`: flag `1`, no policy;
   and `spec_dir=None`. The environment stays empty.
+- `test_inject_task_credentials_needs_own_grant`, parametrized over both start
+  orders: two coroutines decorated with `jobs_lane_evaluation`, one setting a
+  policy for the spec and one setting `None`, held with `asyncio.Event` so they
+  overlap. Only the one with the policy gets the listed variable. While both
+  run, an inject from the test's outer task gets nothing.
 - `test_inject_task_credentials_empty_grant`: flag unset, entry with an empty
-  set: the environment stays empty (an entry always binds).
+  set: the environment stays empty.
+- `test_inject_task_credentials_gate_error_injects_nothing`: a configured fake
+  credential and `agent_allowed_refs` monkeypatched to raise: the given
+  environment is returned unchanged and neither `resolve_ref` nor
+  `resolve_cloud` is called.
 
 The existing inject tests must delete `TFACTORY_CI_NATIVE_LANE`
 (`monkeypatch.delenv(..., raising=False)`) so a developer's shell cannot change
@@ -165,4 +194,9 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 5 findings
+- codex r1 F1 [blocker] a grant is keyed by spec path, so an overlapping evaluation or an outside client could receive it => fixed (spec D2 and plan step 1: the agent grant is bound to the evaluation; overlap tests in both orders)
+- codex r1 F2 [blocker] the denied-project-ref test could pass without loading the project file => fixed (plan Tests: listed project entry as positive control, spy on resolve_cloud)
+- codex r1 F3 guide understates the cost and leaves "limit ends" ambiguous => fixed (plan step 2)
+- codex r1 F4 D4 has no direct failure test => fixed (plan Tests: gate error test)
+- codex r1 F5 decisions called approved while intent and spec are draft => rejected: the approval commits for intent, spec and plan are made in that order once the review is clean; no code precedes them

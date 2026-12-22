@@ -21,8 +21,8 @@ the policy denies to Jobs.
 - **O1.** While a verify runs under a repository policy, an agent gets only the
   broker credentials whose ref (or `cloud:<provider>`) the policy lists. A
   denied credential is not resolved at all.
-- **O2.** With the CI-native lane switched on, an agent for which no policy
-  grant is known gets no broker credentials.
+- **O2.** With the CI-native lane switched on, an agent gets no broker
+  credentials unless the evaluation it belongs to obtained a policy grant.
 - **O3.** With the lane switched off, agent credential injection behaves as
   before.
 - **O4.** The guide and the CHANGELOG describe the new behaviour and no longer
