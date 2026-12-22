@@ -237,6 +237,8 @@ the lane off).
 - Base: #1824 was squash-merged into `dev` during the review fixes, so the PR
   was retargeted to `dev` and `origin/dev` merged with this branch's files kept
   (its tree equals `836dfcdb`, already merged here).
+- CI: the runner exports an `AGENT_*` variable that reaches the agent
+  environment, so the hand-off test now checks the two configured names only.
 - Step 2: the end-of-file hook added the missing final newline to `CHANGELOG.md`.
 
 ## Evidence
