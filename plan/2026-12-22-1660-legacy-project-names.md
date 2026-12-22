@@ -6,13 +6,17 @@ spec: spec/2026-12-22-1660-legacy-project-names.md
 tiers:
   1: "heavy - writes the registry and decides which project a reference resolves to, across orgs"
   2: "heavy - the resolver feeds require_project_role, so it picks the project that is authorized"
-  3: "standard - one response field and one link match, with a regression test"
+  3: "standard - one response field and the link match, with regression tests"
+  4: "heavy - decides which references resolve at all, before and after the visibility check"
 reviewers:
   - codex          # plan review (agent-team mode)
   - codex (diff)   # diff review by a provider other than the implementer
 files:
   - apps/web-server/server/routes/projects.py
   - apps/web-server/server/routes/execution.py
+  - apps/web-server/server/routes/project_authz.py
+  - apps/web-server/server/routes/specs.py
+  - apps/web-server/server/routes/tfactory_tasks.py
   - apps/web-server/tests/test_project_rename_aliases.py
   - apps/web-server/tests/test_task_status_ingest.py
   - apps/frontend-web/src/lib/project-route.ts
@@ -34,8 +38,9 @@ Decisions, from the approved spec:
   that accepts a name today also accepts an alias.
 - No new route, field type or migration code. Records already carry `aliases`
   (`routes/specs.py:286`) and `resolve_project_id`
-  (`routes/project_authz.py:313-325`) already reads it, so spec ingest, the
-  spec-task list and websocket, handback and the MCP router need no change.
+  (`routes/project_authz.py:313-325`) already reads it. Handback and the MCP
+  router need no change.
+- References are refused, not guessed (spec section 2a, step 4).
 - The production record is renamed once, by hand, after release, with a
   separate owner OK. That is not part of the PR.
 - Task routes that take only `<project id>:<spec>` (`resolve_task_project`)
@@ -48,32 +53,32 @@ changing AIFactory (another release, old links still break); making `path`
 optional on `PUT`; relying on browser slug reservations.
 
 Accepted risks: a later registration can still take either name, which makes
-that reference ambiguous and so not found; a 409 tells a project admin that a
-name is taken, possibly in another org, without an id or owner; the `db`
-project backend is not covered (these routes refuse it, and
-`services/project_migration.py:131-141` drops `aliases`); there is no lock on
-the registry file, as today.
+that reference refused until a rename removes the clash; a 409 tells a project
+admin that a name is taken, and a refused ingest tells a registering caller
+that a name is shared, without an id or owner; a sender using its own UUID for
+an unregistered project gets no alias; the `db` project backend is not covered
+(these routes refuse it, and `services/project_migration.py:131-141` drops
+`aliases`); there is no lock on the registry file, as today.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 On production TFactory the affected project's name and slug are the repository name | Runbook step 5: the registry stores name `aifactory-demo`, `GET /api/projects` shows that name and slug, `/p/aifactory-demo` opens it | post-merge |
-| O2 A handover or task reference that uses the old name still reaches the same project | Before merge the tests of steps 1-3; it stays open until runbook step 5 shows the same task count for the old name and both `/p/` links opening that project in a private window | post-merge |
+| O2 A handover or task reference that uses the old name still reaches the same project | Before merge the tests of steps 1-4; it stays open until runbook step 5 shows the same task count for the old name and both `/p/` links opening that project in a private window | post-merge |
 | O3 The TF-3 and TF-6 boxes in #1660 match what was observed | Issue #1660 edited citing the observed output (Post-merge 4) | post-merge |
 
 ## Corrections to the spec
 
-The spec's runbook and Verification read the task count from
-`GET /api/spec-tasks?project_id=<name>`. No such route exists. The same list,
-resolved through the same `resolve_project_id`, is
+The approved spec named `GET /api/spec-tasks?project_id=<name>` for the task
+count. No such route exists. The amended spec and this plan use
 `GET /api/tfactory/tasks?project_id=<name>` (`server/main.py:632-636`,
-`routes/tfactory_tasks.py:385-392` and `:362`). This plan uses that path. No
-design decision changes.
+`routes/tfactory_tasks.py:385-392` and `:362`).
 
 ## Steps
 
-Write each step's test first and see it fail. Line numbers are at
+Write each step's test first and see it fail. Do step 4 first: steps 1 and 2
+use its helpers. Line numbers are at
 `de313ece`; paths without `apps/` are under `apps/web-server/server/`.
 
 1. `routes/projects.py`: rename keeps the old name.
@@ -85,6 +90,8 @@ Write each step's test first and see it fail. Line numbers are at
      - `old_name = project_data.get("name", Path(project_data["path"]).name)`,
        read **before** the path block at lines 812-826 changes `path`.
      - If `project.name` is empty or equals `old_name`: behave as today.
+     - Raise 400 if the new name is id-shaped (step 4). Do not add an
+       id-shaped old name to `aliases`.
      - Compare `_slug(x) or x`. Raise 409 if the new name matches the id, the
        name (or path basename when unnamed) or any alias of **another**
        project, in any org. Detail names no other project.
@@ -92,6 +99,8 @@ Write each step's test first and see it fail. Line numbers are at
        the new name (so renaming back works). Set `name`.
    - The 409 is raised before `save_projects`, so the file is unchanged. Add no
      `await` between `load_projects` and `save_projects`.
+   - `add_project` (lines 744-753) raises 400 when the final name is id-shaped,
+     before anything is saved.
    - Tests in the new `apps/web-server/tests/test_project_rename_aliases.py`,
      against a real file (monkeypatch `projects.get_projects_file` to return
      `tmp_path / "projects.json"`, and `projects.is_service_principal` to
@@ -106,7 +115,7 @@ Write each step's test first and see it fail. Line numbers are at
      nothing) and the registry still holds one record (setup as in
      `tests/test_specs_ingest_clone.py:66-105`).
    → verify by `python -m pytest apps/web-server/tests/test_project_rename_aliases.py`
-   Deps: none
+   Deps: 4
    Traps: `ProjectCreate` requires `path` on `PUT`; never log or print a
    project record or response (admin responses carry git tokens).
    Skills: none
@@ -142,7 +151,7 @@ Write each step's test first and see it fail. Line numbers are at
      the in-process registry running `<id>:<spec>` (no `status.json`), the old
      name reports `is_running` true.
    → verify by `python -m pytest apps/web-server/tests/test_task_status_ingest.py`
-   Deps: none
+   Deps: 4
    Traps: the tests patch `ex.load_projects`, so pass `load_projects()`
    explicitly. Open PR #1800 also edits `execution.py`; merge `origin/dev`
    before pushing if it landed (no force push).
@@ -161,17 +170,56 @@ Write each step's test first and see it fail. Line numbers are at
      `slugify(alias, '') === normalized`, only when exactly one project has
      one. `App.tsx:193-197` then redirects to the current slug; no change
      there.
+   - Refusal (spec 2a.1 and 2a.2), in the same file:
+     - after the id match, a UUID-shaped `ref` returns `undefined`;
+     - `projectsForBareSlug` also lists projects with an alias of that slug;
+     - `projectSlugs`: a base slug that another project lists as an alias, and
+       that has no reservation yet, is stored as `null` (as a duplicate is), so
+       `App.tsx:135` cannot reserve it just by loading the list;
+     - `isBareSlugChooser`: true when two projects currently share the slug, or
+       the reservation is `null` and `projectsForBareSlug` is not empty;
+     - `findProjectByRef` calls `projectSlugs` before `isBareSlugChooser`.
    - `lib/__tests__/project-route.test.ts`: the old slug finds the project with
      empty `localStorage`; two projects sharing the alias give `undefined` with
-     empty `localStorage`; a current slug wins over another project's alias;
-     with `localStorage` holding the old slug for project A, a project B that
-     lists it as alias does not take it, both while A exists and after A is
-     gone.
+     empty `localStorage`; one project's alias that is another's current slug
+     opens neither with empty `localStorage`, also after `projectSlugs` ran
+     first, and the chooser lists both; with the slug reserved for A before B
+     appears, it opens A, and nothing once A is gone; a removed UUID listed as
+     an alias opens nothing.
    → verify by `npx vitest run src/lib/__tests__/project-route.test.ts` in
    `apps/frontend-web`
    Deps: 1
    Traps: the worktree has no `node_modules`; run `npm ci` at the repo root
    (workspaces). The frontend passes `/projects` items through unmapped.
+   Skills: none
+
+4. Refuse instead of guessing (spec 2a.1, 2a.3, 2a.4).
+   - `routes/project_authz.py:313-325`: add `is_id_shaped(ref)` (full match of
+     a UUID, any case) and `project_matches(ref, projects) -> list[str]`: `[ref]`
+     if registered; `[]` if id-shaped; else every id whose name or alias is
+     `ref`. `resolve_project_id` returns the single match or `None`.
+   - `routes/specs.py`: at lines 452-453, raise 404 "Project not found" when
+     `project_matches` returns more than one, before the role check, clone,
+     registration or workspace. In `_clone_and_register_project` (lines
+     260-297) raise 400 for an id-shaped name and store no id-shaped alias.
+   - `routes/tfactory_tasks.py` (lines 143-151, 356-366, 735-752): pass the
+     whole registry to `resolve_project_id`; keep the `not in visible` 404, so
+     ambiguous, hidden and unknown answer the same.
+   - Tests in `test_project_rename_aliases.py`:
+     - A is absent before the request and B lists A's UUID as an alias: the
+       resolver gives nothing, `<A>:<spec>` status returns nothing of B's, and
+       ingest with `no_register=True` is 404;
+     - ingest of an unknown UUID with a clone URL stores no alias;
+     - add, rename and self-registration with an id-shaped name give 400;
+     - A has the old name as alias, B has it as name, only B visible, the same
+       spec id in both: the list, a task route and the log websocket refuse
+       exactly as for an unknown name;
+     - ingest of that shared name with a clone URL and registration enabled is
+       404, with clone, save and workspace creation never called.
+   → verify by `python -m pytest apps/web-server/tests/test_project_rename_aliases.py tests/test_specs_ingest_clone.py tests/test_mcp_stdio_authz.py`
+   Deps: none
+   Traps: keep the `q_pid not in visible` behaviour for ids; existing tests use
+   non-UUID aliases.
    Skills: none
 
 ## Post-merge
@@ -271,8 +319,8 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 [blocker] the read path is resolved again after authorization, so a removed id could match another project's alias => fixed (step 2 builds the path from the authorized id, no second lookup; not re-reviewed, 2-round limit)
 - codex r2 F2 [blocker] in-process status is keyed by the caller's spelling => fixed (step 2 asks is_running with the authorized id; not re-reviewed, 2-round limit)
-- codex r3: 4 findings (NOT READY; both r2 fixes confirmed; the plan stays draft pending an owner decision)
-- codex r3 F1 [blocker] a reference that is an id no longer registered is still tried as a name or alias => open, confirmed in code (cause: spec, the resolver design)
-- codex r3 F2 [blocker] a `/p/` link that is one project's old name and another's current slug resolves instead of returning nothing => open, confirmed (cause: spec, "after current slugs")
-- codex r3 F3 [blocker] some task routes narrow the registry before resolving a reference, so an ambiguous one can look unique => open, confirmed in code (cause: plan; the spec lists these routes as needing no change)
-- codex r3 F4 [blocker] spec ingest does not stop on an ambiguous reference before its registration fallback => open, confirmed in code (cause: plan)
+- codex r3: 4 findings (NOT READY; both r2 fixes confirmed; owner approved the spec amendment)
+- codex r3 F1 [blocker] a reference that is an id no longer registered is still tried as a name or alias => fixed (spec 2a.1, step 4)
+- codex r3 F2 [blocker] a `/p/` link that is one project's old name and another's current slug resolves instead of returning nothing => fixed (spec 2a.2, step 3)
+- codex r3 F3 [blocker] some task routes narrow the registry before resolving a reference, so an ambiguous one can look unique => fixed (spec 2a.3, step 4)
+- codex r3 F4 [blocker] spec ingest does not stop on an ambiguous reference before its registration fallback => fixed (spec 2a.4, step 4)
