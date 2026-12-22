@@ -155,8 +155,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   stored record is never read to skip a dispatch: the findings file is
   writable by the repository's `build:` steps.
 - **In-memory result.** The lane keeps the current `ci_run` in a module-level
-  mapping keyed by the resolved spec directory. The job-state row is written
-  from that copy only; the report prefers it and falls back to the file.
+  mapping keyed by the absolute spec directory path, symlinks not followed
+  (owner decision 2026-12-22). The job-state row is written from that copy
+  only; the report prefers it and falls back to the file.
 - **Durable row.** `ci_run` reaches the job-state row's `result` only in
   verify-Job mode. The in-pod terminal writer in
   `apps/web-server/server/services/agent_service.py` passes no `result` and
@@ -171,8 +172,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
 - **Jobs lane gate.** `jobs_lane.allowed` is true only when the policy lists
   `jobs` and `jobs.secrets` is non-empty; otherwise false with reason
   `jobs lane not allowed by policy`. The decision is held in process memory
-  in `sandbox_credentials.py` (a module-level mapping from the resolved spec
-  directory to a `frozenset` of refs, set through
+  in `sandbox_credentials.py` (a module-level mapping from the absolute spec
+  directory path, symlinks not followed (owner decision 2026-12-22), to a
+  `frozenset` of refs, set through
   `set_jobs_lane_policy(spec_dir, refs)`), not in the workspace: the
   evaluator runs the repository's `build:` steps as host subprocesses
   (`apps/backend/agents/evaluator.py:4588`,
@@ -323,7 +325,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - Next to `_CLOUD_PROVIDERS` (line 26) add
      `_JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}`, a public
      `set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None`
-     (key `str(Path(spec_dir).resolve())`; `None` removes the entry, anything
+     (key `os.path.abspath(spec_dir)`, symlinks not followed, owner decision
+     2026-12-22; `None` removes the entry, anything
      else stores `frozenset(refs)`), and a private
      `_allowed_refs(spec_dir) -> frozenset[str] | None` (`None` when
      `spec_dir` is `None` or there is no entry). Export the setter in
@@ -359,7 +362,7 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    files.
    Deps: none
    Traps: both resolvers are documented as never raising. `spec_dir` arrives
-   as `Path | str | None`; resolve it the same way in the setter and the
+   as `Path | str | None`; build the key the same way in the setter and the
    reader or the lookup misses. The module must be imported as
    `tools.runners.sandbox_credentials` everywhere (the evaluator does, at
    `evaluator.py:624,632,1971`); a second import path would create a second

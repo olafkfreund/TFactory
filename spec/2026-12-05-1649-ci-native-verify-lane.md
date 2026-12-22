@@ -191,7 +191,8 @@ credentialed Jobs.
 
 The decision is held in the memory of the process that runs the evaluator,
 not in the workspace. `sandbox_credentials.py` gets a module-level mapping
-from the resolved spec directory to the allowed refs and one setter,
+from the absolute spec directory path, symlinks not followed (owner decision
+2026-12-22), to the allowed refs and one setter,
 `set_jobs_lane_policy(spec_dir, refs)`. The lane calls it; both resolvers
 consult it. The workspace is not an authorization boundary: the evaluator
 runs the repository's `build:` steps as host subprocesses
