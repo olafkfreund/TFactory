@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1649
 intent: intent/2026-12-05-1649-ci-native-verify-lane.md
 ---
