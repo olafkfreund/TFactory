@@ -330,23 +330,23 @@ or secret changes.
 
 Local, on Python 3.12, temporary HOME, `authlib<1.10`:
 
-- `pytest tests -q -n 6 -m "not slow"`, after merging `dev` with #1829:
-  7536 passed, 2 failed.
+- `pytest tests -q -n 6 -m "not slow"`, after the diff review fixes and
+  merging `dev` with #1803: 7578 passed, 2 failed.
   `tests/docker/test_p0_multi_arch.py` (registry token refused on this host) and
   `tests/rmux/test_wrapper.py` (host temp directory) also fail on `origin/dev`.
   Two `TestGitCommitValidator` tests in `tests/test_security.py` scan whatever is
   staged in the checkout, and fail on two older lines of `verify_dispatch.py`
   only while that file is staged.
-- A diff review by Codex, listed under `reviewers:`, has not been run by the
-  implementer.
-- `pytest apps/web-server/tests -q -n 6`: 21 failures, the same set as on
-  `origin/dev`, after the `test_task_source_sha.py` update.
+- The 14 new diff review cases failed before the fix and pass after it.
+- Diff review by Codex: see Review triage.
+- `pytest apps/web-server/tests`: 21 failures, the same set as on
+  `origin/dev` (run from an export of it).
 - `ruff check apps/backend tests scripts` (CI's), `ruff format --check`,
-  `scripts/ratchet_lint.py --base origin/dev`, banned constructs, security lint,
-  test collection and workflow duplication: pass.
-- `pre-commit run --all-files`: the whitespace, end-of-file and YAML hooks fail
-  on files this change does not touch (their edits were discarded); the pytest
-  hook stops at the same registry test.
+  `scripts/ratchet_lint.py --base origin/dev` and security lint: pass. Banned
+  constructs, test collection and workflow duplication are left to CI.
+- `pre-commit run --files` on the changed files: the end-of-file hook fails on
+  an older line of `CHANGELOG.md` (edit discarded), and the pytest hook could
+  not find pytest in that shell; the suites above were run directly.
 
 ## Review triage
 
