@@ -24,8 +24,8 @@ from server.error_ref import client_error
 from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
     ProjectAccessChecker,
+    contains_id,
     creator_org,
-    is_id_shaped,
     is_service_principal,
     require_project_role,
     visible_project_ids,
@@ -233,7 +233,7 @@ class Project(ProjectBase):
 registry_lock = threading.Lock()
 
 NAME_TAKEN = "Project name is already taken"
-NAME_ID_SHAPED = "Project name must not look like a project id"
+NAME_HOLDS_ID = "Project name must not contain a project id"
 
 
 def name_slug(value: str) -> str:
@@ -245,6 +245,11 @@ def name_slug(value: str) -> str:
 def slug_key(value: str) -> str:
     """What two names are compared by."""
     return name_slug(value) or value
+
+
+def holds_id(value: str) -> bool:
+    """A name like this could equal the ``<name>-<id>`` link of another project."""
+    return contains_id(slug_key(value))
 
 
 def alias_slugs(records: dict[str, dict[str, Any]]) -> set[str]:
@@ -266,8 +271,8 @@ def _rename(
     record = records[project_id]
     new_name = name or _record_name(record)
     if new_name != old_name:
-        if is_id_shaped(new_name):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_ID_SHAPED)
+        if holds_id(new_name):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
         others = {k: v for k, v in records.items() if k != project_id}
         taken = alias_slugs(others) | {
             slug_key(x) for k, v in others.items() for x in (k, _record_name(v))
@@ -276,7 +281,7 @@ def _rename(
             raise HTTPException(status.HTTP_409_CONFLICT, detail=NAME_TAKEN)
         aliases = [*(record.get("aliases") or ()), old_name]
         record["aliases"] = [
-            a for a in dict.fromkeys(aliases) if a != new_name and not is_id_shaped(a)
+            a for a in dict.fromkeys(aliases) if a != new_name and not holds_id(a)
         ]
     if name:
         record["name"] = name
@@ -721,8 +726,8 @@ def _register(
     name = project.name or (
         repo_basename(project.gitUrl) if project.gitUrl else project_path.name
     )
-    if is_id_shaped(name):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_ID_SHAPED)
+    if holds_id(name):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
     if slug_key(name) in alias_slugs(projects):
         raise HTTPException(status.HTTP_409_CONFLICT, detail=NAME_TAKEN)
 

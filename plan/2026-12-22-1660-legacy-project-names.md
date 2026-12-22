@@ -340,6 +340,12 @@ use `--no-verify` and record it under Deviations.
   that, so its three tests now expect a refusal or use an unshared name; the
   consequence is added to the spec's Risks.
 
+- Diff review round 1: the step 1 test that expected 409 for `"<id>!"` is
+  dropped, since such a name is now refused with 400.
+- Diff review round 1: names and aliases that contain an id are refused (not
+  only id-shaped ones); ingest drops a sender alias matching any current name;
+  the chooser ignores UUID refs; slug reservations have no prototype.
+
 ## Evidence
 
 - Local runs with a temporary `HOME`: `apps/web-server/tests` 611 passed, 1
@@ -380,3 +386,8 @@ use `--no-verify` and record it under Deviations.
 - codex r5 F3 [blocker] one test expects two different statuses => fixed (step 1)
 - codex r5 F4 [blocker] no assertion that a conflicting sender alias is dropped => fixed (step 4)
 - codex r6: 0 findings (confirmation of r5; READY)
+- codex diff r1: 4 findings (NOT READY)
+- codex diff r1 F1 [blocker] a built link can equal the old name of a project the browser cannot see => fixed (names containing an id are refused)
+- codex diff r1 F2 [blocker] ingest can store a sender alias matching another project's current name => fixed
+- codex diff r1 F3 a removed id can still show a chooser => fixed
+- codex diff r1 F4 an old name equal to an object property name is not followed => fixed

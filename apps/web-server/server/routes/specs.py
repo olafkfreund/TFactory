@@ -40,7 +40,6 @@ from ._tenancy import resolve_tenant
 from .project_authz import (
     check_project_access,
     creator_org,
-    is_id_shaped,
     is_service_principal,
     project_matches,
     require_project_role,
@@ -255,8 +254,9 @@ async def _clone_and_register_project(  # noqa: PLR0913
     )
 
     from .projects import (
-        NAME_ID_SHAPED,
+        NAME_HOLDS_ID,
         alias_slugs,
+        holds_id,
         load_projects,
         registry_lock,
         save_projects,
@@ -289,20 +289,21 @@ async def _clone_and_register_project(  # noqa: PLR0913
                 if not service_access and pdata.get("org_id") != org_id:
                     raise HTTPException(404, "Project not found")
                 return pdata, pid  # already registered (e.g. a re-handoff)
-        if is_id_shaped(name):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_ID_SHAPED)
+        if holds_id(name):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
         old_names = alias_slugs(projects)
+        # Every id, current name and old name already in use.
+        taken = old_names | {
+            slug_key(x)
+            for k, v in projects.items()
+            for x in (k, v.get("name") or Path(v.get("path") or "").name)
+        }
         if slug_key(name) in old_names:
             # A fork of a renamed project: suffix rather than refuse the handover.
-            taken = old_names | {
-                slug_key(x)
-                for k, v in projects.items()
-                for x in (k, v.get("name") or "")
-            }
             name = next(
                 c for n in count(2) if slug_key(c := f"{name}-{n}") not in taken
             )
-        if alias and (is_id_shaped(alias) or slug_key(alias) in old_names):
+        if alias and (holds_id(alias) or slug_key(alias) in taken):
             alias = None
         now = datetime.now().isoformat()
         pid = str(uuid4())

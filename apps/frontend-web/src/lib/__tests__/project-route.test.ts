@@ -133,4 +133,14 @@ describe('old names', () => {
     expect(findProjectByRef([b], `${GONE}-b`)).toBe(b);
     expect(findProjectByRef([b], GONE)).toBeUndefined();
   });
+
+  it('offers no chooser for a removed id', () => {
+    const all = [renamed('a', 'one', GONE), renamed('b', 'two', GONE)];
+    expect(isBareSlugChooser(all, GONE)).toBe(false);
+  });
+
+  it('follows an old name that is also an object property name', () => {
+    const a = renamed('a', 'repo', 'Constructor');
+    expect(findProjectByRef([a], 'constructor')).toBe(a);
+  });
 });

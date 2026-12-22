@@ -78,6 +78,16 @@ These four rules override anything above that reads otherwise.
 Rules 3 and 4 change `routes/tfactory_tasks.py` and `routes/specs.py`, which
 section 2 listed as needing no change.
 
+Decided during the diff review under the owner's instruction of 2026-12-22 to
+take the safest option (relayed to the implementing session; not recorded on
+#1660):
+
+- A name that **contains** an id is refused too, at rename, registration and
+  ingest, and no alias containing one is stored. Otherwise an old name could
+  equal the `<name>-<id>` link the browser builds for another, unseen project.
+- Ingest stores no sender alias whose slug is any project's id, current name or
+  old name.
+
 ### 2b. An old name is never issued again (amendment, owner decision 2026-12-22)
 
 - Registration and rename refuse (409) a name whose slug is that of another

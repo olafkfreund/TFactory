@@ -151,9 +151,7 @@ async def test_unnamed_record_keeps_its_old_basename(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "name", ["Taken Name", "taken-name", "old-name", "OLD name", B + "!"]
-)
+@pytest.mark.parametrize("name", ["Taken Name", "taken-name", "old-name", "OLD name"])
 async def test_rename_to_a_name_in_use_is_409(registry: Write, name: str) -> None:
     file = registry(
         a={"name": "mine", "org_id": "one"},
@@ -391,3 +389,43 @@ def test_log_websocket_refuses_like_an_unknown_name(
         websocket.receive_text()
 
     assert (closed.value.code, closed.value.reason) == (4404, "Project not found")
+
+
+# -- diff review round 1 -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [f"demo-{GONE}", f"Demo {GONE} 2"])
+async def test_a_name_holding_an_id_is_refused(
+    registry: Write, tmp_path: Path, name: str
+) -> None:
+    registry(a={"name": "mine"})
+    body = _body(path=str(tmp_path / "new"), name=name)
+
+    await _refused(projects.create_project(body), 400)
+    await _refused(_put(A, name), 400)
+
+
+@pytest.mark.asyncio
+async def test_rename_drops_an_old_name_that_holds_an_id(registry: Write) -> None:
+    registry(a={"name": f"demo-{GONE}"})
+
+    await _put(A, "repo")
+
+    assert _stored()[A]["aliases"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("ingest")
+@pytest.mark.parametrize("sender", ["owner-repo", f"x-{GONE}"])
+async def test_ingest_stores_no_alias_that_could_be_another_link(
+    registry: Write, sender: str
+) -> None:
+    registry(a={"name": "Owner Repo"})
+
+    await specs.ingest_spec(
+        _ingest_request(sender, git_url="https://github.com/o/other.git")
+    )
+
+    (pid,) = set(_stored()) - {A}
+    assert _stored()[pid]["aliases"] == []

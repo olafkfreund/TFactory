@@ -23,9 +23,11 @@ export function slugify(name: string, fallback: string): string {
 const RESERVATIONS = 'tfactory-project-slug-reservations';
 type Reservations = Record<string, string | null>;
 
+// No prototype: a slug such as "constructor" must not look reserved.
 function reservations(): Reservations {
-  try { return JSON.parse(localStorage.getItem(RESERVATIONS) || '{}') as Reservations; }
-  catch { return {}; }
+  const empty = Object.create(null) as Reservations;
+  try { return Object.assign(empty, JSON.parse(localStorage.getItem(RESERVATIONS) || '{}')) as Reservations; }
+  catch { return empty; }
 }
 
 const baseSlug = (project: Project) => (project.slug || slugify(project.name, project.id)).toLowerCase();
@@ -44,6 +46,7 @@ export function projectsForBareSlug(projects: Project[], ref: string): Project[]
 
 export function isBareSlugChooser(projects: Project[], ref: string): boolean {
   const slug = ref.toLowerCase();
+  if (ID_SHAPED.test(slug)) return false;
   if (projects.filter((project) => baseSlug(project) === slug).length > 1) return true;
   const owner = reservations()[slug];
   // An issued link stays with its project; an old name never overrides it.

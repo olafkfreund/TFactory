@@ -319,6 +319,11 @@ def is_id_shaped(ref: str) -> bool:
     return _ID_SHAPED.fullmatch(ref) is not None
 
 
+def contains_id(value: str) -> bool:
+    """Whether an id-shaped string appears anywhere in ``value``."""
+    return _ID_SHAPED.search(value) is not None
+
+
 def project_matches(ref: str, projects: dict[str, dict[str, Any]]) -> list[str]:
     """Every project ``ref`` names; an id-shaped ref only ever names an id."""
     if ref in projects:
