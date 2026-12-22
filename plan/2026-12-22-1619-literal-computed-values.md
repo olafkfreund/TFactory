@@ -126,6 +126,12 @@ Risks:
    change the number. Waivers themselves are not counted:
    `gen_functional_warnings` is overwritten when generation completes.
 
+   A task counts only once generation has finished: its `status` is
+   `generated` or later. One that stopped (`generated_empty`,
+   `gen_functional_failed`, `planner_failed`, `failed`) counts only if it has
+   a literal rejection, which proves it reached the gate. Every other status
+   (`planned`, `planned_empty`, `generating`, `replan_needed`, ...) is dropped.
+
    `DEPLOY` is the UTC time the change went live, in the same ISO form as
    `created_at`. "before" is tasks last written before it, "after" is tasks
    created after it; a task that spans it is dropped. Run read-only against
@@ -136,6 +142,10 @@ Risks:
    import json, pathlib, re, sys
    lineage = lambda i: re.sub(r"(-r\d+)+$", "", i or "")
    root, deploy = pathlib.Path(sys.argv[1]), sys.argv[2]
+   done = {"generated", "evaluating", "evaluated", "evaluated_empty",
+           "evaluator_failed", "triaging", "triaged", "triaged_empty",
+           "triager_failed"}
+   stopped = {"generated_empty", "gen_functional_failed", "planner_failed", "failed"}
    rows = {"before": [], "after": []}
    for st in root.glob("workspaces/*/specs/*/status.json"):
        s = json.loads(st.read_text())
@@ -148,6 +158,8 @@ Risks:
            continue
        lit = {lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
               if r.get("phase") == "gen_functional_criterion_literal_rejected"}
+       if not (s.get("status") in done or (lit and s.get("status") in stopped)):
+           continue
        ids = lit | {lineage(t.get("id"))
                     for p in json.loads(plan.read_text()).get("phases", [])
                     for t in p.get("subtasks", [])}
@@ -180,6 +192,10 @@ Revert the commit. Prompt text only; no data or state changes.
 - Steps 1 and 2 are one commit, because the test fails without the prompt text.
 - The legacy (no-framework) prompt is its own test, not a row of the
   framework and step matrix.
+- Post-merge 1 (after diff review r1): the measurement counted tasks that had
+  a plan but never reached generation, so it could report success falsely.
+  It now counts by `status`, as described there. The test also loads the
+  framework registry once.
 
 ## Evidence
 
@@ -198,3 +214,6 @@ Revert the commit. Prompt text only; no data or state changes.
 - codex r1 F1 [blocker] the waiver count can read zero because `gen_functional_warnings` is overwritten at completion => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: waiver count dropped)
 - codex r1 F2 [blocker] cohorts by status.json mtime cannot select runs on each side of a deploy => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: cohorts by `created_at`/`updated_at`)
 - codex r1 F3 [blocker] the example asserts the test's own input, a tautology => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: behaviour assertion required; the length check is kept because it is the owner's example)
+- codex diff r1: 2 findings
+- codex diff r1 F1 the measurement counts tasks that never reached generation, so it can report success falsely => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: count by `status`)
+- codex diff r1 F2 the test reloads the framework registry per case => fixed (`tests/test_gen_functional_prompts.py`: loaded once)

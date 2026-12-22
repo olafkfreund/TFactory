@@ -721,8 +721,11 @@ def test_resolve_import_root_skips_tests_dir(tmp_path: Path) -> None:
 # ── #1619: computed values are written as literals ─────────────────────
 
 
+_REGISTRY = load_registry()
+
+
 @pytest.mark.parametrize("step", ["single", "assert", "wire"])
-@pytest.mark.parametrize("framework", sorted(load_registry()))
+@pytest.mark.parametrize("framework", sorted(_REGISTRY))
 def test_asks_for_computed_values_as_literals(
     subtask_dataclass: Subtask, framework: str, step: str
 ) -> None:
@@ -730,7 +733,7 @@ def test_asks_for_computed_values_as_literals(
         Path("/ws"),
         Path("/p"),
         subtask_dataclass,
-        framework_descriptor=load_registry()[framework],
+        framework_descriptor=_REGISTRY[framework],
         step=step,
     )
     assert "Write computed values as literals" in body
