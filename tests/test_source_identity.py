@@ -258,6 +258,28 @@ def test_inside_a_job_a_planted_record_is_ignored(
         ("https::https://github.com/acme/widgets", None),
         # A colon in the user part makes git connect to the first name.
         ("other.invalid:x@github.com:a/b", "other.invalid/x@github.com:a/b"),
+        # git percent-decodes a ``file://`` URL and keeps "#" and "?" in the path.
+        ("file:///srv/team%20repo", "/srv/team repo"),
+        ("/srv/team%20repo", "/srv/team%20repo"),
+        ("file:///srv/repo#2", "/srv/repo#2"),
+        ("/srv/repo#2", "/srv/repo#2"),
+        ("file:///srv/repo?x=1", "/srv/repo?x=1"),
+        ("file:///srv/repo%232", "/srv/repo#2"),
+        ("file://host%2Fsrv/repo", "/srv/repo"),
+        # Unclear paths are refused.
+        ("file:///srv/repo%ff", None),
+        ("file:///srv/repo%00", None),
+        ("file://[/x]/srv/repo", None),
+        # git decodes and splits an ssh URL unlike urlsplit: it would connect
+        # to the first name, or ask for a longer path.
+        ("ssh://other.invalid%2F@github.com/acme/widgets", None),
+        ("git+ssh://other.invalid%2F@github.com/acme/widgets", None),
+        ("ssh://git@github.com/acme/widgets?x", None),
+        ("ssh://git@github.com/acme/widgets#x", None),
+        ("https://user:p%40ss@github.com/acme/widgets", "github.com/acme/widgets"),
+        # Not parseable: refused, not raised.
+        ("https://[abc/x", None),
+        ("ssh://git@[::1/x", None),
         ("", None),
         (None, None),
     ],
@@ -298,6 +320,31 @@ def test_a_relative_remote_is_not_the_recorded_repository(tmp_path: Path) -> Non
 
     git("init", "-q")
     git("remote", "add", "origin", "github.com/acme/widgets")
+    with pytest.raises(si.IdentityMismatchError):
+        si.check_push_target(tmp_path, "github.com/acme/widgets")
+
+
+def test_a_file_url_is_the_repository_git_would_open(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("remote", "add", "origin", f"file://{tmp_path}/a%20b")
+    with pytest.raises(si.IdentityMismatchError):
+        si.check_push_target(tmp_path, f"{tmp_path}/a%20b")
+    si.check_push_target(tmp_path, f"{tmp_path}/a b")
+
+
+def test_an_unparseable_remote_is_refused_as_a_mismatch(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("remote", "add", "origin", "https://[abc/x")
     with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, "github.com/acme/widgets")
 
@@ -477,6 +524,28 @@ def _assert_triager_mismatch(spec: Path, field: str) -> None:
     assert status["status"] == "triager_failed"
     assert status["phase"] == "identity_mismatch"
     assert status["identity_error"] == field
+
+
+@pytest.mark.asyncio
+async def test_a_task_without_a_record_counts_nothing_as_committed(
+    spec: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents import triager
+    from tools import git_writer
+
+    _write(spec, _SOURCE)
+    _triager_spec(spec, _SOURCE)
+    monkeypatch.setattr(git_writer, "write_tests_to_branch", None)
+    _forbid_delivery(monkeypatch)
+
+    assert await triager.run_triager(spec, spec.parent) is True
+
+    status = json.loads((spec / "status.json").read_text())
+    assert status["status"] == "triaged"
+    assert status["accepted_count"] == 1
+    assert status["committed_count"] == 0
+    report = json.loads((spec / "findings" / "triage_report.json").read_text())
+    assert report["summary"]["committed_count"] == 0
 
 
 @pytest.mark.parametrize("verdict", ["accept", "reject"])

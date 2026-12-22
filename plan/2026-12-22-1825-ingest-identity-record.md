@@ -325,6 +325,16 @@ or secret changes.
   returns the reason. A missing file is still written.
 - Diff review fixes: the change guard takes its baseline through `load`, so an
   unreadable or missing `source.json` no longer drops the recorded commit.
+- Third diff review fixes (D2 amended): a `file://` URL is read as git reads
+  it (percent-decoded, `#` and `?` kept, host ignored), and one that is not
+  UTF-8 or has a NUL or a bracketed host is refused. An unparseable URL is
+  refused, not raised. Plain paths are unchanged.
+- Beyond the review's text, same cause: git also percent-decodes an `ssh://`
+  (or other non-http) URL before finding the host, and keeps `?` and `#` in its
+  path, so such a URL with `%` before the path, or with `?` or `#`, is refused.
+  Observed with a stub `GIT_SSH_COMMAND`. http(s) URLs are unchanged.
+- Third diff review fixes: with no ingest record the report and `status.json`
+  count 0 committed and say why; the outcome is not changed to a failure.
 
 ## Evidence
 
@@ -357,6 +367,13 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
   failures and `test_full_lifecycle_round_trip` (rmux), which passed twice run
   alone. `apps/web-server/tests` 597 passed, 21 failures as before; ruff, format
   and the ratchet pass.
+- After the third diff review fixes and merging `dev` with #1834: the 17 new
+  cases failed before the fixes; `tests/test_source_identity.py` 93 passed;
+  `pytest tests -q -n 6 -m "not slow"` 7605 passed, 3 failed: the 2 host
+  failures and `test_full_lifecycle_round_trip` (rmux), which passed run
+  alone. `apps/web-server/tests` 598 passed, 21 failures, the same set as on an
+  export of `origin/dev`; `ruff check`, `ruff format --check` and the ratchet
+  pass.
 
 ## Review triage
 
@@ -418,3 +435,11 @@ F1 rejection.
 - codex diff r2 F3 [P1] `pr_number` comes from the file => not a build defect:
   the approved spec leaves it out (it stays within the recorded repository);
   candidate for a follow-up issue
+- codex diff r3 (run 3c2e51ab): 3 findings, each checked by the review step
+- codex diff r3 F1 [P1, rated low] `normalize_remote` did not read a `file://`
+  URL as git does, so another local repository could be accepted => fixed (Deviations)
+- codex diff r3 F2 [P2] a skip for a missing record still counted accepted
+  tests as committed => fixed (Deviations)
+- codex diff r3 F3 [P2] an unparseable URL raised instead of being refused =>
+  fixed (Deviations)
+- implementer, while fixing r3 F1: the same cause affects `ssh://` URLs => fixed (Deviations)

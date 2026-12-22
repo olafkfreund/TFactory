@@ -2014,6 +2014,9 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             project_dir, committed, flagged, source_meta
         )
         delivery_error = _delivery_error(git_result_summary)
+        # With no ingest record nothing was written, so nothing is "committed".
+        if committed and source_meta.get("identity_missing"):
+            delivery_error = git_result_summary["reason"]
         report, report_md = _render_and_write_report(
             spec_dir,
             mode,

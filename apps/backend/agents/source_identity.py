@@ -15,7 +15,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from agents.workspace_status import worker_ref_lock, write_status_patch
 from core.child_env import git_env
@@ -66,22 +66,39 @@ def normalize_remote(url: str | None) -> str | None:
 
     A local path (or ``file://``) stays an absolute path, suffix included; a
     relative one is ``None``, so it never equals a repository on a host. The
-    path is lower-cased only for github.com, which ignores case there.
+    path is lower-cased only for github.com, which ignores case there. A URL
+    that cannot be read the way git reads it is ``None``, so it is refused.
     """
     text = (url or "").strip()
     if not text:
         return None
-    if "://" in text:
-        parts = urlsplit(text)
+    scheme, sep, rest = text.partition("://")
+    scheme = scheme.lower()
+    if sep and scheme == "file":
+        # As git does: percent-decode everything, then the path starts at the
+        # first "/" ("#" and "?" belong to it) and any host is ignored.
         try:
+            rest = unquote(rest, errors="strict")
+        except ValueError:
+            rest = ""  # not UTF-8: no path, so refused below
+        authority, slash, tail = rest.partition("/")
+        unclear = "[" in authority or "\0" in rest
+        host, path = "", "" if unclear else slash + tail
+    elif sep:
+        try:
+            parts = urlsplit(text)
             port = parts.port
         except ValueError:
             return None
-        # git reads a ``file://`` path from the local disk, whatever the host.
-        host = "" if parts.scheme.lower() == "file" else (parts.hostname or "").lower()
-        if host and port and port != _DEFAULT_PORTS.get(parts.scheme.lower()):
+        # Only for http(s) does git leave the URL alone. Elsewhere it decodes
+        # "%" before finding the host, and keeps "?" and "#" in the path.
+        if scheme not in ("http", "https") and (
+            "%" in parts.netloc or "?" in text or "#" in text
+        ):
+            return None
+        host, path = (parts.hostname or "").lower(), parts.path
+        if host and port and port != _DEFAULT_PORTS.get(scheme):
             host = f"{host}:{port}"
-        path = parts.path
     elif match := _SCP_RE.match(text):
         host, path = match.group(1).lower(), match.group(2)
     else:
