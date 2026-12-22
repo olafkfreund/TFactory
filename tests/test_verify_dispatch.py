@@ -700,6 +700,17 @@ def test_manifest_forwards_non_claude_provider_env(monkeypatch):
     assert env["QA_LLM_PROVIDER"] == "openai"
 
 
+def test_manifest_forwards_ci_native_lane_env(monkeypatch):
+    # #1649: the opt-in flag and timeout reach the Job as plain (non-secret) values.
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_TIMEOUT_S", "90")
+    env = {
+        e["name"]: e.get("value") for e in _env_of(build_verify_job_manifest(_cfg()))
+    }
+    assert env["TFACTORY_CI_NATIVE_LANE"] == "1"
+    assert env["TFACTORY_CI_NATIVE_TIMEOUT_S"] == "90"
+
+
 def test_manifest_forwards_gemini_workspace_trust(monkeypatch):
     # #871: the gemini/antigravity CLI exits before any API call in an
     # "untrusted" workspace. providers/gemini_agentic.py spawns that CLI as a
