@@ -587,6 +587,22 @@ async def test_second_evaluation_without_policy_is_unrestricted(spec_dir, real_g
     assert creds.env == {"P": "v"}
 
 
+@pytest.mark.parametrize("relative", [False, True])
+async def test_retargeted_spec_dir_keeps_the_restriction(
+    spec_dir, real_gate, monkeypatch, relative
+):
+    if relative:
+        monkeypatch.chdir(spec_dir.parent)
+    path = Path(spec_dir.name) if relative else spec_dir
+    doc = await _go(path, FakeGitHub(policy=CI_ONLY))
+    # What a host-run build step can do between the lane and the resolvers.
+    moved = spec_dir.rename(spec_dir.with_name(f"{spec_dir.name}-moved"))
+    spec_dir.symlink_to(moved, target_is_directory=True)
+    assert _denied(path, real_gate)
+    assert _denied(spec_dir, real_gate)  # either spelling finds the entry
+    assert lane.read_ci_run(path, memory_only=True) == doc["ci_run"]
+
+
 async def test_triage_report_leads_with_ci_section(spec_dir):
     from agents.triager import _render_and_write_report
 

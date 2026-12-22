@@ -118,7 +118,8 @@ class _GitHubClient:
 
 
 def _key(spec_dir: Path | str) -> str:
-    return str(Path(spec_dir).resolve())
+    # Same key as the Jobs lane gate: symlinks are not followed.
+    return os.path.abspath(spec_dir)
 
 
 def _set_gate(spec_dir: Path, refs: frozenset[str] | None) -> None:

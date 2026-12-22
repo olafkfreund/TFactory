@@ -611,6 +611,24 @@ tests/test_ci_native_lane.py` and `ruff format --check
 apps/backend/agents/ci_native_lane.py tests/test_ci_native_lane.py` both
 exited 0 on two Python files. `git diff --check` exited 0.
 
+Owner decision 2026-12-22 (issue #1649, option A), applied to steps 1 and 2:
+
+- The retargeted-path item above is fixed: `set_jobs_lane_policy`,
+  `_allowed_refs` and the lane's `_key` use `os.path.abspath`.
+  `test_retargeted_spec_dir_keeps_the_restriction` (absolute and relative
+  path) failed 2 of 2 before the change and passes after it.
+- Open, needs the owner: two evaluations of the same spec that overlap in one
+  process can still reach a missing entry. The second removes the entry before
+  it reads the policy, so a resolve by the first during that read is
+  unrestricted. A temporary probe reproduced it; it follows from the approved
+  "the lane's first action removes any entry" rule, so it is not changed.
+  Whether the in-pod scheduler can be made to start such a pair was not
+  checked.
+- Open, needs the owner: `inject_task_credentials` (called from
+  `apps/backend/core/client.py`) puts broker credentials in the agent's
+  environment when egress is on, and does not consult this gate. The plan
+  covers the two resolvers only.
+
 ## Evidence
 
 None yet.
