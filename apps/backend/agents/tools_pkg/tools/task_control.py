@@ -898,6 +898,32 @@ def _handoff_key(contract: object) -> str | None:
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
+def _restore_spec_worktree(
+    spec_dir: Path, base_clone: Path, spec_id: str, git_env: dict[str, str] | None
+) -> None:
+    """Check a given-back attempt's worktree out on its own commit again (#1785).
+
+    The failed attempt's checkout prunes the old worktree's git registration and
+    takes its name, so the moved-back tree no longer answers for its commit."""
+    try:
+        old = json.loads((spec_dir / "context" / "source.json").read_text())
+    except (OSError, ValueError):
+        return
+    if old.get("worktree") and old.get("source_sha"):
+        warning, _ = _add_spec_worktree(
+            base_clone,
+            spec_dir / ".worktree",
+            old.get("source_ref"),
+            spec_id,
+            sha=old["source_sha"],
+            git_env=git_env,
+        )
+        if warning:
+            logging.getLogger(__name__).warning(
+                "stopped attempt %r not restored to its commit: %s", spec_id, warning
+            )
+
+
 def create_spec_ingest_workspace(
     *,
     project_id: str,
@@ -945,8 +971,31 @@ def create_spec_ingest_workspace(
 
     warnings: list[str] = []
     spec_dir = _spec_dir(project_id, spec_id, root)
+    replace_stopped = False
     if spec_dir.exists():
-        raise FileExistsError(f"spec_dir already exists: {spec_dir}")
+        from agents.workspace_status import read_status  # noqa: PLC0415
+
+        def _is_stopped(attempt: Path) -> bool:
+            # Only an attempt that IS stopped is replaced (#1785). stopped_at
+            # alone proves nothing: status writes merge keys, so it outlives a
+            # rerun.
+            old = read_status(attempt)
+            return (
+                old.get("status") == "planner_failed" and old.get("phase") == "stopped"
+            )
+
+        replace_stopped = _is_stopped(spec_dir)
+        if replace_stopped and read_status(spec_dir).get("stop_state"):
+            # cancel_pending counts only while that planner is alive in this
+            # process; after a restart the mark is stale and must not block.
+            try:
+                from agents.planner import live_planner  # noqa: PLC0415
+
+                replace_stopped = live_planner(spec_dir) is None
+            except ImportError:  # minimal venv: no planner can be running
+                pass
+        if not replace_stopped:
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
     try:
         fmt_enum = SpecFormat(fmt) if fmt else None
@@ -1016,190 +1065,232 @@ def create_spec_ingest_workspace(
             else:  # enforce, and any unknown value fails closed
                 raise ValueError(f"task contract signature invalid: {codes}")
 
-    spec_dir.mkdir(parents=True, exist_ok=True)
-    for sub in ("context", "tests", "findings", "logs", "memory"):
-        (spec_dir / sub).mkdir(exist_ok=True)
+    if replace_stopped:
+        # One rename, so two re-ingests in this process cannot both take the old
+        # workspace; the target is outside specs/ so no listing sees a workspace
+        # that is being deleted. Another process (a rerun) may have restarted
+        # the attempt since the check above, so the moved copy is checked again
+        # and put back if it is no longer a stopped one.
+        import uuid  # noqa: PLC0415
 
-    context_dir = spec_dir / "context"
-    write_spec_markdown(spec, context_dir)
+        aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
+        aside.parent.mkdir(exist_ok=True)
+        try:
+            spec_dir.rename(aside)
+        except OSError as exc:
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
+        if not _is_stopped(aside):
+            aside.rename(spec_dir)
+            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
-    # Persist the signed Task Contract where read_task_contract() looks first, so
-    # the Planner uses the DECLARED tfactory profile (lanes/frameworks/
-    # ac_to_code_map) as authoritative instead of inferring (#71 Phase 3). Only
-    # when it actually carries the RFC-0002 markers; otherwise inference stands.
-    if isinstance(contract, dict) and (
-        "tfactory" in contract or "contract_version" in contract
-    ):
-        (context_dir / "task_contract.json").write_text(json.dumps(contract, indent=2))
+    try:
+        spec_dir.mkdir(parents=True, exist_ok=True)
+        for sub in ("context", "tests", "findings", "logs", "memory"):
+            (spec_dir / sub).mkdir(exist_ok=True)
 
-    # Route the verify lanes to the build's chosen models. The handoff contract
-    # carries them in execution.phase_models (set by AIFactory when the build ran
-    # on a non-default provider, e.g. Ollama). get_phase_model — used by the
-    # evaluator/planner/qa lanes — reads task_metadata.json, so translate the
-    # contract's phase_models into one here. Without this, a verify of an
-    # Ollama-built task silently falls back to TFactory's default (sonnet).
-    exec_block = contract.get("execution") if isinstance(contract, dict) else None
-    phase_models = (
-        exec_block.get("phase_models") if isinstance(exec_block, dict) else None
-    )
-    if isinstance(phase_models, dict) and phase_models:
-        pm = {
-            k: phase_models[k]
-            for k in ("spec", "planning", "coding", "qa", "qa_fixer")
-            if isinstance(phase_models.get(k), str)
-        }
-        if pm:
-            (spec_dir / "task_metadata.json").write_text(
-                json.dumps({"isAutoProfile": True, "phaseModels": pm}, indent=2)
+        context_dir = spec_dir / "context"
+        write_spec_markdown(spec, context_dir)
+
+        # Persist the signed Task Contract where read_task_contract() looks first, so
+        # the Planner uses the DECLARED tfactory profile (lanes/frameworks/
+        # ac_to_code_map) as authoritative instead of inferring (#71 Phase 3). Only
+        # when it actually carries the RFC-0002 markers; otherwise inference stands.
+        if isinstance(contract, dict) and (
+            "tfactory" in contract or "contract_version" in contract
+        ):
+            (context_dir / "task_contract.json").write_text(
+                json.dumps(contract, indent=2)
             )
 
-    # Materialize the AIFactory build branch as this spec's OWN git worktree, so
-    # tests run against the ACTUAL built code (#96) AND concurrent specs can't
-    # clobber each other's checkout (#742). The SUT dir the whole pipeline is
-    # threaded with becomes the worktree, not the shared clone.
-    #
-    # Target-mode does the same with ``ref`` or, absent one, origin's default
-    # branch (#1404): the shared clone may sit on any leftover branch, so it is
-    # never verified as-is. Only a non-git root with no ref (nothing to fetch)
-    # stays on the on-disk tree.
-    source_sha = ""
-    checkout_failed_reason: str | None = None
-    source_tree_empty = False
-    base_clone = Path(project_root).expanduser()
-    sut_dir = base_clone  # non-git target-mode: the on-disk tree
-    worktree_path: Path | None = None
-    source_ref = source_branch or ref
-    if source_ref is None and (base_clone / ".git").exists():
-        checkout_failed_reason, default = _default_branch(base_clone, git_env=git_env)
-        source_ref = default or None
-    if source_ref:
-        worktree_path = spec_dir / ".worktree"
-        checkout_failed_reason, source_sha = _add_spec_worktree(
-            base_clone, worktree_path, source_ref, spec_id, git_env=git_env
+        # Route the verify lanes to the build's chosen models. The handoff contract
+        # carries them in execution.phase_models (set by AIFactory when the build ran
+        # on a non-default provider, e.g. Ollama). get_phase_model — used by the
+        # evaluator/planner/qa lanes — reads task_metadata.json, so translate the
+        # contract's phase_models into one here. Without this, a verify of an
+        # Ollama-built task silently falls back to TFactory's default (sonnet).
+        exec_block = contract.get("execution") if isinstance(contract, dict) else None
+        phase_models = (
+            exec_block.get("phase_models") if isinstance(exec_block, dict) else None
         )
-    if not checkout_failed_reason and worktree_path is not None:
-        # From here the pipeline resolves the SUT to this spec's private
-        # worktree — no other spec shares its HEAD.
-        sut_dir = worktree_path
-    if not checkout_failed_reason and (
-        not sut_dir.is_dir()
-        or not any(entry.name != ".git" for entry in sut_dir.iterdir())
-    ):
-        checkout_failed_reason = "source tree is empty or missing: nothing to verify"
-        source_tree_empty = True
-    if checkout_failed_reason:
-        # An unresolved ref or empty tree cannot be verified safely.
-        warnings.append(checkout_failed_reason)
+        if isinstance(phase_models, dict) and phase_models:
+            pm = {
+                k: phase_models[k]
+                for k in ("spec", "planning", "coding", "qa", "qa_fixer")
+                if isinstance(phase_models.get(k), str)
+            }
+            if pm:
+                (spec_dir / "task_metadata.json").write_text(
+                    json.dumps({"isAutoProfile": True, "phaseModels": pm}, indent=2)
+                )
 
-    # source.json: target_paths name the SUT; source_branch records which build
-    # was checked out (when supplied). The Triager's PR-status side-effect skips
-    # cleanly when there's no sha/repo.
-    # RFC-0001 correlation: capture the upstream GitHub issue from the signed
-    # contract (provenance.github_issue, or a numeric correlation_key) so the
-    # cockpit threads this test task with its PFactory plan + AIFactory build.
-    github_issue = None
-    if isinstance(contract, dict):
-        prov = contract.get("provenance")
-        if isinstance(prov, dict) and prov.get("github_issue") is not None:
-            github_issue = prov.get("github_issue")
-        if github_issue is None:
-            corr = contract.get("correlation_key")
-            tail = str(corr).rsplit("#", 1)[-1] if corr is not None else ""
-            if tail.isdigit():
-                github_issue = int(tail)
-    source = {
-        "mode": "spec_ingest",
-        "project_id": project_id,
-        "spec_id": spec_id,
-        "source_format": spec.source_format.value,
-        "target_paths": list(target_paths or []),
-        "source_branch": source_branch,
-        "pr_number": pr_number,
-        # The ref the worktree was fetched from (#1404): source_branch, the
-        # requested ref, or origin's default branch. None for a non-git root.
-        "source_ref": source_ref,
-        # The commit the ingest checkout actually landed on ("" when unknown or
-        # no ref was fetched). Readers compare it to the worktree HEAD before
-        # trusting the tree (#742).
-        "source_sha": source_sha,
-        # This spec's private git worktree (#742) — the SUT dir every stage
-        # resolves to. Null in target-mode / on a failed checkout, where readers
-        # fall back to the shared clone's root_path.
-        "worktree": (
-            str(worktree_path) if worktree_path and not checkout_failed_reason else None
-        ),
-        "created_at": _now_iso(),
-        "aifactory": {"github_issue": github_issue},
-        # The handoff's declared correlation key (#1775). A build-only contract
-        # has no RFC-0002 markers, so task_contract.json is not written and the
-        # key would otherwise be lost; the readers check it before the issue.
-        "correlation_key": _handoff_key(contract)
-        or _handoff_key({"correlation_key": correlation_key}),
-        # Tenant scoping (#683): service-local metadata, lazily backfilled —
-        # readers treat a missing value as "default".
-        "tenant": tenant or "default",
-        # RFC-0020 3.5 (Factory#366): which git HOST this work is on, and the
-        # bare project path. The Triager's PR-comment side-effect is gh-CLI-driven,
-        # so it reads `provider` to decide whether it may run at all — a GitLab
-        # tenant's verdict is written to disk instead of thrown at `gh`. A missing
-        # value reads as github, which is what every spec written before this
-        # phase meant.
-        "provider": provider_of(repo_ref),
-        "repo_slug": project_of(repo_ref) or None,
-        # Factory#1960: handed on by the sender, echoed in the completion event.
-        "originator": originator or None,
-        "agent_identity": agent_identity or None,
-    }
-    (context_dir / "source.json").write_text(json.dumps(source, indent=2))
-    # The authority for every later stage (#1825): without it, fail the ingest.
-    try:
-        source_identity.record(
-            spec_dir, source, clone_url or source_identity.origin_url(base_clone)
-        )
-    except (OSError, ValueError):
-        _rollback_handover(spec_dir, project_root, spec_id)
+        # Materialize the AIFactory build branch as this spec's OWN git worktree, so
+        # tests run against the ACTUAL built code (#96) AND concurrent specs can't
+        # clobber each other's checkout (#742). The SUT dir the whole pipeline is
+        # threaded with becomes the worktree, not the shared clone.
+        #
+        # Target-mode does the same with ``ref`` or, absent one, origin's default
+        # branch (#1404): the shared clone may sit on any leftover branch, so it is
+        # never verified as-is. Only a non-git root with no ref (nothing to fetch)
+        # stays on the on-disk tree.
+        source_sha = ""
+        checkout_failed_reason: str | None = None
+        source_tree_empty = False
+        base_clone = Path(project_root).expanduser()
+        sut_dir = base_clone  # non-git target-mode: the on-disk tree
+        worktree_path: Path | None = None
+        source_ref = source_branch or ref
+        if source_ref is None and (base_clone / ".git").exists():
+            checkout_failed_reason, default = _default_branch(
+                base_clone, git_env=git_env
+            )
+            source_ref = default or None
+        if source_ref:
+            worktree_path = spec_dir / ".worktree"
+            checkout_failed_reason, source_sha = _add_spec_worktree(
+                base_clone, worktree_path, source_ref, spec_id, git_env=git_env
+            )
+        if not checkout_failed_reason and worktree_path is not None:
+            # From here the pipeline resolves the SUT to this spec's private
+            # worktree — no other spec shares its HEAD.
+            sut_dir = worktree_path
+        if not checkout_failed_reason and (
+            not sut_dir.is_dir()
+            or not any(entry.name != ".git" for entry in sut_dir.iterdir())
+        ):
+            checkout_failed_reason = (
+                "source tree is empty or missing: nothing to verify"
+            )
+            source_tree_empty = True
+        if checkout_failed_reason:
+            # An unresolved ref or empty tree cannot be verified safely.
+            warnings.append(checkout_failed_reason)
+
+        # source.json: target_paths name the SUT; source_branch records which build
+        # was checked out (when supplied). The Triager's PR-status side-effect skips
+        # cleanly when there's no sha/repo.
+        # RFC-0001 correlation: capture the upstream GitHub issue from the signed
+        # contract (provenance.github_issue, or a numeric correlation_key) so the
+        # cockpit threads this test task with its PFactory plan + AIFactory build.
+        github_issue = None
+        if isinstance(contract, dict):
+            prov = contract.get("provenance")
+            if isinstance(prov, dict) and prov.get("github_issue") is not None:
+                github_issue = prov.get("github_issue")
+            if github_issue is None:
+                corr = contract.get("correlation_key")
+                tail = str(corr).rsplit("#", 1)[-1] if corr is not None else ""
+                if tail.isdigit():
+                    github_issue = int(tail)
+        source = {
+            "mode": "spec_ingest",
+            "project_id": project_id,
+            "spec_id": spec_id,
+            "source_format": spec.source_format.value,
+            "target_paths": list(target_paths or []),
+            "source_branch": source_branch,
+            "pr_number": pr_number,
+            # The ref the worktree was fetched from (#1404): source_branch, the
+            # requested ref, or origin's default branch. None for a non-git root.
+            "source_ref": source_ref,
+            # The commit the ingest checkout actually landed on ("" when unknown or
+            # no ref was fetched). Readers compare it to the worktree HEAD before
+            # trusting the tree (#742).
+            "source_sha": source_sha,
+            # This spec's private git worktree (#742) — the SUT dir every stage
+            # resolves to. Null in target-mode / on a failed checkout, where readers
+            # fall back to the shared clone's root_path.
+            "worktree": (
+                str(worktree_path)
+                if worktree_path and not checkout_failed_reason
+                else None
+            ),
+            "created_at": _now_iso(),
+            "aifactory": {"github_issue": github_issue},
+            # The handoff's declared correlation key (#1775). A build-only contract
+            # has no RFC-0002 markers, so task_contract.json is not written and the
+            # key would otherwise be lost; the readers check it before the issue.
+            "correlation_key": _handoff_key(contract)
+            or _handoff_key({"correlation_key": correlation_key}),
+            # Tenant scoping (#683): service-local metadata, lazily backfilled —
+            # readers treat a missing value as "default".
+            "tenant": tenant or "default",
+            # RFC-0020 3.5 (Factory#366): which git HOST this work is on, and the
+            # bare project path. The Triager's PR-comment side-effect is gh-CLI-driven,
+            # so it reads `provider` to decide whether it may run at all — a GitLab
+            # tenant's verdict is written to disk instead of thrown at `gh`. A missing
+            # value reads as github, which is what every spec written before this
+            # phase meant.
+            "provider": provider_of(repo_ref),
+            "repo_slug": project_of(repo_ref) or None,
+            # Factory#1960: handed on by the sender, echoed in the completion event.
+            "originator": originator or None,
+            "agent_identity": agent_identity or None,
+        }
+        (context_dir / "source.json").write_text(json.dumps(source, indent=2))
+
+        status: dict[str, Any] = {
+            "task_id": spec_id,
+            "project_id": project_id,
+            "spec_id": spec_id,
+            "mode": "spec_ingest",
+            "status": "failed" if checkout_failed_reason else "pending",
+            "phase": (
+                "source_tree_empty"
+                if source_tree_empty
+                else "source_checkout_failed"
+                if checkout_failed_reason
+                else "created"
+            ),
+            "tenant": tenant or "default",
+            "lane_progress": dict.fromkeys(_MVP_LANES, "pending"),
+            # What this run verifies (#1404); source_sha is also the verdict commit.
+            "source_ref": source_ref,
+            "source_sha": source_sha,
+            "created_at": _now_iso(),
+            "updated_at": _now_iso(),
+        }
+        # The RFC-0001 correlation key, threaded from the contract AIFactory already
+        # sends (#964 puts it at provenance.github_issue). Ingest accepted the
+        # contract and never read this field, so every verify task was created with
+        # no key to join on.
+        #
+        # The consequence is invisible until someone looks for evidence: TFactory's
+        # completion event has nothing to correlate, so CFactory's work item keeps
+        # whichever tfactory slice it last had. Observed live -- work item 561 had
+        # aifactory=spec 160 and tfactory=spec 150, TEN specs stale, so the portal
+        # requested spec 160's screenshots under spec 150 and every image 404'd. The
+        # browser lane had produced them correctly and TFactory served them correctly.
+        _corr = _correlation_from_contract(contract)
+        if _corr is not None:
+            status["correlation_key"] = _corr
+        if checkout_failed_reason:
+            status["source_checkout_error"] = checkout_failed_reason
+            status["verify"] = "not_run"
+            status["failure_kind"] = "environment"
+        _status_file(project_id, spec_id, root).write_text(json.dumps(status, indent=2))
+        # The authority for every later stage (#1825): without it, fail the ingest.
+        # Last, because it lives outside spec_dir: an attempt given back below
+        # must still find its own record.
+        try:
+            source_identity.record(
+                spec_dir, source, clone_url or source_identity.origin_url(base_clone)
+            )
+        except (OSError, ValueError):
+            if not replace_stopped:
+                _rollback_handover(spec_dir, project_root, spec_id)
+            raise
+    except BaseException:
+        # A failed write gives the stopped attempt back, so it can be retried.
+        if replace_stopped:
+            shutil.rmtree(spec_dir, ignore_errors=True)
+            aside.rename(spec_dir)
+            _restore_spec_worktree(
+                spec_dir, Path(project_root).expanduser(), spec_id, git_env
+            )
         raise
+    if replace_stopped:
+        shutil.rmtree(aside, ignore_errors=True)
 
-    status: dict[str, Any] = {
-        "task_id": spec_id,
-        "project_id": project_id,
-        "spec_id": spec_id,
-        "mode": "spec_ingest",
-        "status": "failed" if checkout_failed_reason else "pending",
-        "phase": (
-            "source_tree_empty"
-            if source_tree_empty
-            else "source_checkout_failed"
-            if checkout_failed_reason
-            else "created"
-        ),
-        "tenant": tenant or "default",
-        "lane_progress": dict.fromkeys(_MVP_LANES, "pending"),
-        # What this run verifies (#1404); source_sha is also the verdict commit.
-        "source_ref": source_ref,
-        "source_sha": source_sha,
-        "created_at": _now_iso(),
-        "updated_at": _now_iso(),
-    }
-    # The RFC-0001 correlation key, threaded from the contract AIFactory already
-    # sends (#964 puts it at provenance.github_issue). Ingest accepted the
-    # contract and never read this field, so every verify task was created with
-    # no key to join on.
-    #
-    # The consequence is invisible until someone looks for evidence: TFactory's
-    # completion event has nothing to correlate, so CFactory's work item keeps
-    # whichever tfactory slice it last had. Observed live -- work item 561 had
-    # aifactory=spec 160 and tfactory=spec 150, TEN specs stale, so the portal
-    # requested spec 160's screenshots under spec 150 and every image 404'd. The
-    # browser lane had produced them correctly and TFactory served them correctly.
-    _corr = _correlation_from_contract(contract)
-    if _corr is not None:
-        status["correlation_key"] = _corr
-    if checkout_failed_reason:
-        status["source_checkout_error"] = checkout_failed_reason
-        status["verify"] = "not_run"
-        status["failure_kind"] = "environment"
-    _status_file(project_id, spec_id, root).write_text(json.dumps(status, indent=2))
     if checkout_failed_reason:
         from agents.workspace_status import notify_terminal  # noqa: PLC0415
 
@@ -2061,12 +2152,16 @@ def create_task_control_tools() -> list:
         # Reset the lane + status and re-fire the pipeline via the shared core
         # (also used by the inbound AIFactory completion webhook, epic #182).
         try:
-            from agents.handback.rerun import NoBaseCloneError, rerun_pipeline
+            from agents.handback.rerun import (
+                NoBaseCloneError,
+                PlannerBusyError,
+                rerun_pipeline,
+            )
 
             result = rerun_pipeline(project_id, spec_id, lane=lane)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
-        except NoBaseCloneError as exc:
+        except (PlannerBusyError, NoBaseCloneError) as exc:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract

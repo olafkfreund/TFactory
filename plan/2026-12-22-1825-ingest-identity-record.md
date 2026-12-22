@@ -356,6 +356,10 @@ or secret changes.
 - TFactory#1830 (agent credential policy) reached `dev` after the fifth diff
   review fixes and was merged in. `tests/test_ci_native_lane.py` conflicted
   where both sides add tests; both are kept. It reads no `context/source.json`.
+- Merge of `dev` after #1800 (re-ingest of a stopped task, conflict in `create_spec_ingest_workspace`): both sides kept. The identity record is now written last, after `status.json`, instead of right after `source.json`. It lives outside the workspace, so when a failed re-ingest gives the stopped workspace back, that task still has its own record. New test `test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record` in `tests/test_spec_ingest_workspace.py` (fails with the old order). A server death between the two writes leaves no matching record, which is refused.
+
+files:
+  - tests/test_spec_ingest_workspace.py
 
 ## Evidence
 
