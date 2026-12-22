@@ -430,15 +430,20 @@ def reconcile_inline_orphans(  # noqa: PLR0912 - owner/legacy/CAS branches
     return reconciled
 
 
-def _delete_spec_ref(worktree: Path, spec_id: str) -> None:
-    """Delete ``refs/tfactory/specs/<spec_id>`` (#1416), the per-spec fetch ref
-    ``_add_spec_worktree`` made. Refs are shared by every worktree of a clone,
-    so running from the worktree deletes it in the base clone. Best-effort."""
-    env = {
+def _hermetic_git_env() -> dict[str, str]:
+    """The environment without the variables that would point git elsewhere."""
+    return {
         k: v
         for k, v in os.environ.items()
         if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
     }
+
+
+def _delete_spec_ref(worktree: Path, spec_id: str) -> None:
+    """Delete ``refs/tfactory/specs/<spec_id>`` (#1416), the per-spec fetch ref
+    ``_add_spec_worktree`` made. Refs are shared by every worktree of a clone,
+    so running from the worktree deletes it in the base clone. Best-effort."""
+    env = _hermetic_git_env()
     ref = f"refs/tfactory/specs/{spec_id}"
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(  # noqa: S603 — fixed argv; spec_id is a spec dir name
@@ -451,6 +456,34 @@ def _delete_spec_ref(worktree: Path, spec_id: str) -> None:
         )
 
 
+def _reclaim_spec_paths(spec_dir: Path, paths: list[Path]) -> None:
+    """Remove a terminal spec's worktree paths and their registry entries."""
+    from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415 - keeps the sweep importable without the tools package loaded at module import
+        _clear_worktree_path,
+    )
+
+    env = _hermetic_git_env()
+    for path in paths:
+        if path.name == ".worktree" and (path / ".git").is_file():
+            _delete_spec_ref(path, spec_dir.name)
+
+        def git(*args: str, cwd: Path = path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(  # noqa: S603 — fixed argv; paths come from spec dirs
+                ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(cwd),
+                env=env,
+            )
+
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _clear_worktree_path(git, path)
+        if path.exists():  # a git timeout must not keep the tree
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def gc_terminal_worktrees(
     workspace_root: Path | None = None,
 ) -> list[Path]:
@@ -460,20 +493,29 @@ def gc_terminal_worktrees(
     .worktree``; the working tree is duplicated (objects live in the shared base
     clone), so on a small workspaces PVC (#781) they accumulate. Once a spec is
     terminal (:data:`_GC_TERMINAL_STATUSES`) no verify will touch it again, so the
-    worktree is safe to remove.
+    worktree is safe to remove. The side paths a replacement can leave behind,
+    ``.worktree.next`` and ``.worktree.stale`` (#1788), go with it (#1793).
 
-    Best-effort and fail-safe: ``rmtree`` only ever removes the worktree's own
-    working tree (never the base clone's objects); an unreadable / non-terminal /
-    worktree-less spec is skipped, never raised on. The base clone's now-stale
-    worktree registry entry is cleaned by the next ingest's ``git worktree
-    prune``. The spec's own fetch ref is deleted with its worktree (#1416) so
-    its objects can be collected. Returns the spec dirs whose worktree was
-    removed."""
+    Best-effort and fail-safe: only the spec's own working trees and their
+    registry entries in the base clone are removed (never the base clone's
+    objects); an unreadable / non-terminal / worktree-less spec is skipped,
+    never raised on. A spec whose ``.worktree.lock`` is held is being replaced
+    right now and is left for the next sweep. The spec's own fetch ref is
+    deleted with its worktree (#1416) so its objects can be collected. Returns
+    the spec dirs left with none of these paths."""
+    from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415 - keeps the sweep importable without the tools package loaded at module import
+        _spec_worktree_lock,
+    )
+
     root = workspace_root or default_workspace_root()
     removed: list[Path] = []
     for spec_dir in iter_spec_dirs(root):
-        worktree = spec_dir / ".worktree"
-        if not worktree.is_dir():
+        candidates = [
+            spec_dir / name
+            for name in (".worktree", ".worktree.next", ".worktree.stale")
+        ]
+        paths = [path for path in candidates if path.is_dir()]
+        if not paths:
             continue
         try:
             status = json.loads((spec_dir / "status.json").read_text())
@@ -483,10 +525,13 @@ def gc_terminal_worktrees(
             continue
         if status.get("status") not in _GC_TERMINAL_STATUSES:
             continue
-        if (worktree / ".git").is_file():
-            _delete_spec_ref(worktree, spec_dir.name)
-        shutil.rmtree(worktree, ignore_errors=True)
-        if not worktree.exists():
+        try:
+            with _spec_worktree_lock(spec_dir / ".worktree", blocking=False) as held:
+                if held:
+                    _reclaim_spec_paths(spec_dir, paths)
+        except OSError:
+            continue
+        if not any(path.exists() for path in candidates):
             removed.append(spec_dir)
     return removed
 
