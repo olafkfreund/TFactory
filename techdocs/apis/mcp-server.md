@@ -27,7 +27,7 @@ sessions (this prevents an agent from recursively driving itself).
 | `task_rerun` | Re-execute a lane against an existing task. |
 | `report_get` | Fetch a task's final triage report (`md` or `json`). |
 | `project_list` | List registered AIFactory projects. |
-| `project_create` | Register an AIFactory project for handover. |
+| `project_create` | Register an AIFactory project for handover. A new project's `id` must be a UUID (the AIFactory project id). |
 
 ## Spec-internal tools (`registry.create_all_tools`)
 
