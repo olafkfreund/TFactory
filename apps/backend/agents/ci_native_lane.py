@@ -144,9 +144,14 @@ def _record(sha: str) -> dict[str, Any]:
     }
 
 
+def _flag_on() -> bool:
+    """The operator's opt-in: off means the lane neither runs nor reports."""
+    return os.environ.get(_FLAG_ENV) == "1"
+
+
 def _eligible_source(spec_dir: Path) -> tuple[str, str] | None:
     """``(repo_slug, source_sha)`` when the lane applies to this spec."""
-    if os.environ.get(_FLAG_ENV) != "1":
+    if not _flag_on():
         return None
     source = json.loads((spec_dir / "context" / "source.json").read_text("utf-8"))
     if not isinstance(source, dict) or not is_github(source.get("provider")):
@@ -601,8 +606,8 @@ def read_ci_run(spec_dir: Path, *, memory_only: bool = False) -> dict[str, Any] 
 
 
 def report_section(spec_dir: Path) -> str:
-    """Markdown for the triage report; empty when there is no record."""
-    ci_run = read_ci_run(spec_dir)
+    """Markdown for the triage report; empty with the flag off or no record."""
+    ci_run = read_ci_run(spec_dir) if _flag_on() else None
     if ci_run is None:
         return ""
     lines = ["## CI-native lane", "", f"- Status: `{ci_run.get('status')}`"]

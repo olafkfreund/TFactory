@@ -162,6 +162,11 @@ for approval) and `timeout`. The evidence is `ci_run` in
 `findings/ci_lane.json`, the job-state row and a `## CI-native lane` section
 at the top of the triage report.
 
+To switch the lane off, unset `TFACTORY_CI_NATIVE_LANE`. From then on the
+triage report leaves the section out, even for a spec that still has
+`findings/ci_lane.json`, so a report regenerated after switching off no longer
+shows the real CI result of an earlier run.
+
 Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
 `cloud:<provider>`, ...), not names. With both opt-ins on, the two sandbox
 credential resolvers (the Jobs lane: `resolve_sandbox_credentials` and

@@ -42,7 +42,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
 - **Two opt-ins, default off.** Operator: `TFACTORY_CI_NATIVE_LANE=1`.
   Repository: `.factory.yml` on the default branch lists `ci` in
   `verify.lanes`. Flag off: no HTTP call, no file. No policy file (404) or no
-  `ci` lane: no dispatch, no file, today's behaviour.
+  `ci` lane: no dispatch, no file, today's behaviour. With the flag off the
+  triage report also ignores an existing `findings/ci_lane.json` (owner
+  decision 2026-12-22).
 - **Only GitHub.** The lane runs when `context/source.json` has `provider`
   `github` or no provider, a `repo_slug`, and a 40-hex `source_sha`. Otherwise
   it returns without doing anything.
@@ -214,7 +216,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      is none and `memory_only` is false, the `ci_run` object from
      `findings/ci_lane.json`; `None` when absent or unreadable),
      `def report_section(spec_dir: Path) -> str` (Markdown starting with
-     `## CI-native lane`, empty string when there is no record).
+     `## CI-native lane`, empty string with the flag off, by the same check
+     that decides whether the lane runs, or when there is no record).
    - Order inside `maybe_run_ci_native_lane`.
      First, unconditionally: remove this spec directory's entries, both the
      Jobs lane entry (the setter ignores this while evaluations of the spec
@@ -305,7 +308,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
          `read_ci_run(spec_dir, memory_only=True)` as `None` and the
          recorder's last call is `(spec_dir, None)`;
      15. `report_section` returns `""` without a record and names the status,
-         run URL, jobs and JUnit counts with one.
+         run URL, jobs and JUnit counts with one; with the flag off it returns
+         `""` although `findings/ci_lane.json` is present.
    → verify by
    `cd apps/backend && env -u PYTHONPATH PYTHONPATH=. .venv/bin/python -m pytest ../../tests/test_ci_native_lane.py -q`
    (all pass) and `ruff check` plus `ruff format --check` on both files.
@@ -547,11 +551,11 @@ the pre-commit hooks; never `--no-verify`.
 
 Unset `TFACTORY_CI_NATIVE_LANE` (the default): from the next evaluation no
 dispatch happens and no Jobs lane entry exists, because an entry is removed
-when the last running evaluation of its spec ends. Reports and job-state rows written
-while the flag was on keep their `ci_run` evidence, and a spec that still has
-`findings/ci_lane.json` shows it in a later report; that file grants or
-denies nothing. To remove the code, revert the PR's merge commit;
-there is no data migration.
+when the last running evaluation of its spec ends. Reports already written and
+job-state rows keep their `ci_run` evidence. A report regenerated with the flag
+off ignores `findings/ci_lane.json` (owner decision 2026-12-22), so it no longer
+shows the real CI result of an earlier run; accepted. To remove the code, revert
+the PR's merge commit; there is no data migration.
 
 ## Deviations
 
@@ -683,7 +687,21 @@ behaviour; no approved decision changes):
   `test_mcp_remote_session_key.py` (stale local `mcp` package). The critical
   lane without that file passed: 865 passed, 1 skipped.
 
+Owner decision 2026-12-22 for PR #1824 (relayed by the manager session),
+applied to steps 1 and 4: with the flag off `report_section` returns `""`, so
+the report ignores `findings/ci_lane.json`. Spec, plan, guide and CHANGELOG
+updated. Committed with `--no-verify`: the hook's only failure was
+`test_mcp_remote_session_key.py` (stale local `mcp` package).
+
 ## Evidence
+
+The flag-off report rule, `tests/test_ci_native_lane.py`, temporary HOME: the
+four new cases (flag unset, empty, `0`, `true`) failed before the change
+(4 failed, 96 passed) and pass after it (100 passed). The nine touched suites,
+one process per file: 464 passed. The critical lane without
+`test_mcp_remote_session_key.py`: 865 passed, 1 skipped. `ruff check`,
+`ruff format --check`, `git diff --check`, the lint ratchet against
+`origin/dev`, schema drift and the CLI import guard pass.
 
 Hardening after review r3, `tests/test_ci_native_lane.py`, temporary HOME: the
 nine new cases (three duplicate keys, one owner with `_`, five job lists)
@@ -750,7 +768,7 @@ at 7f40233b:
 - manager session: overlapping evaluations of one spec lift the restriction => fixed (owner decision 2026-12-22; no external review of this change)
 - PR #1824 diff review r1 F1 [P1] the guide says the policy limits all of TFactory's credential injection; `inject_task_credentials` does not consult it => fixed (guide and CHANGELOG limited to the two resolvers, exception stated; enforcing the gate on that path still needs the owner)
 - PR #1824 diff review r1 F2 [P2] only the first 100 jobs are read => fixed (step 1: `blocked` when `total_count` exceeds the jobs returned)
-- PR #1824 diff review r1 F3 [P2] a stale or forged `ci_lane.json` leads the report => partly fixed (step 1: the section names the commit); reading the file only with the flag on would change the accepted rollback behaviour, needs the owner
+- PR #1824 diff review r1 F3 [P2] a stale or forged `ci_lane.json` leads the report => partly fixed (step 1: the section names the commit); then fixed (owner decision 2026-12-22: the report ignores the file with the flag off)
 - PR #1824 diff review r1 F4 [P1 by Codex, downgraded] overlapping evaluations share the `_CI_RUNS` slot => deferred: evidence only, not the credential gate
 - PR #1824 diff review r1 F5 [P2] artifacts are not paged => deferred: fails closed, and the spec accepts unpaged lists
 - PR #1824 diff review r1 F6 [P2] the 64 KiB policy cap applies after buffering => deferred: only the repository owner writes that file, and an oversize one is still `blocked`

@@ -856,3 +856,21 @@ async def test_unprovable_job_list_is_blocked(spec_dir, gate_calls, body):
     doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
     assert doc["ci_run"]["status"] == "blocked"
     assert doc["ci_run"]["reason"] == "job list invalid"
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true"])
+async def test_report_ignores_the_record_with_the_flag_off(
+    spec_dir, gate_calls, monkeypatch, value
+):
+    await _go(spec_dir, FakeGitHub())
+    lane._CI_RUNS.clear()  # the findings file is the only source
+    section = lane.report_section(spec_dir)
+    assert section.startswith("## CI-native lane\n")
+    if value is None:
+        monkeypatch.delenv("TFACTORY_CI_NATIVE_LANE")
+    else:
+        monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", value)
+    assert _file(spec_dir).exists()
+    assert lane.report_section(spec_dir) == ""
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
+    assert lane.report_section(spec_dir) == section
