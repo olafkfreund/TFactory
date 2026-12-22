@@ -17,6 +17,7 @@ import logging
 import os
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,10 +31,15 @@ _CONTAINER_KUBECONFIG = "/root/.kube/config"
 _CLOUD_PROVIDERS = ("gcp", "aws", "azure", "kubernetes")
 
 #: Per-spec-dir allowlist of credential refs set by the CI-native lane (#1649).
-#: Process memory only, never read from the workspace. No entry = unrestricted.
+#: Process memory only, never read from the workspace. No entry = unrestricted for
+#: the sandbox resolvers, not for agent environments with the lane on.
 _JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}
 #: Running evaluations per spec dir; its entry outlives all of them.
 _EVALUATIONS: Counter[str] = Counter()
+#: The grants the current evaluation was itself given, emptied when it ends (#1826).
+_OWN_GRANT: ContextVar[dict[str, frozenset[str]] | None] = ContextVar(
+    "jobs_lane_own_grant", default=None
+)
 
 
 def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None:
@@ -42,8 +48,13 @@ def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> No
     key = os.path.abspath(spec_dir)  # noqa: PTH100
     # Overlapping evaluations of one spec may narrow the restriction, never lift it.
     overlap = _EVALUATIONS[key] > 1
-    if refs is not None:
-        new = frozenset(refs)
+    new = None if refs is None else frozenset(refs)
+    own = _OWN_GRANT.get()
+    if own is not None:
+        own.pop(key, None)
+        if new is not None:
+            own[key] = new
+    if new is not None:
         _JOBS_LANE_POLICY[key] = (
             new & _JOBS_LANE_POLICY.get(key, new) if overlap else new
         )
@@ -60,9 +71,13 @@ def jobs_lane_evaluation(
     async def wrapper(spec_dir: Path, *args: Any, **kwargs: Any) -> bool:
         key = os.path.abspath(spec_dir)  # noqa: PTH100, ASYNC240 - no I/O
         _EVALUATIONS[key] += 1
+        own: dict[str, frozenset[str]] = {}
+        token = _OWN_GRANT.set(own)
         try:
             return await run(spec_dir, *args, **kwargs)
         finally:
+            own.clear()  # revokes the copies held by tasks created meanwhile
+            _OWN_GRANT.reset(token)
             _EVALUATIONS[key] -= 1
             if not _EVALUATIONS[key]:
                 del _EVALUATIONS[key]
@@ -75,6 +90,18 @@ def _allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
     if spec_dir is None:
         return None
     return _JOBS_LANE_POLICY.get(os.path.abspath(spec_dir))  # noqa: PTH100
+
+
+def agent_allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
+    """The Jobs allowlist for agent environments; ``None`` = unrestricted."""
+    shared = _allowed_refs(spec_dir)
+    if os.environ.get("TFACTORY_CI_NATIVE_LANE") != "1":
+        return shared
+    # Lane on: only what this evaluation was itself granted (#1826).
+    holder = _OWN_GRANT.get()
+    if holder is None or spec_dir is None or shared is None:
+        return frozenset()
+    return holder.get(os.path.abspath(spec_dir), frozenset()) & shared  # noqa: PTH100
 
 
 @dataclass
@@ -305,6 +332,7 @@ def config_to_credential_specs(
 __all__ = [
     "SandboxCredentials",
     "TargetCredentialSpec",
+    "agent_allowed_refs",
     "config_to_credential_specs",
     "jobs_lane_evaluation",
     "resolve_sandbox_credentials",
