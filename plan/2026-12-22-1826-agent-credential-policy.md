@@ -174,7 +174,10 @@ those tests set the policy and inject inside one (run with `asyncio.run`). The
 - `test_inject_task_credentials_grant_ends_with_evaluation`: the granting
   coroutine creates a child task that waits on an event, then returns while a
   second evaluation of the same spec (no policy) is still running, so the
-  shared entry is still there. The child then injects and gets nothing.
+  shared entry is still there. Before releasing the child, assert that
+  `_allowed_refs(spec_dir)` still contains the listed ref, so the denial cannot
+  pass because the shared entry went away. The child then injects and gets
+  nothing.
 - `test_inject_task_credentials_empty_grant`: flag unset, entry with an empty
   set: the environment stays empty.
 - `test_inject_task_credentials_gate_error_injects_nothing`: a configured fake
@@ -235,3 +238,5 @@ None yet.
 - codex r2: 2 findings
 - codex r2 F1 [blocker] a task created during the evaluation keeps a copy of the grant after it ends => fixed (spec D2 and plan step 1: the holder is emptied on exit and a live shared entry is required; child-task test)
 - codex r2 F2 [blocker] no test drives the grant from the real lane to a client => fixed (plan Tests: hand-off test through run_evaluator and create_client)
+- codex r3: 1 finding
+- codex r3 F1 the child-task test should first assert the shared entry is still live => fixed (plan Tests)
