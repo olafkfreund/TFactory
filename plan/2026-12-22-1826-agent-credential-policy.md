@@ -244,6 +244,8 @@ Local, 2026-12-22, Python 3.12, temporary `HOME`.
 - 1: `ruff check apps/backend tests scripts`, `ruff format --check`, `scripts/ratchet_lint.py` against the base branch, CLI import guard → all pass
 - 2: `pre-commit` hooks on commit → all passed
 
+- Review fix: `pytest tests/test_secrets_broker.py tests/test_ci_native_lane.py -n 6` → 131 passed; with `& shared` removed → 1 failed (`[narrowed]`); with project and spec swapped at either hand-off → the `[listed]` case fails
+
 ## Review triage
 
 - codex r1: 5 findings
@@ -257,3 +259,6 @@ Local, 2026-12-22, Python 3.12, temporary `HOME`.
 - codex r2 F2 [blocker] no test drives the grant from the real lane to a client => fixed (plan Tests: hand-off test through run_evaluator and create_client)
 - codex r3: 1 finding
 - codex r3 F1 the child-task test should first assert the shared entry is still live => fixed (plan Tests)
+- diff review codex r1: 2 findings
+- diff review codex r1 F1 no test covered narrowing to the shared grant => fixed (tests/test_secrets_broker.py: overlapping evaluations with different grants each get only the intersection; fails with `& shared` removed)
+- diff review codex r1 F2 the hand-off test bypassed the real client resolver and used one path for project and spec => fixed (tests/test_ci_native_lane.py: distinct paths, real resolver, only the session and SDK constructor faked; fails with the arguments swapped)

@@ -18,6 +18,12 @@ import pytest
 from agents import ci_native_lane as lane
 from tools.runners import sandbox_credentials
 
+from tests.test_evaluator import (
+    _install_runner_mock,
+    _make_test_plan,
+    _write_test_file,
+)
+
 SHA = "a" * 40
 REPO = "o/r"
 TOKEN = "ghs_test_token_value"  # noqa: S105 - fake
@@ -948,15 +954,24 @@ async def test_evaluator_client_gets_only_listed_credentials(
     )
     monkeypatch.setattr(client_mod, "require_auth_token", lambda: "fake-token")
 
-    def probe(path):
-        client_mod.create_client(path, path, "claude-sonnet-4-5-20250929")
+    # Only the session is faked: the judge resolves its client for real.
+    async def no_session(*_args):
+        return "complete", "ok", {}
 
-    monkeypatch.setattr(evaluator, "_load_plan_or_fail", probe)
+    monkeypatch.setattr(evaluator, "_invoke_session", no_session)
+    _install_runner_mock(monkeypatch)
+    (spec_dir / "test_plan.json").write_text(json.dumps(_make_test_plan(1)))
+    _write_test_file(spec_dir, "tests/test_0.py")
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
 
     broker_mod.reset_config_cache()
     try:
-        assert await evaluator.run_evaluator(spec_dir, spec_dir) is False
+        # False: the faked session writes no verdicts.
+        assert await evaluator.run_evaluator(spec_dir, project_dir) is False
     finally:
         broker_mod.reset_config_cache()
-    assert {k for k in options[0].env if k.startswith("AGENT_")} == listed
-    assert options[0].env.get("AGENT_OK", "fake-allowed") == "fake-allowed"
+    assert options
+    for opts in options:
+        assert {k for k in opts.env if k.startswith("AGENT_")} == listed
+        assert opts.env.get("AGENT_OK", "fake-allowed") == "fake-allowed"

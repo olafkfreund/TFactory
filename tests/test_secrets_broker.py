@@ -321,39 +321,52 @@ def test_inject_task_credentials_lane_on_without_grant(
     assert _inject(tmp_path if has_spec_dir else None) == {}
 
 
-@pytest.mark.parametrize("granted_first", [True, False])
+_OK = {"AGENT_OK": "fake-ok"}
+
+
+@pytest.mark.parametrize(
+    ("grants", "expected"),
+    [
+        (({"env:BROKER_OK"}, None), [_OK, {}]),
+        ((None, {"env:BROKER_OK"}), [{}, _OK]),
+        (
+            (
+                {"env:BROKER_OK", "env:BROKER_NO"},
+                {"env:BROKER_OK", "env:BROKER_PROJ_OK"},
+            ),
+            [_OK, _OK],
+        ),
+    ],
+    ids=["first-granted", "second-granted", "narrowed"],
+)
 def test_inject_task_credentials_needs_own_grant(
-    monkeypatch, cloud_config, policy, tmp_path, granted_first
+    monkeypatch, cloud_config, policy, tmp_path, grants, expected
 ):
-    """Overlapping evaluations of one spec: only the one with a policy gets it."""
+    """Overlapping evaluations of one spec: own grant, narrowed by the others."""
     monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
-    cloud_config({}, {"ok": _entry("OK")})
+    cloud_config(
+        {}, {"ok": _entry("OK"), "no": _entry("NO"), "proj_ok": _entry("PROJ_OK")}
+    )
 
     async def scenario():
-        both_set, release = asyncio.Event(), asyncio.Event()
-        envs: dict[bool, dict] = {}
-        waiting = 0
+        release = asyncio.Event()
+        envs: list[dict] = [{}, {}]
 
-        async def evaluation(granted: bool, ready: asyncio.Event):
+        async def evaluation(index: int, ready: asyncio.Event):
             async def body():
-                nonlocal waiting
-                policy({"env:BROKER_OK"} if granted else None)
-                waiting += 1
+                policy(grants[index])
                 ready.set()
-                if waiting == 2:
-                    both_set.set()
                 await release.wait()
-                envs[granted] = _inject(tmp_path)
+                envs[index] = _inject(tmp_path)
                 return True
 
             return await _evaluate(tmp_path, body)
 
         tasks = []
-        for granted in (granted_first, not granted_first):
+        for index in (0, 1):
             ready = asyncio.Event()
-            tasks.append(asyncio.create_task(evaluation(granted, ready)))
+            tasks.append(asyncio.create_task(evaluation(index, ready)))
             await asyncio.wait_for(ready.wait(), 10)
-        await asyncio.wait_for(both_set.wait(), 10)
         outside = _inject(tmp_path)
         release.set()
         await asyncio.gather(*tasks)
@@ -361,7 +374,7 @@ def test_inject_task_credentials_needs_own_grant(
 
     envs, outside = asyncio.run(scenario())
     assert outside == {}
-    assert envs == {True: {"AGENT_OK": "fake-ok"}, False: {}}
+    assert envs == expected
 
 
 def test_inject_task_credentials_grant_ends_with_evaluation(
