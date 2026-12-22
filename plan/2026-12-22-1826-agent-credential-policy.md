@@ -234,6 +234,9 @@ the lane off).
 - Review fix: the formatter had split that import and left the `noqa` on the
   wrong line, so the ratchet failed (PLC0415 and RUF100); it is now on the
   `from` line. The ratchet entry under Evidence below predates the split.
+- Base: #1824 was squash-merged into `dev` during the review fixes, so the PR
+  was retargeted to `dev` and `origin/dev` merged with this branch's files kept
+  (its tree equals `836dfcdb`, already merged here).
 - Step 2: the end-of-file hook added the missing final newline to `CHANGELOG.md`.
 
 ## Evidence
