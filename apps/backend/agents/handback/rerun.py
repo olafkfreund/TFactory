@@ -45,6 +45,11 @@ def _now_iso() -> str:
 class NoBaseCloneError(RuntimeError):
     """A spec has no worktree of its own and its project has no base clone."""
 
+    def __init__(self, project_id: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = _no_base_clone(project_id)
+        super().__init__(self.reason)
+
 
 def _no_base_clone(project_id: str) -> str:
     return (
@@ -95,7 +100,7 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
         return worktree
     base = _project_root(project_id, root)
     if base is None:
-        raise NoBaseCloneError(_no_base_clone(project_id))
+        raise NoBaseCloneError(project_id)
     return base
 
 

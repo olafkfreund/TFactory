@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import HTTPException
-
 from agents.handback.rerun import (
     NoBaseCloneError,
     _project_root,
@@ -23,9 +21,13 @@ from agents.handback.rerun import (
     rerun_pipeline,
     spec_dir_for,
 )
+from fastapi import HTTPException
+
 from tests.test_handback_webhook import (
     _call,
     _env,  # noqa: F401 - autouse fixture: workspace root, AUTO_PLAN=0, route settings
+)
+from tests.test_handback_webhook import (
     _seed as _seed_route_task,
 )
 

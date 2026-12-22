@@ -280,7 +280,7 @@ async def _complete_task_locked(
             status_code=409,
             detail={
                 "action": "checkout_failed",
-                "reason": str(exc),
+                "reason": exc.reason,
                 "task_id": task_id,
             },
         )

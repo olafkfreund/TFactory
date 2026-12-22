@@ -1336,7 +1336,7 @@ async def _rerun_route(
                 spec_dir.parent.parent.name, spec_id, root=_resolve_workspace_root()
             )
         except NoBaseCloneError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(409, exc.reason) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────

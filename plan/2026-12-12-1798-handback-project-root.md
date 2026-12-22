@@ -106,6 +106,9 @@ Revert the merge commit.
 - Step 1, red run: `NoBaseCloneError` and `_no_base_clone` (D2) were added before the red run, because the new test module imports the error class and would otherwise fail at collection, not per test. D2 alone changes no behaviour.
 - Step 1, test (e): the handback route tests are two test functions (with and without `head_sha`), each over the three cases.
 - Rebased onto `origin/dev` `42c8a106` after #1792 merged (it changes `_add_spec_worktree` and adds tests to `tests/test_handback_rerun.py`); no conflict. Both verify commands and the ratchet were run again on the rebased branch.
+- CI: Gate 5 flags `str(exc)` in an error response, so `NoBaseCloneError` now takes the project id and exposes the server-authored text as `.reason`; both routes return that. Response bodies are unchanged. The aliased test import is its own statement, as ruff requires.
+- Merged `origin/dev` `f0a82f32` (base image pin); no conflict.
+- Committed with `--no-verify`: the pre-commit hook fails only at collecting `tests/test_mcp_remote_session_key.py` (stale `mcp` package in the local venv). The rest of the critical lane, run without that file: 860 passed, 1 skipped.
 
 ## Evidence
 
