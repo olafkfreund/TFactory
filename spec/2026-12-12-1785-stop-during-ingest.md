@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1785
 intent: intent/2026-12-12-1785-stop-during-ingest.md
 ---
@@ -18,10 +18,10 @@ Revised after plan review r1 (findings F1 to F6): the stop has a time limit, a s
   2. `task.cancel()`, then `await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)` (module constant, 30 seconds). The agent session's cleanup can hang, so the wait is bounded.
   3. If the task is done and `task.cancelled()` is false (the planner finished, or swallowed the cancel and returned), return `None` and write nothing: the status is the planner's own.
   4. Otherwise write one status patch through `_write_status_patch`: `status="planner_failed"`, `phase="stopped"`, `planner_error="stopped by request"`, `stopped_at=<now_iso()>`, and `stop_state`: `None` when the task is done, `"cancel_pending"` when the wait timed out.
-  5. Done: return `"stopped"`. Timed out: add a done-callback to the task that clears `stop_state` once the task ends, only if the status is still `planner_failed` with `phase == "stopped"`; return `"stopping"`.
+  5. Done: return `"stopped"`. Timed out: remember the task as a planner whose stop was accepted, add a done-callback to it that clears `stop_state` once the task ends, only if the status is still `planner_failed` with `phase == "stopped"`; return `"stopping"`.
 - The field is called `stop_state`, not `condition`: `condition` is already a keyword of `write_status_patch` (the guard callable).
 - `planner_failed` is an existing terminal status, so `write_status_patch` sends the CFactory completion event as for any failed planner, and no later stage starts: the cancelled `run_planner` never reaches `_advance_to_gen_functional`.
-- A planner that outlives the time limit and then finishes normally writes its own status over the stopped one. That attempt then counts as not stopped (D3), which is the truth.
+- An accepted stop stands (O2). From the 202 on, the remembered planner task records nothing and starts nothing: its status writes and its scheduling of the next stage (generate, or verify on a replan) are dropped. A plan it finishes later is discarded: the status stays stopped, and once the task has ended a re-ingest or a rerun is allowed as after any stop. Nothing is deleted for it; a rerun of a stopped attempt moves `test_plan.json` to `test_plan.stopped.json` before it schedules the planner (D4), so a new session that writes no plan cannot pass on the discarded one. Step 3 is unchanged: a planner that finishes with a plan inside the time limit was never accepted as stopped (the stop answers 404).
 - `run_planner` has no `except BaseException`, no `except CancelledError` and no `finally` that writes a status, so the cancellation unwinds without a competing status write (checked on `origin/dev` at `9e115658`).
 
 ### D2. The stop route (`apps/web-server/server/routes/execution.py`, `stop_task`)
@@ -48,6 +48,7 @@ Revised after plan review r1 (findings F1 to F6): the stop has a time limit, a s
 ### D4. A rerun clears the stop marks (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`)
 
 - `rerun_pipeline` pops `stopped_at` and `stop_state` next to `dismissed` and `dismissed_at`, so a rerun attempt carries no trace of an earlier stop.
+- When the attempt it replaces is stopped (`phase == "stopped"`), `rerun_pipeline` first renames `test_plan.json` to `test_plan.stopped.json`.
 
 ## Alternatives rejected
 
@@ -73,6 +74,7 @@ Revised after plan review r1 (findings F1 to F6): the stop has a time limit, a s
 
 - O1: route-level test with the real `run_planner` and only `_run_session_with_retry` replaced by a sleep: schedule the planner, call `stop_task`, assert the 200 body and that the task is cancelled. This is the red test: on `origin/dev` it fails with `HTTPException` 404.
 - O2: same test: `status.json` has `status == "planner_failed"`, `phase == "stopped"` and `stopped_at`, and `schedule_gen_functional` was not called.
+- O2 (accepted stop): a session stand-in that outlives the limit and then returns a valid plan: the status stays the stopped one, neither later stage is scheduled, a re-ingest is accepted, and a rerun leaves no `test_plan.json` for the new planner to pass on.
 - O1 (time limit): a session stand-in that ignores the first cancel, with the limit set low: the route answers 202 with `status: stopping`, the status carries `stop_state: cancel_pending`, and after a second cancel ends the task `stop_state` is cleared.
 - O3: unit test on `create_spec_ingest_workspace`: a workspace in the stopped status is replaced, its marker file is gone, `.replaced` is empty and nothing but the spec is under `specs/`. A git-backed case with a `source_branch`: after the replace `git worktree list` holds exactly one entry for the spec's worktree path.
 - O4: the existing `test_existing_spec_dir_raises` stays green and asserts the first workspace survives; a stopped workspace whose status moved on to `planning` (keeping `stopped_at`) is refused; one with `stop_state: cancel_pending` is refused; an unusable re-ingest of a stopped workspace raises `ValueError` and leaves it in place; a failed rename raises `FileExistsError`; `rerun_pipeline` removes `stopped_at` and `stop_state`.

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1785
 spec: spec/2026-12-12-1785-stop-during-ingest.md
 tiers:
@@ -37,7 +37,8 @@ TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1
     2. `task.cancel()`, then `await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)`.
     3. If the task is done and `task.cancelled()` is false, return `None` and write nothing.
     4. Otherwise `_write_status_patch(spec_dir, status="planner_failed", phase="stopped", planner_error="stopped by request", stopped_at=now_iso(), stop_state=None if done else "cancel_pending")`.
-    5. Done: return `"stopped"`. Timed out: add a done-callback that clears `stop_state` when the task ends, with a `condition` that the status is still `planner_failed` and `phase == "stopped"`; return `"stopping"`.
+    5. Done: return `"stopped"`. Timed out: add the task to `_STOP_ACCEPTED` (a `weakref.WeakSet`), add a done-callback that clears `stop_state` when the task ends, with a `condition` that the status is still `planner_failed` and `phase == "stopped"`; return `"stopping"`.
+  - An accepted stop stands: inside a task in `_STOP_ACCEPTED`, `_write_status_patch`, `_advance_to_gen_functional` and `_advance_to_evaluator` do nothing, so a plan that finishes after the 202 is discarded and a re-ingest or rerun is allowed once the task has ended. A rerun of a stopped attempt renames `test_plan.json` to `test_plan.stopped.json` first (D4), so the discarded file cannot pass as the new planner's.
   - The field is `stop_state`, not `condition`: `condition` is a keyword of `write_status_patch`.
   - `planner_failed` is an existing terminal status: the completion event goes to CFactory as for any failed planner, and no later stage starts. No new status value.
 - **D2 The stop route** (`apps/web-server/server/routes/execution.py`, `stop_task`, line 697).
@@ -52,7 +53,7 @@ TFactory, branch `fix/1785-stop-during-ingest` off `dev`. The PR says `Closes #1
   - Immediately before `spec_dir.mkdir(parents=True, exist_ok=True)` (line 882), when `replace_stopped`: create `spec_dir.parent.parent / ".replaced"`, `os.rename(spec_dir, <.replaced>/<spec_id>-<uuid4 hex>)`, then `shutil.rmtree(<that>, ignore_errors=True)`. An `OSError` from the rename becomes `FileExistsError` (409).
   - `.replaced` sits beside `specs`, so no listing or sweep (all walk `workspaces/<project>/specs/*`) sees a directory that is being deleted.
   - `_add_spec_worktree` prunes the worktree registry, clears a stale worktree at the path and force-fetches the per-spec ref, so the checkout needs nothing else.
-- **D4 A rerun clears the stop marks** (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`): pop `stopped_at` and `stop_state` beside `dismissed` and `dismissed_at`.
+- **D4 A rerun clears the stop marks** (`apps/backend/agents/handback/rerun.py`, `rerun_pipeline`): pop `stopped_at` and `stop_state` beside `dismissed` and `dismissed_at`. When the attempt it replaces is stopped (`phase == "stopped"`), first rename `test_plan.json` to `test_plan.stopped.json`.
 - **Not in this task:** stopping the generating, evaluating or triaging stages (they still answer 404); a new status value; more than one web-server replica; any CFactory change.
 
 ## Done when
@@ -145,7 +146,8 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - Diff review F-c (D3): after the rename the moved-aside workspace's status is read again; if it is no longer a stopped attempt it is renamed back and the re-ingest answers 409. The rename alone decides only within one process.
 - `origin/dev` was merged in (a11acccb) after TFactory#1788 changed `task_control.py`; the diff against `dev` in that file is still two hunks, both in `create_spec_ingest_workspace`.
 - `intent/` is not added to `files:`: TFactory has no scope check among the PR's checks or workflows, and the merged #1787 plan lists none either.
-- PR review r1, finding 1 (D1 step 5): after a 202 the done-callback rewrites the stopped status over any `planner_failed` the unwinding planner recorded, and clears `stop_state`. A plan that finishes after the time limit still writes `planned` and schedules Gen-Functional, as the spec's D1 says; that conflicts with O2 and is an open owner question on the PR.
+- PR review r1, finding 1 (D1 step 5): first fixed by rewriting the stopped status from the done-callback; then the owner question (a plan that finishes after the 202) was decided: an accepted stop stands (D1, spec amended to match O2). The guard covers both cases, so the callback only clears `stop_state` again.
+- Merge of `origin/dev` (#1798/#1803, #1660/#1831): `test_rerun_clears_stop_marks` now registers its project, because a rerun needs a base clone.
 - PR review r1, finding 2: `rerun_pipeline` raises `PlannerBusyError` while a planner of the spec is alive; `routes/tfactory_tasks.py`, `routes/handback.py` and the `task_rerun` tool refuse (files outside the plan's list).
 - PR review r1, finding 3 (D3): the moved-aside workspace is deleted only after the new one is written; a failed write renames it back.
 - PR review r1, finding 4 (D2): where `agents.planner` cannot be imported, stop answers 404.
@@ -160,6 +162,9 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - PM2: checked pre-merge on CFactory dev 162d3b4 with a scratch test that reuses the fixtures of CFactory's `tests/test_card_stage_actions.py` and answers the stop path with 202 → outcome `stopped`, entry `stopped`, 1 passed. The relay confirms on any 2xx whose body does not say `success: false`, so a 202 counts as a 200; nothing stays `stopping`. Accepted as is, no CFactory change. The one cost: a resume while the planner is still unwinding gets 409 from TFactory.
 - r1 fixes red: `pytest tests/test_stop_during_ingest.py tests/test_spec_ingest_workspace.py` on ce2ddc60 with the new tests: 4 failed (`test_planner_that_swallows_the_cancel_is_stopped`, `test_cancel_that_surfaces_as_another_error_is_still_a_stop`, `test_reingest_ignores_a_pending_mark_left_by_a_dead_process`, `test_reingest_puts_back_a_workspace_that_moved_on_during_the_rename`).
 - r1 fixes: after merging `origin/dev`, the stop, ingest, rerun, planner, MCP authz and three other ingest test files: 248 passed; ratchet PASSED; `ruff format --check` clean.
+- Late plan red: `pytest tests/test_stop_during_ingest.py -k arrives_after` before the guard: 2 failed (`planned` and `planned_empty` instead of the stopped status).
+- Late plan: stop, ingest, rerun, planner, MCP authz, the three other ingest test files and the three project-alias and task-scope web-server files, after the merge: 335 passed, 1 failed (`test_rerun_clears_stop_marks`, fixed by registering the project; `test_handback_rerun.py` then 26 passed); after the guard: stop, planner and MCP authz 151 passed; `ruff check apps/backend tests scripts` and `ruff format --check` clean.
+- Plan review of the amendment, finding 1 red: the `rerun` case of `arrives_after` with the plan-file assertions, 1 failed (`test_plan.json` still there); after the rename: stop, rerun, handback webhook, planner and MCP authz 223 passed; ruff clean.
 
 ## Review triage
 
@@ -180,3 +185,6 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - claude-diff r2 F1 the cancel_pending gate sees this process only; another replica could replace a workspace whose planner is still unwinding => rejected: multiple replicas are out of scope in this plan
 - claude-diff r2 F2 a failed rename-back after a concurrent recreate gives an unmapped 500 and leaves the workspace under .replaced => rejected: leaks nothing (walkers read specs/* only) and is recoverable by hand; cross-process only
 - claude-diff r2 F3 a stop that lands as the planner fails on its own replaces planner_error with "stopped by request" => rejected: matches the user's stop; the real error stays in the log
+- codex-plan amendment r1: 1 finding
+- codex-plan amendment r1 F1 a rerun after a discarded plan could validate the leftover test_plan.json => fixed (D4): a rerun of a stopped attempt renames it to test_plan.stopped.json first
+- codex-plan amendment r2: 0 findings
