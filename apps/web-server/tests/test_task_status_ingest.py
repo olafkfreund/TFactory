@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -222,3 +222,74 @@ def test_status_json_naming_another_task_is_not_returned(
     with patch.object(ex, "load_projects", return_value={"u": {}}):
         r = _status(ex, "demo-624d" if form == "bare" else "u:demo-624d")
     assert (r.is_running, r.phase) == (False, None)
+
+
+# -- #1660: aliases, and one resolution per request ----------------------------
+
+
+def _client(ex: ModuleType, access: Any) -> tuple[FastAPI, Any]:
+    app = FastAPI()
+    app.include_router(ex.router, prefix="/api/tasks")
+    app.dependency_overrides[ex.get_db] = lambda: None
+    return app, patch.object(ex, "require_task_access", return_value=access)
+
+
+def test_old_name_is_authorized_as_and_reads_the_renamed_project(
+    ex: ModuleType, tmp_path: Path, svc: MagicMock
+) -> None:
+    _spec(tmp_path, "uuid-1", "s1", status="generating", phase="mine")
+    access = AsyncMock()
+    app, patched = _client(ex, access)
+    registry = {"uuid-1": {"name": "new", "aliases": ["old"]}}
+    with patched, patch.object(ex, "load_projects", return_value=registry):
+        body = TestClient(app).get("/api/tasks/old:s1/status").json()
+    assert (body["phase"], body["task_id"]) == ("mine", "old:s1")
+    assert access.await_args is not None
+    assert access.await_args.args[0] == "uuid-1:s1"
+    svc.is_running.assert_called_once_with("uuid-1:s1")
+
+
+def test_shared_name_reads_neither_project(ex: ModuleType, tmp_path: Path) -> None:
+    _spec(tmp_path, "uuid-1", "s1", status="generating", phase="one")
+    _spec(tmp_path, "uuid-2", "s1", status="generating", phase="two")
+    app, patched = _client(ex, AsyncMock())
+    registry = {"uuid-1": {"name": "shared"}, "uuid-2": {"aliases": ["shared"]}}
+    with patched, patch.object(ex, "load_projects", return_value=registry):
+        assert (
+            TestClient(app).get("/api/tasks/shared:s1/status").json()["phase"] is None
+        )
+
+
+def test_removing_the_project_during_authorization_reads_no_other(
+    ex: ModuleType, tmp_path: Path
+) -> None:
+    _spec(tmp_path, "uuid-1", "s1", status="generating", phase="authorized")
+    _spec(tmp_path, "uuid-2", "s1", status="generating", phase="other")
+    registry: dict[str, Any] = {"uuid-1": {}, "uuid-2": {}}
+
+    async def access(*_a: Any) -> None:
+        del registry["uuid-1"]
+        registry["uuid-2"]["aliases"] = ["uuid-1"]
+
+    app, patched = _client(ex, access)
+    with patched, patch.object(ex, "load_projects", lambda: dict(registry)):
+        body = TestClient(app).get("/api/tasks/uuid-1:s1/status").json()
+    assert body["phase"] == "authorized"
+
+
+def test_old_name_reports_the_in_process_run(ex: ModuleType, svc: MagicMock) -> None:
+    svc.is_running.side_effect = lambda task_id: task_id == "uuid-1:s1"
+    app, patched = _client(ex, AsyncMock())
+    registry = {"uuid-1": {"name": "new", "aliases": ["old"]}}
+    with patched, patch.object(ex, "load_projects", return_value=registry):
+        assert TestClient(app).get("/api/tasks/old:s1/status").json()["is_running"]
+
+
+def test_status_reference_that_reads_two_ways_is_refused(
+    ex: ModuleType, tmp_path: Path
+) -> None:
+    _spec(tmp_path, "uuid-2", "west:run", status="generating", phase="other")
+    app, patched = _client(ex, AsyncMock())
+    registry = {"uuid-1": {"aliases": ["ops:west"]}, "uuid-2": {"aliases": ["ops"]}}
+    with patched, patch.object(ex, "load_projects", return_value=registry):
+        assert TestClient(app).get("/api/tasks/ops:west:run/status").status_code == 404

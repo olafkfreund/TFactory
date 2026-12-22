@@ -20,6 +20,10 @@ import pytest
 from tests.sdk_stub import SDK_INSTALLED
 
 _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
+# A new registration needs a UUID id (#1660).
+DEMO = "11111111-0000-4000-8000-000000000000"
+
+
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
@@ -532,13 +536,11 @@ async def test_handover_o1_worktree_source_json_planner_dir_and_drift(
     aifactory_root = handover_env["aifactory_root"]
     planner_calls = handover_env["planner_calls"]
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-o1")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-o1")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-o1",
             "branch": "feature/o1",
             "base_ref": "main",
@@ -547,7 +549,7 @@ async def test_handover_o1_worktree_source_json_planner_dir_and_drift(
     )
     assert not res.get("isError"), _tool_text(res)
 
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-o1"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "spec-o1"
     worktree = spec_dir / ".worktree"
     assert worktree.is_dir()
     assert _git(worktree, "rev-parse", "HEAD").stdout.strip() == shas["feature/o1"]
@@ -582,13 +584,11 @@ async def test_handover_o2_head_sha_matches_sha_at_handover(
     aifactory_root = handover_env["aifactory_root"]
     planner_calls = handover_env["planner_calls"]
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-o2")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-o2")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-o2",
             "branch": "feature/o2",
             "base_ref": "main",
@@ -598,7 +598,7 @@ async def test_handover_o2_head_sha_matches_sha_at_handover(
     assert not res.get("isError"), _tool_text(res)
     assert len(planner_calls) == 1
 
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-o2"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "spec-o2"
     src = json.loads((spec_dir / "context" / "source.json").read_text())
     scheduled_dir = planner_calls[0]["project_dir"]
     assert isinstance(scheduled_dir, Path)
@@ -628,15 +628,13 @@ async def test_handover_o3_concurrent_handovers_isolated_and_base_clone_untouche
     aifactory_root = handover_env["aifactory_root"]
     planner_calls = handover_env["planner_calls"]
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-1")
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-2")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-1")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-2")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
 
     r1 = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-1",
             "branch": "feature/first",
             "base_ref": "main",
@@ -645,7 +643,7 @@ async def test_handover_o3_concurrent_handovers_isolated_and_base_clone_untouche
     )
     r2 = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-2",
             "branch": "feature/second",
             "base_ref": "main",
@@ -655,8 +653,8 @@ async def test_handover_o3_concurrent_handovers_isolated_and_base_clone_untouche
     assert not r1.get("isError"), _tool_text(r1)
     assert not r2.get("isError"), _tool_text(r2)
 
-    wt1 = workspace / "workspaces" / "demo" / "specs" / "spec-1" / ".worktree"
-    wt2 = workspace / "workspaces" / "demo" / "specs" / "spec-2" / ".worktree"
+    wt1 = workspace / "workspaces" / DEMO / "specs" / "spec-1" / ".worktree"
+    wt2 = workspace / "workspaces" / DEMO / "specs" / "spec-2" / ".worktree"
     assert _git(wt1, "rev-parse", "HEAD").stdout.strip() == shas["feature/first"]
     assert _git(wt2, "rev-parse", "HEAD").stdout.strip() == shas["feature/second"]
     assert [c["project_dir"] for c in planner_calls] == [wt1, wt2]
@@ -678,13 +676,11 @@ async def test_handover_o4_missing_branch_fails_and_unwinds(
     aifactory_root = handover_env["aifactory_root"]
     planner_calls = handover_env["planner_calls"]
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-missing-branch")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-missing-branch")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-missing-branch",
             "branch": "feature/no-such-branch",
             "base_ref": "main",
@@ -693,7 +689,7 @@ async def test_handover_o4_missing_branch_fails_and_unwinds(
     )
     assert res.get("isError") is True
     assert "feature/no-such-branch" in _tool_text(res)
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-missing-branch"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "spec-missing-branch"
     assert not spec_dir.exists()
     assert planner_calls == []
 
@@ -717,13 +713,11 @@ async def test_handover_o4_worktree_warning_fails_and_unwinds(
         lambda *a, **kw: ("simulated worktree failure", ""),
     )
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-wt-err")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-wt-err")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-wt-err",
             "branch": "feature/wt-err",
             "base_ref": "main",
@@ -732,7 +726,7 @@ async def test_handover_o4_worktree_warning_fails_and_unwinds(
     )
     assert res.get("isError") is True
     assert "simulated worktree failure" in _tool_text(res)
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-wt-err"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "spec-wt-err"
     assert not spec_dir.exists()
     assert planner_calls == []
 
@@ -756,13 +750,11 @@ async def test_handover_o4_unimportable_snapshotter_fails_and_unwinds(
         None,
     )
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "spec-no-snap")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "spec-no-snap")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "spec-no-snap",
             "branch": "feature/no-snap",
             "base_ref": "main",
@@ -770,7 +762,7 @@ async def test_handover_o4_unimportable_snapshotter_fails_and_unwinds(
         }
     )
     assert res.get("isError") is True
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-no-snap"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "spec-no-snap"
     assert not spec_dir.exists()
     assert planner_calls == []
 
@@ -789,10 +781,8 @@ async def test_handover_unreadable_source_json_fails_and_unwinds(
     _init_repo_with_branches(repo, {"feature/x": ("mod.py", "ok = True\n")})
     tools = handover_env["tools"]
     planner_calls = handover_env["planner_calls"]
-    _scaffold_aifactory_spec(handover_env["aifactory_root"], "demo", "spec-x")
-    await tools["project_create"](
-        {"id": "demo", "name": "Demo", "root_path": str(repo)}
-    )
+    _scaffold_aifactory_spec(handover_env["aifactory_root"], DEMO, "spec-x")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": str(repo)})
 
     real_snapshot = tc.snapshot_aifactory_spec
 
@@ -807,13 +797,13 @@ async def test_handover_unreadable_source_json_fails_and_unwinds(
 
     monkeypatch.setattr(tc, "snapshot_aifactory_spec", faulty)
     args = {
-        "project_id": "demo",
+        "project_id": DEMO,
         "spec_id": "spec-x",
         "branch": "feature/x",
         "base_ref": "main",
         "confirm": True,
     }
-    spec_dir = handover_env["workspace"] / "workspaces" / "demo" / "specs" / "spec-x"
+    spec_dir = handover_env["workspace"] / "workspaces" / DEMO / "specs" / "spec-x"
 
     res = await tools["task_create_and_run"](args)
     assert res.get("isError") is True

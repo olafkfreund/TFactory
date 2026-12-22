@@ -2042,6 +2042,114 @@ async def test_packed_dispatch_records_where_the_workspace_went(
         assert ref["job_id"] == "proj:900"
 
 
+async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
+    tmp_path,
+    store,
+    monkeypatch,
+    fake_s3,
+    _fake_workspace_pack,  # noqa: F811 - fixture
+):
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
+    monkeypatch.delenv("JOB_ID", raising=False)
+    monkeypatch.setattr(vd, "_pack_workspace_for", _fake_workspace_pack)
+    sandbox = _FakeSandbox(data_root=str(tmp_path))
+    apply = _RecordingApply()
+    outbox = tmp_path / "outbox"
+    spec_rel = Path("workspaces/project-a/specs/spec-1")
+    spec = tmp_path / spec_rel
+    worktree = spec / ".worktree"
+    worktree.mkdir(parents=True)
+    (spec / "context").mkdir()
+    (spec / "context" / "source.json").write_text('{"correlation_key": "a#1"}')
+    (spec / "status.json").write_text('{"status": "planned"}')
+    job_id = gf._verify_job_id(spec)
+
+    async def attempt(number, status):
+        result = await vd.dispatch_verify_job(
+            job_id=job_id,
+            spec_dir=spec,
+            project_dir=worktree,
+            correlation_key="a#1",
+            sandbox=sandbox,
+            store=store,
+            apply_fn=apply,
+        )
+        assert result is not None
+        # Checked by the caller: what dispatch left of the last attempt's restore.
+        left = [
+            n
+            for n in (vw.RESTORED_SENTINEL, vw._RESTORE_ATTEMPTS)
+            if (spec / n).exists()
+        ]
+        env = {e["name"]: e.get("value") for e in _env_of(apply.calls[-1][1])}
+        assert env["TFACTORY_DISPATCH_ID"] == result.worker_ref["dispatch_id"]
+        monkeypatch.setenv("TFACTORY_DISPATCH_ID", env["TFACTORY_DISPATCH_ID"])
+        root = vw.restore_workspace(
+            uri=result.worker_ref["workspace_uri"],
+            root=str(tmp_path / f"job-{number}"),
+        )
+        job_spec = root / spec_rel
+        (job_spec / "status.json").write_text(
+            json.dumps(
+                {
+                    "status": status,
+                    "updated_at": f"2026-11-28T0{number}:00:00+00:00",
+                    "task_id": spec.name,
+                    "verdicts_count": 1,
+                    "accepted_count": 1,
+                }
+            )
+        )
+        vw.mark_pushed_back(job_spec, job_id)
+        vw.push_back_workspace(root=root, job_id=job_id, correlation_key="a#1")
+        await store.update_status(job_id, service_status=status, has_verdict=True)
+        return result.worker_ref, left
+
+    async def sweep():
+        return await vd.restore_packed_workspaces_once(
+            store, str(tmp_path), publish_completion=True
+        )
+
+    def event_id(ref):
+        name = f"/tfactory/verify-jobs/{job_id}/{ref['dispatch_id']}"
+        return str(uuid5(NAMESPACE_URL, name))
+
+    first, _ = await attempt(1, "triaged")
+    assert await sweep() == 1
+    queued = [e.id for e in ob.pending(outbox)]
+    assert len(queued) == 1
+    assert await sweep() == 0
+    assert [e.id for e in ob.pending(outbox)] == queued
+    (spec / vw._RESTORE_ATTEMPTS).write_text(
+        json.dumps({"job_id": job_id, "attempts": 20})
+    )
+
+    second, left = await attempt(2, "triager_failed")
+    assert left == []
+
+    sent = []
+
+    def refuse(envelope, **_):
+        sent.append(envelope["id"])
+        raise OSError("outbox volume unavailable")
+
+    with monkeypatch.context() as down:
+        down.setattr(vd.completion_outbox, "enqueue", refuse)
+        await sweep()
+    assert [e.id for e in ob.pending(outbox)] == queued
+    (pending,) = (tmp_path / vd._PACKED_COMPLETIONS / spec_rel).glob("*.json")
+    assert sent == [json.loads(pending.read_text())["event"]["id"]]
+
+    await sweep()
+    assert json.loads((spec / "status.json").read_text())["status"] == "triager_failed"
+    assert queued == [event_id(first)]
+    delivered = sorted(e.id for e in ob.pending(outbox))
+    assert event_id(first) != event_id(second)
+    assert delivered == sorted([event_id(first), event_id(second)])
+    assert sent == [event_id(second)]
+
+
 async def test_two_projects_with_the_same_slug_keep_both_packed_receipts(
     tmp_path,
     store,
@@ -2108,7 +2216,8 @@ async def test_two_projects_with_the_same_slug_keep_both_packed_receipts(
             == uri
         )
         await store.update_status(job_id, service_status="triaged", has_verdict=True)
-        events[str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))] = key
+        name = f"/tfactory/verify-jobs/{job_id}/{result.worker_ref['dispatch_id']}"
+        events[str(uuid5(NAMESPACE_URL, name))] = key
 
     assert len({manifest["metadata"]["name"] for _, manifest in apply.calls}) == 2
     assert len({job_id for job_id, _ in jobs}) == len(set(archives)) == len(events) == 2

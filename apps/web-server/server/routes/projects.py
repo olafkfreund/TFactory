@@ -7,6 +7,7 @@ Handles CRUD operations for projects (git repositories that Magestic AI manages)
 import json
 import logging
 import re
+import threading
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +24,9 @@ from server.error_ref import client_error
 from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
     ProjectAccessChecker,
+    contains_id,
     creator_org,
+    is_id_shaped,
     is_service_principal,
     require_project_role,
     visible_project_ids,
@@ -226,6 +229,65 @@ class Project(ProjectBase):
 # --------------------------------------------------------------------------
 
 
+# Held from load to save by every writer of a project name, with no await inside.
+# shortcut: one server process; use a file lock if the portal runs several.
+registry_lock = threading.Lock()
+
+NAME_TAKEN = "Project name is already taken"
+NAME_HOLDS_ID = "Project name must not contain a project id"
+
+
+def name_slug(value: str) -> str:
+    """The URL slug of a name; ``""`` when nothing usable is left."""
+    normalized = unicodedata.normalize("NFKD", value).lower()
+    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+
+
+def slug_key(value: str) -> str:
+    """What two names are compared by."""
+    return name_slug(value) or value
+
+
+def holds_id(value: str) -> bool:
+    """A name like this could equal the ``<name>-<id>`` link of another project."""
+    return contains_id(slug_key(value))
+
+
+def alias_slugs(records: dict[str, dict[str, Any]]) -> set[str]:
+    """Every old name in the registry; none of them is ever issued again."""
+    return {slug_key(a) for r in records.values() for a in r.get("aliases") or ()}
+
+
+def _record_name(record: dict[str, Any]) -> str:
+    return str(record.get("name") or Path(record.get("path") or "").name)
+
+
+def _rename(
+    records: dict[str, dict[str, Any]],
+    project_id: str,
+    old_name: str,
+    name: str | None,
+) -> None:
+    """Keep ``old_name`` as an alias; refuse a new name that is in use (#1660)."""
+    record = records[project_id]
+    new_name = name or _record_name(record)
+    if new_name != old_name:
+        if holds_id(new_name):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
+        others = {k: v for k, v in records.items() if k != project_id}
+        taken = alias_slugs(others) | {
+            slug_key(x) for k, v in others.items() for x in (k, _record_name(v))
+        }
+        if slug_key(new_name) in taken:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=NAME_TAKEN)
+        aliases = [*(record.get("aliases") or ()), old_name]
+        record["aliases"] = [
+            a for a in dict.fromkeys(aliases) if a != new_name and not is_id_shaped(a)
+        ]
+    if name:
+        record["name"] = name
+
+
 def get_projects_file() -> Path:
     """Get path to the projects data file."""
     settings = get_settings()
@@ -338,19 +400,13 @@ def project_to_response(
         default_settings.pop("githubToken", None)
 
     name = project_data.get("name", Path(project_data["path"]).name)
-    base_slug = (
-        re.sub(
-            r"^-+|-+$",
-            "",
-            re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", name).lower()),
-        )
-        or project_id
-    )
+    base_slug = name_slug(name) or project_id
     return {
         "id": project_id,
         "path": project_data["path"],
         "name": name,
         "slug": base_slug,
+        "aliases": project_data.get("aliases") or [],
         "repoLabel": repo_label(project_data.get("clonedFrom")),
         "createdAt": project_data.get("created_at", datetime.now().isoformat()),
         "updatedAt": project_data.get("updated_at", datetime.now().isoformat()),
@@ -655,6 +711,50 @@ async def add_project(
     return await create_project(project, org_id)
 
 
+def _register(
+    project: ProjectCreate, project_path: Path, org_id: str | None
+) -> tuple[str, dict[str, Any]]:
+    """Check and write a new record; the caller holds ``registry_lock``."""
+    # Check if already registered
+    projects = load_projects()
+    for pid, pdata in projects.items():
+        if pdata["path"] == str(project_path.resolve()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Project already registered",
+            )
+
+    name = project.name or (
+        repo_basename(project.gitUrl) if project.gitUrl else project_path.name
+    )
+    if holds_id(name):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
+    if slug_key(name) in alias_slugs(projects):
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=NAME_TAKEN)
+
+    # Create project entry
+    project_id = str(uuid4())
+    now = datetime.now().isoformat()
+    project_data = {
+        "path": str(project_path.resolve()),
+        "name": name,
+        "created_at": now,
+        "updated_at": now,
+        **({"org_id": org_id} if org_id else {}),
+    }
+    # Clone-mode (#82 PR-A) — persist the source URL + branch so the
+    # Auto-Fix pull-on-poll hook (PR-B) can fast-forward the workspace
+    # before each poll cycle. Local-mode projects don't carry these.
+    if project.gitUrl:
+        project_data["clonedFrom"] = project.gitUrl
+        if project.branch:
+            project_data["clonedBranch"] = project.branch
+
+    projects[project_id] = project_data
+    save_projects(projects)
+    return project_id, project_data
+
+
 async def create_project(
     project: ProjectCreate, org_id: str | None = None
 ) -> dict[str, Any]:
@@ -732,36 +832,8 @@ async def create_project(
                 detail=f"Path is not a directory: {project.path}",
             )
 
-    # Check if already registered
-    projects = load_projects()
-    for pid, pdata in projects.items():
-        if pdata["path"] == str(project_path.resolve()):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Project already registered",
-            )
-
-    # Create project entry
-    project_id = str(uuid4())
-    now = datetime.now().isoformat()
-    project_data = {
-        "path": str(project_path.resolve()),
-        "name": project.name
-        or (repo_basename(project.gitUrl) if project.gitUrl else project_path.name),
-        "created_at": now,
-        "updated_at": now,
-        **({"org_id": org_id} if org_id else {}),
-    }
-    # Clone-mode (#82 PR-A) — persist the source URL + branch so the
-    # Auto-Fix pull-on-poll hook (PR-B) can fast-forward the workspace
-    # before each poll cycle. Local-mode projects don't carry these.
-    if project.gitUrl:
-        project_data["clonedFrom"] = project.gitUrl
-        if project.branch:
-            project_data["clonedBranch"] = project.branch
-
-    projects[project_id] = project_data
-    save_projects(projects)
+    with registry_lock:
+        project_id, project_data = _register(project, project_path, org_id)
 
     response = project_to_response(project_id, project_data)
     if created_directory:
@@ -800,38 +872,39 @@ async def update_project(
     request: Request = None,  # type: ignore[assignment]
 ):
     """Update a project's metadata."""
-    projects = load_projects()
-    if project_id not in projects:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found",
-        )
-
-    # Update fields
-    project_data = projects[project_id]
-    if project.path:
-        principal = getattr(getattr(request, "state", None), "user", None)
-        checked = (
-            project.path
-            if is_service_principal(principal)
-            else allowed_project_path(project.path)
-        )
-        project_path = Path(checked)
-        _check_claim(project_path, project_data.get("org_id"), project_id)
-        if not project_path.exists():
+    with registry_lock:
+        projects = load_projects()
+        if project_id not in projects:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Path does not exist: {project.path}",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Project not found",
             )
-        project_data["path"] = str(project_path.resolve())
 
-    if project.name:
-        project_data["name"] = project.name
+        # Update fields
+        project_data = projects[project_id]
+        old_name = _record_name(project_data)
+        if project.path:
+            principal = getattr(getattr(request, "state", None), "user", None)
+            checked = (
+                project.path
+                if is_service_principal(principal)
+                else allowed_project_path(project.path)
+            )
+            project_path = Path(checked)
+            _check_claim(project_path, project_data.get("org_id"), project_id)
+            if not project_path.exists():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Path does not exist: {project.path}",
+                )
+            project_data["path"] = str(project_path.resolve())
 
-    project_data["updated_at"] = datetime.now().isoformat()
+        _rename(projects, project_id, old_name, project.name)
 
-    projects[project_id] = project_data
-    save_projects(projects)
+        project_data["updated_at"] = datetime.now().isoformat()
+
+        projects[project_id] = project_data
+        save_projects(projects)
 
     return project_to_response(project_id, project_data)
 
