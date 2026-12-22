@@ -353,6 +353,9 @@ or secret changes.
   The scp form is unchanged; git sends its `%` literally.
 - Fifth diff review fixes: the fix advance refuses a `source.json` that is not
   a readable JSON object before it moves the checkout, not only afterwards.
+- TFactory#1830 (agent credential policy) reached `dev` after the fifth diff
+  review fixes and was merged in. `tests/test_ci_native_lane.py` conflicted
+  where both sides add tests; both are kept. It reads no `context/source.json`.
 
 ## Evidence
 
@@ -407,6 +410,11 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
   slow"` 7621 passed, the same 2 host failures. `pytest apps/web-server/tests`
   598 passed, 21 failures, the same set as the fourth round. `ruff check`,
   `ruff format --check`, the ratchet and the schema drift check pass.
+- After merging `dev` with #1830: `pytest tests -q -n 6 -m "not slow"` 7632
+  passed, 2 host failures, and the two `TestGitCommitValidator` cases that scan
+  the staged merge, which passed once it was committed. `apps/web-server/tests`
+  598 passed, the same 21 failures; ruff, format, the ratchet and the schema
+  drift check pass.
 
 ## Review triage
 
