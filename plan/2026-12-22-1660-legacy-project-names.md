@@ -41,6 +41,7 @@ Decisions, from the approved spec:
   (`routes/project_authz.py:313-325`) already reads it. Handback and the MCP
   router need no change.
 - References are refused, not guessed (spec section 2a, step 4).
+- An old name is never issued again (spec section 2b, steps 1 and 4).
 - The production record is renamed once, by hand, after release, with a
   separate owner OK. That is not part of the PR.
 - Task routes that take only `<project id>:<spec>` (`resolve_task_project`)
@@ -52,13 +53,14 @@ check); renaming at startup (unattended, the owner approves the rename);
 changing AIFactory (another release, old links still break); making `path`
 optional on `PUT`; relying on browser slug reservations.
 
-Accepted risks: a later registration can still take either name, which makes
-that reference refused until a rename removes the clash; a 409 tells a project
-admin that a name is taken, and a refused ingest tells a registering caller
-that a name is shared, without an id or owner; a sender using its own UUID for
-an unregistered project gets no alias; the `db` project backend is not covered
-(these routes refuse it, and `services/project_migration.py:131-141` drops
-`aliases`); there is no lock on the registry file, as today.
+Accepted risks (owner): clashes already in the data, and reuse of a removed
+project's old name, including a browser that sees only one of two clashing
+projects opening it from the old link. Also: a 409 or a refused ingest tells a
+caller that a name is taken, without an id or owner; a sender using its own
+UUID for an unregistered project gets no alias; the `db` project backend is not
+covered (these routes refuse it, and `services/project_migration.py:131-141`
+drops `aliases`); the registry lock is per process (one server process), and
+writers that change no name do not take it.
 
 ## Done when
 
@@ -89,18 +91,28 @@ use its helpers. Line numbers are at
      of lines 828-829 (a helper keeps the ruff complexity ratchet quiet):
      - `old_name = project_data.get("name", Path(project_data["path"]).name)`,
        read **before** the path block at lines 812-826 changes `path`.
-     - If `project.name` is empty or equals `old_name`: behave as today.
+     - `new_name = project.name or project_data.get("name") or
+       Path(<new path>).name`, so a path change that renames an unnamed record
+       is checked too. If it equals `old_name`: behave as today.
      - Raise 400 if the new name is id-shaped (step 4). Do not add an
        id-shaped old name to `aliases`.
      - Compare `_slug(x) or x`. Raise 409 if the new name matches the id, the
        name (or path basename when unnamed) or any alias of **another**
-       project, in any org. Detail names no other project.
+       project, in any org. Detail is "Project name is already taken".
      - `aliases` = existing aliases plus `old_name`, without duplicates, minus
        the new name (so renaming back works). Set `name`.
    - The 409 is raised before `save_projects`, so the file is unchanged. Add no
      `await` between `load_projects` and `save_projects`.
-   - `add_project` (lines 744-753) raises 400 when the final name is id-shaped,
-     before anything is saved.
+   - `create_project` (lines 723-764) raises 400 when the final name is
+     id-shaped and 409 "Project name is already taken" when its slug is any
+     project's alias slug, before anything is saved.
+   - Add `registry_lock` (a module `threading.Lock`) and hold it from
+     `load_projects` to `save_projects` in `create_project` and
+     `update_project` (and in step 4's ingest registration). No `await` inside.
+   - Tests: registering an old name (also a slug-only match) is 409 and leaves
+     the file unchanged; a path-only `PUT` that would give an unnamed record
+     another's old name is 409; each writer holds `registry_lock` while it
+     saves (the fake `save_projects` asserts `registry_lock.locked()`).
    - Tests in the new `apps/web-server/tests/test_project_rename_aliases.py`,
      against a real file (monkeypatch `projects.get_projects_file` to return
      `tmp_path / "projects.json"`, and `projects.is_service_principal` to
@@ -176,8 +188,13 @@ use its helpers. Line numbers are at
      - `projectSlugs`: a base slug that another project lists as an alias, and
        that has no reservation yet, is stored as `null` (as a duplicate is), so
        `App.tsx:135` cannot reserve it just by loading the list;
-     - `isBareSlugChooser`: true when two projects currently share the slug, or
-       the reservation is `null` and `projectsForBareSlug` is not empty;
+     - `isBareSlugChooser`: true when two or more projects have the ref as
+       their **current** slug (alias matches do not count), or the reservation
+       is `null` and `projectsForBareSlug` is not empty. A reservation for a
+       project id is therefore never overridden by an alias;
+     - `projectSlugs` never hands out a generated or base slug that is
+       UUID-shaped or that another project lists as an alias: it moves on to the
+       next suffix, so every issued link opens its own project;
      - `findProjectByRef` calls `projectSlugs` before `isBareSlugChooser`.
    - `lib/__tests__/project-route.test.ts`: the old slug finds the project with
      empty `localStorage`; two projects sharing the alias give `undefined` with
@@ -185,7 +202,10 @@ use its helpers. Line numbers are at
      opens neither with empty `localStorage`, also after `projectSlugs` ran
      first, and the chooser lists both; with the slug reserved for A before B
      appears, it opens A, and nothing once A is gone; a removed UUID listed as
-     an alias opens nothing.
+     an alias opens nothing; with A's alias equal to `demo-<B id>` (B's
+     generated slug) that link still opens A after `projectSlugs` ran; a project
+     named like a removed UUID gets a suffixed slug that opens it, and the bare
+     UUID opens nothing.
    → verify by `npx vitest run src/lib/__tests__/project-route.test.ts` in
    `apps/frontend-web`
    Deps: 1
@@ -201,11 +221,17 @@ use its helpers. Line numbers are at
    - `routes/specs.py`: at lines 452-453, raise 404 "Project not found" when
      `project_matches` returns more than one, before the role check, clone,
      registration or workspace. In `_clone_and_register_project` (lines
-     260-297) raise 400 for an id-shaped name and store no id-shaped alias.
+     260-297), after the clone and under `registry_lock`: raise 400 for an
+     id-shaped name; if the name's slug is any project's alias slug, take the
+     first `<name>-2`, `-3`, ... that no id, name or alias uses; store no alias
+     that is id-shaped or whose slug is any project's alias slug.
    - `routes/tfactory_tasks.py` (lines 143-151, 356-366, 735-752): pass the
      whole registry to `resolve_project_id`; keep the `not in visible` 404, so
      ambiguous, hidden and unknown answer the same.
    - Tests in `test_project_rename_aliases.py`:
+     - ingest of a fork whose repository name is another project's old name
+       registers `<name>-2`, holds `registry_lock` while saving, and the old
+       name still resolves to the original project;
      - A is absent before the request and B lists A's UUID as an alias: the
        resolver gives nothing, `<A>:<spec>` status returns nothing of B's, and
        ingest with `no_register=True` is 404;
@@ -224,7 +250,7 @@ use its helpers. Line numbers are at
 
 ## Post-merge
 
-1. Wait for a release containing steps 1-3 to be deployed, and get a separate
+1. Wait for a release containing steps 1-4 to be deployed, and get a separate
    owner OK for the production rename. The owner says who types the commands.
 2. Runbook. Target: deployment `tfactory`, namespace `factory`; registry
    `/home/nonroot/.tfactory/projects.json` on PVC `tfactory-data`. Every
@@ -325,8 +351,8 @@ None yet.
 - codex r3 F3 [blocker] some task routes narrow the registry before resolving a reference, so an ambiguous one can look unique => fixed (spec 2a.3, step 4)
 - codex r3 F4 [blocker] spec ingest does not stop on an ambiguous reference before its registration fallback => fixed (spec 2a.4, step 4)
 - codex r4: 5 findings (NOT READY; the plan stays draft pending an owner decision on F1)
-- codex r4 F1 [blocker] the browser only sees the visible projects, so it cannot tell that an old link is contested => open, confirmed (cause: plan and spec 2a.2)
-- codex r4 F2 [blocker] the chooser would override an existing reservation => refuted: the chooser rule counts only projects that currently share the slug; wording to be made explicit
-- codex r4 F3 [blocker] a generated link can equal another project's old name => open, confirmed, needs an unusual name (cause: plan)
-- codex r4 F4 [blocker] an existing id-shaped name can give a link the new reader refuses => open, confirmed (cause: plan)
-- codex r4 F5 the release named for the production rename omits step 4 => open, wording
+- codex r4 F1 [blocker] the browser only sees the visible projects, so it cannot tell that an old link is contested => fixed (owner chose never to issue an old name again: spec 2b; existing clashes accepted)
+- codex r4 F2 [blocker] the chooser would override an existing reservation => refuted: the chooser rule counts only projects that currently share the slug; wording made explicit (step 3)
+- codex r4 F3 [blocker] a generated link can equal another project's old name => fixed (step 3)
+- codex r4 F4 [blocker] an existing id-shaped name can give a link the new reader refuses => fixed (step 3)
+- codex r4 F5 the release named for the production rename omits step 4 => fixed (Post-merge 1)
