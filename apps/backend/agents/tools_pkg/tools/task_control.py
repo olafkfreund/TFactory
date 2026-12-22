@@ -674,9 +674,18 @@ def _clear_worktree_path(
     The unlock and the double force also drop an entry that a process killed
     during ``git worktree add`` left locked ("initializing"); a plain
     ``remove --force`` and ``prune`` both skip it (#1788)."""
+    if path.is_symlink():
+        # Before git: ``worktree remove`` follows a link and deletes its target.
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        if path.is_symlink():
+            return
     git("worktree", "unlock", str(path))
     git("worktree", "remove", "-f", "-f", str(path))
-    if path.exists():
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)  # rmtree skips files and links (#1808)
+    elif path.exists():
         shutil.rmtree(path, ignore_errors=True)
 
 
@@ -703,12 +712,14 @@ def _swap_in_staged(
     _clear_worktree_path(git, worktree)
     if worktree.exists():
         # A partial delete (read-only cache dirs): park the residue so the path
-        # is never a gutted directory, and drop its registry entry.
+        # is never a gutted directory.
         try:
             _park_residue(worktree)
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
-        git("worktree", "prune")
+    # Drop the old tree's registry entry when its directory is gone but git
+    # refused the remove: the move rejects a path git still lists (#1802).
+    git("worktree", "prune")
     move = git("worktree", "move", str(staged), str(worktree))
     if move.returncode != 0:
         return f"git worktree move for {branch} failed: {move.stderr.strip()[:200]}"
@@ -1217,6 +1228,44 @@ def create_spec_ingest_workspace(
     }
 
 
+def _setup_error(exc: Exception) -> str:
+    """A SnapshotError keeps its own message; an I/O or JSON fault is named (#1789)."""
+    if isinstance(exc, SnapshotError):
+        return str(exc)
+    return f"handover setup failed: {type(exc).__name__}: {exc}"
+
+
+def _rollback_handover(spec_dir: Path, root_path: str, spec_id: str) -> None:
+    """Remove a half-made handover workspace (#1789). Best-effort.
+
+    A worktree this attempt added is unregistered and its per-spec ref deleted.
+    """
+    worktree = spec_dir / ".worktree"
+    if not (worktree / ".git").exists():
+        shutil.rmtree(spec_dir, ignore_errors=True)
+        return
+    base_clone = Path(root_path).expanduser()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    for args in (
+        ("worktree", "remove", "--force", str(worktree)),
+        ("update-ref", "-d", f"refs/tfactory/specs/{spec_id}"),
+    ):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed argv; spec_id is a spec dir name
+                ["git", "-C", str(base_clone), *args],  # noqa: S607 - git from PATH
+                check=False,
+                capture_output=True,
+                timeout=60,
+                cwd=str(base_clone),
+                env=env,
+            )
+    shutil.rmtree(spec_dir, ignore_errors=True)
+
+
 def _pin_handover_worktree(
     spec_dir: Path,
     project_entry: dict[str, Any],
@@ -1416,12 +1465,12 @@ def create_task_control_tools() -> list:
                     spec_id,
                     snap.sha_at_handover,
                 )
-            except SnapshotError as exc:
-                setup_err = str(exc)
+            except (SnapshotError, OSError, ValueError, TypeError) as exc:
+                setup_err = _setup_error(exc)
 
         if setup_err is not None:
             # Roll back the partial workspace so the user can fix and retry.
-            shutil.rmtree(spec_dir, ignore_errors=True)
+            _rollback_handover(spec_dir, project_entry.get("root_path", "."), spec_id)
             return _format_error(setup_err)
 
         # task.md — agent-readable handover payload

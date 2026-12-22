@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -772,3 +773,59 @@ async def test_handover_o4_unimportable_snapshotter_fails_and_unwinds(
     spec_dir = workspace / "workspaces" / "demo" / "specs" / "spec-no-snap"
     assert not spec_dir.exists()
     assert planner_calls == []
+
+
+@_requires_sdk
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["corrupt", "missing"])
+async def test_handover_unreadable_source_json_fails_and_unwinds(
+    tmp_path: Path, handover_env: dict, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """#1789: an unreadable context/source.json after the pin is an error result,
+    and the spec dir, the registered worktree and the per-spec ref are unwound."""
+    import agents.tools_pkg.tools.task_control as tc
+
+    repo = tmp_path / "sut-repo"
+    _init_repo_with_branches(repo, {"feature/x": ("mod.py", "ok = True\n")})
+    tools = handover_env["tools"]
+    planner_calls = handover_env["planner_calls"]
+    _scaffold_aifactory_spec(handover_env["aifactory_root"], "demo", "spec-x")
+    await tools["project_create"](
+        {"id": "demo", "name": "Demo", "root_path": str(repo)}
+    )
+
+    real_snapshot = tc.snapshot_aifactory_spec
+
+    def faulty(**kwargs: Any) -> Any:
+        snap = real_snapshot(**kwargs)
+        source = Path(kwargs["dest_spec_dir"]) / "context" / "source.json"
+        if fault == "corrupt":
+            source.write_text("{", encoding="utf-8")
+        else:
+            source.unlink()
+        return snap
+
+    monkeypatch.setattr(tc, "snapshot_aifactory_spec", faulty)
+    args = {
+        "project_id": "demo",
+        "spec_id": "spec-x",
+        "branch": "feature/x",
+        "base_ref": "main",
+        "confirm": True,
+    }
+    spec_dir = handover_env["workspace"] / "workspaces" / "demo" / "specs" / "spec-x"
+
+    res = await tools["task_create_and_run"](args)
+    assert res.get("isError") is True
+    assert "handover setup failed" in _tool_text(res)
+    assert not spec_dir.exists()
+    worktrees = _git(repo, "worktree", "list", "--porcelain").stdout
+    assert str(spec_dir.resolve()) not in worktrees
+    ref = _git(repo, "rev-parse", "--verify", "refs/tfactory/specs/spec-x")
+    assert ref.returncode != 0
+    assert planner_calls == []
+
+    monkeypatch.setattr(tc, "snapshot_aifactory_spec", real_snapshot)
+    retry = await tools["task_create_and_run"](args)
+    assert not retry.get("isError"), _tool_text(retry)
+    assert (spec_dir / ".worktree").is_dir()
