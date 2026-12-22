@@ -360,7 +360,7 @@ Tools exposed over stdio to Claude Code via
 | `task_status` | Read lifecycle state | read-only |
 | `task_list` | List tasks; filter by project / status | read-only |
 | `project_list` | List registered AIFactory projects | read-only |
-| `project_create` | Register an AIFactory project | append to projects.json |
+| `project_create` | Register an AIFactory project (`id` is its UUID) | append to projects.json |
 | `report_get` | Fetch report md / json | read-only |
 | `task_rerun` | Re-execute one lane (functional only at MVP) | bump rerun_count + reset lane state |
 

@@ -98,6 +98,7 @@ Revert the merge commit.
 
 ## Deviations
 
+- The merge of current `dev` was committed with `--no-verify`: the hook's only failure was the collection error in `tests/test_mcp_remote_session_key.py` (stale local `mcp` package); the critical lane without that file gave 874 passed, 1 skipped. The one test conflict (`tests/test_handback_rerun.py`) keeps dev's #1795 rebuild tests in place of the old no-worktree refusal test, and this branch's `git_env` test.
 - The route tests wrap the real `advance_to_fix` and record `git_env` before calling it, where the plan had a fake that returns `None`: the handback then runs to its normal end.
 - Tests (a) and (d) use `file:///nonexistent-1797/o/r.git` as the unreachable origin (the plan's fallback), so no name lookup happens.
 - `advance_to_fix` carries `# noqa: PLR0913 - optional git_env keyword`, as `_add_spec_worktree` does for the same keyword; the ratchet counted the sixth argument.

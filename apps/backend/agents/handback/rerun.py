@@ -42,8 +42,29 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _project_root(project_id: str, root: Path | None = None) -> Path:
-    """The AIFactory project's checkout path, from projects.json (``.`` if absent)."""
+class NoBaseCloneError(RuntimeError):
+    """A spec has no worktree of its own and its project has no base clone."""
+
+    def __init__(self, project_id: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = _no_base_clone(project_id)
+        super().__init__(self.reason)
+
+
+def _no_base_clone(project_id: str) -> str:
+    return (
+        f"no base clone for project {project_id!r}: projects.json is unreadable, "
+        "does not list it, or lists it without a path"
+    )
+
+
+def _project_root(project_id: str, root: Path | None = None) -> Path | None:
+    """The AIFactory project's checkout path, from projects.json.
+
+    ``None`` when the registry is unreadable, does not list the project, or
+    lists it without a path: the server's own directory is never a base clone
+    (#1798).
+    """
     # Shared reader, not a second one: this used to assume the
     # ``{"projects": [...]}`` envelope and so resolved EVERY project to "."
     # against the map-shaped file the web-server writes — silently running the
@@ -56,11 +77,12 @@ def _project_root(project_id: str, root: Path | None = None) -> Path:
     try:
         data = _load_projects(_workspace_root(root))
     except ProjectsFileError:
-        return Path()
+        return None
     for p in data["projects"]:
         if p.get("id") == project_id:
-            return Path(p.get("root_path") or ".").expanduser()
-    return Path(".")
+            root_path = p.get("root_path")
+            return Path(root_path).expanduser() if root_path else None
+    return None
 
 
 def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) -> Path:
@@ -76,7 +98,10 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
-    return _project_root(project_id, root)
+    base = _project_root(project_id, root)
+    if base is None:
+        raise NoBaseCloneError(project_id)
+    return base
 
 
 def _git_head(worktree: Path) -> str:
@@ -127,15 +152,16 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     credential for fetching the commit from a private repository (#1797).
 
     Returns ``None`` on success or a short failure reason string. Never touches
-    the shared project clone's checkout; refuses immediately when the spec has
-    no per-spec ``.worktree`` directory.
+    the shared project clone's checkout; a missing ``.worktree`` (startup GC,
+    #1795) is rebuilt on the fixer commit.
     """
-    worktree = spec_dir / ".worktree"
-    if not worktree.is_dir():
-        return "no per-spec worktree to move"
+    from agents.handback.send import _tested_sha  # noqa: PLC0415
 
-    old = _git_head(worktree)
+    worktree = spec_dir / ".worktree"
+    old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
     base_clone = _project_root(project_id, root)
+    if base_clone is None:
+        return _no_base_clone(project_id)
 
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
         _add_spec_worktree,
@@ -161,7 +187,7 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     _update_json_file(spec_dir / "context" / "source.json", source_updates)
     _update_json_file(
         spec_dir / "status.json",
-        {"fix_shas": {"from": old, "to": head_sha}},
+        {"fix_shas": {"from": old or None, "to": head_sha}},
     )
     return None
 
@@ -175,7 +201,9 @@ def rerun_pipeline(
 ) -> dict[str, Any]:
     """Reset a task's lane + status to pending and re-fire the Planner.
 
-    Raises ``FileNotFoundError`` if the task has no ``status.json``. Returns a
+    Raises ``FileNotFoundError`` if the task has no ``status.json``, and
+    ``NoBaseCloneError`` before anything is written when the spec has no
+    worktree and its project has no base clone. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
@@ -185,6 +213,7 @@ def rerun_pipeline(
     status_file = spec_dir / "status.json"
     if not status_file.exists():
         raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
+    project_dir = _rerun_sut_dir(spec_dir, project_id, root)
     status = json.loads(status_file.read_text())
 
     rerun_count = int(status.get("rerun_count", 0)) + 1
@@ -207,7 +236,7 @@ def rerun_pipeline(
 
         task = schedule_planner(
             spec_dir=spec_dir,
-            project_dir=_rerun_sut_dir(spec_dir, project_id, root),
+            project_dir=project_dir,
             mode="initial",
         )
         planner_scheduled = task is not None

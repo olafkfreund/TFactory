@@ -257,6 +257,9 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     "GITHUB_TOKEN",
     "GITHUB_MODELS_DEFAULT",
     "QA_LLM_PROVIDER",
+    # #1649 — CI-native lane opt-in and poll timeout; not secrets.
+    "TFACTORY_CI_NATIVE_LANE",
+    "TFACTORY_CI_NATIVE_TIMEOUT_S",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
@@ -608,6 +611,7 @@ class VerifyJobConfig:
     service_account: str = "tfactory-sandbox"
     nix_store_pvc: str | None = None
     correlation_key: str | int | None = None
+    dispatch_id: str | None = None
     database_url_env: str = "DATABASE_URL"
     mount: str = "/work"
     timeout: int = 3600
@@ -805,6 +809,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         env.append({"name": "PYTHONPATH", "value": _pythonpath_for(cfg.backend_path)})
     if cfg.correlation_key is not None:
         env.append({"name": "CORRELATION_KEY", "value": str(cfg.correlation_key)})
+    if cfg.dispatch_id:
+        env.append({"name": "TFACTORY_DISPATCH_ID", "value": cfg.dispatch_id})
     # WORKSPACE_URI is set by the sandbox builder; this says where to unpack it.
     # The pipeline needs both, because the --spec/--project arguments are absolute
     # paths under the mount, not relative to some implied cwd (#1159).
@@ -1060,6 +1066,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # image (it imports the backend); only the lanes it spawns nix-develop.
         nix_develop=False,
         workspace_uri=workspace_uri,
+        dispatch_id=str(worker_ref["dispatch_id"]),
     )
     manifest = build_verify_job_manifest(cfg)
     _log.info(
@@ -1449,11 +1456,17 @@ def _record_spec_worker_ref(
     *,
     expected: dict[str, Any] | None | EllipsisType = ...,
 ) -> None:
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+
     path = spec_dir / SPEC_WORKER_REF_FILE
     with worker_ref_lock(spec_dir):
         if expected is not ... and _read_spec_worker_ref(path) != expected:
             raise ValueError("workspace ownership changed during registration")
         write_json_atomic(path, worker_ref)
+        # A dispatch_id marks a new attempt, and only dispatch writes refs.
+        if "dispatch_id" in worker_ref:
+            for name in (vw.RESTORED_SENTINEL, vw._RESTORE_ATTEMPTS):
+                (spec_dir / name).unlink(missing_ok=True)
 
 
 # ── Reconcile + reap (control plane, by polling Postgres) ────────────────────
@@ -1864,9 +1877,16 @@ def _restore_current_packed_spec(
     from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
     job_id = ref["job_id"]
-    event_id = str(uuid5(NAMESPACE_URL, f"/tfactory/verify-jobs/{job_id}"))
+    name = f"/tfactory/verify-jobs/{job_id}"
+    # The pending file is named by job alone, so one written before #1823 is found.
+    pending_id = str(uuid5(NAMESPACE_URL, name))
+    event_id = pending_id
+    if dispatch_id := ref.get("dispatch_id"):
+        event_id = str(uuid5(NAMESPACE_URL, f"{name}/{dispatch_id}"))
     root = Path(data_root)
-    retry = root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{event_id}.json"
+    retry = (
+        root / _PACKED_COMPLETIONS / spec_dir.relative_to(root) / f"{pending_id}.json"
+    )
     if retry.exists():
         return None  # evidence was copied; the publication sweep owns the retry
     return vw.restore_spec_from_workspace(
@@ -1880,6 +1900,7 @@ def _restore_current_packed_spec(
         stage_completion=partial(
             _stage_packed_completion,
             retry=retry,
+            event_id=event_id,
             ref=ref,
             job_id=job_id,
             job_succeeded=job_succeeded,
@@ -1895,6 +1916,7 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     copied: int,
     *,
     retry: Path,
+    event_id: str,
     ref: dict[str, Any],
     job_id: str,
     job_succeeded: bool,
@@ -1902,7 +1924,7 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
-        src, status, event_id=retry.stem, job_succeeded=job_succeeded
+        src, status, event_id=event_id, job_succeeded=job_succeeded
     )
     if envelope is None:
         return None
