@@ -59,7 +59,7 @@ identity.
   ingest from the values in memory, never by re-reading the file. A failed
   write fails the ingest.
 - **D2. Identity keys.** `provider`, `repo_slug`, `repo`, `branch`,
-  `source_branch`, `source_sha`, `sha`, `aifactory.project_id`,
+  `source_branch`, `source_sha`, `source_ref`, `sha`, `aifactory.project_id`,
   `aifactory.spec_id`, `aifactory.task_id`, `aifactory.api_url`, plus
   `origin`: the normalised `host/path` of the clone URL (from the registered
   clone URL, else the base clone's push remote; user info dropped; the host
@@ -85,7 +85,9 @@ identity.
   answer 409; the handback sender (pipeline and CLI) and the revert request do
   not send; dispatch submits no Job. A push-target mismatch found by the git
   writer fails the Triager the same way, with field `origin`, before any comment
-  or status. Nothing is deleted or repaired.
+  or status. The Triager checks again right before its first outward action.
+  A packed restore that brings back a disagreeing file marks the spec failed
+  whether or not completion is published. Nothing is deleted or repaired.
 - **D6. Verify Job.** Dispatch puts the record (or `null`) in the Job env
   `TFACTORY_SOURCE_IDENTITY`, bound to project and spec id. When that variable
   or `WORKSPACE_URI` is set, no record file is read. `null` means confirmed
@@ -110,6 +112,10 @@ identity.
   `attach_pr` posts only to a `repo_slug` the request itself names. There is no
   adoption of the file's values and no backfill; re-ingest under a new spec id
   restores side effects.
+
+Also: `tfactory_migrate` no longer takes its destination from
+`source.json` (`repo_path`/`repo_root`, which no code writes), and
+`scripts/demo/*.py`, which snapshot directly, stay record-less.
 
 ## Alternatives rejected
 

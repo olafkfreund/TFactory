@@ -27,6 +27,7 @@ files:
   - apps/backend/tools/git_writer.py
   - apps/backend/agents/source_suite.py
   - apps/backend/prompts_pkg/prompts.py
+  - apps/backend/cli/tfactory_migrate.py
   - apps/backend/agents/ci_native_lane.py # only if #1824 has merged
   - apps/backend/agents/verify_dispatch.py
   - apps/web-server/server/routes/specs.py
@@ -47,7 +48,9 @@ dependencies: []
 TFactory, branch `fix/1825-ingest-identity-record` off `origin/dev`; the PR
 targets `dev` and says `Closes #1825`. Lines read at `8769afc4`. Open PRs
 #1799, #1800, #1803, #1806 and #1824 touch some of these files: merge `dev`
-first and find each place by name. No `coders:`.
+first and find each place by name (#1799 has since changed
+`handback/rerun.py:advance_to_fix`, which now also rebuilds a missing
+worktree). No `coders:`.
 
 ## Decisions carried from the spec
 
@@ -55,7 +58,7 @@ first and find each place by name. No `coders:`.
   `workspaces/`, written atomically at ingest from in-memory values. A failed
   write fails the ingest.
 - **D2** Keys: `provider`, `repo_slug`, `repo`, `branch`, `source_branch`,
-  `source_sha`, `sha`, `aifactory.project_id`, `aifactory.spec_id`,
+  `source_sha`, `source_ref`, `sha`, `aifactory.project_id`, `aifactory.spec_id`,
   `aifactory.task_id`, `aifactory.api_url`, and `origin` (`host/path`, no user
   info, scheme or `.git`; host lower case, path lower case only for
   github.com; from the registered clone URL, else
@@ -74,7 +77,11 @@ first and find each place by name. No `coders:`.
   handback webhook, `attach_pr` and merge route 409; handback sender (pipeline
   and CLI) and revert request do not send; dispatch submits no Job. A push
   target mismatch fails the Triager with phase `identity_mismatch`, field
-  `origin`, and no comment or status call. Nothing is deleted or repaired.
+  `origin`, and no comment or status call. The Triager calls `check` again
+  right before its first outward action, because build steps run after its
+  stage gate. A packed restore that brings back a disagreeing file marks the
+  spec `triager_failed`, `identity_mismatch`, whether or not completion is
+  published. Nothing is deleted or repaired.
 - **D6** Job env `TFACTORY_SOURCE_IDENTITY` = `{project_id, spec_id, record}`
   or `null`. When it or `WORKSPACE_URI` is set, no record file is read. `null`
   only for confirmed absence; `job_env` raises on an unreadable record.
@@ -91,7 +98,12 @@ first and find each place by name. No `coders:`.
 - **D9** No record: run and report to disk; no push, comment, status, handback
   send or revert request; merge needs `target_branch`; completion event without
   repo or branch; `attach_pr` posts only to the request's `repo_slug`. No
-  adoption, no backfill.
+  adoption, no backfill. `scripts/demo/*.py` call the snapshotter directly
+  and are not ingest paths: their tasks stay record-less and take no
+  repository action.
+- `tfactory_migrate` stops reading `repo_path`/`repo_root` from
+  `source.json` (no code writes them); the project directory is the
+  destination.
 - Stated limit: host-run build steps under the control plane's own user could
   still write the identity directory. This is not OS isolation.
 
@@ -115,7 +127,9 @@ first and find each place by name. No `coders:`.
    (through `workspace_status.write_status_patch`), `job_env(spec_dir)`,
    `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
    needs the `<root>/workspaces/<p>/specs/<s>` layout; `record` raises
-   otherwise. New `tests/test_source_identity.py`: place; override; absent key
+   otherwise. `update` takes `worker_ref_lock`; `halt` takes it through
+   `write_status_patch`, and the lock is not reentrant, so never call either
+   while holding it. New `tests/test_source_identity.py`: place; override; absent key
    fine; superseded value fine; a record update injected between the two reads
    is not a mismatch; each key with a never-recorded value is a
    mismatch; corrupt record (and `job_env` raises); env bound to ids;
@@ -159,6 +173,11 @@ first and find each place by name. No `coders:`.
    goes through the envelope's `_load_source_meta` (`:870`), and a `check` of
    the extracted file against that record forces `outcome: failure`, reason
    `identity_mismatch`.
+   `run_triager` calls `check` immediately before the `_load_source_meta`
+   that feeds the side effects (`:1966`), under the same
+   `IdentityMismatch` handler as below.
+   `cli/tfactory_migrate.py:_resolve_repo_root_for_project` (`:55`) is
+   removed and the project directory used.
    `_run_git_side_effect` (`:1615`): skip when `identity_missing`; else pass the
    recorded origin as `GitWriteRequest.expected_origin`, and
    `tools/git_writer.py` calls `check_push_target` immediately before the fetch
@@ -171,13 +190,16 @@ first and find each place by name. No `coders:`.
    `identity_missing` or no target; else D8's `-R`. Handback: never send when
    `identity_missing` (artifacts still written). Add a `seal_identity` fixture
    in `tests/conftest.py` (sets the D6 env) and use it in tests that expect
-   identity. New cases: notifier and CLI with a present, disagreeing file send
+   identity. New cases: a file changed after the Triager's stage gate, remote
+   still right, gives `identity_mismatch` with no git or `gh` call; a planted
+   `repo_path` does not move the migrated catalog; notifier and CLI with a
+   present, disagreeing file send
    nothing (sender spy); through `run_triager`, a remote wrong before the fetch
    and one changed before the push both give `triager_failed`,
    `identity_mismatch`, `origin`, and no comment or status call; a file holding
    superseded SHA A makes `pinned_revision` return B; branch A at ingest, fix on branch B, the push ref is B; a file
    `sha` never reaches `gh` → verify by
-   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py tests/test_planner*.py tests/test_git_writer*.py tests/test_source_suite.py`
+   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py tests/test_planner*.py tests/test_git_writer*.py tests/test_source_suite.py tests/test_cli_migrate.py`
    Deps: 1
    Traps: `_correlation_key` must not rise in precedence; dry-run argv tests with
    plain dicts stay unchanged
@@ -192,7 +214,8 @@ first and find each place by name. No `coders:`.
    `routes/tfactory_tasks.py:235,428,1179` and `mcp_stdio/router.py:425` use
    `load`, and `merge_accepted_tests` (`:1156`) calls `check` → 409. Tests: a
    failed file write after the record update is not a mismatch; merge with a
-   disagreeing file writes nothing → verify by
+   disagreeing file writes nothing; MCP task detail shows the recorded
+   `source_ref` for a changed file and none for a record-less task → verify by
    `pytest tests/test_specs_attach_pr.py tests/test_handback_rerun.py tests/test_handback_webhook.py tests/test_tfactory_routes_tasks.py tests/test_mcp_stdio_spec_tasks.py tests/test_tasks_correlation_issue.py apps/web-server/tests`
    Deps: 1
    Traps: error details carry field names, not server paths; `merge` with an
@@ -203,7 +226,12 @@ first and find each place by name. No `coders:`.
    (`:792`); `dispatch_verify_job` first calls `halt(spec_dir,
    "gen_functional")` (mismatch or unreadable record: raise
    `VerifyWorkspacePackError`, no Job) and fills the field from
-   `job_env(spec_dir)` (`:1050`). Tests: unreadable record submits no Job; a
+   `job_env(spec_dir)` (`:1050`). `_restore_current_packed_spec` calls
+   `halt(spec_dir, "triager")` on every return path, after
+   `restore_spec_from_workspace` has released its lock and regardless of
+   `publish`. Tests: unreadable record submits no Job; a restored
+   disagreeing file leaves status `triager_failed`, `identity_mismatch`, and
+   no success outcome, with publication on and off; a
    real pack and restore publishes the canonical record's repo and branch; a
    successful Job with a never-recorded file value publishes a failure; one with
    a superseded value keeps its own outcome
@@ -259,7 +287,14 @@ None yet.
 - codex r3 F2 [blocker] source-suite verdicts still use the workspace SHA => fixed (step 4, `files:`)
 - codex r3 F3 [blocker] a disagreeing archive could still publish success => fixed (D4, step 4, step 6 test)
 
+- codex r4: 5 findings
+- codex r4 F1 [blocker] a file changed after the Triager's stage gate is loaded without a halt before push and comment => fixed (D5, step 4)
+- codex r4 F2 [blocker] the catalog migration CLI takes its write destination from `source.json` => fixed (step 4, `files:`)
+- codex r4 F3 [blocker] a packed restore with publication off leaves a successful status beside a disagreeing file => fixed (D5, step 6)
+- codex r4 F4 [blocker] `source_ref` in MCP task detail still comes from the file => fixed (D2, step 5)
+- codex r4 F5 [blocker] the two demo scripts snapshot outside the ingest paths and write no record => rejected: they are developer scripts, not ingest paths; a record-less task runs and reports (D9), which is all they do (`schedule_planner`, then poll status), and the snapshot never wrote `source_branch` or `source_sha`
+
 Round 3 ran against the spec's round 2 edits before the matching plan edits
-had been written (the edit script stopped part way), so F2 and F3 are the
-round 2 findings seen again. No Codex round has reviewed this final revision:
-the three allowed rounds are used up.
+had been written (the edit script stopped part way), so its F2 and F3 are the
+round 2 findings seen again. Round 4 was one extra round beyond the usual
+three and also confirmed the round 3 F1 rejection.
