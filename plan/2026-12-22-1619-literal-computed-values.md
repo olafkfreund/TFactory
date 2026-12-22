@@ -177,9 +177,20 @@ Revert the commit. Prompt text only; no data or state changes.
 
 ## Deviations
 
-None yet.
+- Steps 1 and 2 are one commit, because the test fails without the prompt text.
+- The legacy (no-framework) prompt is its own test, not a row of the
+  framework and step matrix.
 
 ## Evidence
+
+- Before step 1: `tests/test_gen_functional_prompts.py` 52 failed, 38 passed.
+- After: that file, `test_literal_gate_waiver.py`, `test_gen_functional.py`
+  and `test_cache_blocks.py`, 163 passed (includes the prompt size guards).
+- `ruff check` and `ruff format --check` (0.14.10) clean.
+- `pytest tests/ -m "not slow"` (without `tests/postgres`): 7331 passed,
+  3 failed locally, none on a touched path (`docker/test_p0_multi_arch.py`
+  registry 401, `rmux/test_wrapper.py` temp dir,
+  `test_project_authz_route_table.py`).
 
 ## Review triage
 
