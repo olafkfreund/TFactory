@@ -106,9 +106,9 @@ use its helpers. Line numbers are at
    - `create_project` (lines 723-764) raises 400 when the final name is
      id-shaped and 409 "Project name is already taken" when its slug is any
      project's alias slug, before anything is saved.
-   - Add `registry_lock` (a module `threading.Lock`) and hold it from
-     `load_projects` to `save_projects` in `create_project` and
-     `update_project` (and in step 4's ingest registration). No `await` inside.
+   - Hold step 4's `registry_lock` from `load_projects` to `save_projects` in
+     `create_project` and `update_project`. No `await` inside.
+   - Tests: adding or renaming to an id-shaped name is 400.
    - Tests: registering an old name (also a slug-only match) is 409 and leaves
      the file unchanged; a path-only `PUT` that would give an unnamed record
      another's old name is 409; each writer holds `registry_lock` while it
@@ -119,8 +119,8 @@ use its helpers. Line numbers are at
      `True` so the temporary paths are accepted): rename adds the old name; rename back restores it
      and lists the other name once; unchanged name adds nothing; an unnamed
      record records its old basename even when the same `PUT` changes `path`;
-     409 for a collision with another org's id, name, alias, and slug-only
-     match, with the file bytes unchanged; after a rename,
+     409 for a collision with another org's name, alias, slug-only match, and
+     a non-id-shaped spelling whose slug is its id (`"<id>!"`), with the file bytes unchanged; after a rename,
      `ingest_spec` with the old name and `no_register=True` creates the task
      under the same project (capture the `project_id` passed to
      `create_spec_ingest_workspace`; a stub that only returns a path proves
@@ -189,9 +189,10 @@ use its helpers. Line numbers are at
        that has no reservation yet, is stored as `null` (as a duplicate is), so
        `App.tsx:135` cannot reserve it just by loading the list;
      - `isBareSlugChooser`: true when two or more projects have the ref as
-       their **current** slug (alias matches do not count), or the reservation
-       is `null` and `projectsForBareSlug` is not empty. A reservation for a
-       project id is therefore never overridden by an alias;
+       their **current** slug. Otherwise false when the reservation is a project
+       id (an alias never overrides it); with no id recorded, true when
+       `projectsForBareSlug` has two or more, or has one and the reservation is
+       `null`. So a browser whose storage cannot be written still refuses;
      - `projectSlugs` never hands out a generated or base slug that is
        UUID-shaped or that another project lists as an alias: it moves on to the
        next suffix, so every issued link opens its own project;
@@ -205,7 +206,8 @@ use its helpers. Line numbers are at
      an alias opens nothing; with A's alias equal to `demo-<B id>` (B's
      generated slug) that link still opens A after `projectSlugs` ran; a project
      named like a removed UUID gets a suffixed slug that opens it, and the bare
-     UUID opens nothing.
+     UUID opens nothing; with `localStorage.setItem` throwing, A's alias equal
+     to B's current slug opens neither and the chooser lists both.
    → verify by `npx vitest run src/lib/__tests__/project-route.test.ts` in
    `apps/frontend-web`
    Deps: 1
@@ -218,6 +220,7 @@ use its helpers. Line numbers are at
      a UUID, any case) and `project_matches(ref, projects) -> list[str]`: `[ref]`
      if registered; `[]` if id-shaped; else every id whose name or alias is
      `ref`. `resolve_project_id` returns the single match or `None`.
+   - `routes/projects.py`: add `registry_lock` (a module `threading.Lock`).
    - `routes/specs.py`: at lines 452-453, raise 404 "Project not found" when
      `project_matches` returns more than one, before the role check, clone,
      registration or workspace. In `_clone_and_register_project` (lines
@@ -232,11 +235,13 @@ use its helpers. Line numbers are at
      - ingest of a fork whose repository name is another project's old name
        registers `<name>-2`, holds `registry_lock` while saving, and the old
        name still resolves to the original project;
+     - ingest with a sender spelling that differs from another project's old
+       name but has its slug (`Owner Repo` for `owner-repo`) saves no alias;
      - A is absent before the request and B lists A's UUID as an alias: the
        resolver gives nothing, `<A>:<spec>` status returns nothing of B's, and
        ingest with `no_register=True` is 404;
      - ingest of an unknown UUID with a clone URL stores no alias;
-     - add, rename and self-registration with an id-shaped name give 400;
+     - self-registration with an id-shaped name gives 400;
      - A has the old name as alias, B has it as name, only B visible, the same
        spec id in both: the list, a task route and the log websocket refuse
        exactly as for an unknown name;
@@ -356,3 +361,8 @@ None yet.
 - codex r4 F3 [blocker] a generated link can equal another project's old name => fixed (step 3)
 - codex r4 F4 [blocker] an existing id-shaped name can give a link the new reader refuses => fixed (step 3)
 - codex r4 F5 the release named for the production rename omits step 4 => fixed (Post-merge 1)
+- codex r5: 4 findings (NOT READY; all small, no design choice)
+- codex r5 F1 [blocker] the contest is lost when browser storage cannot be written => fixed (step 3)
+- codex r5 F2 [blocker] step 4 needs a lock and tests that step 1 owns => fixed (lock moved to step 4, assertions to step 1)
+- codex r5 F3 [blocker] one test expects two different statuses => fixed (step 1)
+- codex r5 F4 [blocker] no assertion that a conflicting sender alias is dropped => fixed (step 4)
