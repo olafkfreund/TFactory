@@ -170,13 +170,11 @@ class _UniqueKeyLoader(yaml.SafeLoader):  # type: ignore[misc, unused-ignore]
 
     def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
         node = super().compose_mapping_node(anchor)
-        keys = [
-            (key.tag, key.value)
-            for key, _ in node.value
-            if isinstance(key, yaml.ScalarNode)
-        ]
-        if len(keys) != len(set(keys)):
-            raise yaml.YAMLError("duplicate key")
+        # Text only: differently tagged keys (and a mapping used as a key) can
+        # construct to the same string.
+        keys = [k.value for k, _ in node.value if isinstance(k, yaml.ScalarNode)]
+        if len(keys) != len(node.value) or len(set(keys)) != len(keys):
+            raise yaml.YAMLError("duplicate or non-scalar key")
         return node
 
 
@@ -431,7 +429,8 @@ async def _run_ci(  # noqa: PLR0911, PLR0912, PLR0915 - one linear sequence of g
     listed, total = body.get("jobs"), body.get("total_count")
     if (
         not isinstance(listed, list)
-        or not isinstance(total, int)
+        or type(total) is not int  # a JSON boolean is an int to isinstance
+        or total < len(listed)
         or not all(
             isinstance(j, dict) and isinstance(j.get("name"), str) for j in listed
         )

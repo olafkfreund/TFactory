@@ -693,7 +693,26 @@ the report ignores `findings/ci_lane.json`. Spec, plan, guide and CHANGELOG
 updated. Committed with `--no-verify`: the hook's only failure was
 `test_mcp_remote_session_key.py` (stale local `mcp` package).
 
+Review r4 of 59e6fa81 (decided under the owner instruction of 2026-12-22 to take
+the fail-closed option):
+
+- Step 1: every mapping key in the policy must be a scalar, and keys are
+  compared by their text whatever their tag, because differently tagged keys can
+  construct to the same name.
+- Step 1: a `total_count` that is a boolean or below the number of jobs returned
+  is `job list invalid`; a larger one stays `job list truncated`.
+- Committed with `--no-verify`: the hook's only failure was
+  `test_mcp_remote_session_key.py` (stale local `mcp` package).
+
 ## Evidence
+
+Review r4 fix, `tests/test_ci_native_lane.py`, temporary HOME: the five new
+cases (two colliding keys, three job counts) failed before the change (5 failed,
+100 passed) and pass after it (105 passed). The nine touched suites, one process
+per file: 469 passed. The critical lane without
+`test_mcp_remote_session_key.py`: 865 passed, 1 skipped. `ruff check`,
+`ruff format --check`, `git diff --check`, the lint ratchet against
+`origin/dev`, schema drift and the CLI import guard pass.
 
 The flag-off report rule, `tests/test_ci_native_lane.py`, temporary HOME: the
 four new cases (flag unset, empty, `0`, `true`) failed before the change
@@ -785,3 +804,6 @@ at 7f40233b:
 - PR #1824 diff review r3 F1 [blocker] a duplicate policy key can silently drop `ci` => fixed (step 1: `blocked`, `policy invalid`)
 - PR #1824 diff review r3 F2 [blocker] an owner with `_` skips the lane => fixed (step 1: slug pattern)
 - PR #1824 diff review r3 F3 a job list without a usable count or entries can pass => fixed (step 1: `blocked`, `job list invalid`)
+- PR #1824 diff review r4: 2 findings
+- PR #1824 diff review r4 F1 [blocker] differently tagged policy keys can construct alike and drop `ci` => fixed (step 1: scalar keys only, compared by text)
+- PR #1824 diff review r4 F2 an inconsistent job count can pass => fixed (step 1: `blocked`, `job list invalid`)

@@ -874,3 +874,25 @@ async def test_report_ignores_the_record_with_the_flag_off(
     assert lane.report_section(spec_dir) == ""
     monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
     assert lane.report_section(spec_dir) == section
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        "!!value verify:\n  lanes: [jobs]\n",
+        "? !!str {=: verify}\n: {lanes: [jobs]}\n",
+    ],
+)
+async def test_keys_that_construct_alike_are_blocked(spec_dir, gate_calls, later):
+    gh = FakeGitHub(POLICY + later)
+    doc = await _go(spec_dir, gh)
+    assert doc is not None and doc["ci_run"]["reason"] == "policy invalid"
+    assert gate_calls[-1] == (spec_dir, frozenset())
+
+
+@pytest.mark.parametrize("total", [True, -1, 0])
+async def test_inconsistent_job_count_is_blocked(spec_dir, gate_calls, total):
+    body = {"total_count": total, "jobs": [{"name": "test", "conclusion": "success"}]}
+    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
+    assert doc["ci_run"]["status"] == "blocked"
+    assert doc["ci_run"]["reason"] == "job list invalid"
