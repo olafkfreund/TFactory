@@ -436,3 +436,4 @@ use `--no-verify` and record it under Deviations.
 - codex diff r3 F1 [blocker] for a project whose id is not a UUID, a built link can match another project's old name => open, confirmed by reading
 - codex diff r3 F2 [blocker] a removed id that is not a UUID can be taken as a name later => open, confirmed by reading
 - codex diff r3 F1 and F2 => fixed for new records (step 6, manager decision); existing non-UUID ids are a listed limit
+- codex diff r4: 0 findings (step 6 and spec 2c only; READY at d4fa1bc3)
