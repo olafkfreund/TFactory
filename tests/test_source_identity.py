@@ -136,6 +136,22 @@ def test_a_corrupt_record_fails_closed(spec: Path, text: str) -> None:
         si.job_env(spec)
 
 
+@pytest.mark.parametrize("old", ["github.com/acme/evil-long", None])
+def test_a_superseded_entry_that_is_not_a_list_fails_closed(
+    spec: Path, old: str | None
+) -> None:
+    _ingest(spec)
+    path = si.record_path(spec)
+    record = json.loads(path.read_text())
+    record["superseded"] = {"repo_slug": old}
+    path.write_text(json.dumps(record))
+    _write(spec, {**_SOURCE, "repo_slug": "acme/evil"})
+    with pytest.raises(si.IdentityMismatchError) as caught:
+        si.check(spec)
+    assert caught.value.fields == ["record"]
+    assert si.load(spec)["identity_missing"] is True
+
+
 def test_update_records_first_and_keeps_the_old_value(spec: Path) -> None:
     _ingest(spec)
     si.update(spec, {"source_sha": "b" * 40}, {"guard_base_sha": "a" * 40})

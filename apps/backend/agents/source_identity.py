@@ -190,6 +190,7 @@ def _read_record(spec_dir: Path) -> dict[str, Any] | None:
         isinstance(rec, dict)
         and isinstance(rec.get("values"), dict)
         and isinstance(rec.get("superseded"), dict)
+        and all(isinstance(old, list) for old in rec["superseded"].values())
     ):
         raise ValueError("identity record is malformed")
     return rec

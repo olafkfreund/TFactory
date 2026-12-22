@@ -347,6 +347,11 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
 - `pre-commit run --files` on the changed files: the end-of-file hook fails on
   an older line of `CHANGELOG.md` (edit discarded), and the pytest hook could
   not find pytest in that shell; the suites above were run directly.
+- After the second diff review fix (`dev` at #1803, unchanged): the 2 new
+  cases failed with `TypeError` before the fix; `tests/test_source_identity.py`
+  73 passed; `pytest tests -q -n 6 -m "not slow"` 7580 passed, the same 2 host
+  failures; `pytest apps/web-server/tests` 597 passed, 21 failures as before;
+  `ruff check`, `ruff format --check` and the ratchet pass.
 
 ## Review triage
 
@@ -397,3 +402,14 @@ F1 rejection.
 - codex diff r1 F1 [P1] a relative remote URL normalised like a network origin, and local paths lost `.git` => fixed (Deviations)
 - codex diff r1 F2 [P1] `update` replaced an unreadable `source.json` => fixed (Deviations)
 - codex diff r1 F3 [P2] an unreadable `source.json` dropped the guard's recorded baseline => fixed (Deviations)
+- codex diff r2 (run 74690b4c): 3 findings, on the head with the r1 fixes
+- codex diff r2 F1 [P2] a record whose superseded entry is not a list passed a
+  substring match or raised `TypeError` => fixed (`_read_record` requires lists)
+- codex diff r2 F2 [P1, rated low] on a self-hosted SSH server `host:path` and
+  `host:/path` normalise alike although they can be two repositories => accepted
+  limit of D2 (`host/path`): a recorded https origin must still equal the scp
+  form, and exploiting it needs both repositories on one host and a rewrite of
+  the checkout's remote
+- codex diff r2 F3 [P1] `pr_number` comes from the file => not a build defect:
+  the approved spec leaves it out (it stays within the recorded repository);
+  candidate for a follow-up issue
