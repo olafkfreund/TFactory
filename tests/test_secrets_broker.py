@@ -305,10 +305,16 @@ def test_inject_task_credentials_withholds_denied_ref(
 def test_inject_task_credentials_grants_listed_cloud(
     monkeypatch, cloud_config, policy, tmp_path
 ):
+    monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
     cloud_config(_CLOUD, {"no": _entry("NO")})
     _, providers = _spy_resolvers(monkeypatch)
-    policy({"cloud:aws"})
-    assert _inject(tmp_path) == {"AWS_SESSION_TOKEN": "fake-cloud"}
+
+    async def body():
+        policy({"cloud:aws"})
+        return _inject(tmp_path)
+
+    env = asyncio.run(_evaluate(tmp_path, body))
+    assert env == {"AWS_SESSION_TOKEN": "fake-cloud"}
     assert providers == ["aws"]
 
 

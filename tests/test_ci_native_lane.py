@@ -953,6 +953,8 @@ async def test_evaluator_client_gets_only_listed_credentials(
         client_mod, "ClaudeSDKClient", lambda **k: options.append(k["options"])
     )
     monkeypatch.setattr(client_mod, "require_auth_token", lambda: "fake-token")
+    # create_client writes this into os.environ; setenv makes teardown restore it.
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake-token")
 
     # Only the session is faked: the judge resolves its client for real.
     async def no_session(*_args):
