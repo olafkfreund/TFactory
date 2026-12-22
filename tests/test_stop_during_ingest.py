@@ -22,6 +22,7 @@ for _p in (_ROOT / "apps" / "backend", _ROOT / "apps" / "web-server"):
         sys.path.insert(0, str(_p))
 
 from agents import planner  # noqa: E402
+from agents.handback.rerun import PlannerBusyError, rerun_pipeline  # noqa: E402
 from agents.tools_pkg.tools.task_control import (  # noqa: E402
     create_spec_ingest_workspace,
 )
@@ -281,6 +282,50 @@ async def test_planner_that_ignores_the_cancel_gets_202(
         assert not _status(spec_dir).get("stop_state")
     finally:
         await _end(task)
+
+
+@pytest.mark.asyncio
+async def test_late_cleanup_error_after_202_keeps_the_stop_and_blocks_rerun(
+    workspace: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = asyncio.Event()
+
+    async def _slow_cleanup(*_a: object, **_k: object) -> tuple[bool, object | None]:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await release.wait()
+            raise RuntimeError("cleanup failed") from None
+        return False, None
+
+    monkeypatch.setattr(planner, "_STOP_TIMEOUT_S", 0.05)
+    spec_dir = workspace()
+    task = await _start(monkeypatch, spec_dir, _slow_cleanup)
+    try:
+        assert await planner.stop_planner(spec_dir) == "stopping"
+        with pytest.raises(PlannerBusyError):
+            rerun_pipeline("proj", "spec1", root=tmp_path)
+        release.set()
+        await asyncio.wait({task})
+        await asyncio.sleep(0)
+        status = _status(spec_dir)
+        assert status["status"] == "planner_failed"
+        assert status["phase"] == "stopped"
+        assert status["planner_error"] == "stopped by request"
+        assert not status.get("stop_state")
+    finally:
+        await _end(task)
+
+
+@pytest.mark.asyncio
+async def test_stop_without_a_planner_module_is_404(
+    workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace()
+    monkeypatch.setitem(sys.modules, "agents.planner", None)
+    with pytest.raises(HTTPException) as refused:
+        await execution.stop_task("proj:spec1", _REQUEST)
+    assert refused.value.status_code == 404
 
 
 @pytest.mark.asyncio

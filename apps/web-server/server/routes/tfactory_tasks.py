@@ -1291,7 +1291,10 @@ async def _rerun_route(
 ) -> dict[str, Any]:
     visible = await _authorize_spec_request(request, spec_id, "member", project_id)
     spec_dir = _spec_dir_or_404(spec_id, visible)
-    from agents.handback.rerun import rerun_pipeline  # noqa: PLC0415
+    from agents.handback.rerun import (  # noqa: PLC0415
+        planner_running,
+        rerun_pipeline,
+    )
 
     # Lock the check and the status reset as one operation across workers.
     with (spec_dir / "status.json.lock").open("a+b") as lock:
@@ -1324,8 +1327,12 @@ async def _rerun_route(
                 "dismissed",
             }
         )
-        if (isinstance(run_status, str) and run_status in active) or not (
-            terminal or (current.get("dismissed") and isinstance(run_status, str))
+        if (
+            (isinstance(run_status, str) and run_status in active)
+            or not (
+                terminal or (current.get("dismissed") and isinstance(run_status, str))
+            )
+            or planner_running(spec_dir)
         ):
             raise HTTPException(409, "Task is already active")
         return rerun_pipeline(

@@ -444,6 +444,25 @@ def test_unusable_reingest_keeps_the_stopped_spec(tmp_path: Path) -> None:
     assert status["stopped_at"]
 
 
+def test_failed_write_gives_the_stopped_spec_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ingest(tmp_path, _MARKDOWN)
+    marker = _mark(tmp_path, **_STOPPED)
+
+    def _full(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "agents.tools_pkg.tools.task_control.json.dumps", _full, raising=True
+    )
+    with pytest.raises(OSError, match="disk full"):
+        _ingest(tmp_path, _MARKDOWN)
+    monkeypatch.undo()
+    assert marker.exists()
+    assert _ingest(tmp_path, _MARKDOWN)  # still replaceable
+
+
 def test_reingest_lost_race_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

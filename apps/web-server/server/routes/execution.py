@@ -712,7 +712,10 @@ def _ingest_spec_dir(project_id: str, spec_id: str) -> Path:
 
 async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
     """Cancel the inline planner of the spec ``task_id`` names; see stop_planner."""
-    from agents.planner import stop_planner  # noqa: PLC0415 - backend is lazy here
+    try:
+        from agents.planner import stop_planner  # noqa: PLC0415 - backend is lazy here
+    except ImportError:  # no planner here, as at ingest: nothing to stop
+        return None
 
     if ":" in task_id:
         # Safe to split by hand: require_task_access authorised this project.

@@ -273,10 +273,16 @@ async def _complete_task_locked(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import _rerun_sut_dir, rerun_pipeline
+    from agents.handback.rerun import (
+        _rerun_sut_dir,
+        planner_running,
+        rerun_pipeline,
+    )
 
     status = _read_json(spec_dir / "status.json") or {}
-    if status.get("status") in _ACTIVE_STATUSES:
+    # A stopped planner may still be unwinding (#1785): check before the
+    # correction moves the worktree.
+    if status.get("status") in _ACTIVE_STATUSES or planner_running(spec_dir):
         return {
             "action": "already_running",
             "status": status.get("status"),

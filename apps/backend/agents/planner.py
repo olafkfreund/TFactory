@@ -1545,10 +1545,6 @@ def live_planner(spec_dir: Path) -> asyncio.Task[Any] | None:
     )
 
 
-def _is_stopped(status: dict[str, Any]) -> bool:
-    return status.get("status") == "planner_failed" and status.get("phase") == "stopped"
-
-
 async def stop_planner(spec_dir: Path) -> str | None:
     """Cancel ``spec_dir``'s background planner (#1785).
 
@@ -1584,13 +1580,21 @@ async def stop_planner(spec_dir: Path) -> str | None:
     if done:
         return "stopped"
 
-    def _clear_pending(_t: asyncio.Task[Any]) -> None:
+    def _settle(_t: asyncio.Task[Any]) -> None:
+        # The cancelled session's cleanup can end as an error that run_planner
+        # records as its own failure: the accepted stop still names the outcome.
         try:
             write_status_patch(
-                spec_dir, "planner", condition=_is_stopped, stop_state=None
+                spec_dir,
+                "planner",
+                condition=lambda s: s.get("status") == "planner_failed",
+                status="planner_failed",
+                phase="stopped",
+                planner_error="stopped by request",
+                stop_state=None,
             )
         except Exception:  # noqa: BLE001 - a done-callback must never raise
-            _planner_log.exception("[planner] could not clear stop_state")
+            _planner_log.exception("[planner] could not settle the stopped status")
 
-    task.add_done_callback(_clear_pending)
+    task.add_done_callback(_settle)
     return "stopping"

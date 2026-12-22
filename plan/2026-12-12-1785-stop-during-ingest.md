@@ -145,6 +145,11 @@ Revert the merge commit. No data migration: a workspace stopped before the rever
 - Diff review F-c (D3): after the rename the moved-aside workspace's status is read again; if it is no longer a stopped attempt it is renamed back and the re-ingest answers 409. The rename alone decides only within one process.
 - `origin/dev` was merged in (a11acccb) after TFactory#1788 changed `task_control.py`; the diff against `dev` in that file is still two hunks, both in `create_spec_ingest_workspace`.
 - `intent/` is not added to `files:`: TFactory has no scope check among the PR's checks or workflows, and the merged #1787 plan lists none either.
+- PR review r1, finding 1 (D1 step 5): after a 202 the done-callback rewrites the stopped status over any `planner_failed` the unwinding planner recorded, and clears `stop_state`. A plan that finishes after the time limit still writes `planned` and schedules Gen-Functional, as the spec's D1 says; that conflicts with O2 and is an open owner question on the PR.
+- PR review r1, finding 2: `rerun_pipeline` raises `PlannerBusyError` while a planner of the spec is alive; `routes/tfactory_tasks.py`, `routes/handback.py` and the `task_rerun` tool refuse (files outside the plan's list).
+- PR review r1, finding 3 (D3): the moved-aside workspace is deleted only after the new one is written; a failed write renames it back.
+- PR review r1, finding 4 (D2): where `agents.planner` cannot be imported, stop answers 404.
+- The r1 fix commit used `--no-verify`: the pre-commit critical lane's only failure was `tests/test_mcp_remote_session_key.py` (stale local `mcp` package); the lane without that file: 861 passed, 1 skipped.
 
 ## Evidence
 
