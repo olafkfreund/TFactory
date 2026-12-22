@@ -185,9 +185,12 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   test-target spec is kept only when every ref it carries (`ref`, plus
   `username_ref` and `totp_ref` when set) is in the set; a cloud provider is
   resolved only when `cloud:<provider>` is in the set. The existing
-  hermetic-lane and egress gates stay. The entry is scoped to one
-  evaluation: the lane's first action, before the flag check, removes any
-  entry for the spec directory.
+  hermetic-lane and egress gates stay. The entry lasts as long as an
+  evaluation of the spec directory is running in the process (owner decision
+  2026-12-22, replacing "the lane's first action removes any entry"): it is
+  removed when the last one ends, returning or raising. While two overlap, a
+  removal is ignored and a new allowlist is intersected with the one already
+  set, so the second can never lift the first's restriction.
 - **Known gap, not closed here.** `provider`, `repo_slug` and `source_sha`
   come from `context/source.json` in the workspace, which the candidate's
   host-run `build:` commands can rewrite before a later evaluation. That can
@@ -212,7 +215,8 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      `## CI-native lane`, empty string when there is no record).
    - Order inside `maybe_run_ci_native_lane`.
      First, unconditionally: remove this spec directory's entries, both the
-     Jobs lane entry
+     Jobs lane entry (the setter ignores this while evaluations of the spec
+     overlap, step 2)
      (`tools.runners.sandbox_credentials.set_jobs_lane_policy(spec_dir, None)`)
      and the module's own in-memory `ci_run`.
      Phase A, eligibility, returns `None` with no further side effect: flag
@@ -327,7 +331,11 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      `set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None`
      (key `os.path.abspath(spec_dir)`, symlinks not followed, owner decision
      2026-12-22; `None` removes the entry, anything
-     else stores `frozenset(refs)`), and a private
+     else stores `frozenset(refs)`, except while evaluations of the spec
+     overlap: then `None` does nothing and a set is intersected with the
+     entry already there, owner decision 2026-12-22), a
+     `jobs_lane_evaluation` decorator that counts the running evaluations per
+     key and removes the entry when the count returns to zero, and a private
      `_allowed_refs(spec_dir) -> frozenset[str] | None` (`None` when
      `spec_dir` is `None` or there is no entry). Export the setter in
      `__all__`.
@@ -374,7 +382,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
    - `apps/backend/agents/evaluator.py:4526-4528`: after the
      `halt_if_services_declared` return and before the `try:` that sets
      `evaluating`, add a lazy import and
-     `await maybe_run_ci_native_lane(spec_dir)`.
+     `await maybe_run_ci_native_lane(spec_dir)`. Decorate `run_evaluator`
+     with `jobs_lane_evaluation` (step 2), so the entry is released when the
+     evaluation returns or raises (owner decision 2026-12-22).
    - `apps/backend/agents/triager.py:1491-1502` (`_render_and_write_report`):
      after the verification-claim block and before
      `triage_report.md` is written, prepend
@@ -405,8 +415,11 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
      after a lane run, stays equal after `findings/ci_lane.json` is
      overwritten, and that `result` has no `ci_run` key when only the file
      exists; (e) in `tests/test_ci_native_lane.py`, two evaluations in one
-     process: the first sets an allowlist, the second finds no policy, and
-     `resolve_test_target_credentials` is then unrestricted; (d)
+     process: the first sets an allowlist, the second starts after it ended
+     and finds no policy, and `resolve_test_target_credentials` is then
+     unrestricted; when the two overlap, the first stays restricted, during
+     the second's policy read and after it, and the entry is gone once both
+     ended, also when they raise (owner decision 2026-12-22); (d)
      `_render_and_write_report`'s output: with a record,
      `findings/triage_report.md` contains `## CI-native lane`; without one it
      does not. If calling `_render_and_write_report` directly needs more than
@@ -531,8 +544,8 @@ the pre-commit hooks; never `--no-verify`.
 ## Rollback
 
 Unset `TFACTORY_CI_NATIVE_LANE` (the default): from the next evaluation no
-dispatch happens and no Jobs lane entry exists, because the lane removes the
-spec's entry before it checks the flag. Reports and job-state rows written
+dispatch happens and no Jobs lane entry exists, because an entry is removed
+when the last running evaluation of its spec ends. Reports and job-state rows written
 while the flag was on keep their `ci_run` evidence, and a spec that still has
 `findings/ci_lane.json` shows it in a later report; that file grants or
 denies nothing. To remove the code, revert the PR's merge commit;

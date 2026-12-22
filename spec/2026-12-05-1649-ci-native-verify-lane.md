@@ -210,11 +210,17 @@ credentials.
   in the set, and `resolve_sandbox_credentials` resolves a cloud provider
   only when `cloud:<provider>` is in the set.
 
-The entry is scoped to one evaluation: the lane's first action, before the
-flag check, is to remove any entry for the spec directory, and it sets a new
-one only when the policy opts in or a fail-closed case applies. A second
-evaluation in the same process that ends in "flag off", "no policy" or "no
-`ci` lane" therefore runs without a leftover grant or denial.
+The entry lasts as long as an evaluation of the spec directory is running in
+the process (owner decision 2026-12-22, replacing "the lane's first action
+removes any entry"). It is removed when the last running evaluation of that
+spec ends, whether it returns or raises, so a missing entry never stands for a
+running evaluation that was restricted. The lane still removes a leftover
+entry before the flag check and sets a new one only when the policy opts in or
+a fail-closed case applies, but while evaluations of one spec overlap the
+removal is ignored and a new allowlist is intersected with the one already set:
+the second can narrow the first's restriction and never lift it. A later
+evaluation that ends in "flag off", "no policy" or "no `ci` lane" runs without
+a leftover grant or denial; an overlapping one runs under the restriction.
 
 The hermetic unit lane and the egress opt-in keep their existing gates; this
 gate is added on top of them.
@@ -339,7 +345,9 @@ An entry under `## Unreleased` in `CHANGELOG.md`.
 - A 404 on the policy file without a clean root listing is `blocked`, not
   "no policy".
 - Two evaluations in one process: a grant from the first does not survive
-  into a second that finds no policy.
+  into a second that starts after it ended and finds no policy. When they
+  overlap, the second never lifts the first's restriction, and the entry is
+  gone once both ended, also when they raise (owner decision 2026-12-22).
 - A rewritten `findings/ci_lane.json` does not change the job-state row.
 - `pytest tests/test_ci_native_lane.py tests/test_verify_dispatch.py
   tests/test_sandbox_credentials.py` passes, plus the evaluator, triager and
