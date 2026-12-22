@@ -1449,11 +1449,17 @@ def _record_spec_worker_ref(
     *,
     expected: dict[str, Any] | None | EllipsisType = ...,
 ) -> None:
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+
     path = spec_dir / SPEC_WORKER_REF_FILE
     with worker_ref_lock(spec_dir):
         if expected is not ... and _read_spec_worker_ref(path) != expected:
             raise ValueError("workspace ownership changed during registration")
         write_json_atomic(path, worker_ref)
+        # A dispatch_id marks a new attempt, and only dispatch writes refs.
+        if "dispatch_id" in worker_ref:
+            for name in (vw.RESTORED_SENTINEL, vw._RESTORE_ATTEMPTS):
+                (spec_dir / name).unlink(missing_ok=True)
 
 
 # ── Reconcile + reap (control plane, by polling Postgres) ────────────────────
