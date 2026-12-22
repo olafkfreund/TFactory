@@ -280,6 +280,10 @@ def test_inside_a_job_a_planted_record_is_ignored(
         # Not parseable: refused, not raised.
         ("https://[abc/x", None),
         ("ssh://git@[::1/x", None),
+        # Surrounding whitespace names another directory: refused, not trimmed.
+        ("/srv/repo ", None),
+        (" /srv/repo", None),
+        ("https://github.com/acme/widgets\r", None),
         ("", None),
         (None, None),
     ],
@@ -322,6 +326,23 @@ def test_a_relative_remote_is_not_the_recorded_repository(tmp_path: Path) -> Non
     git("remote", "add", "origin", "github.com/acme/widgets")
     with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, "github.com/acme/widgets")
+
+
+@pytest.mark.parametrize("suffix", [" ", "\r", "\n"])
+def test_a_remote_with_trailing_whitespace_is_another_repository(
+    tmp_path: Path, suffix: str
+) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("remote", "add", "origin", f"{tmp_path}/repo")
+    si.check_push_target(tmp_path, f"{tmp_path}/repo")
+    git("config", "remote.origin.url", f"{tmp_path}/repo{suffix}")
+    with pytest.raises(si.IdentityMismatchError):
+        si.check_push_target(tmp_path, f"{tmp_path}/repo")
 
 
 def test_a_file_url_is_the_repository_git_would_open(tmp_path: Path) -> None:
@@ -756,3 +777,49 @@ def test_attach_pr_refuses_a_disagreeing_file_and_another_repo(
         "identity_mismatch: source.json",
     )
     assert path.read_text() == "{not json"
+
+
+@pytest.mark.parametrize(
+    ("origin", "allowed"),
+    [
+        ("https://github.com/acme/widgets.git", True),
+        ("https://github.com/acme/before-re-registration", False),
+        ("https://ghe.example.invalid/acme/widgets", False),
+        ("/srv/repos/widgets", False),
+    ],
+)
+def test_attach_pr_fills_an_empty_slug_only_with_the_origin_repository(
+    spec: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    allowed: bool,
+) -> None:
+    import asyncio
+
+    sys.path.insert(0, str(_ROOT / "apps" / "web-server"))
+    from fastapi import HTTPException
+    from server.routes import specs
+
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        "server.routes.projects.load_projects", lambda: {"demo": {"name": "demo"}}
+    )
+    _write(spec, {"provider": "github"})
+    si.record(spec, {"provider": "github"}, origin)
+    attach = specs.attach_pr(
+        "demo", "001", specs.PrAttachRequest(pr_number=9, repo_slug="Acme/Widgets")
+    )
+
+    if allowed:
+        asyncio.run(attach)
+        assert si.load(spec)["repo_slug"] == "Acme/Widgets"
+        return
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(attach)
+    assert (caught.value.status_code, caught.value.detail) == (
+        409,
+        "identity_mismatch: repo_slug",
+    )
+    assert "repo_slug" not in si.load(spec)
+    assert "pr_number" not in si.load(spec)

@@ -335,6 +335,13 @@ or secret changes.
   Observed with a stub `GIT_SSH_COMMAND`. http(s) URLs are unchanged.
 - Third diff review fixes: with no ingest record the report and `status.json`
   count 0 committed and say why; the outcome is not changed to a failure.
+- Fourth diff review fixes (D7 amended): `attach_pr` fills an empty `repo_slug`
+  only with the repository the recorded `origin` names (`comment_repo`, case
+  ignored), else 409, not just the one the project is registered to now. Fail
+  closed: a local-path `origin`, another host (the request's slug carries no
+  host) or an SSH host alias now refuses the fill.
+- Fourth diff review fixes (D8 amended): a remote URL with leading or trailing
+  whitespace is refused, never trimmed; git's output is split on `\n` only.
 
 ## Evidence
 
@@ -443,3 +450,18 @@ F1 rejection.
 - codex diff r3 F3 [P2] an unparseable URL raised instead of being refused =>
   fixed (Deviations)
 - implementer, while fixing r3 F1: the same cause affects `ssh://` URLs => fixed (Deviations)
+- codex diff r4: 4 findings, each checked by the review step
+- codex diff r4 F1 [P1, rated medium] an empty `repo_slug` was filled from the
+  current project registration without comparing the recorded `origin`, so the
+  report could go to another repository => fixed (Deviations)
+- codex diff r4 F2 [P1] trimming made a remote naming a directory with trailing
+  whitespace pass the push check => fixed (Deviations)
+- codex diff r4 F3 [P1] `comment_repo` returns the bare slug when `origin` is
+  another host, so `gh -R` picks its default host => accepted limit of D8: the
+  same as `dev` passing `repo_slug`; no enterprise-host handling exists here
+- codex diff r4 F4 [P1] two SSH users with the same `host:path` normalise alike
+  => accepted limit of D2 (no user info), with r2 F2: both can be two
+  repositories on a self-hosted SSH server
+- review step, not blocking: with no record the outcome is not marked as a
+  delivery failure although the warning says delivery failed => not changed (D9:
+  an old task reports without failing)

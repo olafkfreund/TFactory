@@ -708,7 +708,14 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     source = source_identity.load(spec_dir)
     recorded = str(source.get("repo_slug") or "")
-    if req.repo_slug and recorded and recorded.lower() != req.repo_slug.lower():
+    # The recorded slug, else the repository `origin` names: the project's
+    # registration can change after ingest, so it alone cannot fill an empty slug.
+    if (
+        req.repo_slug
+        and (recorded or source.get("origin"))
+        and (source_identity.comment_repo(source) or "").lower()
+        != req.repo_slug.lower()
+    ):
         raise HTTPException(
             status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
         )

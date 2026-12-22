@@ -69,8 +69,9 @@ def normalize_remote(url: str | None) -> str | None:
     path is lower-cased only for github.com, which ignores case there. A URL
     that cannot be read the way git reads it is ``None``, so it is refused.
     """
-    text = (url or "").strip()
-    if not text:
+    text = url or ""
+    # Surrounding whitespace can be part of the path git opens: refuse, never trim.
+    if not text or text != text.strip():
         return None
     scheme, sep, rest = text.partition("://")
     scheme = scheme.lower()
@@ -118,7 +119,6 @@ def _remote_urls(repo_dir: Path | str, *extra: str) -> list[str]:
         proc = subprocess.run(  # noqa: S603 - fixed argv
             ["git", "-C", str(repo_dir), "remote", "get-url", *extra, "origin"],  # noqa: S607
             capture_output=True,
-            text=True,
             timeout=60,
             check=False,
             env=git_env(),
@@ -127,7 +127,8 @@ def _remote_urls(repo_dir: Path | str, *extra: str) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    # Bytes, split on "\n" only: text mode would turn a URL's own "\r" into one.
+    return proc.stdout.decode(errors="surrogateescape").removesuffix("\n").split("\n")
 
 
 def origin_url(repo_dir: Path | str) -> str | None:
