@@ -34,7 +34,7 @@ _JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}
 def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None:
     """Set (or with ``None`` remove) the allowed credential refs for a spec dir."""
     # abspath, not resolve(): a build step can retarget spec_dir to a symlink.
-    key = os.path.abspath(spec_dir)
+    key = os.path.abspath(spec_dir)  # noqa: PTH100
     if refs is None:
         _JOBS_LANE_POLICY.pop(key, None)
     else:
@@ -44,7 +44,7 @@ def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> No
 def _allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
     if spec_dir is None:
         return None
-    return _JOBS_LANE_POLICY.get(os.path.abspath(spec_dir))
+    return _JOBS_LANE_POLICY.get(os.path.abspath(spec_dir))  # noqa: PTH100
 
 
 @dataclass

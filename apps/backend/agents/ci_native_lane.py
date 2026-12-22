@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-import yaml
+import yaml  # type: ignore[import-untyped]
 from agents import safe_xml
 from core.file_utils import write_json_atomic
 from repo_ref import is_github
@@ -119,7 +119,7 @@ class _GitHubClient:
 
 def _key(spec_dir: Path | str) -> str:
     # Same key as the Jobs lane gate: symlinks are not followed.
-    return os.path.abspath(spec_dir)
+    return os.path.abspath(spec_dir)  # noqa: PTH100 - owner decision, see above
 
 
 def _set_gate(spec_dir: Path, refs: frozenset[str] | None) -> None:
@@ -324,7 +324,7 @@ async def _fetch_junit(
     return _parse_junit(bytes(data))
 
 
-async def _run_ci(  # noqa: PLR0911, PLR0912 - one linear sequence of gates
+async def _run_ci(  # noqa: PLR0911, PLR0912, PLR0915 - one linear sequence of gates
     gh: _GitHubClient,
     api: httpx.AsyncClient,
     rec: dict[str, Any],
