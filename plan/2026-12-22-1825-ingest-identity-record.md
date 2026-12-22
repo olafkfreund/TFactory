@@ -327,8 +327,9 @@ None yet.
 
 Round 3 ran against the spec's round 2 edits before the matching plan edits
 had been written (the edit script stopped part way), so its F2 and F3 are the
-round 2 findings seen again. Round 4 was one extra round beyond the usual
-three and also confirmed the round 3 F1 rejection.
+round 2 findings seen again. Rounds 4 to 7 went beyond the usual three
+because the last revision was unverified; round 4 also confirmed the round 3
+F1 rejection.
 - codex r5: 4 findings
 - codex r5 F1 [blocker] a halt after the restore is lost if the process stops once the sentinel is written => fixed (step 6, the extracted status is marked before the copy)
 - codex r5 F2 [blocker] that halt would also send its own completion and could patch a run the restore no longer owns => fixed (step 6)
@@ -338,3 +339,4 @@ three and also confirmed the round 3 F1 rejection.
 - codex r6 F1 [blocker] marking the archive failed before validation would let a nonterminal archive be restored => fixed (step 6)
 - codex r6 F2 [blocker] record and file were written by separate steps, so an attach and an advance could lose each other's fields => fixed (D7, steps 1 and 5)
 - codex r6 F3 the demo guard was checked for syntax only => fixed (step 2)
+- codex r7: 0 findings
