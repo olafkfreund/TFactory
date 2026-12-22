@@ -1,0 +1,223 @@
+---
+status: draft
+issue: 1660
+spec: spec/2026-12-22-1660-legacy-project-names.md
+# coders: none. The steps are small and sequential; one session does them all.
+tiers:
+  1: "heavy - writes the registry and decides which project a reference resolves to, across orgs"
+  2: "heavy - the resolver feeds require_project_role, so it picks the project that is authorized"
+  3: "standard - one response field and one link match, with a regression test"
+reviewers:
+  - codex          # plan review (agent-team mode)
+  - codex (diff)   # diff review by a provider other than the implementer
+files:
+  - apps/web-server/server/routes/projects.py
+  - apps/web-server/server/routes/execution.py
+  - apps/web-server/tests/test_project_rename_aliases.py
+  - apps/web-server/tests/test_task_status_ingest.py
+  - apps/frontend-web/src/lib/project-route.ts
+  - apps/frontend-web/src/lib/__tests__/project-route.test.ts
+  - apps/frontend-web/src/shared/types/project.ts
+  - plan/2026-12-22-1660-legacy-project-names.md
+dependencies: []
+---
+
+# Plan: rename a legacy project and keep its old name working
+
+A project registered before #1661 is stored as `olafkfreund-aifactory-demo`,
+while AIFactory and PFactory call it `aifactory-demo`. AIFactory still hands
+work over as `olafkfreund-aifactory-demo`, so a plain rename would break it.
+
+Decisions, from the approved spec:
+
+- `PUT /api/projects/{id}` keeps the old name as an alias, and every lookup
+  that accepts a name today also accepts an alias.
+- No new route, field type or migration code. Records already carry `aliases`
+  (`routes/specs.py:286`) and `resolve_project_id`
+  (`routes/project_authz.py:313-325`) already reads it, so spec ingest, the
+  spec-task list and websocket, handback and the MCP router need no change.
+- The production record is renamed once, by hand, after release, with a
+  separate owner OK. That is not part of the PR.
+- Task routes that take only `<project id>:<spec>` (`resolve_task_project`)
+  do not accept a name today and stay as they are.
+- A single id across the portals stays with Factory#3857 phase 3.
+
+Rejected: editing `projects.json` by hand (no authorization or collision
+check); renaming at startup (unattended, the owner approves the rename);
+changing AIFactory (another release, old links still break); making `path`
+optional on `PUT`; relying on browser slug reservations.
+
+Accepted risks: a later registration can still take either name, which makes
+that reference ambiguous and so not found; a 409 tells a project admin that a
+name is taken, possibly in another org, without an id or owner; the `db`
+project backend is not covered (these routes refuse it, and
+`services/project_migration.py:131-141` drops `aliases`); there is no lock on
+the registry file, as today.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 On production TFactory the affected project's name and slug are the repository name | Runbook step 5: registry and `GET /api/projects` show `aifactory-demo`, `/p/aifactory-demo` opens it | post-merge |
+| O2 A handover or task reference that uses the old name still reaches the same project | The tests of steps 1-3; after the runbook, the old name's task count is unchanged and both `/p/` links open the project | pre-merge |
+| O3 The TF-3 and TF-6 boxes in #1660 match what was observed | Issue #1660 edited citing the observed output (Post-merge 4) | post-merge |
+
+## Corrections to the spec
+
+The spec's runbook and Verification read the task count from
+`GET /api/spec-tasks?project_id=<name>`. No such route exists. The same list,
+resolved through the same `resolve_project_id`, is
+`GET /api/tfactory/tasks?project_id=<name>` (`server/main.py:632-636`,
+`routes/tfactory_tasks.py:385-392` and `:362`). This plan uses that path. No
+design decision changes.
+
+## Steps
+
+Write each step's test first and see it fail. Line numbers are at
+`de313ece`; paths without `apps/` are under `apps/web-server/server/`.
+
+1. `routes/projects.py`: rename keeps the old name.
+   - Add `_slug(value: str) -> str` holding the expression now at lines
+     341-346 (NFKD, lower, runs of non `[a-z0-9]` to `-`, strip `-`; may
+     return `""`). `project_to_response` uses `_slug(name) or project_id`.
+   - Add a helper that does the rename, called from `update_project` in place
+     of lines 828-829 (a helper keeps the ruff complexity ratchet quiet):
+     - `old_name = project_data.get("name", Path(project_data["path"]).name)`,
+       read **before** the path block at lines 812-826 changes `path`.
+     - If `project.name` is empty or equals `old_name`: behave as today.
+     - Compare `_slug(x) or x`. Raise 409 if the new name matches the id, the
+       name (or path basename when unnamed) or any alias of **another**
+       project, in any org. Detail names no other project.
+     - `aliases` = existing aliases plus `old_name`, without duplicates, minus
+       the new name (so renaming back works). Set `name`.
+   - The 409 is raised before `save_projects`, so the file is unchanged. Add no
+     `await` between `load_projects` and `save_projects`.
+   - Tests in the new `apps/web-server/tests/test_project_rename_aliases.py`,
+     against a real file (monkeypatch `projects.get_projects_file` to
+     `tmp_path`, and `projects.is_service_principal` to `True` so the temporary
+     paths are accepted): rename adds the old name; rename back restores it
+     and lists the other name once; unchanged name adds nothing; an unnamed
+     record records its old basename even when the same `PUT` changes `path`;
+     409 for a collision with another org's id, name, alias, and slug-only
+     match, with the file bytes unchanged; after a rename,
+     `ingest_spec` with the old name and `no_register=True` creates the task
+     under the same project and the registry still holds one record (pattern:
+     `tests/test_specs_ingest_clone.py:66-105`).
+   → verify by `python -m pytest apps/web-server/tests/test_project_rename_aliases.py`
+   Deps: none
+   Traps: `ProjectCreate` requires `path` on `PUT`; never log or print a
+   project record or response (admin responses carry git tokens).
+   Skills: none
+
+2. `routes/execution.py:111-116`: `_project_key` becomes
+   `return resolve_project_id(ref, load_projects()) or ref`, importing
+   `resolve_project_id` from `.project_authz` (lines 23-27). One intended
+   change: a name two projects share now resolves to nothing instead of the
+   first. Add to `apps/web-server/tests/test_task_status_ingest.py`, following
+   lines 121-150: `<old name>:<spec>` reads the workspace of, and is authorized
+   as, the project that lists the alias; a shared name resolves to no project.
+   → verify by `python -m pytest apps/web-server/tests/test_task_status_ingest.py`
+   Deps: none
+   Traps: the tests patch `ex.load_projects`, so pass `load_projects()`
+   explicitly. Open PR #1800 also edits `execution.py`; merge `origin/dev`
+   before pushing if it landed (no force push).
+   Skills: none
+
+3. `/p/<old slug>` links.
+   - `routes/projects.py:349-359` (`project_to_response`): add
+     `"aliases": project_data.get("aliases") or []`; assert it in the step 1
+     test file.
+   - `apps/frontend-web/src/shared/types/project.ts:5-17`: `aliases?: string[]`.
+   - `apps/frontend-web/src/lib/project-route.ts`, `findProjectByRef`: after
+     the id, bare-slug chooser and current-slug matches, and before the
+     reservation fallback, return the project with an alias where
+     `slugify(alias, '') === normalized`, only when exactly one project has
+     one. `App.tsx:193-197` then redirects to the current slug; no change
+     there.
+   - `lib/__tests__/project-route.test.ts`: the old slug finds the project with
+     empty `localStorage`; two projects sharing the alias give `undefined`; a
+     current slug wins over another project's alias.
+   → verify by `npx vitest run src/lib/__tests__/project-route.test.ts` in
+   `apps/frontend-web`
+   Deps: 1
+   Traps: the worktree has no `node_modules`; run `npm ci` at the repo root
+   (workspaces). The frontend passes `/projects` items through unmapped.
+   Skills: none
+
+## Post-merge
+
+1. Wait for a release containing steps 1-3 to be deployed, and get a separate
+   owner OK for the production rename. The owner says who types the commands.
+2. Runbook. Target: deployment `tfactory`, namespace `factory`; registry
+   `/home/nonroot/.tfactory/projects.json` on PVC `tfactory-data`. Every
+   command runs in the pod with `kubectl exec`, calling `127.0.0.1:3103` with
+   the pod's `APP_API_TOKEN`, so no token leaves it. Print only the HTTP status
+   and the fields `id`, `name`, `slug`, `aliases`, `path` and the repository
+   basename of `clonedFrom`; never a whole response or record. Any unexpected
+   status (403, 404, 409) means stop.
+   1. Pre-check from the registry file, not a filtered API list: exactly one
+      record is named `olafkfreund-aifactory-demo`; its repository basename is
+      `aifactory-demo`; its `path` exists; no other record uses
+      `aifactory-demo` as id, name, alias or slug; no other record uses the old
+      name. An unreadable file or zero matches means stop, not "nothing to
+      rename". Record the task count of
+      `GET /api/tfactory/tasks?project_id=olafkfreund-aifactory-demo`. Report,
+      but do not rename, other records whose name differs from their
+      repository.
+   2. Quiet window: no AIFactory build about to hand over, nothing being
+      registered or saved.
+   3. Backup to `projects.json.pre-1660` on the same PVC, mode 600, confirmed
+      identical with `cmp`. It stays in the pod (it can hold tokens).
+   4. Run `cmp` again, then `PUT /api/projects/{id}` with
+      `{"name": "aifactory-demo", "path": <stored path>}`.
+   5. Verify: O1 and O2 checks above, and a comparison with the backup showing
+      only that record changed (print record ids and field names, not values).
+3. Roll back if needed (see Rollback). Remove the backup when the owner is
+   satisfied.
+4. Update #1660: tick TF-6 citing `/api/health` 0.14.14 or later; tick TF-3
+   only after the O1 and O2 checks, citing their output. The PR says
+   `Refs #1660`, not `Closes`, and stops before merge for the owner.
+
+## Tests
+
+From the worktree root, each pytest run with a temporary `HOME`; the shared
+venv has no xdist, so run independent files or suites as parallel processes.
+
+```bash
+V=/mnt/code/Source-home/GitHub/TFactory/apps/backend/.venv
+run() { env -u PYTHONPATH HOME=$(mktemp -d) GRAPHITI_ENABLED=false APP_DISABLE_AUTH=true $V/bin/python -m pytest "$@"; }
+run apps/web-server/tests/test_project_rename_aliases.py apps/web-server/tests/test_task_status_ingest.py apps/web-server/tests/test_projects_response_labels.py tests/test_project_org_stamp.py tests/test_specs_ingest_clone.py -q
+run apps/web-server/tests/ -m "not slow" -q
+run tests/ -m "not slow" -q
+$V/bin/ruff format --check apps/backend apps/web-server scripts tests
+env -u PYTHONPATH $V/bin/python scripts/ratchet_lint.py --base origin/dev --package apps/backend --package apps/web-server --package scripts
+(cd apps/frontend-web && npx vitest run && npm run typecheck && npm run lint)
+```
+
+All pass. Baseline on `de313ece`: `test_task_status_ingest.py`,
+`test_projects_response_labels.py`, `test_specs_ingest_clone.py` and
+`test_project_org_stamp.py` give 68 passed.
+
+Also run `graphify update .` if the worktree has a graph. Pre-commit may fail
+only on `test_mcp_remote_session_key` (stale local `mcp` package); only then
+use `--no-verify` and record it under Deviations.
+
+## Rollback
+
+- Code: revert the PR. Added `aliases` are ignored or honoured harmlessly by the
+  older code. If the production rename already ran, undo it first: the older
+  code would not resolve the old name in task status or `/p/` links.
+- Production rename: the same `PUT` with the old name. Copy the backup over the
+  file only if the file is damaged, since that drops later writes.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+None yet.
+
+## Review triage
+
+None yet.
