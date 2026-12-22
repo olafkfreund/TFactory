@@ -55,6 +55,29 @@ Task routes that take only `<project id>:<spec>` (`resolve_task_project`,
 `routes/project_authz.py:328-344`) do not accept a current name either, and stay
 as they are.
 
+### 2a. Refuse instead of guessing (amendment, owner decision 2026-12-22)
+
+These four rules override anything above that reads otherwise.
+
+1. **Ids are only ids.** A reference shaped like a project id (a UUID) matches
+   a registered id or nothing, never a name or alias. Registration and rename
+   refuse an id-shaped name (400). Spec ingest does not store an id-shaped
+   alias. Existing id-shaped names and aliases stay stored but no longer
+   resolve; the project is still reached by its id.
+2. **An old `/p/` link that fits two projects opens neither** (one project's old
+   name and another's current or old name), unless this browser already
+   reserved the slug for one of them. Loading the project list must not create
+   that reservation for a contested slug.
+3. **Resolve first, check visibility after.** A name is resolved against the
+   whole registry, so a shared name is refused even when the caller sees only
+   one of the projects. The refusal is the answer for an unknown project.
+4. **Spec ingest refuses an ambiguous reference** before any clone,
+   registration or workspace, also with registration enabled, with the answer
+   for an unknown project.
+
+Rules 3 and 4 change `routes/tfactory_tasks.py` and `routes/specs.py`, which
+section 2 listed as needing no change.
+
 ### 3. Production rename (runbook, owner action, not part of the PR)
 
 Runs only after a release with sections 1 and 2 is deployed, and only with a
@@ -71,7 +94,7 @@ of `clonedFrom`; never a whole response or record (they can hold git tokens).
    `aifactory-demo`; its `path` exists; no other record uses `aifactory-demo` as
    id, name, alias or slug; no other record uses the old name. An unreadable
    file or zero matches means stop, not "nothing to rename". Record the old
-   name's task count from `GET /api/spec-tasks?project_id=<old name>`. Report,
+   name's task count from `GET /api/tfactory/tasks?project_id=<old name>`. Report,
    but do not rename, any other record whose name differs from its repository.
 2. **Quiet window.** No AIFactory build about to hand over and nothing being
    registered or saved: the file is rewritten whole with no lock
@@ -111,8 +134,16 @@ when giving the OK; the steps are the same.
   Covered by the backup, the quiet window and the comparison. The quiet window is
   procedure only; there is no lock, as today.
 - **A later registration** can still take `aifactory-demo` or the old name (for
-  example a fork with the same repository basename), which makes that reference
-  ambiguous and so not found. Registration is unchanged here.
+  example a fork with the same repository basename). That reference is then
+  refused everywhere (section 2a) until a rename removes the clash, so it can
+  be made unusable but not redirected. A `/p/` slug this browser already
+  reserved keeps opening its project.
+- **A refused spec ingest differs from an unknown one that would have
+  registered**, so a caller who may register can tell a name is shared. No id
+  or owner is revealed.
+- **A sender that identifies an unregistered project by its own UUID** gets no
+  alias, so a later call without a clone URL is not found. AIFactory sends a
+  name.
 - **409 reveals that a name is taken**, possibly in another org, to a project
   admin. Accepted: it reveals no id or owner.
 - **The `db` project backend** is not covered: these routes already refuse it
@@ -134,7 +165,7 @@ when giving the OK; the steps are the same.
     `localStorage`, and returns nothing when two projects share the alias
     (`apps/frontend-web/src/lib/__tests__/project-route.test.ts`).
 
-  After the runbook: `GET /api/spec-tasks?project_id=olafkfreund-aifactory-demo`
+  After the runbook: `GET /api/tfactory/tasks?project_id=olafkfreund-aifactory-demo`
   returns the same task count as before, and both `/p/` links open the project in
   a private window.
 - O3: the TF-6 box is ticked citing `/api/health` 0.14.14 or later; the TF-3 box
