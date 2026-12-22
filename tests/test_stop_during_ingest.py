@@ -173,7 +173,7 @@ async def test_planner_that_swallows_the_cancel_is_stopped(
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            pass
+            pass  # swallowing the cancel is the case under test
         return False, None
 
     spec_dir = workspace()
