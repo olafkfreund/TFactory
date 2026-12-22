@@ -105,6 +105,7 @@ RUN want="$(tr -dc '0-9.' < /tmp/.nvmrc | cut -d. -f1)" \
 #   HIGH CVE-2026-102278  brace-expansion 5.0.9 -> 5.0.11   (uncontrolled recursion)
 #   HIGH CVE-2026-19534   undici 6.28.0 -> 6.28.1           (WebSocket DoS)
 #   HIGH CVE-2026-109869  undici 6.28.1 -> 6.29.1
+#   HIGH CVE-2026-93750   http-cache-semantics 4.2.0 -> 4.3.0
 #
 # These are npm's own bundle, not a dependency of this application, so no
 # lockfile of ours can clear them — and no npm release does either. Measured
@@ -127,14 +128,14 @@ RUN want="$(tr -dc '0-9.' < /tmp/.nvmrc | cut -d. -f1)" \
 # by an undici success would exit 0 and ship an unpatched bundle. The trailing
 # `npm --version` proves npm still runs after the surgery.
 RUN M=/usr/local/lib/node_modules/npm/node_modules \
- && for p in brace-expansion@5.0.12 undici@6.29.1; do \
+ && for p in brace-expansion@5.0.12 undici@6.29.1 http-cache-semantics@4.3.0; do \
       n="${p%@*}"; \
       npm pack "$p" --pack-destination /tmp >/dev/null \
    && rm -rf "$M/$n" && mkdir -p "$M/$n" \
    && tar xzf /tmp/"$n"-*.tgz -C "$M/$n" --strip-components=1 \
    && rm -f /tmp/"$n"-*.tgz; \
     done \
- && node -e "const want={'brace-expansion':'5.0.12','undici':'6.29.1'}; let bad=0; for (const [n,v] of Object.entries(want)) { const got=require('/usr/local/lib/node_modules/npm/node_modules/'+n+'/package.json').version; console.log(n, got, got===v?'ok':'EXPECTED '+v); if (got!==v) bad=1; } process.exit(bad)" \
+ && node -e "const want={'brace-expansion':'5.0.12','undici':'6.29.1','http-cache-semantics':'4.3.0'}; let bad=0; for (const [n,v] of Object.entries(want)) { const got=require('/usr/local/lib/node_modules/npm/node_modules/'+n+'/package.json').version; console.log(n, got, got===v?'ok':'EXPECTED '+v); if (got!==v) bad=1; } process.exit(bad)" \
  && npm --version
 
 # Node must come only from the node-runtime COPY above, never from apk: an apk
