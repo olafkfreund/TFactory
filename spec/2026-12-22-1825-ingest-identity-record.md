@@ -27,8 +27,12 @@ Writers:
 
 Readers that act on or report identity: `triager.py` (`_load_source_meta`:
 git push, PR comment, commit status, completion event, correlation key,
-Backstage ref), `handback/trigger.py`, `handback/__main__.py`,
-`handback/send.py` (correlation key), `docs_emit_trigger.py`,
+Backstage ref), `agents/planner.py:1112` (drift check, `source_sha`),
+`prompts_pkg/prompts.py:656` (diff inspection, `source_branch`),
+`handback/change_guard.py:69` (`source_sha` baseline fallback),
+`handback/trigger.py`, `handback/__main__.py`,
+`handback/send.py` (correlation key; `_resolve_sut_dir` picks a project by
+`aifactory.project_id`), `docs_emit_trigger.py`,
 `regression/notify.py`, `routes/specs.py` `attach_pr`,
 `routes/tfactory_tasks.py` (list, detail, merge), `mcp_stdio/router.py`.
 The other readers use non-identity keys (target paths, base ref, cycle
@@ -36,8 +40,9 @@ counters, baselines, the issue number) and do not change.
 
 Paths: a rerun (`rerun_pipeline`) re-enters at the Planner; a handback
 (`/api/handback/aifactory-complete`) advances the worktree and then reruns.
-TFactory has no operation that forks or copies a task. A pull request from a
-forked repository is bound at ingest like any other. Re-ingest is refused while
+TFactory has no operation that forks or copies a task. Ingest takes one
+repository, so a pull request whose head is in a forked repository is not
+modelled, before or after this change. Re-ingest is refused while
 the spec directory exists, except PFactory pickup, which rewrites file and
 record together.
 
@@ -52,30 +57,42 @@ identity.
   ingest from the values in memory, never by re-reading the file. A failed
   write fails the ingest.
 - **D2. Identity keys.** `provider`, `repo_slug`, `repo`, `branch`,
-  `source_branch`, `source_sha`, `aifactory.task_id`, `aifactory.api_url`,
-  plus `origin`: the normalised `host/path` of the clone URL (from the
-  registered clone URL, else the base clone's push remote; user info dropped).
-- **D3. Disagreement.** A key present and non-empty in the file that differs
-  from the record, including one the record does not have. An absent or empty
-  key is not a disagreement: the record supplies it (a restored Job tree can
-  lack values added while it ran).
+  `source_branch`, `source_sha`, `sha`, `aifactory.project_id`,
+  `aifactory.spec_id`, `aifactory.task_id`, `aifactory.api_url`, plus
+  `origin`: the normalised `host/path` of the clone URL (from the registered
+  clone URL, else the base clone's push remote; user info dropped; the host
+  lower-cased, the path only for github.com). No ingest records `sha` (the
+  commit-status target), so a `sha` in the file is always a disagreement.
+- **D3. Disagreement.** A key present and non-empty in the file whose value the
+  record never held: neither the current one nor a superseded one. An absent or
+  empty key is not a disagreement. A superseded value (kept by D7) is stale, not
+  forged: it covers the moment between the record and file writes, a failed
+  second write, and a Job archive packed before an advance. It is never used.
 - **D4. `load(spec_dir)`** returns the file with identity keys replaced by the
   record's. With no record, or an unreadable one, the keys are removed and
-  `identity_missing` is set. It never raises.
+  `identity_missing` is set. It never raises. The record can be named apart
+  from the file read: packed completion reads an extracted temporary tree but
+  takes identity from the record of the canonical spec directory.
 - **D5. Gate.** At the start of the Planner, Generator, Evaluator and Triager a
   disagreement, or an unreadable record, writes `<stage>_failed`, phase
-  `identity_mismatch`, and names the fields. The handback webhook and
-  `attach_pr` answer 409. Nothing is deleted or repaired.
+  `identity_mismatch`, and names the fields. Every other place that acts makes
+  the same check itself: the handback webhook, `attach_pr` and the merge route
+  answer 409; the handback sender (pipeline and CLI) and the revert request do
+  not send; dispatch submits no Job. Nothing is deleted or repaired.
 - **D6. Verify Job.** Dispatch puts the record (or `null`) in the Job env
   `TFACTORY_SOURCE_IDENTITY`, bound to project and spec id. When that variable
-  or `WORKSPACE_URI` is set, no record file is read.
+  or `WORKSPACE_URI` is set, no record file is read. `null` means confirmed
+  absence only: an unreadable record stops the dispatch.
 - **D7. Control-plane changes.** `attach_pr` may fill an empty `repo_slug`
   (after its existing origin check) and refuses a different one; the
-  fix-branch advance sets `source_branch` and `source_sha`. Both write the
-  record before the file.
-- **D8. Push and comment target.** A live git push first compares every push
-  URL of the checkout's `origin` with `origin` in the record; a difference is a
-  mismatch. A live PR comment always passes `-R`, from `repo_slug` or else the
+  fix-branch advance sets `source_sha`, `source_branch` and, where the record
+  has one, `branch` (today the Triager prefers `branch`, so a fix on another
+  branch would be pushed to the old one). Both update the record first, under
+  the spec's `worker_ref_lock`, keeping the replaced values as superseded.
+- **D8. Push and comment target.** The git writer, immediately before its
+  network fetch and again immediately before its push, compares every fetch
+  and push URL of the checkout's `origin` (with `insteadOf` applied) with
+  `origin` in the record; a difference is a mismatch. A live PR comment always passes `-R`, from `repo_slug` or else the
   recorded origin, so `gh` never picks a repository from checkout config.
 - **D9. Tasks without a record** (created before this change). Stages run,
   verdicts and reports are written, and no identity is taken from the file:
@@ -110,6 +127,8 @@ identity.
 - Not covered: `pr_number` (stays within the recorded repository),
   `task_contract.json`, `correlation_key`, handback baselines and
   `status.json`, which build steps can also rewrite.
+- A process running concurrently as the same user could still change git
+  configuration between the check and the push (within the isolation limit).
 - #1824 (CI-native lane) reads `provider`, `repo_slug` and `source_sha` from
   the file; whichever lands second switches it to `load`.
 

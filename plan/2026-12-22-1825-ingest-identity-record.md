@@ -24,6 +24,8 @@ files:
   - apps/backend/agents/handback/*.py
   - apps/backend/agents/docs_emit_trigger.py
   - apps/backend/agents/regression/notify.py
+  - apps/backend/tools/git_writer.py
+  - apps/backend/prompts_pkg/prompts.py
   - apps/backend/agents/ci_native_lane.py # only if #1824 has merged
   - apps/backend/agents/verify_dispatch.py
   - apps/web-server/server/routes/specs.py
@@ -52,24 +54,35 @@ first and find each place by name. No `coders:`.
   `workspaces/`, written atomically at ingest from in-memory values. A failed
   write fails the ingest.
 - **D2** Keys: `provider`, `repo_slug`, `repo`, `branch`, `source_branch`,
-  `source_sha`, `aifactory.task_id`, `aifactory.api_url`, and `origin`
-  (`host/path`, lower case, no user info, scheme or `.git`; from the registered
-  clone URL, else `git remote get-url --push origin` in the base clone).
-- **D3** Disagreement = a file key, non-empty, that differs from the record
-  (also when the record lacks it). Absent or empty is fine.
-- **D4** `load()` = file with identity keys replaced by the record's; no or
-  unreadable record: keys removed, `identity_missing: True`. Never raises.
+  `source_sha`, `sha`, `aifactory.project_id`, `aifactory.spec_id`,
+  `aifactory.task_id`, `aifactory.api_url`, and `origin` (`host/path`, no user
+  info, scheme or `.git`; host lower case, path lower case only for
+  github.com; from the registered clone URL, else
+  `git remote get-url --push origin` in the base clone). No ingest records
+  `sha`, so a file `sha` is always a mismatch.
+- **D3** Disagreement = a non-empty file value the record never held (neither
+  current nor superseded). Absent, empty or superseded is fine; a superseded
+  value is never used.
+- **D4** `load(spec_dir, record_of=None)` = file with identity keys replaced by
+  the record of `record_of or spec_dir`; no or unreadable record: keys removed,
+  `identity_missing: True`. Never raises.
 - **D5** Stage gate: `<stage>_failed`, phase `identity_mismatch`, field names
-  only in `identity_error`. Handback webhook and `attach_pr`: 409. Nothing is
+  only in `identity_error`. Every other action point calls `check` itself:
+  handback webhook, `attach_pr` and merge route 409; handback sender (pipeline
+  and CLI) and revert request do not send; dispatch submits no Job. Nothing is
   deleted or repaired.
 - **D6** Job env `TFACTORY_SOURCE_IDENTITY` = `{project_id, spec_id, record}`
-  or `null`. When it or `WORKSPACE_URI` is set, no record file is read.
+  or `null`. When it or `WORKSPACE_URI` is set, no record file is read. `null`
+  only for confirmed absence; `job_env` raises on an unreadable record.
 - **D7** Only `attach_pr` (fills an empty `repo_slug`, refuses another) and the
-  fix-branch advance (`source_branch`, `source_sha`) change a record; record
-  first, then file. Neither creates one.
-- **D8** A live push requires every `git remote get-url --push --all origin`
-  URL to normalise to the recorded `origin` (none recorded: refuse). A live PR
-  comment passes `-R` from `repo_slug`, else the recorded origin
+  fix-branch advance (`source_sha`, `source_branch`, and `branch` when the
+  record has it, in record and file) change a record: under
+  `workspace_status.worker_ref_lock`, record first (replaced values kept as
+  superseded), then file. Neither creates one.
+- **D8** The git writer requires every `git remote get-url --all origin` and
+  `--push --all origin` URL to normalise to the recorded `origin`, immediately
+  before its fetch and again immediately before its push (none recorded:
+  refuse). A live PR comment passes `-R` from `repo_slug`, else the recorded origin
   (`owner/repo` for github.com, `host/owner/repo` otherwise), else is skipped.
 - **D9** No record: run and report to disk; no push, comment, status, handback
   send or revert request; merge needs `target_branch`; completion event without
@@ -84,7 +97,7 @@ first and find each place by name. No `coders:`.
 |---|---|---|
 | O1 Every ingest path records identity outside the workspace | ingest tests (step 2) | pre-merge |
 | O2 Record is the authority; disagreement stops the run | gate and side-effect tests (steps 3, 4) | pre-merge |
-| O3 The Job takes identity from the control plane only | dispatch and loader tests (steps 1, 6) | pre-merge |
+| O3 The Job takes identity from the control plane only | dispatch, loader and packed-restore tests (steps 1, 6) | pre-merge |
 | O4 Record-less tasks take no repository action | record-less tests (step 4) | pre-merge |
 | O5 Control-plane changes update the record | attach and advance tests (step 5) | pre-merge |
 
@@ -92,15 +105,17 @@ first and find each place by name. No `coders:`.
 
 1. New `apps/backend/agents/source_identity.py` (stdlib, `repo_ref`,
    `core.child_env.git_env`, `core.file_utils.write_json_atomic`):
-   `record(spec_dir, source, origin_url=None)`, `load`, `check` (raises
+   `record(spec_dir, source, origin_url=None)`, `load(spec_dir, record_of=None)`,
+   `check` (raises
    `IdentityMismatch`), `update(spec_dir, **keys)`, `halt(spec_dir, stage)`
    (through `workspace_status.write_status_patch`), `job_env(spec_dir)`,
    `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
    needs the `<root>/workspaces/<p>/specs/<s>` layout; `record` raises
    otherwise. New `tests/test_source_identity.py`: place; override; absent key
-   fine; each key differing is a mismatch; corrupt record; env bound to ids;
+   fine; superseded value fine; each key with a never-recorded value is a
+   mismatch; corrupt record (and `job_env` raises); env bound to ids;
    env `null` or `WORKSPACE_URI` ignores a planted file; URL forms (https,
-   ssh, scp, path, with user info) → verify by
+   ssh, scp, path, with user info; path case kept off github.com) → verify by
    `pytest tests/test_source_identity.py`
    Deps: none
    Traps: never log or store URL user info; git children use `git_env()`
@@ -128,27 +143,42 @@ first and find each place by name. No `coders:`.
    Skills: none
 4. Readers use `load`: `triager._load_source_meta` (`:2131`),
    `handback/trigger.py:68`, `handback/__main__.py:41`, `handback/send.py:238`,
-   `docs_emit_trigger.py:47`, `regression/notify.py:77`, and `ci_native_lane.py`
-   if present (lane off when `identity_missing`). `_run_git_side_effect`
-   (`:1615`): skip when `identity_missing`; before a live push call
-   `check_push_target` and let the mismatch fail the Triager.
+   `docs_emit_trigger.py:47`, `regression/notify.py:77`, `planner.py:1112`
+   (drift check), `prompts.py:656`, `handback/change_guard.py:69` (`source_sha`
+   only), and `ci_native_lane.py` if present (lane off when
+   `identity_missing`). `check` before sending in `regression/notify.py`,
+   `handback/trigger.py` and `handback/__main__.py`.
+   `build_archived_completion` (`:997`) gains `identity_spec_dir`, passed as
+   `Path(ref["spec_dir"])` by `verify_dispatch._stage_packed_completion`.
+   `_run_git_side_effect` (`:1615`): skip when `identity_missing`; else pass the
+   recorded origin as `GitWriteRequest.expected_origin`, and
+   `tools/git_writer.py` calls `check_push_target` immediately before the fetch
+   (`_resolve_branch`) and before the push (`:442`); the mismatch fails the
+   Triager. A file `sha` is stripped or a mismatch, so the commit status
+   (`:1755`) needs no code.
    `_run_pr_side_effect` (`:1666`): write the body to disk when
    `identity_missing` or no target; else D8's `-R`. Handback: never send when
    `identity_missing` (artifacts still written). Add a `seal_identity` fixture
    in `tests/conftest.py` (sets the D6 env) and use it in tests that expect
-   identity → verify by
-   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py`
+   identity. New cases: notifier and CLI with a present, disagreeing file send
+   nothing (sender spy); a remote changed between validation and push is
+   refused; branch A at ingest, fix on branch B, the push ref is B; a file
+   `sha` never reaches `gh` → verify by
+   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py tests/test_planner*.py tests/test_git_writer*.py`
    Deps: 1
    Traps: `_correlation_key` must not rise in precedence; dry-run argv tests with
    plain dicts stay unchanged
    Skills: none
 5. Control plane: `handback/rerun.py:advance_to_fix` calls `update` before the
-   write at `:155`; `routes/handback.py:_complete_task_locked` calls `check`
+   write at `:155` (with `branch` when recorded, in both);
+   `routes/handback.py:_complete_task_locked` calls `check`
    before advancing the worktree (`:303`) → 409; `routes/specs.py:attach_pr`
    (`:662-708`): `check` → 409, different `repo_slug` → 409, `update`, post to
    the request's or record's repo only, and not off GitHub;
    `routes/tfactory_tasks.py:235,428,1179` and `mcp_stdio/router.py:425` use
-   `load` → verify by
+   `load`, and `merge_accepted_tests` (`:1156`) calls `check` → 409. Tests: a
+   failed file write after the record update is not a mismatch; merge with a
+   disagreeing file writes nothing → verify by
    `pytest tests/test_specs_attach_pr.py tests/test_handback_rerun.py tests/test_handback_webhook.py tests/test_tfactory_routes_tasks.py tests/test_mcp_stdio_spec_tasks.py tests/test_tasks_correlation_issue.py apps/web-server/tests`
    Deps: 1
    Traps: error details carry field names, not server paths; `merge` with an
@@ -156,7 +186,12 @@ first and find each place by name. No `coders:`.
    Skills: none
 6. `verify_dispatch.py`: `VerifyJobConfig` (`:595`) gains
    `source_identity: str = "null"`; `build_verify_job_manifest` adds the env
-   (`:792`); `dispatch_verify_job` fills it from `job_env(spec_dir)` (`:1050`)
+   (`:792`); `dispatch_verify_job` first calls `halt(spec_dir,
+   "gen_functional")` (mismatch or unreadable record: raise
+   `VerifyWorkspacePackError`, no Job) and fills the field from
+   `job_env(spec_dir)` (`:1050`). Tests: unreadable record submits no Job; a
+   real pack and restore, with a valid and with a disagreeing archive, publishes
+   the canonical record's repo and branch
    → verify by `pytest tests/test_verify_dispatch.py tests/test_verify_pipeline.py tests/test_verify_workspace.py`
    Deps: 1
    Traps: always set the variable, also when there is no record
@@ -189,4 +224,12 @@ None yet.
 
 ## Review triage
 
-Pending the Codex plan review.
+- codex r1: 8 findings
+- codex r1 F1 [blocker] commit status takes its commit from a file `sha` that D2 did not protect => fixed (D2 adds `sha`)
+- codex r1 F2 [blocker] packed completion derives the record from the extracted temporary tree => fixed (D4 `record_of`, step 4, step 6 test)
+- codex r1 F3 [blocker] push target checked earlier than it is used; path lower-cased => fixed (D8 check inside `git_writer`, D2 case rule)
+- codex r1 F4 [blocker] drift check, prompt, change guard and handback checkout read identity from the file => fixed (D2 `aifactory.project_id`, step 4)
+- codex r1 F5 [blocker] a non-raising `load` does not stop notifier, CLI or merge route => fixed (D5, steps 4 and 5)
+- codex r1 F6 [blocker] a fix on another branch leaves `branch` pointing at the old one => fixed (D7)
+- codex r1 F7 [blocker] record and file can differ between writes or after an older restore => fixed (D3 superseded values, D7 lock)
+- codex r1 F8 [blocker] `null` in the Job env could mean an unreadable record => fixed (D6, step 6)
