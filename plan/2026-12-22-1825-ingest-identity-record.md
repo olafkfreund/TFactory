@@ -25,6 +25,7 @@ files:
   - apps/backend/agents/docs_emit_trigger.py
   - apps/backend/agents/regression/notify.py
   - apps/backend/tools/git_writer.py
+  - apps/backend/agents/source_suite.py
   - apps/backend/prompts_pkg/prompts.py
   - apps/backend/agents/ci_native_lane.py # only if #1824 has merged
   - apps/backend/agents/verify_dispatch.py
@@ -62,15 +63,18 @@ first and find each place by name. No `coders:`.
   `sha`, so a file `sha` is always a mismatch.
 - **D3** Disagreement = a non-empty file value the record never held (neither
   current nor superseded). Absent, empty or superseded is fine; a superseded
-  value is never used.
+  value is never used. `check` reads the file first, then the
+  record, so an update in between cannot look forged (no extra lock).
 - **D4** `load(spec_dir, record_of=None)` = file with identity keys replaced by
   the record of `record_of or spec_dir`; no or unreadable record: keys removed,
-  `identity_missing: True`. Never raises.
+  `identity_missing: True`. Never raises. A packed completion whose archived
+  file fails `check` against the canonical record is published as a failure.
 - **D5** Stage gate: `<stage>_failed`, phase `identity_mismatch`, field names
   only in `identity_error`. Every other action point calls `check` itself:
   handback webhook, `attach_pr` and merge route 409; handback sender (pipeline
-  and CLI) and revert request do not send; dispatch submits no Job. Nothing is
-  deleted or repaired.
+  and CLI) and revert request do not send; dispatch submits no Job. A push
+  target mismatch fails the Triager with phase `identity_mismatch`, field
+  `origin`, and no comment or status call. Nothing is deleted or repaired.
 - **D6** Job env `TFACTORY_SOURCE_IDENTITY` = `{project_id, spec_id, record}`
   or `null`. When it or `WORKSPACE_URI` is set, no record file is read. `null`
   only for confirmed absence; `job_env` raises on an unreadable record.
@@ -112,7 +116,8 @@ first and find each place by name. No `coders:`.
    `normalize_remote`, `check_push_target(repo_dir, origin)`. The record path
    needs the `<root>/workspaces/<p>/specs/<s>` layout; `record` raises
    otherwise. New `tests/test_source_identity.py`: place; override; absent key
-   fine; superseded value fine; each key with a never-recorded value is a
+   fine; superseded value fine; a record update injected between the two reads
+   is not a mismatch; each key with a never-recorded value is a
    mismatch; corrupt record (and `job_env` raises); env bound to ids;
    env `null` or `WORKSPACE_URI` ignores a planted file; URL forms (https,
    ssh, scp, path, with user info; path case kept off github.com) → verify by
@@ -144,35 +149,44 @@ first and find each place by name. No `coders:`.
 4. Readers use `load`: `triager._load_source_meta` (`:2131`),
    `handback/trigger.py:68`, `handback/__main__.py:41`, `handback/send.py:238`,
    `docs_emit_trigger.py:47`, `regression/notify.py:77`, `planner.py:1112`
-   (drift check), `prompts.py:656`, `handback/change_guard.py:69` (`source_sha`
+   (drift check), `source_suite.pinned_revision` (`:94`; a required suite with
+   no recorded SHA still fails), `prompts.py:656`, `handback/change_guard.py:69` (`source_sha`
    only), and `ci_native_lane.py` if present (lane off when
    `identity_missing`). `check` before sending in `regression/notify.py`,
    `handback/trigger.py` and `handback/__main__.py`.
    `build_archived_completion` (`:997`) gains `identity_spec_dir`, passed as
-   `Path(ref["spec_dir"])` by `verify_dispatch._stage_packed_completion`.
+   `Path(ref["spec_dir"])` by `verify_dispatch._stage_packed_completion`; it
+   goes through the envelope's `_load_source_meta` (`:870`), and a `check` of
+   the extracted file against that record forces `outcome: failure`, reason
+   `identity_mismatch`.
    `_run_git_side_effect` (`:1615`): skip when `identity_missing`; else pass the
    recorded origin as `GitWriteRequest.expected_origin`, and
    `tools/git_writer.py` calls `check_push_target` immediately before the fetch
-   (`_resolve_branch`) and before the push (`:442`); the mismatch fails the
-   Triager. A file `sha` is stripped or a mismatch, so the commit status
+   (`_resolve_branch`) and before the push (`:442`). `IdentityMismatch` is not
+   turned into a `GitWriteResult` (that would become `delivery_error` and go on
+   to comment): `run_triager` catches it before its generic handler (`:2079`)
+   and writes the D5 failure. A file `sha` is stripped or a mismatch, so the commit status
    (`:1755`) needs no code.
    `_run_pr_side_effect` (`:1666`): write the body to disk when
    `identity_missing` or no target; else D8's `-R`. Handback: never send when
    `identity_missing` (artifacts still written). Add a `seal_identity` fixture
    in `tests/conftest.py` (sets the D6 env) and use it in tests that expect
    identity. New cases: notifier and CLI with a present, disagreeing file send
-   nothing (sender spy); a remote changed between validation and push is
-   refused; branch A at ingest, fix on branch B, the push ref is B; a file
+   nothing (sender spy); through `run_triager`, a remote wrong before the fetch
+   and one changed before the push both give `triager_failed`,
+   `identity_mismatch`, `origin`, and no comment or status call; a file holding
+   superseded SHA A makes `pinned_revision` return B; branch A at ingest, fix on branch B, the push ref is B; a file
    `sha` never reaches `gh` → verify by
-   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py tests/test_planner*.py tests/test_git_writer*.py`
+   `pytest tests/test_triager*.py tests/test_handback_*.py tests/test_docs_emit_341.py tests/test_regression_notify.py tests/test_planner*.py tests/test_git_writer*.py tests/test_source_suite.py`
    Deps: 1
    Traps: `_correlation_key` must not rise in precedence; dry-run argv tests with
    plain dicts stay unchanged
    Skills: none
 5. Control plane: `handback/rerun.py:advance_to_fix` calls `update` before the
    write at `:155` (with `branch` when recorded, in both);
-   `routes/handback.py:_complete_task_locked` calls `check`
-   before advancing the worktree (`:303`) → 409; `routes/specs.py:attach_pr`
+   `routes/handback.py:_complete_task_locked` calls `check` first thing
+   (`:265`, before the already-running, passed and stuck returns) → 409, status
+   unchanged; `routes/specs.py:attach_pr`
    (`:662-708`): `check` → 409, different `repo_slug` → 409, `update`, post to
    the request's or record's repo only, and not off GitHub;
    `routes/tfactory_tasks.py:235,428,1179` and `mcp_stdio/router.py:425` use
@@ -190,8 +204,9 @@ first and find each place by name. No `coders:`.
    "gen_functional")` (mismatch or unreadable record: raise
    `VerifyWorkspacePackError`, no Job) and fills the field from
    `job_env(spec_dir)` (`:1050`). Tests: unreadable record submits no Job; a
-   real pack and restore, with a valid and with a disagreeing archive, publishes
-   the canonical record's repo and branch
+   real pack and restore publishes the canonical record's repo and branch; a
+   successful Job with a never-recorded file value publishes a failure; one with
+   a superseded value keeps its own outcome
    → verify by `pytest tests/test_verify_dispatch.py tests/test_verify_pipeline.py tests/test_verify_workspace.py`
    Deps: 1
    Traps: always set the variable, also when there is no record
@@ -233,3 +248,18 @@ None yet.
 - codex r1 F6 [blocker] a fix on another branch leaves `branch` pointing at the old one => fixed (D7)
 - codex r1 F7 [blocker] record and file can differ between writes or after an older restore => fixed (D3 superseded values, D7 lock)
 - codex r1 F8 [blocker] `null` in the Job env could mean an unreadable record => fixed (D6, step 6)
+- codex r2: 5 findings
+- codex r2 F1 [blocker] `source_suite.pinned_revision` could use a superseded SHA from the file => fixed (step 4)
+- codex r2 F2 [blocker] a disagreeing archive could still publish success => fixed (D4, step 4, step 6 test)
+- codex r2 F3 [blocker] a push-target refusal became a delivery error and the Triager went on to comment => fixed (D5, step 4)
+- codex r2 F4 [blocker] the webhook check ran after the already-running, passed and stuck returns => fixed (step 5)
+- codex r2 F5 [blocker] a reader taking the record before the file could reject a legitimate advance => fixed (D3 read order)
+- codex r3: 3 findings
+- codex r3 F1 [blocker] a late `attach_pr` could halt a co-mounted Job that reads the live workspace => rejected: no current dispatch is co-mounted; `dispatch_verify_job` raises when packing fails (`verify_dispatch.py:1007-1015`) and a packed Job mounts an `emptyDir`, not the workspace PVC (`kube_sandbox.py:215`)
+- codex r3 F2 [blocker] source-suite verdicts still use the workspace SHA => fixed (step 4, `files:`)
+- codex r3 F3 [blocker] a disagreeing archive could still publish success => fixed (D4, step 4, step 6 test)
+
+Round 3 ran against the spec's round 2 edits before the matching plan edits
+had been written (the edit script stopped part way), so F2 and F3 are the
+round 2 findings seen again. No Codex round has reviewed this final revision:
+the three allowed rounds are used up.

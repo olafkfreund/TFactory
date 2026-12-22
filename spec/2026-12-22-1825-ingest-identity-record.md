@@ -29,6 +29,8 @@ Readers that act on or report identity: `triager.py` (`_load_source_meta`:
 git push, PR comment, commit status, completion event, correlation key,
 Backstage ref), `agents/planner.py:1112` (drift check, `source_sha`),
 `prompts_pkg/prompts.py:656` (diff inspection, `source_branch`),
+`agents/source_suite.py:94` (`pinned_revision`, `source_sha`, used by the
+Planner, Evaluator and Triager),
 `handback/change_guard.py:69` (`source_sha` baseline fallback),
 `handback/trigger.py`, `handback/__main__.py`,
 `handback/send.py` (correlation key; `_resolve_sut_dir` picks a project by
@@ -68,17 +70,22 @@ identity.
   empty key is not a disagreement. A superseded value (kept by D7) is stale, not
   forged: it covers the moment between the record and file writes, a failed
   second write, and a Job archive packed before an advance. It is never used.
+  The check reads the file first and the record second: a value in the file was
+  in the record before it, so a concurrent update cannot look forged.
 - **D4. `load(spec_dir)`** returns the file with identity keys replaced by the
   record's. With no record, or an unreadable one, the keys are removed and
   `identity_missing` is set. It never raises. The record can be named apart
   from the file read: packed completion reads an extracted temporary tree but
-  takes identity from the record of the canonical spec directory.
+  takes identity from the record of the canonical spec directory, and a
+  disagreeing archived file turns that completion event into a failure.
 - **D5. Gate.** At the start of the Planner, Generator, Evaluator and Triager a
   disagreement, or an unreadable record, writes `<stage>_failed`, phase
   `identity_mismatch`, and names the fields. Every other place that acts makes
   the same check itself: the handback webhook, `attach_pr` and the merge route
   answer 409; the handback sender (pipeline and CLI) and the revert request do
-  not send; dispatch submits no Job. Nothing is deleted or repaired.
+  not send; dispatch submits no Job. A push-target mismatch found by the git
+  writer fails the Triager the same way, with field `origin`, before any comment
+  or status. Nothing is deleted or repaired.
 - **D6. Verify Job.** Dispatch puts the record (or `null`) in the Job env
   `TFACTORY_SOURCE_IDENTITY`, bound to project and spec id. When that variable
   or `WORKSPACE_URI` is set, no record file is read. `null` means confirmed
