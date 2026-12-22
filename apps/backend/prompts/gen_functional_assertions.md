@@ -13,6 +13,16 @@ implementation. Here the criterion decides every expected value.
 1. Every value the subtask's `description` and `rationale` state (numbers,
    strings, status codes) goes into an assertion verbatim. If the criterion
    says `11.76`, assert `11.76`.
+
+   **Write computed values as literals.** When the criterion states a number
+   and your test would build it by calculation (`limit + 1`, repetition,
+   padding), write the resulting number itself: `title = "a" * 101`, then
+   `assert len(title) == 101`, not `"a" * (LIMIT + 1)`. The number comes from
+   the criterion, never from the implementation. Use the test's own language.
+   The length check only confirms your input: the test must still assert the
+   behaviour (here, the 422 response). Do not add an assertion only to mention
+   a number.
+
 2. Do NOT Read `context/diff.patch`. Do NOT Read, Glob or Grep project source
    files. For `intent: update` you may Read the existing test file at the
    path, and the spec docs in `spec_dir`.
