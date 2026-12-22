@@ -27,6 +27,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from framework_registry.loader import load_registry
 from prompts_pkg.prompts import get_tfactory_gen_functional_prompt
 from test_plan import Lane, Subtask, Verification, VerificationType
 
@@ -715,3 +716,34 @@ def test_resolve_import_root_skips_tests_dir(tmp_path: Path) -> None:
     (proj / "realpkg").mkdir()
     (proj / "realpkg" / "__init__.py").write_text("")
     assert _resolve_import_root(str(proj)) == "realpkg"
+
+
+# ── #1619: computed values are written as literals ─────────────────────
+
+
+_REGISTRY = load_registry()
+
+
+@pytest.mark.parametrize("step", ["single", "assert", "wire"])
+@pytest.mark.parametrize("framework", sorted(_REGISTRY))
+def test_asks_for_computed_values_as_literals(
+    subtask_dataclass: Subtask, framework: str, step: str
+) -> None:
+    body = get_tfactory_gen_functional_prompt(
+        Path("/ws"),
+        Path("/p"),
+        subtask_dataclass,
+        framework_descriptor=_REGISTRY[framework],
+        step=step,
+    )
+    assert "Write computed values as literals" in body
+
+
+def test_legacy_prompt_asks_for_computed_values_as_literals(
+    subtask_dataclass: Subtask,
+) -> None:
+    with pytest.warns(DeprecationWarning):
+        body = get_tfactory_gen_functional_prompt(
+            Path("/ws"), Path("/p"), subtask_dataclass
+        )
+    assert "Write computed values as literals" in body
