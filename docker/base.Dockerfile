@@ -129,8 +129,8 @@ RUN apk add --no-cache \
 
 # The venv can bootstrap pip from py3-pip-wheel without these base copies.
 RUN apk del --no-cache py3.15-pip py3.15-pip-base \
- && ! apk info | grep -E '^py3\.[0-9]+-pip'
+ && pkgs="$(apk info)" \
+ && ! printf '%s\n' "$pkgs" | grep -E '^py3\.[0-9]+-pip'
 
 # Built in the ladybug-wheel stage; the main Dockerfile installs from here.
 COPY --from=ladybug-wheel /wheels /opt/wheels
-

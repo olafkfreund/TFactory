@@ -228,5 +228,33 @@ def test_base_bumps_merge_themselves_only_while_the_required_job_builds_them() -
     job = job[: following.start() + 1] if following else job
     assert "name: docker (P0 acceptance)" in job  # the required check's name
     assert "fetch-depth: 2" in job
-    assert "HEAD^1 HEAD -- docker/base.Dockerfile" in job
-    assert "-f docker/base.Dockerfile --target runtime" in job
+    # The whole step is pinned: a dropped build or import, an `|| true`, an
+    # early exit, an `if:` or a `continue-on-error` must each fail this test.
+    start = job.index("- name: Base change, build the base and the application on it")
+    step = job[start : job.index("\n      - ", start)]
+    lines = [
+        line.strip()
+        for line in step.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert (
+        lines
+        == r"""
+- name: Base change, build the base and the application on it
+run: |
+set -euo pipefail
+if [ "$GITHUB_EVENT_NAME" != pull_request ] || git diff --quiet HEAD^1 HEAD -- docker/base.Dockerfile; then
+echo 'docker/base.Dockerfile is not changed by a pull request: nothing to build'
+exit 0
+fi
+df -h
+docker buildx build --builder default -f docker/base.Dockerfile --target runtime -t tfactory-base:pr .
+work="$(mktemp -d)"
+git archive HEAD | tar -x -C "$work"
+sed -i -E 's|^FROM ghcr\.io/olafkfreund/tfactory-base:[^ ]+ AS runtime$|FROM tfactory-base:pr AS runtime|' "$work/Dockerfile"
+grep -qx 'FROM tfactory-base:pr AS runtime' "$work/Dockerfile"
+docker buildx build --builder default -t tfactory:base-pr "$work"
+docker run --rm tfactory:base-pr /home/projects/MagesticAI/.venv/bin/python \
+-c 'import sys, real_ladybug; print("application on the changed base:", sys.version, real_ladybug.__version__)'
+""".strip().splitlines()
+    )
