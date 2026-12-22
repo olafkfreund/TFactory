@@ -955,6 +955,9 @@ async def test_evaluator_client_gets_only_listed_credentials(
     monkeypatch.setattr(client_mod, "require_auth_token", lambda: "fake-token")
     # create_client writes this into os.environ; setenv makes teardown restore it.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake-token")
+    # The assertion below reads these names, so the runner's own must not leak in.
+    for dest in ("AGENT_OK", "AGENT_NO"):
+        monkeypatch.delenv(dest, raising=False)
 
     # Only the session is faked: the judge resolves its client for real.
     async def no_session(*_args):
