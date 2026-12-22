@@ -412,3 +412,6 @@ use `--no-verify` and record it under Deviations.
 - codex diff r2 F2 [blocker] an unknown id with a clone URL can reuse a registered project => fixed (step 5)
 - codex diff r2 F3 [blocker] the local MCP registration ignores old names => fixed (step 5)
 - codex diff r2 F4 [blocker] a status reference with two separators can read two ways => fixed (step 5)
+- codex diff r3: 2 findings (NOT READY at 4a22814c; round 2 F2-F4 confirmed; the two-round limit is reached)
+- codex diff r3 F1 [blocker] for a project whose id is not a UUID, a built link can match another project's old name => open, confirmed by reading
+- codex diff r3 F2 [blocker] a removed id that is not a UUID can be taken as a name later => open, confirmed by reading
