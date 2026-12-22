@@ -97,6 +97,21 @@ take the safest option (relayed to the implementing session; not recorded on
 - Ingest stores no sender alias whose slug is any project's id, current name or
   old name.
 
+### 2c. A new project id is a UUID (amendment, manager decision 2026-12-22)
+
+Decided by the manager session under the owner's message of 2026-12-22
+("I preapprove all your recommendations just do it"), relayed to the
+implementing session.
+
+- The local MCP `project_create` accepts a **new** id only as a lowercase
+  hyphenated UUID, the form the portal writes; the refusal says to pass the
+  AIFactory project id and put the readable label in the name.
+- Existing non-UUID ids keep working, and registering one again answers
+  "already registered" as before.
+- Accepted limit: for an existing non-UUID id, the built `/p/` link can match
+  another project's old name, and once removed that id can be taken as a name.
+  The pre-deploy check lists them.
+
 ### 2b. An old name is never issued again (amendment, owner decision 2026-12-22)
 
 - Registration and rename refuse (409) a name whose slug is that of another

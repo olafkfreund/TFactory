@@ -9,6 +9,7 @@ tiers:
   3: "standard - one response field and the link match, with regression tests"
   4: "heavy - decides which references resolve at all, before and after the visibility check"
   5: "heavy - closes ways a reference could reach another project"
+  6: "standard - one validation on new records, with tests and docs"
 reviewers:
   - codex          # plan review (agent-team mode)
   - codex (diff)   # diff review by a provider other than the implementer
@@ -20,6 +21,13 @@ files:
   - apps/web-server/server/routes/tfactory_tasks.py
   - apps/backend/agents/tools_pkg/tools/task_control.py
   - tests/test_mcp_project_create.py
+  - tests/test_tfactory_mcp_tools.py
+  - tests/test_handover_worktree.py
+  - docs/architecture.md
+  - docs/technical-spec.md
+  - guides/handover-to-tfactory-skill.md
+  - techdocs/apis/mcp-server.md
+  - techdocs/specs/tfactory-mcp.md
   - apps/web-server/tests/test_project_rename_aliases.py
   - apps/web-server/tests/test_task_status_ingest.py
   - apps/web-server/tests/test_tfactory_tasks_scope.py
@@ -267,6 +275,18 @@ use its helpers. Line numbers are at
    → verify by `python -m pytest tests/test_mcp_project_create.py apps/web-server/tests/test_project_rename_aliases.py apps/web-server/tests/test_task_status_ingest.py`
    Deps: 1, 2, 4
 
+6. New project ids are UUIDs (spec 2c).
+   - `task_control.py` `project_create`: after the "already registered" check,
+     refuse an id that is not a lowercase hyphenated UUID; the message says to
+     pass the AIFactory project id and label it in `name`. Update the tool
+     description and this repository's docs; not the handover skills.
+   - Fixtures that register a new project use UUID ids.
+   - Agent campaign runs (2026-11-18) registered projects with readable ids
+     such as `l3-factory-lab-go-build`. Those records keep working; new ones
+     like them are refused.
+   → verify by `python -m pytest tests/test_mcp_project_create.py tests/test_tfactory_mcp_tools.py tests/test_handover_worktree.py`
+   Deps: 5
+
 ## Post-merge
 
 1. Wait for a release containing steps 1-4 to be deployed, and get a separate
@@ -415,3 +435,4 @@ use `--no-verify` and record it under Deviations.
 - codex diff r3: 2 findings (NOT READY at 4a22814c; round 2 F2-F4 confirmed; the two-round limit is reached)
 - codex diff r3 F1 [blocker] for a project whose id is not a UUID, a built link can match another project's old name => open, confirmed by reading
 - codex diff r3 F2 [blocker] a removed id that is not a UUID can be taken as a name later => open, confirmed by reading
+- codex diff r3 F1 and F2 => fixed for new records (step 6, manager decision); existing non-UUID ids are a listed limit
