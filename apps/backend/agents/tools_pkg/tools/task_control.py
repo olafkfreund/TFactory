@@ -1294,11 +1294,18 @@ def create_spec_ingest_workspace(
         if replace_stopped:
             shutil.rmtree(spec_dir, ignore_errors=True)
             if record_moved:
-                # Renames, so a full disk cannot stop them; if one fails the
-                # attempt has no record and nothing is delivered for it.
-                with contextlib.suppress(OSError):
-                    record_file.unlink(missing_ok=True)
-                    old_record.rename(record_file)
+                # A rename, so a full disk cannot stop it. If it fails, the old
+                # attempt stays aside: here it would have the wrong record.
+                try:
+                    if old_record.exists():
+                        old_record.replace(record_file)
+                    else:
+                        record_file.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).exception(
+                        "stopped attempt %r not given back; it is in %s", spec_id, aside
+                    )
+                    raise
             aside.rename(spec_dir)
             _restore_spec_worktree(
                 spec_dir, Path(project_root).expanduser(), spec_id, git_env

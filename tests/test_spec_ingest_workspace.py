@@ -558,6 +558,26 @@ def test_killed_reingest_is_never_paired_with_the_old_record(
     assert record.read_bytes() != before
 
 
+def test_stopped_spec_stays_aside_when_its_record_cannot_be_given_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kw, _ = _stopped_git_spec(tmp_path)
+
+    def _fail(*_a: object, **_k: object) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr("agents.tools_pkg.tools.task_control._status_file", _fail)
+    monkeypatch.setattr(Path, "replace", _fail)
+    monkeypatch.setattr(Path, "unlink", _fail)
+    with pytest.raises(OSError, match="read-only"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    monkeypatch.undo()
+    assert not _spec_dir(tmp_path).exists()
+    parked = _spec_dir(tmp_path).parent.parent / ".replaced"
+    assert len(list(parked.glob("*/marker.txt"))) == 1
+    assert len(list(parked.glob("*.identity.json"))) == 1
+
+
 @pytest.mark.parametrize("record_state", ["mismatch", "missing"])
 def test_giving_back_does_not_check_out_an_unrecorded_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_state: str
