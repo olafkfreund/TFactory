@@ -255,6 +255,9 @@ Local, 2026-12-22, Python 3.12, temporary `HOME`.
 - Review fix: `pytest tests/test_secrets_broker.py tests/test_ci_native_lane.py -n 6` → 131 passed; with `& shared` removed → 1 failed (`[narrowed]`); with project and spec swapped at either hand-off → the `[listed]` case fails
 - Review fix, after merging the base branch (`836dfcdb`): `pytest tests/ -m "not slow" -n 6` → 7465 passed, 3 failed; `pytest apps/web-server/tests/ -m "not slow" -n 6` → 556 passed, 21 failed, 1 xfailed. A clean checkout of the base branch fails the same 3 and 21 the same way (no registry access, local rmux, org-membership refusals here)
 - Review fix: `ruff check`, `ruff format --check`, `scripts/ratchet_lint.py` (ruff and mypy) against the base branch, CLI import guard → pass; `pre-commit run` over the diff passes all hooks but `Python Tests`, which found no pytest in that shell (the suites were run directly)
+- Review fix r2: `pytest tests/test_ci_native_lane.py` followed by a probe test → the token variable is not left set; with every restricted cloud grant denied while the lane flag is on → 1 failed, 130 passed (scratch copy)
+- Review fix r2, after merging the base branch (`48a5d3e1`, frontend only): `pytest tests/ -m "not slow" -n 6` → 7466 passed, 2 failed (`test_multi_arch_buildable`, `test_never_returns_slash_tmp`, as recorded above); `pytest apps/web-server/tests/ -m "not slow" -n 6` → 556 passed, 21 failed, 1 xfailed, each of the 21 also failing on an exported copy of the base branch
+- Review fix r2: `ruff check`, `ruff format --check`, `scripts/ratchet_lint.py` against the base branch, CLI import guard → pass
 
 ## Review triage
 
@@ -272,3 +275,6 @@ Local, 2026-12-22, Python 3.12, temporary `HOME`.
 - diff review codex r1: 2 findings
 - diff review codex r1 F1 no test covered narrowing to the shared grant => fixed (tests/test_secrets_broker.py: overlapping evaluations with different grants each get only the intersection; fails with `& shared` removed)
 - diff review codex r1 F2 the hand-off test bypassed the real client resolver and used one path for project and spec => fixed (tests/test_ci_native_lane.py: distinct paths, real resolver, only the session and SDK constructor faked; fails with the arguments swapped)
+- diff review codex r2: 2 findings
+- diff review codex r2 F1 the only listed-cloud test ran with the lane off => fixed (tests/test_secrets_broker.py: the grant is set and injected inside an evaluation with the lane on)
+- diff review codex r2 F2 the hand-off test left the token variable set for later tests => fixed (tests/test_ci_native_lane.py: monkeypatch.setenv, so teardown restores it)
