@@ -180,7 +180,7 @@ Revert the commit. Prompt text only; no data or state changes.
 - Steps 1 and 2 are one commit, because the test fails without the prompt text.
 - The legacy (no-framework) prompt is its own test, not a row of the
   framework and step matrix.
-- Post-merge 1 (after diff reviews r1, r2 and r3): the approved measurement can
+- Post-merge 1 (after diff reviews r1 to r4): the approved measurement can
   report success falsely, because it counts tasks and lineages that never
   reached the literal gate. The approved text is left as it was. Run the script
   below instead. A lineage counts only if the gate ran on it: its subtask is
@@ -191,7 +191,13 @@ Revert the commit. Prompt text only; no data or state changes.
   `planner_failed`, `failed`), and it has at least one counted lineage, so
   `assertion_drift_rejected` and budget-exhausted tasks count whether or not
   the gate rejected. Cohorts, the success rule and the 10-task minimum are
-  unchanged. Limit: a passed lineage is missed if a later planner replan did
+  unchanged, with two conditions on reading the result. A `before` share of 0
+  is not a success: there was nothing to reduce, so report it as inconclusive
+  and leave #1619 open. The gate is off when
+  `TFACTORY_CRITERION_LITERAL_CHECK=0`, which the workspace does not record:
+  confirm it was not set to 0 in either period, or report the result as
+  unverified. A subtask with no criterion text passes the gate unchecked and is
+  still counted. Limit: a passed lineage is missed if a later planner replan did
   not keep its `completed` status in `test_plan.json`.
 
    ```bash
@@ -267,3 +273,6 @@ Revert the commit. Prompt text only; no data or state changes.
 - codex diff r2 F2 [blocker] Post-merge changed after approval without re-approval => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: Post-merge restored to the approved text)
 - codex diff r3: 1 finding
 - codex diff r3 F1 a stopped task counts only with a literal rejection, so eligibility depends on the measured outcome => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: a task counts when the gate ran on a lineage; unattempted lineages left out)
+- codex diff r4: 2 findings
+- codex diff r4 F1 a counted lineage does not show the literal gate was enabled, so a disabled gate reads as success => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: result unverified unless the setting is confirmed; no-criterion subtasks stated as a limit)
+- codex diff r4 F2 a zero share on both sides meets the success rule => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: a `before` share of 0 is inconclusive)
