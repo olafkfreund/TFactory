@@ -381,6 +381,15 @@ Local, on Python 3.12, temporary HOME, `authlib<1.10`:
   alone. `apps/web-server/tests` 598 passed, 21 failures, the same set as on an
   export of `origin/dev`; `ruff check`, `ruff format --check` and the ratchet
   pass.
+- After the fourth diff review fixes (`dev` at `21fb6280`): 9 new cases failed
+  before the fix; `tests/test_source_identity.py`, `test_specs_attach_pr.py` and
+  `test_git_writer.py` 136 passed. `pytest tests -q -n 6 -m "not slow"` 7616
+  passed, the same 2 host failures. `pytest apps/web-server/tests` 598 passed, 21
+  failures, all also failing on an export of `origin/dev` (which adds a husky
+  one for lack of a git index). With the root suite's HOME reused,
+  `test_task_source_sha` also failed once; it passes with a fresh HOME. `ruff
+  check`, `ruff format --check`, the ratchet, the schema drift check and the
+  pre-commit hooks pass.
 
 ## Review triage
 
