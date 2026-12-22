@@ -142,10 +142,8 @@ async def _authorize_spec_request(
     )
     visible = await visible_project_ids(principal)
     if q_pid:
-        pid_ref = resolve_project_id(
-            q_pid,
-            {pid: data for pid, data in _load_projects().items() if pid in visible},
-        )
+        # Resolve against every project, then check visibility (#1660).
+        pid_ref = resolve_project_id(q_pid, _load_projects())
         if pid_ref not in visible:
             raise HTTPException(404, "Project not found")
         task_ref = f"{safe_component(pid_ref)}:{spec_id}"
@@ -361,12 +359,7 @@ def list_tasks(
     "default") are returned; off = unchanged (all rows).
     """
     projects = _load_projects()
-    allowed = (
-        projects
-        if visible is None
-        else {pid: data for pid, data in projects.items() if pid in visible}
-    )
-    resolved_id = resolve_project_id(project_id, allowed) if project_id else None
+    resolved_id = resolve_project_id(project_id, projects) if project_id else None
     if project_id and (
         resolved_id is None or (visible is not None and resolved_id not in visible)
     ):
@@ -742,16 +735,7 @@ async def websocket_logs(
             _validate_spec_id(spec_id)
             visible = await visible_project_ids(principal, None, "viewer")
             pid_ref = (
-                resolve_project_id(
-                    project_id,
-                    {
-                        pid: data
-                        for pid, data in _load_projects().items()
-                        if pid in visible
-                    },
-                )
-                if project_id
-                else None
+                resolve_project_id(project_id, _load_projects()) if project_id else None
             )
             if project_id and pid_ref not in visible:
                 raise HTTPException(404, "Project not found")

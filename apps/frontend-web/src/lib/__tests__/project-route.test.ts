@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { findProjectByRef, parseRoute, projectPath, projectSlug, projectSlugs, slugify } from '../project-route';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  findProjectByRef, isBareSlugChooser, parseRoute, projectPath, projectSlug, projectsForBareSlug, projectSlugs, slugify,
+} from '../project-route';
 import type { Project } from '../../shared/types';
 
 const project = (id: string, name: string, createdAt: string, slug?: string): Project =>
@@ -58,5 +60,87 @@ describe('project routes', () => {
     expect(parseRoute('/projects/')).toEqual({ kind: 'projects' });
     expect(parseRoute('/preferences')).toEqual({ kind: 'preferences' });
     expect(parseRoute('/')).toEqual({ kind: 'home' });
+  });
+});
+
+// #1660: a renamed project keeps its old link, and no link is guessed.
+describe('old names', () => {
+  const GONE = '11111111-1111-4111-8111-111111111111';
+  const renamed = (id: string, name: string, ...aliases: string[]): Project =>
+    ({ ...project(id, name, '2026-01-01'), aliases }) as Project;
+  beforeEach(() => localStorage.clear());
+
+  it('opens the project from its old link in a private window', () => {
+    const a = renamed('a', 'repo', 'Owner Repo');
+    projectSlugs([a]);
+    expect(findProjectByRef([a], 'owner-repo')).toBe(a);
+  });
+
+  it('opens neither of two projects that share an old name', () => {
+    const all = [renamed('a', 'one', 'shared'), renamed('b', 'two', 'shared')];
+    expect(findProjectByRef(all, 'shared')).toBeUndefined();
+    expect(isBareSlugChooser(all, 'shared')).toBe(true);
+  });
+
+  it('opens neither when an old name is also a current one', () => {
+    const all = [renamed('a', 'other', 'demo'), renamed('b', 'demo')];
+    projectSlugs(all);
+    expect(findProjectByRef(all, 'demo')).toBeUndefined();
+    expect(isBareSlugChooser(all, 'demo')).toBe(true);
+    expect(projectsForBareSlug(all, 'demo')).toEqual(all);
+    expect(findProjectByRef(all, projectSlug(all, all[1]))).toBe(all[1]);
+  });
+
+  it('keeps a reserved link on its owner, and never passes it on', () => {
+    projectSlugs([renamed('a', 'demo')]);
+    const a = renamed('a', 'other', 'demo');
+    const b = renamed('b', 'demo');
+    expect(findProjectByRef([a, b], 'demo')).toBe(a);
+    expect(isBareSlugChooser([a, b], 'demo')).toBe(false);
+    expect(findProjectByRef([b], 'demo')).toBeUndefined();
+    const c = renamed('c', 'third', 'demo');
+    expect(findProjectByRef([c], 'demo')).toBeUndefined();
+  });
+
+  it('still refuses when the browser storage cannot be written', () => {
+    const all = [renamed('a', 'other', 'demo'), renamed('b', 'demo')];
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    try {
+      expect(findProjectByRef(all, 'demo')).toBeUndefined();
+      expect(isBareSlugChooser(all, 'demo')).toBe(true);
+      expect(projectsForBareSlug(all, 'demo')).toEqual(all);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('never opens anything for a removed id', () => {
+    const all = [renamed('b', 'x', GONE)];
+    expect(findProjectByRef(all, GONE)).toBeUndefined();
+  });
+
+  it('never issues a link that is another project\'s old name', () => {
+    const b = renamed('b', 'demo');
+    const all = [renamed('a', 'other', 'demo', 'demo-b'), b];
+    expect(projectSlug(all, b)).toBe('demo-b-2');
+    expect(findProjectByRef(all, 'demo-b')).toBe(all[0]);
+    expect(findProjectByRef(all, 'demo-b-2')).toBe(b);
+  });
+
+  it('gives a project named like an id a link that opens it', () => {
+    const b = renamed('b', GONE);
+    expect(projectSlug([b], b)).toBe(`${GONE}-b`);
+    expect(findProjectByRef([b], `${GONE}-b`)).toBe(b);
+    expect(findProjectByRef([b], GONE)).toBeUndefined();
+  });
+
+  it('offers no chooser for a removed id', () => {
+    const all = [renamed('a', 'one', GONE), renamed('b', 'two', GONE)];
+    expect(isBareSlugChooser(all, GONE)).toBe(false);
+  });
+
+  it('follows an old name that is also an object property name', () => {
+    const a = renamed('a', 'repo', 'Constructor');
+    expect(findProjectByRef([a], 'constructor')).toBe(a);
   });
 });
