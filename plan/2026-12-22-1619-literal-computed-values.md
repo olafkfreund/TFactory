@@ -180,25 +180,29 @@ Revert the commit. Prompt text only; no data or state changes.
 - Steps 1 and 2 are one commit, because the test fails without the prompt text.
 - The legacy (no-framework) prompt is its own test, not a row of the
   framework and step matrix.
-- Post-merge 1 (after diff reviews r1 and r2): the approved measurement can
-  report success falsely, because it counts tasks that never reached
-  generation and source-suite subtasks, which the literal gate never runs on.
-  The approved text is left as it was. Run the script below instead. A task
-  counts only if its `status` is `generated` or later, or it stopped
-  (`generated_empty`, `gen_functional_failed`, `planner_failed`, `failed`)
-  with a literal rejection. Subtasks with `source_suite` are not lineages, and
-  a task with no lineage left is dropped before the 10 are taken. Cohorts, the
-  success rule and the 10-task minimum are unchanged.
+- Post-merge 1 (after diff reviews r1, r2 and r3): the approved measurement can
+  report success falsely, because it counts tasks and lineages that never
+  reached the literal gate. The approved text is left as it was. Run the script
+  below instead. A lineage counts only if the gate ran on it: its subtask is
+  `completed`, or it has a literal rejection, or an authority rejection (that
+  check runs after the literal gate, so the gate passed). Subtasks with
+  `source_suite` are not lineages. A task counts if its `status` is `generated`
+  or later, or it stopped (`generated_empty`, `gen_functional_failed`,
+  `planner_failed`, `failed`), and it has at least one counted lineage, so
+  `assertion_drift_rejected` and budget-exhausted tasks count whether or not
+  the gate rejected. Cohorts, the success rule and the 10-task minimum are
+  unchanged. Limit: a passed lineage is missed if a later planner replan did
+  not keep its `completed` status in `test_plan.json`.
 
    ```bash
    python3 - "$WORKSPACE_ROOT" "$DEPLOY" <<'EOF'
    import json, pathlib, re, sys
    lineage = lambda i: re.sub(r"(-r\d+)+$", "", i or "")
    root, deploy = pathlib.Path(sys.argv[1]), sys.argv[2]
-   done = {"generated", "evaluating", "evaluated", "evaluated_empty",
-           "evaluator_failed", "triaging", "triaged", "triaged_empty",
-           "triager_failed"}
-   stopped = {"generated_empty", "gen_functional_failed", "planner_failed", "failed"}
+   ended = {"generated", "evaluating", "evaluated", "evaluated_empty",
+            "evaluator_failed", "triaging", "triaged", "triaged_empty",
+            "triager_failed", "generated_empty", "gen_functional_failed",
+            "planner_failed", "failed"}
    rows = {"before": [], "after": []}
    for st in root.glob("workspaces/*/specs/*/status.json"):
        s = json.loads(st.read_text())
@@ -207,16 +211,17 @@ Revert the commit. Prompt text only; no data or state changes.
        if not (plan.exists() and made and last):
            continue
        side = "before" if last < deploy else "after" if made >= deploy else None
-       if side is None:
+       if side is None or s.get("status") not in ended:
            continue
-       lit = {lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
-              if r.get("phase") == "gen_functional_criterion_literal_rejected"}
-       if not (s.get("status") in done or (lit and s.get("status") in stopped)):
-           continue
-       ids = lit | {lineage(t.get("id"))
-                    for p in json.loads(plan.read_text()).get("phases", [])
-                    for t in p.get("subtasks", [])
-                    if not t.get("source_suite")}
+       rejected = lambda gate: {
+           lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
+           if r.get("phase") == f"gen_functional_criterion_{gate}_rejected"}
+       lit = rejected("literal")
+       ids = lit | rejected("authority") | {
+           lineage(t.get("id"))
+           for p in json.loads(plan.read_text()).get("phases", [])
+           for t in p.get("subtasks", [])
+           if t.get("status") == "completed" and not t.get("source_suite")}
        if not ids:
            continue
        rows[side].append((made, st.parent.name, len(lit), len(ids)))
@@ -241,6 +246,13 @@ Revert the commit. Prompt text only; no data or state changes.
   registry 401, `rmux/test_wrapper.py` temp dir,
   `test_project_authz_route_table.py`).
 
+- Measurement script (after diff review r3), run from this file on throwaway
+  workspaces with a true rate of 0.20, half of the `before` lineages in
+  drift-rejected tasks, plus pending lineages, a `no_tests_generated` task, a
+  source-suite subtask and an authority-rejected budget failure: `before` and
+  `after` both read 0.20. The 96f77a7c script on the same data read
+  `before` 0.22 on 5 tasks, `after` 0.20.
+
 ## Review triage
 
 - codex r1: 3 findings
@@ -253,3 +265,5 @@ Revert the commit. Prompt text only; no data or state changes.
 - codex diff r2: 2 findings
 - codex diff r2 F1 source-suite subtasks dilute the literal-gate denominator, so the measure can report success falsely => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: script under Deviations leaves them out)
 - codex diff r2 F2 [blocker] Post-merge changed after approval without re-approval => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: Post-merge restored to the approved text)
+- codex diff r3: 1 finding
+- codex diff r3 F1 a stopped task counts only with a literal rejection, so eligibility depends on the measured outcome => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: a task counts when the gate ran on a lineage; unattempted lineages left out)
