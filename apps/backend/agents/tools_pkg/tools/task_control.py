@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,15 @@ def write_visual_inspection_meta(
     return True
 
 
+_UUID_IN = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _name_key(value: str) -> str:
+    """What the portal compares names by (``server/routes/projects.py``)."""
+    text = unicodedata.normalize("NFKD", value).lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-") or value
+
+
 def _projects_file(root: Path | None = None) -> Path:
     return (root or _workspace_root()) / "projects.json"
 
@@ -183,7 +193,7 @@ def _load_projects(root: Path | None = None) -> dict[str, Any]:
         return {"projects": []}
     try:
         raw = json.loads(pf.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:  # ValueError: bad JSON or bad UTF-8
         raise ProjectsFileError(
             f"cannot read {pf}: {type(exc).__name__}: {exc}"
         ) from exc
@@ -674,9 +684,18 @@ def _clear_worktree_path(
     The unlock and the double force also drop an entry that a process killed
     during ``git worktree add`` left locked ("initializing"); a plain
     ``remove --force`` and ``prune`` both skip it (#1788)."""
+    if path.is_symlink():
+        # Before git: ``worktree remove`` follows a link and deletes its target.
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        if path.is_symlink():
+            return
     git("worktree", "unlock", str(path))
     git("worktree", "remove", "-f", "-f", str(path))
-    if path.exists():
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)  # rmtree skips files and links (#1808)
+    elif path.exists():
         shutil.rmtree(path, ignore_errors=True)
 
 
@@ -703,12 +722,14 @@ def _swap_in_staged(
     _clear_worktree_path(git, worktree)
     if worktree.exists():
         # A partial delete (read-only cache dirs): park the residue so the path
-        # is never a gutted directory, and drop its registry entry.
+        # is never a gutted directory.
         try:
             _park_residue(worktree)
         except OSError as exc:
             return f"old worktree for {branch} could not be removed: {str(exc)[:200]}"
-        git("worktree", "prune")
+    # Drop the old tree's registry entry when its directory is gone but git
+    # refused the remove: the move rejects a path git still lists (#1802).
+    git("worktree", "prune")
     move = git("worktree", "move", str(staged), str(worktree))
     if move.returncode != 0:
         return f"git worktree move for {branch} failed: {move.stderr.strip()[:200]}"
@@ -1900,15 +1921,16 @@ def create_task_control_tools() -> list:
 
     @tool(
         "project_create",
-        "Register an AIFactory project with TFactory. The project_id and "
-        "name should match the AIFactory project being handed over from. "
+        "Register an AIFactory project with TFactory. id is the AIFactory "
+        "project id (a UUID); a new project with any other id is refused, so "
+        "put a readable label in name. "
         "root_path points at the local checkout where the feature branch lives.",
         {
             "type": "object",
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "Project ID (typically matches the AIFactory project_id)",
+                    "description": "AIFactory project id: a lowercase hyphenated UUID",
                 },
                 "name": {
                     "type": "string",
@@ -1937,6 +1959,21 @@ def create_task_control_tools() -> list:
         data = _load_projects()
         if any(p.get("id") == pid for p in data["projects"]):
             return _format_error(f"project_id already registered: {pid!r}")
+        # Only for new records: a readable id could be mistaken for a name (#1660).
+        if not (isinstance(pid, str) and _UUID_IN.fullmatch(pid)):
+            return _format_error(
+                f"project_id must be a UUID, got {pid!r}: any other id could be "
+                "mistaken for a project name. Pass the AIFactory project id "
+                "(lowercase, hyphenated) as id and put the readable label in name."
+            )
+        # A renamed project's old name is never issued again (#1660).
+        old_names = {
+            _name_key(a) for p in data["projects"] for a in p.get("aliases") or ()
+        }
+        if _name_key(name) in old_names:
+            return _format_error("Project name is already taken")
+        if _UUID_IN.search(_name_key(name)):
+            return _format_error("Project name must not contain a project id")
 
         entry = {
             "id": pid,
@@ -2060,12 +2097,16 @@ def create_task_control_tools() -> list:
         # Reset the lane + status and re-fire the pipeline via the shared core
         # (also used by the inbound AIFactory completion webhook, epic #182).
         try:
-            from agents.handback.rerun import PlannerBusyError, rerun_pipeline
+            from agents.handback.rerun import (
+                NoBaseCloneError,
+                PlannerBusyError,
+                rerun_pipeline,
+            )
 
             result = rerun_pipeline(project_id, spec_id, lane=lane)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
-        except PlannerBusyError as exc:
+        except (PlannerBusyError, NoBaseCloneError) as exc:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract
