@@ -30,7 +30,7 @@ rejections of one lineage) stays as the backstop.
 
 ## Proposed outcome
 
-- **O1.** Every prompt the generator is given, on every language lane, asks for
+- **O1.** Every Gen-Functional prompt, on every language lane, asks for
   computed values to be written as literals.
 - **O2.** Literal-gate replans can be counted before and after.
 
@@ -54,15 +54,19 @@ Text (same in all three, the key sentence on one line so the test can find it):
 
 > **Write computed values as literals.** When the criterion states a number
 > and your test would build it by calculation (`limit + 1`, repetition,
-> padding), write the resulting number itself: `title = "a" * 101` and
+> padding), write the resulting number itself: `title = "a" * 101`, then
 > `assert len(title) == 101`, not `"a" * (LIMIT + 1)`. The number comes from
-> the criterion, never from the implementation. This is in the test's own
-> language. It never replaces an assertion on the behaviour, and do not add an
-> assertion only to mention a number.
+> the criterion, never from the implementation. Use the test's own language.
+> The length check only confirms your input: the test must still assert the
+> behaviour (here, the 422 response). Do not add an assertion only to mention
+> a number.
 
 It goes next to the existing "assert the criterion AS WRITTEN" rule, which
 says not to recompute a stated value; the "from the criterion" sentence keeps
 the two consistent.
+
+`apps/backend/agents/copilot_dispatch.py` builds its own prompt and is out of
+scope: nothing under `apps/` imports it.
 
 Rejected:
 - Put it in the 17 `frameworks/*/descriptor.yaml` context blocks: 17 copies,
@@ -73,10 +77,10 @@ Rejected:
 
 Risks:
 - A prompt is a request, not a guarantee. The waiver covers the rest.
-- `assert len(title) == 101` checks the test's own input and passes the gate
-  without proving behaviour. The text says it never replaces the behaviour
-  assertion; the gate already counted `"a" * 101` alone, so this is no weaker
-  than today.
+- `assert len(title) == 101` (the owner's example) checks the test's own
+  input and cannot fail on the application. The text says the behaviour
+  assertion is still required; the gate already counts `"a" * 101` alone, so
+  this is no weaker than today.
 - This does not help where a subtask is asked for a number from another case
   in the same criterion (the issue's `201` on the 422 test). The waiver
   covers that.
@@ -113,43 +117,54 @@ Risks:
 
 ## Post-merge
 
-1. Measure. Each task's `status.json` already records every rejection in
-   `replan_reasons` (`phase`, `subtask_id`, `at`), so no new code is needed.
-   The measure is: **of all subtask lineages, how many were rejected at least
-   once by the literal gate** (a lineage is `x`, `x-r1`, `x-r2`). Counting
-   first rejections means the waiver, which only acts from the third, does not
-   change the number.
+1. Measure. Each task's `status.json` records every rejection in
+   `replan_reasons` (`phase`, `subtask_id`, `at`) and, for spec-ingest tasks,
+   `created_at` and `updated_at`, so no new code is needed. The measure is:
+   **of all subtask lineages, how many were rejected at least once by the
+   literal gate** (a lineage is `x`, `x-r1`, `x-r2`). Counting first
+   rejections means the waiver, which only acts from the third, does not
+   change the number. Waivers themselves are not counted:
+   `gen_functional_warnings` is overwritten when generation completes.
 
-   Run read-only against the workspace root (on the server only with the
-   owner's OK), once for runs before the deploy and once after:
+   `DEPLOY` is the UTC time the change went live, in the same ISO form as
+   `created_at`. "before" is tasks last written before it, "after" is tasks
+   created after it; a task that spans it is dropped. Run read-only against
+   the workspace root (on the server only with the owner's OK):
 
    ```bash
-   python3 - "$WORKSPACE_ROOT" <<'EOF'
-   import json, pathlib, re, sys, time
+   python3 - "$WORKSPACE_ROOT" "$DEPLOY" <<'EOF'
+   import json, pathlib, re, sys
    lineage = lambda i: re.sub(r"(-r\d+)+$", "", i or "")
-   for st in pathlib.Path(sys.argv[1]).glob("workspaces/*/specs/*/status.json"):
+   root, deploy = pathlib.Path(sys.argv[1]), sys.argv[2]
+   rows = {"before": [], "after": []}
+   for st in root.glob("workspaces/*/specs/*/status.json"):
        s = json.loads(st.read_text())
        plan = st.with_name("test_plan.json")
-       if not plan.exists():
+       made, last = s.get("created_at"), s.get("updated_at")
+       if not (plan.exists() and made and last):
            continue
-       ids = {lineage(t.get("id")) for p in json.loads(plan.read_text()).get("phases", [])
-              for t in p.get("subtasks", [])}
-       rej = s.get("replan_reasons") or []
-       lit = {lineage(r.get("subtask_id")) for r in rej
+       side = "before" if last < deploy else "after" if made >= deploy else None
+       if side is None:
+           continue
+       lit = {lineage(r.get("subtask_id")) for r in s.get("replan_reasons") or []
               if r.get("phase") == "gen_functional_criterion_literal_rejected"}
-       waived = sum("criterion-literal gate waived" in w
-                    for w in s.get("gen_functional_warnings") or [])
-       day = time.strftime("%F", time.localtime(st.stat().st_mtime))
-       print(day, st.parent.name, f"lineages={len(ids)} literal={len(lit)}",
-             f"replans={len(rej)} waived={waived}")
+       ids = lit | {lineage(t.get("id"))
+                    for p in json.loads(plan.read_text()).get("phases", [])
+                    for t in p.get("subtasks", [])}
+       rows[side].append((made, st.parent.name, len(lit), len(ids)))
+   for side, got in rows.items():
+       got = sorted(got)
+       got = got[-10:] if side == "before" else got[:10]
+       lit, ids = sum(r[2] for r in got), sum(r[3] for r in got)
+       print(side, f"tasks={len(got)} literal={lit} lineages={ids}",
+             f"share={lit / ids:.2f}" if ids else "share=n/a")
    EOF
    ```
 
-   Compare the 10 runs before with the 10 after: `sum(literal) / sum(lineages)`,
-   and waivers per run. Success: the share at least halves. The date is the
-   file's last change, so drop runs rerun across the deploy. Ten runs is a
-   small sample; read it as a direction, not a proof. If the share does not
-   drop, reopen #1619 with the rejected tests.
+   Success: the share after is at most half the share before. Fewer than 10
+   tasks on either side means not enough data yet. Ten is a small sample;
+   read it as a direction, not a proof. If the share does not drop, reopen
+   #1619 with the rejected tests.
 
 ## Tests
 
@@ -167,3 +182,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 3 findings
+- codex r1 F1 [blocker] the waiver count can read zero because `gen_functional_warnings` is overwritten at completion => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: waiver count dropped)
+- codex r1 F2 [blocker] cohorts by status.json mtime cannot select runs on each side of a deploy => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: cohorts by `created_at`/`updated_at`)
+- codex r1 F3 [blocker] the example asserts the test's own input, a tautology => fixed (`plan/2026-12-22-1619-literal-computed-values.md`: behaviour assertion required; the length check is kept because it is the owner's example)
