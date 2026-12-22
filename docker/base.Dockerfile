@@ -3,12 +3,16 @@
 # no cp315 wheel, so this stage builds one and the main Dockerfile installs it
 # from /opt/wheels (Factory#4000). CXXFLAGS: its vendored thrift headers miss
 # <cstdint> under GCC 16; drop the flag once upstream fixes the include.
+# The source archive is pinned by version and sha256 (its build dependencies are
+# not); Dependabot does not read this line, so bump both together by hand.
 FROM cgr.dev/chainguard/python:latest-dev@sha256:4ce2a816a359b0fd231a23361edaa15284143d2209bfc3e85ea4fca8a4dfc8d5 AS ladybug-wheel
 USER root
 RUN apk add --no-cache cmake
 RUN python3 -m venv /tmp/venv \
+ && echo "real_ladybug==0.15.3 --hash=sha256:2556e5274e5d0ea8d9ef2cf989b81d91684511696afd89af1fcecfaedf649849" \
+        > /tmp/ladybug.txt \
  && CXXFLAGS="-include cstdint" /tmp/venv/bin/pip wheel --no-cache-dir --no-deps \
-        --no-binary real-ladybug -w /wheels "real_ladybug>=0.13.0" \
+        --no-binary real-ladybug --require-hashes -w /wheels -r /tmp/ladybug.txt \
  && [ "$(ls /wheels/real_ladybug-*.whl | wc -l)" = 1 ]
 
 FROM cgr.dev/chainguard/python:latest-dev@sha256:4ce2a816a359b0fd231a23361edaa15284143d2209bfc3e85ea4fca8a4dfc8d5 AS runtime

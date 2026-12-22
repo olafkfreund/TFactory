@@ -189,6 +189,9 @@ def test_the_application_installs_the_wheel_the_base_builds() -> None:
     # must take it from there and never compile it (Factory#4000).
     base = _instructions((_ROOT / "docker/base.Dockerfile").read_text())
     assert re.search(r"^COPY --from=ladybug-wheel /wheels /opt/wheels$", base, re.M)
+    # The compiled source archive is pinned by hash.
+    assert "--require-hashes" in base
+    assert re.search(r"real_ladybug==[\d.]+ --hash=sha256:[0-9a-f]{64}\b", base)
     app = _instructions((_ROOT / "Dockerfile").read_text())
     install = [
         ln
