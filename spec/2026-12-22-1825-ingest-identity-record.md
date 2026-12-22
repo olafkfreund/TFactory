@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1825
 intent: intent/2026-12-22-1825-ingest-identity-record.md
 ---
