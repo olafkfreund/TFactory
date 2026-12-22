@@ -163,9 +163,17 @@ for approval) and `timeout`. The evidence is `ci_run` in
 at the top of the triage report.
 
 Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
-`cloud:<provider>`, ...), not names. With the flag on, TFactory's own
-credential injection for that verify is limited to those refs. A policy that
-does not list `jobs` (or lists it with no secrets) means no Jobs credentials.
+`cloud:<provider>`, ...), not names. With the flag on, the two sandbox
+credential resolvers (the Jobs lane: `resolve_sandbox_credentials` and
+`resolve_test_target_credentials`) hand out only those refs for that verify. A
+policy that does not list `jobs` (or lists it with no secrets) means they give
+no Jobs credentials.
+
+**Not limited: the agent's own environment.** When egress is opted in, TFactory
+still puts the broker's named and cloud credentials into the environment of the
+agents it starts for the verify (`inject_task_credentials`), whatever the
+policy says. Do not rely on `.factory.yml` to keep a credential away from them.
+
 The limit ends when no verify of that spec is still running in the process. Two
 overlapping verifies of one spec can only narrow it (both allowlists are
 intersected), so one of them may be denied a credential its own policy allows;

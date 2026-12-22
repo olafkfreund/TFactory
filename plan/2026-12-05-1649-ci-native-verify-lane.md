@@ -109,7 +109,9 @@ not contain "Closes" or "Fixes" for it. Base branch: `dev`.
   `GET .../runs/{id}/approvals`; an entry with `state` `rejected` gives
   `blocked`.
 - **Jobs.** `GET .../runs/{id}/jobs?filter=latest&per_page=100`. Every
-  required job must be present with conclusion `success`.
+  required job must be present with conclusion `success`. The list is not
+  paged: a `total_count` above the jobs returned gives `blocked`
+  (`job list truncated`).
 - **JUnit.** `GET .../runs/{id}/artifacts?per_page=100`; the artifact named
   `junit_artifact`; refuse above 20 MiB; `GET
   /repos/{repo}/actions/artifacts/{artifact_id}/zip` answers 302; fetch its
@@ -684,3 +686,4 @@ After the change:
 - codex-plan r2 F4 the findings file can suppress a dispatch and feed the durable row => fixed (this commit: no reuse; row written from the in-memory copy)
 - codex-plan r2 F5 run discovery can attach another dispatch's run => fixed (this commit: `return_run_details`, run id from the dispatch answer)
 - manager session: overlapping evaluations of one spec lift the restriction => fixed (owner decision 2026-12-22; no external review of this change)
+- PR #1824 diff review r1 F1 [P1] the guide says the policy limits all of TFactory's credential injection; `inject_task_credentials` does not consult it => fixed (guide and CHANGELOG limited to the two resolvers, exception stated; enforcing the gate on that path still needs the owner)
