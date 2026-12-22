@@ -58,8 +58,8 @@ the registry file, as today.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 On production TFactory the affected project's name and slug are the repository name | Runbook step 5: registry and `GET /api/projects` show `aifactory-demo`, `/p/aifactory-demo` opens it | post-merge |
-| O2 A handover or task reference that uses the old name still reaches the same project | The tests of steps 1-3; after the runbook, the old name's task count is unchanged and both `/p/` links open the project | pre-merge |
+| O1 On production TFactory the affected project's name and slug are the repository name | Runbook step 5: the registry stores name `aifactory-demo`, `GET /api/projects` shows that name and slug, `/p/aifactory-demo` opens it | post-merge |
+| O2 A handover or task reference that uses the old name still reaches the same project | Before merge the tests of steps 1-3; it stays open until runbook step 5 shows the same task count for the old name and both `/p/` links opening that project in a private window | post-merge |
 | O3 The TF-3 and TF-6 boxes in #1660 match what was observed | Issue #1660 edited citing the observed output (Post-merge 4) | post-merge |
 
 ## Corrections to the spec
@@ -93,15 +93,17 @@ Write each step's test first and see it fail. Line numbers are at
    - The 409 is raised before `save_projects`, so the file is unchanged. Add no
      `await` between `load_projects` and `save_projects`.
    - Tests in the new `apps/web-server/tests/test_project_rename_aliases.py`,
-     against a real file (monkeypatch `projects.get_projects_file` to
-     `tmp_path`, and `projects.is_service_principal` to `True` so the temporary
-     paths are accepted): rename adds the old name; rename back restores it
+     against a real file (monkeypatch `projects.get_projects_file` to return
+     `tmp_path / "projects.json"`, and `projects.is_service_principal` to
+     `True` so the temporary paths are accepted): rename adds the old name; rename back restores it
      and lists the other name once; unchanged name adds nothing; an unnamed
      record records its old basename even when the same `PUT` changes `path`;
      409 for a collision with another org's id, name, alias, and slug-only
      match, with the file bytes unchanged; after a rename,
      `ingest_spec` with the old name and `no_register=True` creates the task
-     under the same project and the registry still holds one record (pattern:
+     under the same project (capture the `project_id` passed to
+     `create_spec_ingest_workspace`; a stub that only returns a path proves
+     nothing) and the registry still holds one record (setup as in
      `tests/test_specs_ingest_clone.py:66-105`).
    → verify by `python -m pytest apps/web-server/tests/test_project_rename_aliases.py`
    Deps: none
@@ -109,13 +111,26 @@ Write each step's test first and see it fail. Line numbers are at
    project record or response (admin responses carry git tokens).
    Skills: none
 
-2. `routes/execution.py:111-116`: `_project_key` becomes
-   `return resolve_project_id(ref, load_projects()) or ref`, importing
-   `resolve_project_id` from `.project_authz` (lines 23-27). One intended
-   change: a name two projects share now resolves to nothing instead of the
-   first. Add to `apps/web-server/tests/test_task_status_ingest.py`, following
-   lines 121-150: `<old name>:<spec>` reads the workspace of, and is authorized
-   as, the project that lists the alias; a shared name resolves to no project.
+2. `routes/execution.py`: task status accepts an alias.
+   - `_project_key` (lines 111-116) becomes
+     `return resolve_project_id(ref, load_projects()) or ref`, importing
+     `resolve_project_id` from `.project_authz` (lines 23-27). One intended
+     change: a name two projects share now resolves to no project instead of
+     the first.
+   - The status route resolves the reference twice, with an `await` between:
+     `_status_access` (line 167) authorizes, `_ingest_status` (line 233)
+     resolves again to read. In the `:` branch of `_status_access`, also set
+     `request.state.ingest_task_id = task_id` (the resolved form), and in
+     `get_task_status` call
+     `_ingest_status(getattr(getattr(request, "state", None), "ingest_task_id", task_id), path)`.
+     The status read is then from the authorized project. The response keeps
+     the caller's `task_id`.
+   - Tests in `apps/web-server/tests/test_task_status_ingest.py`, following
+     lines 121-150: `<old name>:<spec>` reads the workspace of, and is
+     authorized as, the project that lists the alias; a shared name returns
+     neither project's status; if the alias moves to another project between
+     `_status_access` and `get_task_status`, the response still comes from the
+     authorized one. Use a `SimpleNamespace` request with a `state`.
    → verify by `python -m pytest apps/web-server/tests/test_task_status_ingest.py`
    Deps: none
    Traps: the tests patch `ex.load_projects`, so pass `load_projects()`
@@ -128,15 +143,20 @@ Write each step's test first and see it fail. Line numbers are at
      `"aliases": project_data.get("aliases") or []`; assert it in the step 1
      test file.
    - `apps/frontend-web/src/shared/types/project.ts:5-17`: `aliases?: string[]`.
-   - `apps/frontend-web/src/lib/project-route.ts`, `findProjectByRef`: after
-     the id, bare-slug chooser and current-slug matches, and before the
-     reservation fallback, return the project with an alias where
+   - `apps/frontend-web/src/lib/project-route.ts`, `findProjectByRef`: keep the
+     id, bare-slug chooser and current-slug matches first. Then, if
+     `reservations()[normalized]` holds a project id, return only that project
+     (or `undefined`), as the fallback does today: an issued slug never passes
+     to another project. Otherwise return the project with an alias where
      `slugify(alias, '') === normalized`, only when exactly one project has
      one. `App.tsx:193-197` then redirects to the current slug; no change
      there.
    - `lib/__tests__/project-route.test.ts`: the old slug finds the project with
-     empty `localStorage`; two projects sharing the alias give `undefined`; a
-     current slug wins over another project's alias.
+     empty `localStorage`; two projects sharing the alias give `undefined` with
+     empty `localStorage`; a current slug wins over another project's alias;
+     with `localStorage` holding the old slug for project A, a project B that
+     lists it as alias does not take it, both while A exists and after A is
+     gone.
    → verify by `npx vitest run src/lib/__tests__/project-route.test.ts` in
    `apps/frontend-web`
    Deps: 1
@@ -167,11 +187,23 @@ Write each step's test first and see it fail. Line numbers are at
    2. Quiet window: no AIFactory build about to hand over, nothing being
       registered or saved.
    3. Backup to `projects.json.pre-1660` on the same PVC, mode 600, confirmed
-      identical with `cmp`. It stays in the pod (it can hold tokens).
+      identical with `cmp`. It stays in the pod (it can hold tokens). The
+      pre-check ran before the quiet window, so repeat all of it against the
+      backup and take the task count again; use these values from here on.
    4. Run `cmp` again, then `PUT /api/projects/{id}` with
       `{"name": "aifactory-demo", "path": <stored path>}`.
-   5. Verify: O1 and O2 checks above, and a comparison with the backup showing
-      only that record changed (print record ids and field names, not values).
+   5. Verify:
+      - the registry record stores name `aifactory-demo` and lists the old name
+        in `aliases`; `GET /api/projects` shows name and slug `aifactory-demo`
+        (the slug is derived, not stored);
+      - `GET /api/tfactory/tasks?project_id=olafkfreund-aifactory-demo` returns
+        the same task count as before;
+      - in a new private window, `/p/olafkfreund-aifactory-demo` first and then
+        `/p/aifactory-demo` both open this project (check the project shown;
+        the old link redirects to the new one);
+      - compared with the backup, the only differences are `name`, `aliases`
+        and `updated_at` of the intended id (print record ids and field names,
+        not values).
 3. Roll back if needed (see Rollback). Remove the backup when the owner is
    satisfied.
 4. Update #1660: tick TF-6 citing `/api/health` 0.14.14 or later; tick TF-3
@@ -220,4 +252,9 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 5 findings
+- codex r1 F1 [blocker] task status authorizes and reads through two separate resolutions => fixed (step 2 carries the authorized id to the read, with a test)
+- codex r1 F2 [blocker] an alias ahead of the reservation can redirect an issued link => fixed (step 3 puts the reservation first; ambiguity need not end the lookup, because only an issued owner can then resolve)
+- codex r1 F3 [blocker] the runbook pre-check and backup can see different registries => fixed (Post-merge 2.3 repeats the pre-check on the backup; 2.5 limits the diff to name, aliases, updated_at)
+- codex r1 F4 [blocker] the private-window acceptance condition was missing => fixed (O1, O2 and Post-merge 2.5)
+- codex r1 F5 test fixtures imprecise (projects file path, ingest target) => fixed (step 1)
