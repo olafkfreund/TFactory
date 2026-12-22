@@ -231,6 +231,9 @@ the lane off).
   client.
 - Step 1: the lazy import in `inject_task_credentials` carries
   `# noqa: PLC0415`, which the lint ratchet requires.
+- Review fix: the formatter had split that import and left the `noqa` on the
+  wrong line, so the ratchet failed (PLC0415 and RUF100); it is now on the
+  `from` line. The ratchet entry under Evidence below predates the split.
 - Step 2: the end-of-file hook added the missing final newline to `CHANGELOG.md`.
 
 ## Evidence
@@ -245,6 +248,8 @@ Local, 2026-12-22, Python 3.12, temporary `HOME`.
 - 2: `pre-commit` hooks on commit → all passed
 
 - Review fix: `pytest tests/test_secrets_broker.py tests/test_ci_native_lane.py -n 6` → 131 passed; with `& shared` removed → 1 failed (`[narrowed]`); with project and spec swapped at either hand-off → the `[listed]` case fails
+- Review fix, after merging the base branch (`836dfcdb`): `pytest tests/ -m "not slow" -n 6` → 7465 passed, 3 failed; `pytest apps/web-server/tests/ -m "not slow" -n 6` → 556 passed, 21 failed, 1 xfailed. A clean checkout of the base branch fails the same 3 and 21 the same way (no registry access, local rmux, org-membership refusals here)
+- Review fix: `ruff check`, `ruff format --check`, `scripts/ratchet_lint.py` (ruff and mypy) against the base branch, CLI import guard → pass; `pre-commit run` over the diff passes all hooks but `Python Tests`, which found no pytest in that shell (the suites were run directly)
 
 ## Review triage
 
