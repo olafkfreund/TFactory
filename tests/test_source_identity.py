@@ -498,10 +498,13 @@ async def test_a_wrong_remote_stops_the_triager_before_git_and_comment(
     assert git(bare, "rev-parse", "feat/a") == head
 
 
-def test_a_superseded_value_in_the_file_reads_as_the_current_one(spec: Path) -> None:
+def test_a_superseded_value_in_the_file_reads_as_the_current_one(
+    spec: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agents.source_suite import pinned_revision
     from agents.triager import _load_source_meta, _run_git_side_effect
 
+    monkeypatch.delenv("TFACTORY_TRIAGER_GIT_WRITE", raising=False)  # dry run
     _ingest(spec)
     si.update(spec, {"source_sha": "b" * 40, "source_branch": "feat/b"})
     _write(spec, _SOURCE)  # an older copy: branch feat/a, SHA aaaa

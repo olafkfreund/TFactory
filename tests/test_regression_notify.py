@@ -136,6 +136,8 @@ def test_nothing_is_sent_when_the_file_disagrees_with_the_record(env):
     # and put that fixture's stand-in back for good.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(source_identity, "_read_record", lambda _s: recorded)
-        assert _call(env, lambda u, b: got.append((u, b))) is False
-        assert source_identity.refusal(spec) == "identity_mismatch: aifactory.api_url"
+        sent = _call(env, lambda u, b: got.append((u, b)))
+        reason = source_identity.refusal(spec)
+    assert sent is False
+    assert reason == "identity_mismatch: aifactory.api_url"
     assert got == []
