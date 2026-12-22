@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1826
 intent: intent/2026-12-22-1826-agent-credential-policy.md
 ---
