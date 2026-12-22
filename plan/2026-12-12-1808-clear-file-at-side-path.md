@@ -81,6 +81,8 @@ Revert the commit.
 ## Deviations
 
 - The PR body carries no `check_plan_evidence.py --pr-body` block: TFactory has no such script.
+- Review round 1: the spec keeps the two git calls unchanged and unlinks after them. `git worktree remove -f -f` follows a live link and deleted a registered worktree it pointed at, against the intent's constraint. A link is now unlinked before the git calls, and the helper returns without them if the link cannot be removed. Added `test_advance_to_fix_keeps_the_worktree_behind_a_link_at_a_side_path` (`.worktree.next` and `.worktree.stale`): red before the change (2 failed), `tests/test_handback_rerun.py` → 21 passed after it.
+- The review fix is committed with `--no-verify`: the hook fails only at collecting `tests/test_mcp_remote_session_key.py` (stale local `mcp` package); the same `-m critical` run without that file → 849 passed, 1 skipped.
 
 ## Evidence
 

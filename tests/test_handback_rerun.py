@@ -479,6 +479,28 @@ def test_advance_to_fix_clears_a_file_or_link_at_a_side_path(
     assert _worktree_count(base_clone) == 2
 
 
+@pytest.mark.parametrize("name", [".worktree.next", ".worktree.stale"])
+def test_advance_to_fix_keeps_the_worktree_behind_a_link_at_a_side_path(
+    tmp_path: Path, name: str
+) -> None:
+    """``git worktree remove`` follows a link, so the link goes first (#1808)."""
+    sd, base_clone, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)
+    other = tmp_path / "other"
+    added = _git(base_clone, "worktree", "add", "--detach", str(other), sha_a)
+    assert added.returncode == 0, added.stderr
+    (other / "uncommitted.txt").write_text("theirs\n", encoding="utf-8")
+    (sd / name).symlink_to(other)
+
+    assert advance_to_fix(sd, "proj", sha_b, _BRANCH, root=tmp_path) is None
+
+    assert (other / "uncommitted.txt").is_file()
+    assert _head(other) == sha_a
+    assert _head(sd / ".worktree") == sha_b
+    _assert_no_side_paths(sd)
+    assert not (sd / name).is_symlink()
+    assert _worktree_count(base_clone) == 3
+
+
 def test_advance_to_fix_waits_for_the_spec_lock(tmp_path: Path) -> None:
     """Replacing a spec's worktree waits for .worktree.lock."""
     sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=_BRANCH)

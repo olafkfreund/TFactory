@@ -674,9 +674,15 @@ def _clear_worktree_path(
     The unlock and the double force also drop an entry that a process killed
     during ``git worktree add`` left locked ("initializing"); a plain
     ``remove --force`` and ``prune`` both skip it (#1788)."""
+    if path.is_symlink():
+        # Before git: ``worktree remove`` follows a link and deletes its target.
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        if path.is_symlink():
+            return
     git("worktree", "unlock", str(path))
     git("worktree", "remove", "-f", "-f", str(path))
-    if path.is_symlink() or path.is_file():
+    if path.is_file():
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)  # rmtree skips files and links (#1808)
     elif path.exists():
