@@ -151,6 +151,11 @@ when giving the OK; the steps are the same.
   cannot take another project's old name. It can still take another project's
   current name, which is refused as shared everywhere (section 2a). Clashes
   already in the data and reuse of a removed project's old name are accepted.
+- **A shared name is refused for everyone, across orgs** (section 2a.3). A
+  project registered anywhere under the same name makes references by that name
+  fail, including AIFactory handovers; references by id still work. This
+  replaces the earlier rule that resolved a name within the caller's visible
+  projects.
 - **A refused spec ingest differs from an unknown one that would have
   registered**, so a caller who may register can tell a name is shared. No id
   or owner is revealed.

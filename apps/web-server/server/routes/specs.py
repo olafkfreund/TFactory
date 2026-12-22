@@ -39,7 +39,9 @@ from ._tenancy import resolve_tenant
 from .project_authz import (
     check_project_access,
     creator_org,
+    is_id_shaped,
     is_service_principal,
+    project_matches,
     require_project_role,
     resolve_project_id,
 )
@@ -242,6 +244,7 @@ async def _clone_and_register_project(  # noqa: PLR0913
     Idempotent: an existing registration of the cloned path is reused.
     """
     from datetime import datetime
+    from itertools import count
     from pathlib import Path
     from uuid import uuid4
 
@@ -251,7 +254,14 @@ async def _clone_and_register_project(  # noqa: PLR0913
         workspace_root,
     )
 
-    from .projects import load_projects, save_projects
+    from .projects import (
+        NAME_ID_SHAPED,
+        alias_slugs,
+        load_projects,
+        registry_lock,
+        save_projects,
+        slug_key,
+    )
 
     candidate = (workspace_root() / slug_from_git_url(git_url)).resolve()
     for pdata in load_projects().values():
@@ -272,29 +282,45 @@ async def _clone_and_register_project(  # noqa: PLR0913
     )
     path = str(Path(cloned).resolve())
 
-    projects = load_projects()
-    for pid, pdata in projects.items():
-        if pdata.get("path") == path:
-            if not service_access and pdata.get("org_id") != org_id:
-                raise HTTPException(404, "Project not found")
-            return pdata, pid  # already registered (e.g. a re-handoff)
-    now = datetime.now().isoformat()
-    pid = str(uuid4())
-    pdata: dict = {
-        "path": path,
-        "name": name,
-        "aliases": [alias] if alias else [],
-        "created_at": now,
-        "updated_at": now,
-        "clonedFrom": git_url,
-    }
-    if org_id:
-        pdata["org_id"] = org_id
-    if branch:
-        pdata["clonedBranch"] = branch
-    projects[pid] = pdata
-    save_projects(projects)
-    return pdata, pid
+    with registry_lock:
+        projects = load_projects()
+        for pid, pdata in projects.items():
+            if pdata.get("path") == path:
+                if not service_access and pdata.get("org_id") != org_id:
+                    raise HTTPException(404, "Project not found")
+                return pdata, pid  # already registered (e.g. a re-handoff)
+        if is_id_shaped(name):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_ID_SHAPED)
+        old_names = alias_slugs(projects)
+        if slug_key(name) in old_names:
+            # A fork of a renamed project: suffix rather than refuse the handover.
+            taken = old_names | {
+                slug_key(x)
+                for k, v in projects.items()
+                for x in (k, v.get("name") or "")
+            }
+            name = next(
+                c for n in count(2) if slug_key(c := f"{name}-{n}") not in taken
+            )
+        if alias and (is_id_shaped(alias) or slug_key(alias) in old_names):
+            alias = None
+        now = datetime.now().isoformat()
+        pid = str(uuid4())
+        pdata: dict = {
+            "path": path,
+            "name": name,
+            "aliases": [alias] if alias else [],
+            "created_at": now,
+            "updated_at": now,
+            "clonedFrom": git_url,
+        }
+        if org_id:
+            pdata["org_id"] = org_id
+        if branch:
+            pdata["clonedBranch"] = branch
+        projects[pid] = pdata
+        save_projects(projects)
+        return pdata, pid
 
 
 def _existing_project_dir(configured: str | None) -> str | None:
@@ -450,6 +476,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     principal = getattr(request.state, "user", None) if request is not None else None
     db_session = db if isinstance(db, AsyncSession) else None
     projects = load_projects()  # {id: project_data}
+    # Shared by several projects: refuse before any clone or registration.
+    if len(project_matches(req.project_id, projects)) > 1:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Project not found")
     resolved_id = resolve_project_id(req.project_id) or req.project_id
     entry = projects.get(resolved_id)
     if entry is not None and request is not None:

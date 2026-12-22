@@ -19,6 +19,8 @@ files:
   - apps/web-server/server/routes/tfactory_tasks.py
   - apps/web-server/tests/test_project_rename_aliases.py
   - apps/web-server/tests/test_task_status_ingest.py
+  - apps/web-server/tests/test_tfactory_tasks_scope.py
+  - spec/2026-12-22-1660-legacy-project-names.md
   - apps/frontend-web/src/lib/project-route.ts
   - apps/frontend-web/src/lib/__tests__/project-route.test.ts
   - apps/frontend-web/src/shared/types/project.ts
@@ -333,7 +335,10 @@ use `--no-verify` and record it under Deviations.
 
 ## Deviations
 
-None yet.
+- Step 4: `tests/test_tfactory_tasks_scope.py` (#1661) asserted that a name
+  shared with a hidden project resolved to the visible one. Spec 2a.3 reverses
+  that, so its three tests now expect a refusal or use an unshared name; the
+  consequence is added to the spec's Risks.
 
 ## Evidence
 
