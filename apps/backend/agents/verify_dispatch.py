@@ -257,6 +257,9 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     "GITHUB_TOKEN",
     "GITHUB_MODELS_DEFAULT",
     "QA_LLM_PROVIDER",
+    # #1649 — CI-native lane opt-in and poll timeout; not secrets.
+    "TFACTORY_CI_NATIVE_LANE",
+    "TFACTORY_CI_NATIVE_TIMEOUT_S",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
