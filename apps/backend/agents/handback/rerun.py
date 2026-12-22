@@ -22,6 +22,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity
+
 _DEFAULT_ROOT = Path.home() / ".tfactory"
 
 
@@ -167,6 +169,12 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
         _add_spec_worktree,
     )
 
+    # Refuse before the checkout moves: update() below would refuse after it.
+    try:
+        source_identity.read_for_update(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
+
     warning, _ = _add_spec_worktree(
         base_clone,
         worktree,
@@ -181,10 +189,17 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
     base_sha, base_kind = resolve_base_sha(spec_dir)
-    source_updates: dict[str, Any] = {"source_sha": head_sha, "source_branch": branch}
+    identity = {"source_sha": head_sha, "source_branch": branch}
+    # The Triager prefers ``branch``, so a recorded one moves with the fix.
+    if source_identity.load(spec_dir).get("branch"):
+        identity["branch"] = branch
+    extra = {}
     if base_sha is not None and base_kind != "handback":
-        source_updates["guard_base_sha"] = base_sha
-    _update_json_file(spec_dir / "context" / "source.json", source_updates)
+        extra["guard_base_sha"] = base_sha
+    try:
+        source_identity.update(spec_dir, identity, extra)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
     _update_json_file(
         spec_dir / "status.json",
         {"fix_shas": {"from": old or None, "to": head_sha}},

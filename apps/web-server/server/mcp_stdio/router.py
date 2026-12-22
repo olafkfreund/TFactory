@@ -422,9 +422,7 @@ async def proxy_get_spec_task(
         live = None
     if live is not None:
         status_doc["lane_progress"] = live
-    source_doc = (
-        tfactory_tasks_routes._read_json(spec_dir / "context" / "source.json") or {}
-    )
+    source_doc = importlib.import_module("agents.source_identity").load(spec_dir)
     result: dict[str, Any] = {
         "task_id": status_doc.get("task_id") or spec_id,
         "project_id": resolved_id,

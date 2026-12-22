@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from agents.source_identity import normalize_remote
+from tools import git_writer
 from tools.git_writer import (
     GitWriteRequest,
     GitWriterError,
@@ -494,6 +496,7 @@ def test_unsigned_commit_has_no_dash_s(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_real_push_pins_remote_programs_and_keeps_github_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_writer, "check_push_target", lambda *_: None)
     monkeypatch.setenv("GITHUB_TOKEN", "sentinel-github-token")
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -617,6 +620,7 @@ def test_push_delivers_when_branch_checked_out_in_other_worktree(
         branch="feat",
         files=(("tests/test_a.py", "def test_a(): pass\n"),),
         commit_msg="tfactory: add 1 generated test",
+        expected_origin=normalize_remote(str(bare)),
     )
     result = write_tests_to_branch(req, dry_run=False, push=True)
 

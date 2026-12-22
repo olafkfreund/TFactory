@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from agents import source_identity
 from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
 from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
@@ -209,6 +210,7 @@ def _seed_fix_repo(
         ),
         encoding="utf-8",
     )
+    source_identity.record(sd, json.loads((ctx_dir / "source.json").read_text()))
 
     if with_worktree:
         warn, landed = _add_spec_worktree(
@@ -246,6 +248,23 @@ def test_advance_to_fix_fetches_and_updates_worktree_and_metadata(
     assert status["status"] == "triaged"
 
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+def test_advance_to_fix_keeps_an_unreadable_source_file(
+    tmp_path: Path, content: str
+) -> None:
+    """Refused before the checkout moves, so it still matches the record."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=branch)
+    source = sd / "context" / "source.json"
+    source.write_text(content, encoding="utf-8")
+
+    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+
+    assert err == "identity_mismatch: source.json"
+    assert source.read_text(encoding="utf-8") == content
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
 
 
 def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(

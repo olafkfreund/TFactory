@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import tarfile
@@ -10,6 +9,7 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from agents import source_identity
 from agents.ac_fidelity import _split_ac
 from agents.task_contract import read_task_contract
 from spec_sources import (
@@ -92,11 +92,7 @@ def _git(project_dir: Path, *args: str) -> bytes:
 
 
 def pinned_revision(spec_dir: Path) -> str:
-    try:
-        source = json.loads((spec_dir / "context" / "source.json").read_text())
-        sha = source.get("source_sha") if isinstance(source, dict) else None
-    except (OSError, ValueError):
-        sha = None
+    sha = source_identity.load(spec_dir).get("source_sha")
     if not isinstance(sha, str) or not _REVISION.fullmatch(sha):
         raise ValueError("source suite requires an ingested source revision")
     return sha

@@ -16,8 +16,7 @@ This command:
 1. Walks ``<workspace>/<project_id>/specs/<spec_id>/`` for each spec.
 2. For each spec, calls ``tests_catalog.migration.migrate_v0_1_workspace``
    to synthesise ``CatalogEntry`` objects from the ``tests/test_*.py`` files.
-3. Groups entries by project repo root (resolved from ``context/source.json``
-   if present; otherwise uses the project_id directory).
+3. Groups entries by project (the project_id directory).
 4. Writes one ``.tfactory/tests-catalog.json`` per repo root, consolidating
    all per-spec entries.
 5. In ``--dry-run`` mode, prints the plan without writing.
@@ -52,29 +51,6 @@ def _load_json_safe(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
-
-
-def _resolve_repo_root_for_project(project_dir: Path) -> Path:
-    """Attempt to resolve the project's repo root.
-
-    TFactory stores ``context/source.json`` under each spec directory with
-    a ``repo_path`` or ``repo_root`` key.  If found, use that.  Otherwise
-    fall back to ``project_dir``.
-
-    We look at the first spec we can find for the project rather than
-    every spec (any spec in the same project shares the same repo root).
-    """
-    specs_dir = project_dir / "specs"
-    if specs_dir.is_dir():
-        for spec_dir in sorted(specs_dir.iterdir()):
-            source = _load_json_safe(spec_dir / "context" / "source.json")
-            if isinstance(source, dict):
-                repo_path = source.get("repo_path") or source.get("repo_root")
-                if repo_path:
-                    p = Path(repo_path)
-                    if p.is_dir():
-                        return p
-    return project_dir
 
 
 def _migrate_spec(
@@ -200,7 +176,8 @@ def _run_v0_1_catalog_migration(
         if not specs_dir.is_dir():
             continue
 
-        repo_root = _resolve_repo_root_for_project(project_dir)
+        # Never a path from ``source.json``: the workspace can rewrite it (#1825).
+        repo_root = project_dir
 
         if repo_root not in per_repo:
             per_repo[repo_root] = _empty_catalog()

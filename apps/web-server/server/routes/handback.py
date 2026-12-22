@@ -303,6 +303,7 @@ async def _complete_task(
 async def _complete_task_locked(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents import source_identity  # noqa: PLC0415 - backend path
     from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
         check_correction,
         resolve_base_sha,
@@ -330,6 +331,14 @@ async def _complete_task_locked(
                 "task_id": task_id,
             },
         )
+
+    # Before every early return: a rewritten workspace gets no answer but 409.
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
+        ) from exc
 
     status = _read_json(spec_dir / "status.json") or {}
     # A stopped planner may still be unwinding (#1785): check before the

@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from agents import source_identity
 
 from tests.sdk_stub import SDK_INSTALLED
 
@@ -558,6 +559,9 @@ async def test_handover_o1_worktree_source_json_planner_dir_and_drift(
     assert src["sha_at_handover"] == shas["feature/o1"]
     assert src["source_sha"] == shas["feature/o1"]
     assert src["source_branch"] == "feature/o1"
+    recorded = source_identity.load(spec_dir)  # #1825
+    assert recorded["source_sha"] == shas["feature/o1"]
+    assert recorded["source_branch"] == "feature/o1"
 
     assert len(planner_calls) == 1
     assert planner_calls[0]["spec_dir"] == spec_dir

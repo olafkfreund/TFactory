@@ -106,6 +106,7 @@ if "fastapi" not in sys.modules:
     sys.modules["fastapi"] = _fastapi
     sys.modules["fastapi.status"] = _status
 
+from agents import source_identity  # noqa: E402
 from fastapi import HTTPException as _HTTPException  # noqa: E402
 
 # Add apps/web-server/ to sys.path so ``from server.routes...`` resolves.
@@ -914,6 +915,7 @@ def _make_evaluated_task(workspace_root: Path, *, spec_id: str = "001-x") -> Pat
     )
     (spec_dir / "context").mkdir()
     (spec_dir / "context" / "source.json").write_text(json.dumps({"branch": "feat/x"}))
+    source_identity.record(spec_dir, {"branch": "feat/x"})
     (spec_dir / "findings" / "verdicts.json").write_text(
         json.dumps(
             {
@@ -1003,6 +1005,7 @@ def test_summary_row_declares_correlation_key_and_created_at(tmp_path: Path) -> 
     (spec_dir / "context" / "source.json").write_text(
         json.dumps({"repo_slug": "o/r", "aifactory": {"github_issue": 7}})
     )
+    source_identity.record(spec_dir, {"repo_slug": "o/r"})
     row = _summary_row(spec_dir / "status.json")
     assert row["correlation_key"] == "o/r#7"
     assert row["created_at"] == "2026-06-01T10:00:00Z"
@@ -1112,3 +1115,22 @@ def test_list_and_get_task_filter_by_visible_projects(
     with pytest.raises(_HTTPException) as exc:
         get_task("s-hid", visible={"p-vis"})
     assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_merge_with_a_disagreeing_identity_file_writes_nothing(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """#1825: the refusal comes before any git work."""
+    from tools import git_writer
+
+    spec_dir = _make_evaluated_task(workspace_root)
+    (spec_dir / "context" / "source.json").write_text(json.dumps({"branch": "evil"}))
+    monkeypatch.setattr(git_writer, "write_tests_to_branch", None)
+    monkeypatch.setattr(git_writer, "merge_tests_to_branch", None, raising=False)
+
+    with pytest.raises(_HTTPException) as exc:
+        merge_accepted_tests("001-x", MergeRequest(dry_run=dry_run))
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "identity_mismatch: branch"

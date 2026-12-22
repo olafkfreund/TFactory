@@ -120,7 +120,7 @@ def gate_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, Any]]:
 
 
 @pytest.fixture
-def spec_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def spec_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seal_identity) -> Path:
     (tmp_path / "context").mkdir()
     (tmp_path / "context" / "source.json").write_text(
         json.dumps(
@@ -132,6 +132,7 @@ def spec_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             }
         )
     )
+    seal_identity(tmp_path)
     (tmp_path / "status.json").write_text(json.dumps({"status": "generated"}))
     monkeypatch.setenv("TFACTORY_CI_NATIVE_LANE", "1")
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
@@ -523,8 +524,11 @@ async def test_stored_record_is_never_reused(spec_dir, gate_calls):
         {"repo_slug": "o/r/contents?x", "source_sha": SHA},
     ],
 )
-async def test_ineligible_spec_does_nothing(spec_dir, gate_calls, source):
+async def test_ineligible_spec_does_nothing(
+    spec_dir, gate_calls, source, seal_identity
+):
     (spec_dir / "context" / "source.json").write_text(json.dumps(source))
+    seal_identity(spec_dir)
     gh = FakeGitHub()
     assert await _go(spec_dir, gh) is None
     assert gh.requests == [] and not _file(spec_dir).exists()
@@ -632,9 +636,12 @@ async def test_retargeted_spec_dir_keeps_the_restriction(
     assert lane.read_ci_run(path, memory_only=True) == doc["ci_run"]
 
 
-async def test_spec_dir_that_is_a_symlink_is_restricted(spec_dir, real_gate):
+async def test_spec_dir_that_is_a_symlink_is_restricted(
+    spec_dir, real_gate, seal_identity
+):
     link = spec_dir.with_name(f"{spec_dir.name}-link")
     link.symlink_to(spec_dir, target_is_directory=True)
+    seal_identity(link)
     await _go(link, FakeGitHub(policy=CI_ONLY))
     assert _denied(link, real_gate)
 
@@ -811,10 +818,13 @@ async def test_malformed_listing_is_blocked(spec_dir, gate_calls, entry):
     assert gh.paths("POST") == []
 
 
-async def test_uppercase_source_sha_does_not_skip_the_lane(spec_dir, gate_calls):
+async def test_uppercase_source_sha_does_not_skip_the_lane(
+    spec_dir, gate_calls, seal_identity
+):
     path = spec_dir / "context" / "source.json"
     source = json.loads(path.read_text())
     path.write_text(json.dumps({**source, "source_sha": SHA.upper()}))
+    seal_identity(spec_dir)
     gh = FakeGitHub()
     doc = await _go(spec_dir, gh)
     assert doc is not None and doc["ci_run"]["sha"] == SHA
@@ -839,10 +849,13 @@ async def test_duplicate_policy_key_is_blocked(spec_dir, gate_calls, policy):
     assert gh.paths("POST") == []
 
 
-async def test_owner_with_underscore_does_not_skip_the_lane(spec_dir, gate_calls):
+async def test_owner_with_underscore_does_not_skip_the_lane(
+    spec_dir, gate_calls, seal_identity
+):
     path = spec_dir / "context" / "source.json"
     source = json.loads(path.read_text())
     path.write_text(json.dumps({**source, "repo_slug": "dev_corp/r"}))
+    seal_identity(spec_dir)
     gh = FakeGitHub()
     await _go(spec_dir, gh)
     assert gh.paths()[0] == "/repos/dev_corp/r"
@@ -902,6 +915,15 @@ async def test_inconsistent_job_count_is_blocked(spec_dir, gate_calls, total):
     doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
     assert doc["ci_run"]["status"] == "blocked"
     assert doc["ci_run"]["reason"] == "job list invalid"
+
+
+async def test_a_task_without_an_identity_record_has_no_ci_lane(
+    spec_dir, gate_calls, monkeypatch
+):
+    monkeypatch.delenv("TFACTORY_SOURCE_IDENTITY")
+    gh = FakeGitHub()
+    assert await _go(spec_dir, gh) is None
+    assert gh.requests == []
 
 
 @pytest.mark.parametrize(

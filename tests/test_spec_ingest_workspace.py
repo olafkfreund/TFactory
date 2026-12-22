@@ -490,6 +490,126 @@ def test_failed_write_gives_a_stopped_git_spec_back_on_its_commit(
     assert _git(worktree, "rev-parse", "HEAD").stdout == first_head
 
 
+@pytest.mark.parametrize("failing", ["_status_file", "source_identity.record"])
+def test_failed_reingest_keeps_the_stopped_spec_and_its_identity_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    # The record lives outside the workspace, so giving the old workspace back
+    # must give its record back too (#1825, #1785).
+    from agents import source_identity
+
+    kw, record = _stopped_git_spec(tmp_path)
+    marker = _spec_dir(tmp_path) / "marker.txt"
+    before = record.read_bytes()
+
+    def _full(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(f"agents.tools_pkg.tools.task_control.{failing}", _full)
+    with pytest.raises(OSError, match="disk full"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    monkeypatch.undo()
+    assert marker.exists()
+    assert record.read_bytes() == before
+    source_identity.check(_spec_dir(tmp_path))
+    _ingest(tmp_path, _MARKDOWN, **kw)  # still replaceable, with its own record
+    assert record.read_bytes() != before
+    source_identity.check(_spec_dir(tmp_path))
+
+
+def _stopped_git_spec(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    """A stopped git-backed spec whose source branch has moved on since."""
+    from agents import source_identity
+
+    origin, _ = _origin_with_build(tmp_path)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
+    _ingest(tmp_path, _MARKDOWN, **kw)
+    _mark(tmp_path, **_STOPPED)
+    _git(origin, "checkout", "-q", "aifactory/999")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", "moved")
+    return kw, source_identity.record_path(_spec_dir(tmp_path))
+
+
+@pytest.mark.parametrize("dies_writing", ["source.json", "status.json"])
+def test_killed_reingest_is_never_paired_with_the_old_record(
+    tmp_path: Path, dies_writing: str
+) -> None:
+    import os
+
+    kw, record = _stopped_git_spec(tmp_path)
+    before = record.read_bytes()
+    pid = os.fork()
+    if pid == 0:  # no unwinding: the rollback never runs
+        write = Path.write_text
+
+        def _die(self: Path, *a: object, **k: object) -> int:
+            if self.name == dies_writing:
+                os._exit(9)
+            return write(self, *a, **k)
+
+        Path.write_text = _die
+        try:
+            _ingest(tmp_path, _MARKDOWN, **kw)
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    assert record.read_bytes() != before
+
+
+def test_stopped_spec_stays_aside_when_its_record_cannot_be_given_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kw, _ = _stopped_git_spec(tmp_path)
+
+    def _fail(*_a: object, **_k: object) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr("agents.tools_pkg.tools.task_control._status_file", _fail)
+    monkeypatch.setattr(Path, "replace", _fail)
+    monkeypatch.setattr(Path, "unlink", _fail)
+    with pytest.raises(OSError, match="read-only"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    monkeypatch.undo()
+    assert not _spec_dir(tmp_path).exists()
+    parked = _spec_dir(tmp_path).parent.parent / ".replaced"
+    assert len(list(parked.glob("*/marker.txt"))) == 1
+    assert len(list(parked.glob("*.identity.json"))) == 1
+
+
+@pytest.mark.parametrize("record_state", ["mismatch", "missing"])
+def test_giving_back_does_not_check_out_an_unrecorded_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_state: str
+) -> None:
+    from agents.tools_pkg.tools import task_control
+
+    kw, record = _stopped_git_spec(tmp_path)
+    if record_state == "missing":
+        record.unlink()
+    else:
+        source_file = _spec_dir(tmp_path) / "context" / "source.json"
+        source = json.loads(source_file.read_text())
+        source_file.write_text(json.dumps({**source, "source_sha": "f" * 40}))
+    calls = []
+    add = task_control._add_spec_worktree
+
+    def _spy(*a: object, **k: object) -> object:
+        calls.append(k.get("sha"))
+        return add(*a, **k)
+
+    monkeypatch.setattr(task_control, "_add_spec_worktree", _spy)
+
+    def _full(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(task_control, "_status_file", _full)
+    with pytest.raises(OSError, match="disk full"):
+        _ingest(tmp_path, _MARKDOWN, **kw)
+    assert len(calls) == 1  # the new attempt's own checkout only
+    assert record.exists() is (record_state == "mismatch")
+
+
 def test_reingest_lost_race_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

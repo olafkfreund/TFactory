@@ -40,6 +40,8 @@ from agents.triager import (
     schedule_triager,
 )
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 
 def test_discarded_regeneration_entry_is_read() -> None:
     entry = {

@@ -46,6 +46,9 @@ FIXTURE = Path(__file__).parent / "fixtures" / "planner_smoke"
 # ── Workspace fixture (mirrors evaluator integration) ────────────────
 
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
+
 @pytest.fixture(autouse=True)
 def _disable_auto_chain(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin all four chain envs off — drive each agent explicitly."""

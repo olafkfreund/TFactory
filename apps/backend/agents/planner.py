@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from test_plan import ImplementationPlan, Subtask
 
+from agents import source_identity
 from phase_config import DEFAULT_PHASE_MODELS, get_phase_model, resolve_model_id
 
 from .ac_fidelity import _split_ac
@@ -1124,12 +1125,7 @@ def _checkout_drift(spec_dir: Path, project_dir: Path) -> str | None:
     workspace, unreadable git) — silence here must mean "no evidence of drift",
     never "assumed fine but unverified".
     """
-    try:
-        src = json.loads(
-            (spec_dir / "context" / "source.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
+    src = source_identity.load(spec_dir)
     expected = str(src.get("source_sha") or "")
     if not expected:
         return None
@@ -1214,6 +1210,9 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
           Write tool. This function may also write to status.json's
           ``planner_warnings`` list with truncation / soft-fail notes.
     """
+    if source_identity.halt(spec_dir, "planner"):
+        return False
+
     if _planner_blocked(spec_dir, project_dir):
         return False
 

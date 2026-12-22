@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from agents import source_identity
 from agents.contract_signature import (
     apply_overlay,
     check_repo_binding,
@@ -904,15 +905,18 @@ def _restore_spec_worktree(
 
     The failed attempt's checkout prunes the old worktree's git registration and
     takes its name, so the moved-back tree no longer answers for its commit."""
-    try:
-        old = json.loads((spec_dir / "context" / "source.json").read_text())
-    except (OSError, ValueError):
+    if why := source_identity.refusal(spec_dir):
+        logging.getLogger(__name__).warning(
+            "stopped attempt %r not restored to its commit: %s", spec_id, why
+        )
         return
-    if old.get("worktree") and old.get("source_sha"):
+    old = source_identity.load(spec_dir)
+    ref = old.get("source_ref")
+    if ref and old.get("worktree") and old.get("source_sha"):
         warning, _ = _add_spec_worktree(
             base_clone,
             spec_dir / ".worktree",
-            old.get("source_ref"),
+            ref,
             spec_id,
             sha=old["source_sha"],
             git_env=git_env,
@@ -1073,6 +1077,8 @@ def create_spec_ingest_workspace(
         import uuid  # noqa: PLC0415
 
         aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
+        old_record = aside.with_name(f"{aside.name}.identity.json")
+        record_moved = False
         aside.parent.mkdir(exist_ok=True)
         try:
             spec_dir.rename(aside)
@@ -1225,6 +1231,22 @@ def create_spec_ingest_workspace(
             "originator": originator or None,
             "agent_identity": agent_identity or None,
         }
+        # The authority for every later stage (#1825): without it, fail the ingest.
+        # Before source.json, so a killed ingest never leaves this attempt beside
+        # the replaced one's record.
+        try:
+            if replace_stopped:
+                record_file = source_identity.record_path(spec_dir)
+                with contextlib.suppress(FileNotFoundError):
+                    record_file.rename(old_record)
+                record_moved = True
+            source_identity.record(
+                spec_dir, source, clone_url or source_identity.origin_url(base_clone)
+            )
+        except (OSError, ValueError):
+            if not replace_stopped:
+                _rollback_handover(spec_dir, project_root, spec_id)
+            raise
         (context_dir / "source.json").write_text(json.dumps(source, indent=2))
 
         status: dict[str, Any] = {
@@ -1271,6 +1293,19 @@ def create_spec_ingest_workspace(
         # A failed write gives the stopped attempt back, so it can be retried.
         if replace_stopped:
             shutil.rmtree(spec_dir, ignore_errors=True)
+            if record_moved:
+                # A rename, so a full disk cannot stop it. If it fails, the old
+                # attempt stays aside: here it would have the wrong record.
+                try:
+                    if old_record.exists():
+                        old_record.replace(record_file)
+                    else:
+                        record_file.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).exception(
+                        "stopped attempt %r not given back; it is in %s", spec_id, aside
+                    )
+                    raise
             aside.rename(spec_dir)
             _restore_spec_worktree(
                 spec_dir, Path(project_root).expanduser(), spec_id, git_env
@@ -1278,6 +1313,8 @@ def create_spec_ingest_workspace(
         raise
     if replace_stopped:
         shutil.rmtree(aside, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            old_record.unlink(missing_ok=True)
 
     if checkout_failed_reason:
         from agents.workspace_status import notify_terminal  # noqa: PLC0415
@@ -1478,7 +1515,7 @@ def create_task_control_tools() -> list:
             "required": ["project_id", "spec_id", "branch", "base_ref"],
         },
     )
-    async def task_create_and_run(args: dict[str, Any]) -> dict[str, Any]:
+    async def task_create_and_run(args: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         project_id = args["project_id"]
         spec_id = args["spec_id"]
         branch = args["branch"]
@@ -1563,6 +1600,19 @@ def create_task_control_tools() -> list:
                     spec_id,
                     snap.sha_at_handover,
                 )
+                if setup_err is None:
+                    source_identity.record(
+                        spec_dir,
+                        snap.to_dict()
+                        | {
+                            "source_branch": branch,
+                            "source_sha": snap.sha_at_handover,
+                        },
+                        project_entry.get("clonedFrom")
+                        or source_identity.origin_url(
+                            project_entry.get("root_path", ".")
+                        ),
+                    )
             except (SnapshotError, OSError, ValueError, TypeError) as exc:
                 setup_err = _setup_error(exc)
 
@@ -1771,6 +1821,7 @@ def create_task_control_tools() -> list:
                 project_root=project_entry.get("root_path", "."),
                 ref=ref,
                 pr_number=args.get("pr_number"),
+                clone_url=project_entry.get("clonedFrom"),
             )
         except (FileExistsError, ValueError) as exc:
             return _format_error(str(exc))

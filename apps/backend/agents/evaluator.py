@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 # Re-imported here so the in-module callers and the public/test import paths
 # (agents.evaluator._validate_verdicts, ._resolve_target, ._kube_runtime_for,
 # etc.) keep working unchanged after the split.
+from agents import source_identity
 from agents.evaluator_targets import (
     _browser_target_url,
     _docker_run_runtime_for,
@@ -4610,7 +4611,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
 
 
 @jobs_lane_evaluation
-async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
+async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestration of all evaluator lanes
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -4648,6 +4649,9 @@ async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluato
     from agents.services_gate import (  # noqa: PLC0415 - lazy by design
         halt_if_services_declared,
     )
+
+    if source_identity.halt(spec_dir, "evaluator"):
+        return False
 
     if halt_if_services_declared(spec_dir, project_dir):
         return True

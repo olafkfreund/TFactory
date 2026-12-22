@@ -16,6 +16,7 @@ if str(_WEB) not in sys.path:
 
 pytest.importorskip("fastapi")
 
+from agents import source_identity  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from server.routes.specs import PrAttachRequest, attach_pr  # noqa: E402
 
@@ -31,6 +32,10 @@ def _make_spec(tmp_path: Path, monkeypatch, *, status: str | None = None) -> Pat
     (spec_dir / "findings").mkdir(parents=True)
     (spec_dir / "context" / "source.json").write_text(
         json.dumps({"mode": "spec_ingest", "spec_id": "048-feat"})
+    )
+    # As ingest does: the project's clone URL is the recorded origin.
+    source_identity.record(
+        spec_dir, {"provider": "github"}, "https://github.com/o/r.git"
     )
     if status:
         (spec_dir / "status.json").write_text(json.dumps({"status": status}))
