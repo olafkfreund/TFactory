@@ -498,6 +498,11 @@ def should_use_claude_md() -> bool:
     return os.environ.get("USE_CLAUDE_MD", "").lower() == "true"
 
 
+def should_use_org_context() -> bool:
+    """Check if the org context pack should replace the CLAUDE.md injection (#1787)."""
+    return os.environ.get("TFACTORY_ORG_CONTEXT", "").lower() == "true"
+
+
 def load_claude_md(project_dir: Path) -> str | None:
     """
     Load CLAUDE.md content from project root if it exists.
@@ -515,6 +520,71 @@ def load_claude_md(project_dir: Path) -> str | None:
         except Exception:
             return None
     return None
+
+
+def _org_context_text(project_dir: Path) -> tuple[str | None, int] | None:
+    """The repository's org context pack and its source count, or None when the
+    builder cannot be imported.
+
+    ``factory_common`` is vendored under apps/web-server only. Agent stages that
+    run inside the web-server process can import it; a backend child without
+    apps/web-server on its import path cannot, and gets None (#1787).
+    """
+    try:
+        from factory_common.org_context import build_org_context  # noqa: PLC0415
+    except ImportError:
+        return None
+    pack = build_org_context(project_dir)
+    if pack is None:
+        return None, 0
+    text: str = pack.text
+    count: int = len(pack.sources)
+    return text, count
+
+
+def _system_prompt(base_instructions: str, project_dir: Path, model: str | None) -> str:
+    """Static content, then the base instructions, as one system prompt string.
+
+    Static content is the org context pack when TFACTORY_ORG_CONTEXT is on and
+    the builder is importable (the pack already holds CLAUDE.md), else CLAUDE.md
+    when USE_CLAUDE_MD is on. It comes first so the server-side cache prefix
+    hash covers the largest stable portion of the prompt.
+    """
+    from core.cache import build_cached_system_str  # noqa: PLC0415
+
+    claude_md_content: str | None = None
+    project_context: str | None = None
+    pack = _org_context_text(project_dir) if should_use_org_context() else None
+    if pack is not None:
+        project_context, count = pack
+        status = (
+            f"Org context: {count} source(s) in system prompt"
+            if project_context
+            else "Org context: no org files found"
+        )
+    else:
+        if should_use_org_context():
+            print("   - Org context: unavailable (factory_common is not importable)")
+        if should_use_claude_md():
+            claude_md_content = load_claude_md(project_dir)
+            status = (
+                "CLAUDE.md: included in system prompt"
+                if claude_md_content
+                else "CLAUDE.md: not found in project root"
+            )
+        else:
+            status = "CLAUDE.md: disabled by project settings"
+    print(f"   - {status}")
+    print()
+
+    prompt: str = build_cached_system_str(
+        base_instructions=base_instructions,
+        claude_md_content=claude_md_content,
+        project_context=project_context,
+        model=model,
+        project_dir=str(project_dir.resolve()),
+    )
+    return prompt
 
 
 def create_client(
@@ -962,8 +1032,6 @@ def create_client(
     # For direct Anthropic API callers (not SDK sessions) use
     # core.cache.build_cached_system_blocks instead — it attaches an explicit
     # cache_control marker so the 5-min (or 1-h) KV cache is guaranteed.
-    from core.cache import build_cached_system_str
-
     _base_instructions = (
         f"You are an expert full-stack developer building production-quality software. "
         f"Your working directory is: {project_dir.resolve()}\n"
@@ -975,27 +1043,7 @@ def create_client(
         f"and build-progress.txt updates."
     )
 
-    # Include CLAUDE.md if enabled and present
-    _claude_md_content: str | None = None
-    if should_use_claude_md():
-        _claude_md_content = load_claude_md(project_dir)
-        if _claude_md_content:
-            print("   - CLAUDE.md: included in system prompt")
-        else:
-            print("   - CLAUDE.md: not found in project root")
-    else:
-        print("   - CLAUDE.md: disabled by project settings")
-    print()
-
-    # Collapse into a single string for ClaudeAgentOptions.system_prompt.
-    # Static prefix (CLAUDE.md) comes first so the server-side cache prefix hash
-    # covers the largest stable portion of the prompt.
-    base_prompt = build_cached_system_str(
-        base_instructions=_base_instructions,
-        claude_md_content=_claude_md_content,
-        model=model,
-        project_dir=str(project_dir.resolve()),
-    )
+    base_prompt = _system_prompt(_base_instructions, project_dir, model)
 
     # Build options dict, conditionally including output_format
     guard = Guard()  # anti-loop guardrail, one controller per client

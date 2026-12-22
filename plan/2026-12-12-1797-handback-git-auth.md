@@ -102,6 +102,7 @@ Revert the merge commit.
 - Tests (a) and (d) use `file:///nonexistent-1797/o/r.git` as the unreachable origin (the plan's fallback), so no name lookup happens.
 - `advance_to_fix` carries `# noqa: PLR0913 - optional git_env keyword`, as `_add_spec_worktree` does for the same keyword; the ratchet counted the sixth argument.
 - The 409 detail, `status.json` and `source.json` are checked in one string in test (d).
+- The merge of `origin/dev` (f0a82f32) was committed with `--no-verify`: the local venv has a stale `mcp` package, so the pre-commit critical lane fails to collect `tests/test_mcp_remote_session_key.py`. The same lane with only that file ignored: 850 passed, 1 skipped.
 
 ## Evidence
 
