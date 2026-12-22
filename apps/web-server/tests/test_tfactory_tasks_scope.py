@@ -108,36 +108,23 @@ def scoped_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_tfactory_tasks_filter_uuid_and_workspace_name(scoped_tasks):
     client, _ = scoped_tasks
-    for ref in ("uuid-a", "Workspace A"):
+    for ref, pid in (("uuid-a", "uuid-a"), ("Workspace B", "uuid-b")):
         response = client.get("/api/tfactory/tasks", params={"project_id": ref})
         assert response.status_code == 200
-        assert [row["project_id"] for row in response.json()["tasks"]] == ["uuid-a"]
+        assert [row["project_id"] for row in response.json()["tasks"]] == [pid]
 
 
-def test_same_name_in_other_org_does_not_break_resolution(
+def test_name_shared_with_a_hidden_project_is_refused_like_an_unknown_one(
     scoped_tasks: tuple[TestClient, Path],
 ) -> None:
     client, _ = scoped_tasks
-    assert (
-        client.get("/api/tfactory/tasks", params={"project_id": "Workspace A"}).json()[
-            "tasks"
-        ][0]["project_id"]
-        == "uuid-a"
-    )
-    assert (
-        client.get(
-            "/api/tfactory/tasks/same-spec", params={"project_id": "Workspace A"}
-        ).json()["project_id"]
-        == "uuid-a"
-    )
-    assert (
-        client.get("/api/tfactory/tasks", params={"project_id": "uuid-c"}).status_code
-        == 404
-    )
-    assert (
-        client.get("/api/tfactory/tasks", params={"project_id": "missing"}).json()
-        == client.get("/api/tfactory/tasks", params={"project_id": "uuid-c"}).json()
-    )
+    for url in ("/api/tfactory/tasks", "/api/tfactory/tasks/same-spec"):
+        missing = client.get(url, params={"project_id": "missing"})
+        assert missing.status_code == 404
+        # "Workspace A" is also uuid-c's name, in an org this caller cannot see.
+        for ref in ("Workspace A", "uuid-c"):
+            refused = client.get(url, params={"project_id": ref})
+            assert (refused.status_code, refused.json()) == (404, missing.json())
 
 
 def test_tfactory_tasks_duplicate_spec_ids_require_project(scoped_tasks):
@@ -165,9 +152,9 @@ def test_tfactory_tasks_websocket_logs_use_project(scoped_tasks, monkeypatch):
     ) as websocket:
         assert json.loads(websocket.receive_text())["files"]["planner"] == ["uuid-b"]
     with client.websocket_connect(
-        "/api/tfactory/tasks/same-spec/logs/stream?project_id=Workspace%20A"
+        "/api/tfactory/tasks/same-spec/logs/stream?project_id=Workspace%20B"
     ) as websocket:
-        assert json.loads(websocket.receive_text())["files"]["planner"] == ["uuid-a"]
+        assert json.loads(websocket.receive_text())["files"]["planner"] == ["uuid-b"]
 
 
 def test_websocket_logs_auth_failure_closes_after_accept(scoped_tasks, monkeypatch):

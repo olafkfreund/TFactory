@@ -32,6 +32,13 @@ import pytest
 
 from tests.sdk_stub import SDK_INSTALLED
 
+# A new registration needs a UUID id (#1660).
+DEMO = "11111111-0000-4000-8000-000000000000"
+P1 = "22222222-0000-4000-8000-000000000000"
+P2 = "33333333-0000-4000-8000-000000000000"
+OWN = "44444444-0000-4000-8000-000000000000"
+OTHER = "55555555-0000-4000-8000-000000000000"
+
 # Another test module may have left a MagicMock in sys.modules; drop it so
 # tools_pkg re-imports against the actual SDK.
 if isinstance(sys.modules.get("claude_agent_sdk"), MagicMock):
@@ -58,22 +65,18 @@ async def test_local_tools_only_see_principal_org(
 ) -> None:
     monkeypatch.setenv("TFACTORY_PRINCIPAL_ORG_ID", "A")
     created = await tools["project_create"](
-        {"id": "own", "name": "Own", "root_path": "/tmp/own"}
+        {"id": OWN, "name": "Own", "root_path": "/tmp/own"}
     )
     assert not created.get("isError")
     assert json.loads(_content(created))["org_id"] == "A"
-    task = workspace / "workspaces" / "own" / "specs" / "s1"
+    task = workspace / "workspaces" / OWN / "specs" / "s1"
     task.mkdir(parents=True)
-    (task / "status.json").write_text(
-        json.dumps({"task_id": "s1", "project_id": "own"})
-    )
+    (task / "status.json").write_text(json.dumps({"task_id": "s1", "project_id": OWN}))
     monkeypatch.setenv("TFACTORY_PRINCIPAL_ORG_ID", "B")
     listed = await tools["project_list"]({})
-    assert "own" not in _content(listed)
-    assert "own" not in _content(await tools["task_list"]({}))
-    assert (await tools["task_status"]({"task_id": "s1", "project_id": "own"}))[
-        "isError"
-    ]
+    assert OWN not in _content(listed)
+    assert OWN not in _content(await tools["task_list"]({}))
+    assert (await tools["task_status"]({"task_id": "s1", "project_id": OWN}))["isError"]
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
@@ -231,13 +234,13 @@ def test_removed_aifactory_tools_are_absent(tools: dict) -> None:
 async def test_project_create_happy(tools: dict, workspace: Path) -> None:
     res = await tools["project_create"](
         {
-            "id": "demo",
+            "id": DEMO,
             "name": "Demo project",
             "root_path": "/tmp/demo",
         }
     )
     body = _payload(res)
-    assert body["id"] == "demo"
+    assert body["id"] == DEMO
     assert body["name"] == "Demo project"
     assert body["root_path"] == "/tmp/demo"
     assert "created_at" in body
@@ -246,9 +249,9 @@ async def test_project_create_happy(tools: dict, workspace: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_project_create_duplicate_errors(tools: dict) -> None:
-    await tools["project_create"]({"id": "demo", "name": "x", "root_path": "/tmp/x"})
+    await tools["project_create"]({"id": DEMO, "name": "x", "root_path": "/tmp/x"})
     again = await tools["project_create"](
-        {"id": "demo", "name": "y", "root_path": "/tmp/y"}
+        {"id": DEMO, "name": "y", "root_path": "/tmp/y"}
     )
     assert again.get("isError") is True
     assert "already registered" in _content(again)
@@ -263,14 +266,12 @@ async def test_project_list_empty(tools: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_project_list_after_create(tools: dict) -> None:
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
-    await tools["project_create"](
-        {"id": "other", "name": "Other", "root_path": "/tmp/o"}
-    )
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": "/tmp/d"})
+    await tools["project_create"]({"id": OTHER, "name": "Other", "root_path": "/tmp/o"})
     res = await tools["project_list"]({})
     body = _payload(res)
     assert body["count"] == 2
-    assert {p["id"] for p in body["projects"]} == {"demo", "other"}
+    assert {p["id"] for p in body["projects"]} == {DEMO, OTHER}
 
 
 # ── task_create_and_run ──────────────────────────────────────────────────
@@ -278,10 +279,10 @@ async def test_project_list_after_create(tools: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_task_create_and_run_preview(tools: dict, workspace: Path) -> None:
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": "/tmp/d"})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001-login",
             "branch": "feature/login",
             "base_ref": "main",
@@ -292,7 +293,7 @@ async def test_task_create_and_run_preview(tools: dict, workspace: Path) -> None
     assert body["preview"] is True
     assert "001-login" in body["would_create"]
     # No workspace created in preview mode
-    assert not (workspace / "workspaces" / "demo" / "specs" / "001-login").exists()
+    assert not (workspace / "workspaces" / DEMO / "specs" / "001-login").exists()
 
 
 @pytest.mark.asyncio
@@ -314,12 +315,12 @@ async def test_task_create_and_run_unknown_project(tools: dict) -> None:
 async def test_task_create_and_run_happy(
     tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001-login")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001-login")
     repo = make_git_repo("feature/login")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001-login",
             "branch": "feature/login",
             "base_ref": "main",
@@ -330,7 +331,7 @@ async def test_task_create_and_run_happy(
     assert body["task_id"] == "001-login"
     assert body["status"] == "pending"
     assert body["portal_url"].endswith("/tasks/001-login")
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "001-login"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "001-login"
     assert spec_dir.is_dir()
     assert (spec_dir / "task.md").exists()
     assert (spec_dir / "status.json").exists()
@@ -358,10 +359,10 @@ async def test_task_create_and_run_missing_aifactory_spec_rolls_back(
     workspace: Path,
 ) -> None:
     """If the AIFactory spec dir doesn't exist, the partial workspace is unwound."""
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": "/tmp/d"})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": "/tmp/d"})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "ghost-spec",
             "branch": "f/x",
             "base_ref": "main",
@@ -371,7 +372,7 @@ async def test_task_create_and_run_missing_aifactory_spec_rolls_back(
     assert res.get("isError") is True
     assert "AIFactory spec dir not found" in _content(res)
     # Workspace must NOT linger after a failed snapshot — retry should be possible.
-    assert not (workspace / "workspaces" / "demo" / "specs" / "ghost-spec").exists()
+    assert not (workspace / "workspaces" / DEMO / "specs" / "ghost-spec").exists()
 
 
 @pytest.mark.asyncio
@@ -389,7 +390,7 @@ async def test_task_create_and_run_auto_fires_planner(
     without hitting Anthropic.
     """
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
-    _scaffold_aifactory_spec(aifactory_root, "demo", "auto-fire")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "auto-fire")
 
     # Mock the planner's SDK seams. Reuses the same shape as
     # tests/test_planner.py's mock_sdk fixture.
@@ -423,10 +424,10 @@ async def test_task_create_and_run_auto_fires_planner(
     monkeypatch.setattr("agents.planner._invoke_session", _invoke)
 
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "auto-fire",
             "branch": "f",
             "base_ref": "main",
@@ -443,13 +444,13 @@ async def test_task_create_and_run_auto_fires_planner(
         await asyncio.gather(*list(_BG_PLANNER_TASKS), return_exceptions=True)
 
     status_path = (
-        workspace / "workspaces" / "demo" / "specs" / "auto-fire" / "status.json"
+        workspace / "workspaces" / DEMO / "specs" / "auto-fire" / "status.json"
     )
     status = json.loads(status_path.read_text())
     # Empty-plan mock → planned_empty (warning, not failure).
     assert status["status"] == "planned_empty"
     assert (
-        workspace / "workspaces" / "demo" / "specs" / "auto-fire" / "test_plan.json"
+        workspace / "workspaces" / DEMO / "specs" / "auto-fire" / "test_plan.json"
     ).exists()
 
 
@@ -461,12 +462,12 @@ async def test_task_create_and_run_does_not_auto_fire_when_disabled(
     make_git_repo,
 ) -> None:
     """Default workspace fixture sets TFACTORY_AUTO_PLAN=0 — verify it sticks."""
-    _scaffold_aifactory_spec(aifactory_root, "demo", "no-auto")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "no-auto")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     res = await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "no-auto",
             "branch": "f",
             "base_ref": "main",
@@ -477,7 +478,7 @@ async def test_task_create_and_run_does_not_auto_fire_when_disabled(
     assert body["planner_scheduled"] is False
     status = json.loads(
         (
-            workspace / "workspaces" / "demo" / "specs" / "no-auto" / "status.json"
+            workspace / "workspaces" / DEMO / "specs" / "no-auto" / "status.json"
         ).read_text()
     )
     assert status["status"] == "pending"  # no advancement
@@ -487,11 +488,11 @@ async def test_task_create_and_run_does_not_auto_fire_when_disabled(
 async def test_task_create_and_run_duplicate(
     tools: dict, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f/x")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     args = {
-        "project_id": "demo",
+        "project_id": DEMO,
         "spec_id": "001",
         "branch": "f/x",
         "base_ref": "main",
@@ -517,12 +518,12 @@ async def test_task_status_unknown(tools: dict) -> None:
 async def test_task_status_existing(
     tools: dict, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f/x")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f/x",
             "base_ref": "main",
@@ -545,19 +546,19 @@ async def test_task_status_lane_progress_is_derived_after_evaluator_failed(
     # stored lane_progress is the all-pending seed while the unit lane ran.
     from agents.lane_progress import derive_lane_progress
 
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f/x")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f/x",
             "base_ref": "main",
             "confirm": True,
         }
     )
-    spec_dir = workspace / "workspaces" / "demo" / "specs" / "001"
+    spec_dir = workspace / "workspaces" / DEMO / "specs" / "001"
     status = json.loads((spec_dir / "status.json").read_text())
     status.update(status="evaluator_failed", lane_progress={"unit": "pending"})
     (spec_dir / "status.json").write_text(json.dumps(status))
@@ -587,13 +588,13 @@ async def test_task_list_empty(tools: dict) -> None:
 async def test_task_list_after_create(
     tools: dict, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "a")
-    _scaffold_aifactory_spec(aifactory_root, "demo", "b")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "a")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "b")
     repo = make_git_repo("f/a", "f/b")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "a",
             "branch": "f/a",
             "base_ref": "main",
@@ -602,7 +603,7 @@ async def test_task_list_after_create(
     )
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "b",
             "branch": "f/b",
             "base_ref": "main",
@@ -619,15 +620,15 @@ async def test_task_list_after_create(
 async def test_task_list_filter_by_project(
     tools: dict, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "p1", "a")
-    _scaffold_aifactory_spec(aifactory_root, "p2", "b")
+    _scaffold_aifactory_spec(aifactory_root, P1, "a")
+    _scaffold_aifactory_spec(aifactory_root, P2, "b")
     repo1 = make_git_repo("f", name="repo-p1")
     repo2 = make_git_repo("f", name="repo-p2")
-    await tools["project_create"]({"id": "p1", "name": "P1", "root_path": repo1})
-    await tools["project_create"]({"id": "p2", "name": "P2", "root_path": repo2})
+    await tools["project_create"]({"id": P1, "name": "P1", "root_path": repo1})
+    await tools["project_create"]({"id": P2, "name": "P2", "root_path": repo2})
     await tools["task_create_and_run"](
         {
-            "project_id": "p1",
+            "project_id": P1,
             "spec_id": "a",
             "branch": "f",
             "base_ref": "main",
@@ -636,14 +637,14 @@ async def test_task_list_filter_by_project(
     )
     await tools["task_create_and_run"](
         {
-            "project_id": "p2",
+            "project_id": P2,
             "spec_id": "b",
             "branch": "f",
             "base_ref": "main",
             "confirm": True,
         }
     )
-    res = await tools["task_list"]({"project_id": "p2"})
+    res = await tools["task_list"]({"project_id": P2})
     body = _payload(res)
     assert body["count"] == 1
     assert body["tasks"][0]["task_id"] == "b"
@@ -669,12 +670,12 @@ async def test_report_get_invalid_format(tools: dict) -> None:
 async def test_report_get_missing_report(
     tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -690,12 +691,12 @@ async def test_report_get_missing_report(
 async def test_report_get_md_happy(
     tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -703,7 +704,7 @@ async def test_report_get_md_happy(
         }
     )
     # Simulate Triager (Task 8) having written a report
-    report = workspace / "workspaces" / "demo" / "specs" / "001" / "report.md"
+    report = workspace / "workspaces" / DEMO / "specs" / "001" / "report.md"
     report.write_text("# Report\n\nAll lanes green.\n")
     res = await tools["report_get"]({"task_id": "001", "format": "md"})
     body = _payload(res)
@@ -715,19 +716,19 @@ async def test_report_get_md_happy(
 async def test_report_get_json_happy(
     tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
             "confirm": True,
         }
     )
-    report = workspace / "workspaces" / "demo" / "specs" / "001" / "report.json"
+    report = workspace / "workspaces" / DEMO / "specs" / "001" / "report.json"
     report.write_text('{"lanes": {"functional": "ok"}}')
     res = await tools["report_get"]({"task_id": "001", "format": "json"})
     body = _payload(res)
@@ -743,12 +744,12 @@ async def test_report_get_reads_findings_triage_report(
     make_git_repo,
 ) -> None:
     """report_get reads the Triager's real output: findings/triage_report.md (#57)."""
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -756,7 +757,7 @@ async def test_report_get_reads_findings_triage_report(
         }
     )
     # The Triager writes findings/triage_report.{md,json}, NOT report.* at root.
-    findings = workspace / "workspaces" / "demo" / "specs" / "001" / "findings"
+    findings = workspace / "workspaces" / DEMO / "specs" / "001" / "findings"
     findings.mkdir(parents=True, exist_ok=True)
     (findings / "triage_report.md").write_text("# Triage\n\n2 accepted, 1 flagged.\n")
     res = await tools["report_get"]({"task_id": "001", "format": "md"})
@@ -773,19 +774,19 @@ async def test_report_get_findings_precedes_legacy(
     make_git_repo,
 ) -> None:
     """When both exist, the findings/triage_report.* wins over legacy report.*."""
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
             "confirm": True,
         }
     )
-    spec = workspace / "workspaces" / "demo" / "specs" / "001"
+    spec = workspace / "workspaces" / DEMO / "specs" / "001"
     (spec / "report.md").write_text("LEGACY\n")
     (spec / "findings").mkdir(parents=True, exist_ok=True)
     (spec / "findings" / "triage_report.md").write_text("CANONICAL\n")
@@ -808,12 +809,12 @@ async def test_task_rerun_disallowed_lane(
     warning. Use the security lanes without aliases (deps/secrets) to
     test rejection.
     """
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -874,12 +875,12 @@ async def test_task_rerun_refused_without_a_base_clone(
 async def test_task_rerun_happy_bumps_count(
     tools: dict, workspace: Path, aifactory_root: Path, make_git_repo
 ) -> None:
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -894,9 +895,7 @@ async def test_task_rerun_happy_bumps_count(
     assert _payload(second)["rerun_count"] == 2
 
     status = json.loads(
-        (
-            workspace / "workspaces" / "demo" / "specs" / "001" / "status.json"
-        ).read_text()
+        (workspace / "workspaces" / DEMO / "specs" / "001" / "status.json").read_text()
     )
     assert status["rerun_count"] == 2
     # v0.2 lane spine — 'unit' replaced 'functional' per Decision 2
@@ -911,12 +910,12 @@ async def test_task_rerun_does_not_refire_when_disabled(
     make_git_repo,
 ) -> None:
     """Default fixture sets TFACTORY_AUTO_PLAN=0 — rerun records but doesn't fire (#57)."""
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",
@@ -942,7 +941,7 @@ async def test_task_rerun_refires_planner_when_enabled(
     test) so the re-fire path runs without hitting a real LLM.
     """
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")
-    _scaffold_aifactory_spec(aifactory_root, "demo", "001")
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
 
     class _FakeAsyncCM:
         async def __aenter__(self):
@@ -974,11 +973,11 @@ async def test_task_rerun_refires_planner_when_enabled(
     monkeypatch.setattr("agents.planner._invoke_session", _invoke)
 
     repo = make_git_repo("f")
-    await tools["project_create"]({"id": "demo", "name": "Demo", "root_path": repo})
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
     # Create with auto-plan on, then drain so we start from a settled state.
     await tools["task_create_and_run"](
         {
-            "project_id": "demo",
+            "project_id": DEMO,
             "spec_id": "001",
             "branch": "f",
             "base_ref": "main",

@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -310,18 +311,38 @@ async def visible_project_ids(
     return visible
 
 
+_ID_SHAPED = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def is_id_shaped(ref: str) -> bool:
+    """Whether ``ref`` looks like a project id (a UUID)."""
+    return _ID_SHAPED.fullmatch(ref) is not None
+
+
+def contains_id(value: str) -> bool:
+    """Whether an id-shaped string appears anywhere in ``value``."""
+    return _ID_SHAPED.search(value) is not None
+
+
+def project_matches(ref: str, projects: dict[str, dict[str, Any]]) -> list[str]:
+    """Every project ``ref`` names; an id-shaped ref only ever names an id."""
+    if ref in projects:
+        return [ref]
+    if is_id_shaped(ref):
+        return []
+    return [
+        pid
+        for pid, project in projects.items()
+        if ref == project.get("name") or ref in (project.get("aliases") or ())
+    ]
+
+
 def resolve_project_id(
     ref: str, projects: dict[str, dict[str, Any]] | None = None
 ) -> str | None:
     """Resolve an exact registered ID or an unambiguous project name."""
     projects = _load_projects() if projects is None else projects
-    if ref in projects:
-        return ref
-    matches = [
-        pid
-        for pid, project in projects.items()
-        if ref == project.get("name") or ref in (project.get("aliases") or ())
-    ]
+    matches = project_matches(ref, projects)
     return matches[0] if len(matches) == 1 else None
 
 

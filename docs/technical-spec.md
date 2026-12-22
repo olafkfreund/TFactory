@@ -135,7 +135,7 @@ MVP tool surface (subset of AIFactory's):
 - `task_create_and_run(project_id, spec_id, branch, base_ref, confirm)` — main entry.
 - `task_status(task_id)` — returns `{ status, current_phase, lane_progress, started_at, updated_at }`.
 - `task_list(project_id?, limit?, status?)`.
-- `project_list()`, `project_create(name, root_path)`.
+- `project_list()`, `project_create(id, name, root_path)`; a new `id` is the AIFactory project id (a UUID).
 - `report_get(task_id, format='md'|'json')`.
 - `task_rerun(task_id, lane='functional')` — reruns one lane against the same context snapshot.
 
