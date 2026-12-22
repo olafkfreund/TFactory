@@ -70,7 +70,8 @@ _LANES = frozenset({"ci", "jobs"})
 _CLOUD_PROVIDERS = frozenset({"gcp", "aws", "azure", "kubernetes"})
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 # The slug becomes a URL path segment: refuse anything that is not owner/name.
-_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+# "_" in the owner: GitHub Enterprise Managed User logins carry it.
+_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+")
 _WORKFLOW_RE = re.compile(r"[A-Za-z0-9._-]+\.ya?ml")
 _JOBS_DENIED = "jobs lane not allowed by policy"
 
@@ -159,6 +160,21 @@ def _eligible_source(spec_dir: Path) -> tuple[str, str] | None:
     return (slug, sha) if _SHA_RE.fullmatch(sha) else None
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):  # type: ignore[misc, unused-ignore]
+    """``SafeLoader`` keeps the last duplicate key, which could drop ``ci``."""
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        keys = [
+            (key.tag, key.value)
+            for key, _ in node.value
+            if isinstance(key, yaml.ScalarNode)
+        ]
+        if len(keys) != len(set(keys)):
+            raise yaml.YAMLError("duplicate key")
+        return node
+
+
 def _str_list(value: object) -> list[str] | None:
     if not isinstance(value, list):
         return None
@@ -245,7 +261,7 @@ async def _load_policy(api: httpx.AsyncClient, repo: str) -> dict[str, Any] | No
     if len(resp.content) > _POLICY_MAX_BYTES:
         raise _BlockedError("policy invalid")
     try:
-        doc = yaml.safe_load(resp.content)
+        doc = yaml.load(resp.content, Loader=_UniqueKeyLoader)  # noqa: S506
     except (yaml.YAMLError, UnicodeDecodeError):
         raise _BlockedError("policy invalid") from None
     policy = _validate_policy(doc)
@@ -407,15 +423,19 @@ async def _run_ci(  # noqa: PLR0911, PLR0912, PLR0915 - one linear sequence of g
     if resp.status_code != httpx.codes.OK:
         return done("blocked", f"jobs {resp.status_code}")
     body = resp.json()
-    listed = body.get("jobs", [])
+    listed, total = body.get("jobs"), body.get("total_count")
+    if (
+        not isinstance(listed, list)
+        or not isinstance(total, int)
+        or not all(
+            isinstance(j, dict) and isinstance(j.get("name"), str) for j in listed
+        )
+    ):
+        return done("blocked", "job list invalid")
     # Not paged: an unread page could hold a failed job with a required name.
-    if body.get("total_count", 0) > len(listed):
+    if total > len(listed):
         return done("blocked", "job list truncated")
-    jobs = [
-        (job.get("name"), str(job.get("conclusion")))
-        for job in listed
-        if isinstance(job, dict)
-    ]
+    jobs = [(job["name"], str(job.get("conclusion"))) for job in listed]
     rec["jobs"] = {
         name: min(
             (conclusion for job_name, conclusion in jobs if job_name == name),

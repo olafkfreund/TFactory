@@ -72,7 +72,10 @@ class FakeGitHub:
             },
             RUNS: _run(),
             f"{RUNS}/approvals": [],
-            f"{RUNS}/jobs": {"jobs": [{"name": "test", "conclusion": "success"}]},
+            f"{RUNS}/jobs": {
+                "total_count": 1,
+                "jobs": [{"name": "test", "conclusion": "success"}],
+            },
             f"{RUNS}/artifacts": {
                 "artifacts": [{"id": 7, "name": "junit", "size_in_bytes": 100}]
             },
@@ -294,7 +297,10 @@ async def test_trust_check(spec_dir, gate_calls, over, status):
     [([], "missing"), ([{"name": "test", "conclusion": "failure"}], "failure")],
 )
 async def test_required_job_not_successful_fails(spec_dir, gate_calls, jobs, state):
-    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": {"jobs": jobs}}))
+    doc = await _go(
+        spec_dir,
+        FakeGitHub(**{f"{RUNS}/jobs": {"total_count": len(jobs), "jobs": jobs}}),
+    )
     assert doc["ci_run"]["status"] == "failed"
     assert doc["ci_run"]["jobs"] == {"test": state}
     assert doc["ci_run"]["reason"] == "required job not successful: test"
@@ -307,7 +313,10 @@ async def test_all_jobs_with_required_name_must_succeed(
     spec_dir, gate_calls, conclusions
 ):
     jobs = [{"name": "test", "conclusion": state} for state in conclusions]
-    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": {"jobs": jobs}}))
+    doc = await _go(
+        spec_dir,
+        FakeGitHub(**{f"{RUNS}/jobs": {"total_count": len(jobs), "jobs": jobs}}),
+    )
     assert doc["ci_run"]["status"] == "failed"
     assert doc["ci_run"]["jobs"] == {"test": "failure"}
 
@@ -806,3 +815,44 @@ async def test_uppercase_source_sha_does_not_skip_the_lane(spec_dir, gate_calls)
     assert doc["ci_run"]["status"] == "passed"
     (post,) = [r for r in gh.requests if r.method == "POST"]
     assert json.loads(post.content)["inputs"] == {"candidate_sha": SHA}
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        POLICY + "verify:\n  lanes: [jobs]\n",
+        POLICY.replace("lanes: [ci, jobs]", "lanes: [ci, jobs]\n  lanes: [jobs]"),
+        '<<: {verify: {lanes: [ci]}, "verify": {lanes: [jobs]}}\n',
+    ],
+)
+async def test_duplicate_policy_key_is_blocked(spec_dir, gate_calls, policy):
+    gh = FakeGitHub(policy)
+    doc = await _go(spec_dir, gh)
+    assert doc is not None and doc["ci_run"]["reason"] == "policy invalid"
+    assert gate_calls[-1] == (spec_dir, frozenset())
+    assert gh.paths("POST") == []
+
+
+async def test_owner_with_underscore_does_not_skip_the_lane(spec_dir, gate_calls):
+    path = spec_dir / "context" / "source.json"
+    source = json.loads(path.read_text())
+    path.write_text(json.dumps({**source, "repo_slug": "dev_corp/r"}))
+    gh = FakeGitHub()
+    await _go(spec_dir, gh)
+    assert gh.paths()[0] == "/repos/dev_corp/r"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"jobs": [{"name": "test", "conclusion": "success"}]},
+        {"total_count": "1", "jobs": [{"name": "test", "conclusion": "success"}]},
+        {"total_count": 2, "jobs": [{"name": "test", "conclusion": "success"}, "x"]},
+        {"total_count": 2, "jobs": [{"name": "test", "conclusion": "success"}, {}]},
+        {"total_count": 0},
+    ],
+)
+async def test_unprovable_job_list_is_blocked(spec_dir, gate_calls, body):
+    doc = await _go(spec_dir, FakeGitHub(**{f"{RUNS}/jobs": body}))
+    assert doc["ci_run"]["status"] == "blocked"
+    assert doc["ci_run"]["reason"] == "job list invalid"

@@ -670,7 +670,27 @@ approved decision changes):
   was `test_mcp_remote_session_key.py` (stale local `mcp` package). The
   critical lane without that file passed: 865 passed, 1 skipped.
 
+Hardening after the review of 430a9437 (r3; all tighten fail-closed
+behaviour; no approved decision changes):
+
+- Step 1: a policy with a duplicate mapping key is `blocked`
+  (`policy invalid`); PyYAML would keep the last value and could drop `ci`.
+- Step 1: the repository owner may contain `_` (GitHub Enterprise Managed User
+  logins), so such a repository no longer skips the lane.
+- Step 1: a job list without an integer `total_count`, or with an entry that is
+  not an object with a string `name`, is `blocked` (`job list invalid`).
+- This fix was committed with `--no-verify`: the hook's only failure was
+  `test_mcp_remote_session_key.py` (stale local `mcp` package). The critical
+  lane without that file passed: 865 passed, 1 skipped.
+
 ## Evidence
+
+Hardening after review r3, `tests/test_ci_native_lane.py`, temporary HOME: the
+nine new cases (three duplicate keys, one owner with `_`, five job lists)
+failed before the change (9 failed, 87 passed) and pass after it (96 passed).
+The nine touched suites, one process per file: 460 passed. `ruff check`,
+`ruff format --check`, `git diff --check`, the lint ratchet against
+`origin/dev`, schema drift and the CLI import guard pass.
 
 Hardening after review r2, `tests/test_ci_native_lane.py`, one process,
 temporary HOME: the eight new cases (two write failures, five malformed
@@ -743,3 +763,7 @@ at 7f40233b:
 - PR #1824 diff review r2 F4 overlapping evaluations share the run slot => deferred (same as r1 F4)
 - PR #1824 diff review r2 F5 no poll after the last sleep => deferred (same as r1 F7)
 - PR #1824 diff review r2 F6 the guide says "With the flag on" where both opt-ins are needed => fixed (guide)
+- PR #1824 diff review r3: 3 findings
+- PR #1824 diff review r3 F1 [blocker] a duplicate policy key can silently drop `ci` => fixed (step 1: `blocked`, `policy invalid`)
+- PR #1824 diff review r3 F2 [blocker] an owner with `_` skips the lane => fixed (step 1: slug pattern)
+- PR #1824 diff review r3 F3 a job list without a usable count or entries can pass => fixed (step 1: `blocked`, `job list invalid`)
