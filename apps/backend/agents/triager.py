@@ -856,7 +856,7 @@ def _completion_evidence(status: dict[str, Any]) -> CompletionEvidence:
     }
 
 
-def _build_completion_envelope(
+def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the event
     spec_dir: Path,
     status: dict,
     *,
@@ -894,7 +894,7 @@ def _build_completion_envelope(
     # #1825: a rewritten workspace never reports success.
     try:
         source_identity.check(spec_dir, record_of=identity_spec_dir)
-    except source_identity.IdentityMismatch:
+    except source_identity.IdentityMismatchError:
         outcome, halt_reason = "failure", "identity_mismatch"
 
     envelope: CompletionEnvelope = {
@@ -2122,7 +2122,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         )
         return True
 
-    except source_identity.IdentityMismatch as exc:
+    except source_identity.IdentityMismatchError as exc:
         # Also a refused push target: no comment or status call follows.
         _triage_log.error("triager stopped: %s", exc)
         source_identity.fail(spec_dir, "triager", exc.fields)

@@ -624,7 +624,7 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     "/{project_id}/{spec_id}/pr",
     summary="Attach the opened PR to an ingested spec so the verdict posts back",
 )
-async def attach_pr(
+async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     project_id: str,
     spec_id: str,
     req: PrAttachRequest,
@@ -639,9 +639,9 @@ async def attach_pr(
     """
     import json
 
-    from agents import source_identity
+    from agents import source_identity  # noqa: PLC0415 - like its neighbours
     from agents.tools_pkg.tools.task_control import _spec_dir
-    from repo_ref import is_github
+    from repo_ref import is_github  # noqa: PLC0415 - like its neighbours
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -671,8 +671,8 @@ async def attach_pr(
 
     try:
         source_identity.check(spec_dir)
-    except source_identity.IdentityMismatch as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     source = source_identity.load(spec_dir)
     recorded = str(source.get("repo_slug") or "")
     if req.repo_slug and recorded and recorded.lower() != req.repo_slug.lower():

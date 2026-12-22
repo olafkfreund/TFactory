@@ -4611,7 +4611,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
 
 
 @jobs_lane_evaluation
-async def run_evaluator(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
+async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestration of all evaluator lanes
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",

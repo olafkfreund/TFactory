@@ -26,8 +26,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException
-from fastapi import status as http_status
+from fastapi import APIRouter, Header, HTTPException, status as http_status
 from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
@@ -280,9 +279,9 @@ async def _complete_task_locked(
     # Before every early return: a rewritten workspace gets no answer but 409.
     try:
         source_identity.check(spec_dir)
-    except source_identity.IdentityMismatch as exc:
+    except source_identity.IdentityMismatchError as exc:
         raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)
+            status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
         ) from exc
 
     status = _read_json(spec_dir / "status.json") or {}

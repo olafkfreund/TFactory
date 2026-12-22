@@ -439,7 +439,7 @@ def _refuse_archived_identity(
     """
     try:
         source_identity.check(src, record_of=spec_dir)
-    except source_identity.IdentityMismatch as exc:
+    except source_identity.IdentityMismatchError as exc:
         failed = {
             "status": "triager_failed",
             "phase": "identity_mismatch",

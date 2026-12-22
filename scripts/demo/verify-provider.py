@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path("apps/backend").resolve()))
-from agents import source_identity
+from agents import source_identity  # type: ignore[import-not-found]
 from agents.planner import schedule_planner
 from agents.tools_pkg.tools import task_control as TC
 from workspaces import snapshot_aifactory_spec  # type: ignore

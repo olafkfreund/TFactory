@@ -65,8 +65,6 @@ from fastapi import (
     Response,
     WebSocket,
     WebSocketDisconnect,
-)
-from fastapi import (
     status as http_status,
 )
 from pydantic import BaseModel
@@ -1162,7 +1160,7 @@ def _verify_merge_destination(repo_dir: Path, project_id: str) -> None:
         raise HTTPException(404, "Project not found")
 
 
-def merge_accepted_tests(  # noqa: PLR0912
+def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     spec_id: str, body: MergeRequest, visible: set[str] | None = None
 ) -> dict[str, Any]:
     """Commit the accepted (and optionally flagged) tests to the feature
@@ -1189,8 +1187,8 @@ def merge_accepted_tests(  # noqa: PLR0912
 
     try:
         source_identity.check(spec_dir)
-    except source_identity.IdentityMismatch as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
     source = source_identity.load(spec_dir)
     branch = (body.target_branch or source.get("branch") or "").strip()
     if not branch:

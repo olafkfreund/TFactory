@@ -42,25 +42,22 @@ _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
 _SCP_RE = re.compile(r"^(?:[^/@]*@)?([^/:@]{2,}):(.*)$")
 
 
-class IdentityMismatch(Exception):
+class IdentityMismatchError(Exception):
     """The workspace disagrees with the ingest record; names fields, not values."""
 
     def __init__(self, fields: list[str]) -> None:
         self.fields = fields
-        super().__init__(f"identity_mismatch: {', '.join(fields)}")
+        self.detail = f"identity_mismatch: {', '.join(fields)}"
+        super().__init__(self.detail)
 
 
 def record_path(spec_dir: Path | str) -> Path:
     """Where ``spec_dir``'s record lives. Raises outside the workspaces layout."""
     path = Path(os.path.abspath(spec_dir))  # noqa: PTH100 - no symlink resolution
-    parents = path.parents
-    if (
-        len(parents) < 4
-        or parents[0].name != "specs"
-        or parents[2].name != "workspaces"
-    ):
+    parts = path.parts
+    if parts[-4:-3] != ("workspaces",) or parts[-2:-1] != ("specs",):
         raise ValueError("spec dir is not under workspaces/<project>/specs/")
-    return parents[3] / "identity" / parents[1].name / f"{path.name}.json"
+    return path.parents[3] / "identity" / parts[-3] / f"{path.name}.json"
 
 
 def normalize_remote(url: str | None) -> str | None:
@@ -115,7 +112,8 @@ def _remote_urls(repo_dir: Path | str, *extra: str) -> list[str]:
 
 def origin_url(repo_dir: Path | str) -> str | None:
     """The push URL of the base clone's ``origin``, for a project with no clone URL."""
-    if not Path(repo_dir).is_dir():
+    repo_dir = Path(repo_dir).expanduser()
+    if not repo_dir.is_dir():
         return None
     urls = _remote_urls(repo_dir, "--push")
     return urls[0] if urls else None
@@ -128,7 +126,7 @@ def check_push_target(repo_dir: Path | str, origin: str | None) -> None:
         push = _remote_urls(repo_dir, "--push", "--all")
         if fetch and push and all(normalize_remote(u) == origin for u in fetch + push):
             return
-    raise IdentityMismatch(["origin"])
+    raise IdentityMismatchError(["origin"])
 
 
 def comment_repo(source: dict[str, Any]) -> str | None:
@@ -208,7 +206,7 @@ def record(
 
 
 def check(spec_dir: Path | str, record_of: Path | str | None = None) -> None:
-    """Raise :class:`IdentityMismatch` if the file holds a value never recorded.
+    """Raise :class:`IdentityMismatchError` if the file holds a value never recorded.
 
     The file is read before the record: a value in the file was in the record
     first, so a concurrent :func:`update` cannot look forged.
@@ -218,7 +216,7 @@ def check(spec_dir: Path | str, record_of: Path | str | None = None) -> None:
     try:
         rec = _read_record(Path(record_of or spec_dir))
     except (OSError, ValueError):
-        raise IdentityMismatch(["record"]) from None
+        raise IdentityMismatchError(["record"]) from None
     if rec is None:
         return
     bad = sorted(
@@ -228,7 +226,7 @@ def check(spec_dir: Path | str, record_of: Path | str | None = None) -> None:
         and value not in rec["superseded"].get(key, [])
     )
     if bad:
-        raise IdentityMismatch(bad)
+        raise IdentityMismatchError(bad)
 
 
 def load(spec_dir: Path | str, record_of: Path | str | None = None) -> dict[str, Any]:
@@ -268,7 +266,7 @@ def refusal(spec_dir: Path | str) -> str | None:
     """Why nothing may be sent for this task, or ``None`` when it may."""
     try:
         check(spec_dir)
-    except IdentityMismatch as exc:
+    except IdentityMismatchError as exc:
         return str(exc)
     if load(spec_dir).get("identity_missing"):
         return "no ingest identity record"
@@ -291,7 +289,7 @@ def update(
         try:
             rec = _read_record(spec_dir)
         except (OSError, ValueError):
-            raise IdentityMismatch(["record"]) from None
+            raise IdentityMismatchError(["record"]) from None
         source_path = spec_dir / "context" / "source.json"
         source = _read_file(spec_dir)
         if rec is not None and keys:
@@ -322,7 +320,7 @@ def halt(spec_dir: Path, stage: str) -> bool:
     """The stage gate: True (and ``<stage>_failed``) when the file disagrees."""
     try:
         check(spec_dir)
-    except IdentityMismatch as exc:
+    except IdentityMismatchError as exc:
         fail(spec_dir, stage, exc.fields)
         return True
     return False

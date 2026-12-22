@@ -945,7 +945,7 @@ class VerifyWorkspacePackError(RuntimeError):
     """The verify workspace could not be staged; no Job was applied."""
 
 
-async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable seams
+async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one launch sequence
     *,
     job_id: str,
     spec_dir: Path,

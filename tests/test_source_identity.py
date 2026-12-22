@@ -118,7 +118,7 @@ def test_each_never_recorded_value_is_a_mismatch(
 ) -> None:
     _ingest(spec)
     _write(spec, {**_SOURCE, **change})
-    with pytest.raises(si.IdentityMismatch) as caught:
+    with pytest.raises(si.IdentityMismatchError) as caught:
         si.check(spec)
     assert caught.value.fields == [field]
 
@@ -127,7 +127,7 @@ def test_each_never_recorded_value_is_a_mismatch(
 def test_a_corrupt_record_fails_closed(spec: Path, text: str) -> None:
     _ingest(spec)
     si.record_path(spec).write_text(text)
-    with pytest.raises(si.IdentityMismatch) as caught:
+    with pytest.raises(si.IdentityMismatchError) as caught:
         si.check(spec)
     assert caught.value.fields == ["record"]
     assert si.load(spec)["identity_missing"] is True
@@ -233,10 +233,10 @@ def test_push_target_is_every_url_of_origin(tmp_path: Path) -> None:
     git("init", "-q")
     git("remote", "add", "origin", "https://github.com/acme/widgets.git")
     si.check_push_target(tmp_path, "github.com/acme/widgets")
-    with pytest.raises(si.IdentityMismatch):
+    with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, None)
     git("remote", "set-url", "--add", "--push", "origin", "git@github.com:o/r.git")
-    with pytest.raises(si.IdentityMismatch):
+    with pytest.raises(si.IdentityMismatchError):
         si.check_push_target(tmp_path, "github.com/acme/widgets")
 
 
@@ -521,7 +521,7 @@ def test_a_sha_never_recorded_is_refused_and_not_read(spec: Path) -> None:
     _write(spec, {**_SOURCE, "sha": "c" * 40})
 
     assert "sha" not in si.load(spec)
-    with pytest.raises(si.IdentityMismatch, match="sha"):
+    with pytest.raises(si.IdentityMismatchError, match="sha"):
         si.check(spec)
 
 

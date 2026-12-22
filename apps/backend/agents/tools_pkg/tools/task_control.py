@@ -1389,7 +1389,7 @@ def create_task_control_tools() -> list:
             "required": ["project_id", "spec_id", "branch", "base_ref"],
         },
     )
-    async def task_create_and_run(args: dict[str, Any]) -> dict[str, Any]:
+    async def task_create_and_run(args: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         project_id = args["project_id"]
         spec_id = args["spec_id"]
         branch = args["branch"]
@@ -1484,7 +1484,7 @@ def create_task_control_tools() -> list:
                         },
                         project_entry.get("clonedFrom")
                         or source_identity.origin_url(
-                            Path(project_entry.get("root_path", ".")).expanduser()
+                            project_entry.get("root_path", ".")
                         ),
                     )
             except (SnapshotError, OSError, ValueError, TypeError) as exc:

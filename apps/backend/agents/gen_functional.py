@@ -1412,7 +1412,7 @@ def _maybe_scaffold_auth(spec_dir: Path, pending: list) -> None:
         pass
 
 
-async def run_gen_functional(
+async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",

@@ -307,20 +307,26 @@ or secret changes.
   ingest does.
 - Step 6 test "a real pack and restore publishes the canonical record's repo and
   branch" is one test with the superseded and never-recorded cases.
+- The exception is `IdentityMismatchError`, not `IdentityMismatch` (the ratchet
+  requires the suffix). Its `detail` is what HTTP refusals return.
+- The added gates and guards pushed several functions over the ratchet's
+  statement, branch or return limits; each has a `noqa` with those codes.
 
 ## Evidence
 
 Local, on Python 3.12, temporary HOME, `authlib<1.10`:
 
-- `pytest tests -q -n 6 -m "not slow"`: 7515 passed, 2 failed
-  (`tests/docker/test_p0_multi_arch.py`, registry token refused on this host;
-  `tests/rmux/test_wrapper.py`, host temp directory). Both also fail on
-  `origin/dev`. Run before the last test additions; the files added to after it
-  were rerun and passed.
+- `pytest tests -q -n 6 -m "not slow"`: 7529 passed, 4 failed.
+  `tests/docker/test_p0_multi_arch.py` (registry token refused on this host) and
+  `tests/rmux/test_wrapper.py` (host temp directory) also fail on `origin/dev`.
+  Two `TestGitCommitValidator` tests in `tests/test_security.py` scan whatever is
+  staged in the checkout, and flag two older lines of `verify_dispatch.py` while
+  that file is staged; they passed once it was committed.
 - `pytest apps/web-server/tests -q -n 6`: 21 failures, the same set as on
   `origin/dev`, after the `test_task_source_sha.py` update.
-- `ruff check` on the changed files: clean. On `apps tests` as a whole, the
-  findings left are all on `origin/dev` too.
+- `ruff check apps/backend tests scripts` (CI's), `ruff format --check`,
+  `scripts/ratchet_lint.py --base origin/dev`, banned constructs, security lint,
+  test collection and workflow duplication: pass.
 - `pre-commit run --all-files`: the whitespace, end-of-file and YAML hooks fail
   on files this change does not touch (their edits were discarded); the pytest
   hook stops at the same registry test.
