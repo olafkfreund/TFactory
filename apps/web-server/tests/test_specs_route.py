@@ -163,3 +163,17 @@ def test_existing_dir_maps_to_409(client, known_project, monkeypatch):
 def test_missing_spec_text_422(client, known_project):
     r = client.post("/api/specs/ingest", json={"project_id": "proj", "spec_id": "s1"})
     assert r.status_code == 422
+
+
+def test_ingest_of_a_busy_task_is_409_with_the_reason(
+    client, known_project, monkeypatch
+):
+    from agents import task_lock
+
+    def busy(**_kwargs):
+        raise task_lock.TaskBusyError("task 's1' is being created; try again")
+
+    monkeypatch.setattr(tc, "create_spec_ingest_workspace", busy)
+    res = client.post("/api/specs/ingest", json=_body())
+    assert res.status_code == 409
+    assert res.json()["detail"] == "task 's1' is being created; try again"

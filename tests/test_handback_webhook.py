@@ -25,7 +25,7 @@ _WEB_SERVER = Path(__file__).parent.parent / "apps" / "web-server"
 if str(_WEB_SERVER) not in sys.path:
     sys.path.insert(0, str(_WEB_SERVER))
 
-from agents import source_identity  # noqa: E402
+from agents import source_identity, task_lock  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from server.routes import handback as hb  # noqa: E402
@@ -1005,3 +1005,14 @@ def test_a_rewritten_file_is_refused_before_every_early_return(tmp_path, status)
     assert caught.value.status_code == 409
     assert caught.value.detail == "identity_mismatch: repo_slug"
     assert (sd / "status.json").read_text() == before
+
+
+async def test_callback_is_refused_while_the_task_is_locked(tmp_path):
+    sd = _seed(tmp_path)
+    before = {p: p.read_bytes() for p in sd.rglob("*.json")}
+    with task_lock.task_lock(sd):
+        with pytest.raises(HTTPException) as caught:
+            await _call()
+    assert caught.value.status_code == 409
+    assert "being created or changed" in str(caught.value.detail)
+    assert {p: p.read_bytes() for p in sd.rglob("*.json")} == before

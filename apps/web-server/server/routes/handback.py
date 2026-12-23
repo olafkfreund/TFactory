@@ -296,8 +296,18 @@ async def aifactory_complete(
 async def _complete_task(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
     async with _TASK_LOCKS.setdefault(spec_dir, asyncio.Lock()):
-        return await _complete_task_locked(payload, task_id, resolved_id, spec_dir)
+        try:
+            with task_lock.writer_lock(spec_dir):
+                return await _complete_task_locked(
+                    payload, task_id, resolved_id, spec_dir
+                )
+        except task_lock.TaskBusyError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
 
 
 async def _complete_task_locked(
@@ -408,6 +418,7 @@ async def _complete_task_locked(
             spec_dir.name,
             lane=payload.lane,
             root=_resolve_workspace_root(),
+            locked=True,
         )
     except NoBaseCloneError as exc:  # registry changed since the guard
         raise _refuse(exc) from exc

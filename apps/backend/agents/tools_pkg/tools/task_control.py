@@ -47,6 +47,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unicodedata
@@ -55,7 +56,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from agents import source_identity
+from agents import source_identity, task_lock
 from agents.contract_signature import (
     apply_overlay,
     check_repo_binding,
@@ -63,6 +64,7 @@ from agents.contract_signature import (
 )
 from agents.task_contract import validate_task_contract
 from agents.workspace_status import now_iso as _now_iso
+from core.file_utils import write_json_atomic
 from repo_ref import project_of, provider_of
 
 try:
@@ -927,6 +929,79 @@ def _restore_spec_worktree(
             )
 
 
+def _worktree_has_content(tree: Path) -> bool:
+    """Whether ``tree`` holds anything. Raises ``TaskBusyError`` if unjudgeable."""
+    try:
+        if not stat.S_ISDIR(tree.lstat().st_mode):
+            raise task_lock.unrecoverable(tree.parent.name)
+        with os.scandir(tree) as entries:
+            return any(entries)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise task_lock.unrecoverable(tree.parent.name) from exc
+
+
+def _check_out_missing_worktree(
+    spec_dir: Path, base_clone: Path, git_env: dict[str, str] | None
+) -> None:
+    """Check out a recovered attempt's worktree, only when it has none.
+
+    A tree with content is left as it is: it may hold uncommitted work. The
+    checkout is made aside and moved in, so the path is never half a tree. A
+    failure is logged: nothing was there to lose."""
+    log = logging.getLogger(__name__)
+    tree = spec_dir / ".worktree"
+    if why := source_identity.refusal(spec_dir):
+        log.warning("recovered attempt %r: no worktree: %s", spec_dir.name, why)
+        return
+    old = source_identity.load(spec_dir)
+    ref, sha = old.get("source_ref"), old.get("source_sha")
+    if not (ref and sha and old.get("worktree")) or _worktree_has_content(tree):
+        return
+    if tree.exists():
+        tree.rmdir()  # empty
+    staged = spec_dir / ".worktree.next"
+    warning, _ = _add_spec_worktree(
+        base_clone, staged, ref, spec_dir.name, sha=sha, git_env=git_env
+    )
+    if warning is None:
+        move = subprocess.run(  # noqa: S603 - fixed argv; paths are the spec's own
+            ["git", "-C", str(base_clone), "worktree", "move", str(staged), str(tree)],  # noqa: S607
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        )
+        warning = move.stderr.strip()[:200] if move.returncode != 0 else None
+    if warning is not None:
+        log.warning("recovered attempt %r: no worktree: %s", spec_dir.name, warning)
+
+
+def _recover(
+    spec_dir: Path, project_root: str, git_env: dict[str, str] | None = None
+) -> None:
+    """Bring a task back to where it was before an interrupted creation (#1843).
+
+    Called by a creator under the task lock. The marker goes last, so a kill at
+    any point repeats the whole of it."""
+    marker = task_lock.read_marker(spec_dir)
+    if marker is None:
+        return
+    if marker["done"]:
+        task_lock.finish(spec_dir)
+        return
+    if old := task_lock.old_attempt(spec_dir):
+        _worktree_has_content(old / ".worktree")  # refuse before moving anything
+    if task_lock.undo(spec_dir):
+        _check_out_missing_worktree(
+            spec_dir, Path(project_root).expanduser().resolve(), git_env
+        )
+    task_lock.abandon(spec_dir)
+
+
+@task_lock.holds_task_lock(_spec_dir)
 def create_spec_ingest_workspace(
     *,
     project_id: str,
@@ -975,6 +1050,7 @@ def create_spec_ingest_workspace(
     warnings: list[str] = []
     spec_dir = _spec_dir(project_id, spec_id, root)
     replace_stopped = False
+    _recover(spec_dir, project_root, git_env)
     if spec_dir.exists():
         from agents.workspace_status import read_status  # noqa: PLC0415
 
@@ -1080,12 +1156,16 @@ def create_spec_ingest_workspace(
         old_record = aside.with_name(f"{aside.name}.identity.json")
         record_moved = False
         aside.parent.mkdir(exist_ok=True)
+    task_lock.start(spec_dir, aside if replace_stopped else None)
+    if replace_stopped:
         try:
             spec_dir.rename(aside)
         except OSError as exc:
+            task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
         if not _is_stopped(aside):
             aside.rename(spec_dir)
+            task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
     try:
@@ -1288,7 +1368,7 @@ def create_spec_ingest_workspace(
             status["source_checkout_error"] = checkout_failed_reason
             status["verify"] = "not_run"
             status["failure_kind"] = "environment"
-        _status_file(project_id, spec_id, root).write_text(json.dumps(status, indent=2))
+        write_json_atomic(_status_file(project_id, spec_id, root), status)
     except BaseException:
         # A failed write gives the stopped attempt back, so it can be retried.
         if replace_stopped:
@@ -1310,11 +1390,9 @@ def create_spec_ingest_workspace(
             _restore_spec_worktree(
                 spec_dir, Path(project_root).expanduser(), spec_id, git_env
             )
+            task_lock.abandon(spec_dir)
         raise
-    if replace_stopped:
-        shutil.rmtree(aside, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            old_record.unlink(missing_ok=True)
+    task_lock.finish(spec_dir)
 
     if checkout_failed_reason:
         from agents.workspace_status import notify_terminal  # noqa: PLC0415
@@ -1560,102 +1638,113 @@ def create_task_control_tools() -> list:
                 }
             )
 
-        if spec_dir.exists():
-            return _format_error(
-                f"spec_dir already exists: {spec_dir}. Use task_rerun to re-execute a lane "
-                f"against an existing task."
-            )
-
-        spec_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("context", "tests", "findings", "logs", "memory"):
-            (spec_dir / sub).mkdir(exist_ok=True)
-
-        # Snapshot the AIFactory spec into context/ (Task 3, #4). If the
-        # snapshot itself fails (missing source dir), unwind the workspace
-        # we just created so a retry isn't blocked by the "already exists"
-        # guard above.
-        snapshot_warnings: list[str] = []
-        setup_err: str | None = None
-        worktree = spec_dir / ".worktree"
-        if snapshot_aifactory_spec is None:
-            setup_err = (
-                f"snapshotter not importable in this environment — cannot resolve "
-                f"commit for branch {branch!r}"
-            )
-        else:
-            try:
-                snap = snapshot_aifactory_spec(
-                    project_id=project_id,
-                    spec_id=spec_id,
-                    branch=branch,
-                    base_ref=base_ref,
-                    project_root_path=project_entry.get("root_path"),
-                    dest_spec_dir=spec_dir,
+        try:
+            with task_lock.task_lock(spec_dir):
+                _recover(spec_dir, project_entry.get("root_path", "."))
+            if spec_dir.exists():
+                return _format_error(
+                    f"spec_dir already exists: {spec_dir}. Use task_rerun to re-execute a lane "
+                    f"against an existing task."
                 )
-                snapshot_warnings = list(snap.warnings)
-                setup_err, worktree = _pin_handover_worktree(
-                    spec_dir,
-                    project_entry,
-                    branch,
-                    spec_id,
-                    snap.sha_at_handover,
+            task_lock.start(spec_dir)
+
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("context", "tests", "findings", "logs", "memory"):
+                (spec_dir / sub).mkdir(exist_ok=True)
+
+            # Snapshot the AIFactory spec into context/ (Task 3, #4). If the
+            # snapshot itself fails (missing source dir), unwind the workspace
+            # we just created so a retry isn't blocked by the "already exists"
+            # guard above.
+            snapshot_warnings: list[str] = []
+            setup_err: str | None = None
+            worktree = spec_dir / ".worktree"
+            if snapshot_aifactory_spec is None:
+                setup_err = (
+                    f"snapshotter not importable in this environment — cannot resolve "
+                    f"commit for branch {branch!r}"
                 )
-                if setup_err is None:
-                    source_identity.record(
-                        spec_dir,
-                        snap.to_dict()
-                        | {
-                            "source_branch": branch,
-                            "source_sha": snap.sha_at_handover,
-                        },
-                        project_entry.get("clonedFrom")
-                        or source_identity.origin_url(
-                            project_entry.get("root_path", ".")
-                        ),
+            else:
+                try:
+                    snap = snapshot_aifactory_spec(
+                        project_id=project_id,
+                        spec_id=spec_id,
+                        branch=branch,
+                        base_ref=base_ref,
+                        project_root_path=project_entry.get("root_path"),
+                        dest_spec_dir=spec_dir,
                     )
-            except (SnapshotError, OSError, ValueError, TypeError) as exc:
-                setup_err = _setup_error(exc)
+                    snapshot_warnings = list(snap.warnings)
+                    setup_err, worktree = _pin_handover_worktree(
+                        spec_dir,
+                        project_entry,
+                        branch,
+                        spec_id,
+                        snap.sha_at_handover,
+                    )
+                    if setup_err is None:
+                        source_identity.record(
+                            spec_dir,
+                            snap.to_dict()
+                            | {
+                                "source_branch": branch,
+                                "source_sha": snap.sha_at_handover,
+                            },
+                            project_entry.get("clonedFrom")
+                            or source_identity.origin_url(
+                                project_entry.get("root_path", ".")
+                            ),
+                        )
+                except (SnapshotError, OSError, ValueError, TypeError) as exc:
+                    setup_err = _setup_error(exc)
 
-        if setup_err is not None:
-            # Roll back the partial workspace so the user can fix and retry.
-            _rollback_handover(spec_dir, project_entry.get("root_path", "."), spec_id)
-            return _format_error(setup_err)
+            if setup_err is not None:
+                # Roll back the partial workspace so the user can fix and retry.
+                _rollback_handover(
+                    spec_dir, project_entry.get("root_path", "."), spec_id
+                )
+                if not spec_dir.exists():  # the rollback ignores removal errors
+                    task_lock.abandon(spec_dir)
+                return _format_error(setup_err)
 
-        # task.md — agent-readable handover payload
-        (spec_dir / "task.md").write_text(
-            f"# TFactory task\n\n"
-            f"- project_id: {project_id}\n"
-            f"- spec_id: {spec_id}\n"
-            f"- branch: {branch}\n"
-            f"- base_ref: {base_ref}\n"
-            f"- created_at: {_now_iso()}\n\n"
-            f"## Source\n\n"
-            f"This task tests the AIFactory spec at "
-            f"`~/.aifactory/workspaces/{project_id}/specs/{spec_id}/`.\n"
-            f"The Planner agent (Task 5) reads that snapshot and emits a "
-            f"lane-tagged `test_plan.json` under this workspace.\n"
-        )
+            # task.md — agent-readable handover payload
+            (spec_dir / "task.md").write_text(
+                f"# TFactory task\n\n"
+                f"- project_id: {project_id}\n"
+                f"- spec_id: {spec_id}\n"
+                f"- branch: {branch}\n"
+                f"- base_ref: {base_ref}\n"
+                f"- created_at: {_now_iso()}\n\n"
+                f"## Source\n\n"
+                f"This task tests the AIFactory spec at "
+                f"`~/.aifactory/workspaces/{project_id}/specs/{spec_id}/`.\n"
+                f"The Planner agent (Task 5) reads that snapshot and emits a "
+                f"lane-tagged `test_plan.json` under this workspace.\n"
+            )
 
-        # Visual Inspection metadata (#170 / P5) — written only when opted in,
-        # so the default path is untouched. The run path (P4) reads this to
-        # drive the browser lane against the named target + package the result.
-        vi_enabled = write_visual_inspection_meta(spec_dir, visual_inspection)
+            # Visual Inspection metadata (#170 / P5) — written only when opted in,
+            # so the default path is untouched. The run path (P4) reads this to
+            # drive the browser lane against the named target + package the result.
+            vi_enabled = write_visual_inspection_meta(spec_dir, visual_inspection)
 
-        # status.json — lifecycle state
-        status = {
-            "task_id": task_id,
-            "project_id": project_id,
-            "spec_id": spec_id,
-            "branch": branch,
-            "base_ref": base_ref,
-            "status": "pending",
-            "phase": "created",
-            "lane_progress": dict.fromkeys(_MVP_LANES, "pending"),
-            "visual_inspection": vi_enabled,
-            "created_at": _now_iso(),
-            "updated_at": _now_iso(),
-        }
-        _status_file(project_id, task_id).write_text(json.dumps(status, indent=2))
+            # status.json — lifecycle state
+            status = {
+                "task_id": task_id,
+                "project_id": project_id,
+                "spec_id": spec_id,
+                "branch": branch,
+                "base_ref": base_ref,
+                "status": "pending",
+                "phase": "created",
+                "lane_progress": dict.fromkeys(_MVP_LANES, "pending"),
+                "visual_inspection": vi_enabled,
+                "created_at": _now_iso(),
+                "updated_at": _now_iso(),
+            }
+            write_json_atomic(_status_file(project_id, task_id), status)
+            task_lock.finish(spec_dir)
+        except task_lock.TaskBusyError as exc:
+            return _format_error(str(exc))
 
         # Auto-fire the Planner (Task 5, #6). Skipped when
         # TFACTORY_AUTO_PLAN=0 (used by tests + the manual CLI path).
@@ -2186,7 +2275,7 @@ def create_task_control_tools() -> list:
             result = rerun_pipeline(project_id, spec_id, lane=lane)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
-        except (PlannerBusyError, NoBaseCloneError) as exc:
+        except (PlannerBusyError, NoBaseCloneError, task_lock.TaskBusyError) as exc:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract

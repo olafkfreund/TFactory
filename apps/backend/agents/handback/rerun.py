@@ -18,11 +18,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents import source_identity
+from agents import source_identity, task_lock
+from core.file_utils import write_json_atomic
 
 _DEFAULT_ROOT = Path.home() / ".tfactory"
 
@@ -226,6 +228,7 @@ def rerun_pipeline(
     *,
     lane: str = "unit",
     root: Path | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Reset a task's lane + status to pending and re-fire the Planner.
 
@@ -237,32 +240,36 @@ def rerun_pipeline(
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
     later manual rerun is correct.
+
+    Takes the task lock (``task_lock.TaskBusyError``) unless ``locked`` says the
+    caller holds it.
     """
     spec_dir = spec_dir_for(project_id, spec_id, root)
-    status_file = spec_dir / "status.json"
-    if not status_file.exists():
-        raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
-    if planner_running(spec_dir):
-        raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
-    project_dir = _rerun_sut_dir(spec_dir, project_id, root)
-    status = json.loads(status_file.read_text())
-    # A stopped attempt's plan is discarded (#1785): move it aside, so the new
-    # planner's result is never that file.
-    plan_file = spec_dir / "test_plan.json"
-    if status.get("phase") == "stopped" and plan_file.exists():
-        plan_file.replace(spec_dir / "test_plan.stopped.json")
+    with nullcontext() if locked else task_lock.writer_lock(spec_dir):
+        status_file = spec_dir / "status.json"
+        if not status_file.exists():
+            raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
+        if planner_running(spec_dir):
+            raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
+        project_dir = _rerun_sut_dir(spec_dir, project_id, root)
+        status = json.loads(status_file.read_text())
+        # A stopped attempt's plan is discarded (#1785): move it aside, so the new
+        # planner's result is never that file.
+        plan_file = spec_dir / "test_plan.json"
+        if status.get("phase") == "stopped" and plan_file.exists():
+            plan_file.replace(spec_dir / "test_plan.stopped.json")
 
-    rerun_count = int(status.get("rerun_count", 0)) + 1
-    status["rerun_count"] = rerun_count
-    status.setdefault("lane_progress", {})[lane] = "pending"
-    status["status"] = "pending"
-    status["phase"] = "created"
-    status.pop("dismissed", None)
-    status.pop("dismissed_at", None)
-    status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
-    status.pop("stop_state", None)
-    status["updated_at"] = _now_iso()
-    status_file.write_text(json.dumps(status, indent=2))
+        rerun_count = int(status.get("rerun_count", 0)) + 1
+        status["rerun_count"] = rerun_count
+        status.setdefault("lane_progress", {})[lane] = "pending"
+        status["status"] = "pending"
+        status["phase"] = "created"
+        status.pop("dismissed", None)
+        status.pop("dismissed_at", None)
+        status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
+        status.pop("stop_state", None)
+        status["updated_at"] = _now_iso()
+        write_json_atomic(status_file, status)
 
     # Re-fire the Planner against the existing snapshot. schedule_planner is
     # gated by TFACTORY_AUTO_PLAN and each stage's success path auto-chains the

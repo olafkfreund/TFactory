@@ -85,3 +85,70 @@ def test_delete_unknown_project_for_qualified_id_404(tmp_path):
         with pytest.raises(HTTPException) as ei:
             asyncio.run(tasks.delete_task("ghost:spec"))
     assert ei.value.status_code == 404
+
+
+# ── one writer per task folder (#1843) ───────────────────────────────────
+
+
+def _ws_task(tmp_path):
+    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "001-x"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "status.json").write_text("{}")
+    return spec_dir
+
+
+def _delete(tmp_path, task_id="001-x", projects=None):
+    from server.routes import tasks
+
+    with (
+        patch.object(tasks, "load_projects", return_value=projects or {}),
+        patch.dict("os.environ", {"TFACTORY_WORKSPACE_ROOT": str(tmp_path)}),
+    ):
+        asyncio.run(tasks.delete_task(task_id))
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_delete_of_a_locked_task_is_refused(tmp_path, registered):
+    from agents import task_lock
+    from fastapi import HTTPException
+
+    spec_dir = _ws_task(tmp_path)
+    projects = {"p1": {"path": str(tmp_path / "p1")}} if registered else {}
+    with task_lock.task_lock(spec_dir):
+        with pytest.raises(HTTPException) as ei:
+            _delete(tmp_path, projects=projects)
+    assert ei.value.status_code == 409
+    assert (spec_dir / "status.json").exists()
+
+
+def test_delete_of_an_interrupted_replacement_removes_all_of_it(tmp_path):
+    from agents import task_lock
+
+    spec_dir = _ws_task(tmp_path)
+    aside = tmp_path / "workspaces" / "p1" / ".replaced" / "001-x-abc"
+    aside.mkdir(parents=True)
+    sidecar = aside.with_name("001-x-abc.identity.json")
+    sidecar.write_text("{}")
+    task_lock.start(spec_dir, aside)
+
+    _delete(tmp_path)
+
+    assert not spec_dir.exists() and not aside.exists() and not sidecar.exists()
+    assert task_lock.read_marker(spec_dir) is None
+
+
+def test_delete_of_a_task_moved_aside_is_404_and_changes_nothing(tmp_path):
+    from agents import task_lock
+    from fastapi import HTTPException
+
+    spec_dir = _ws_task(tmp_path)
+    aside = tmp_path / "workspaces" / "p1" / ".replaced" / "001-x-abc"
+    aside.parent.mkdir()
+    task_lock.start(spec_dir, aside)
+    spec_dir.rename(aside)
+
+    with pytest.raises(HTTPException) as ei:
+        _delete(tmp_path, "p1:001-x", {"p1": {"path": str(tmp_path / "p1")}})
+
+    assert ei.value.status_code == 404
+    assert aside.exists() and task_lock.read_marker(spec_dir) is not None

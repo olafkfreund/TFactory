@@ -106,7 +106,7 @@ if "fastapi" not in sys.modules:
     sys.modules["fastapi"] = _fastapi
     sys.modules["fastapi.status"] = _status
 
-from agents import source_identity  # noqa: E402
+from agents import source_identity, task_lock  # noqa: E402
 from fastapi import HTTPException as _HTTPException  # noqa: E402
 
 # Add apps/web-server/ to sys.path so ``from server.routes...`` resolves.
@@ -1134,3 +1134,13 @@ def test_merge_with_a_disagreeing_identity_file_writes_nothing(
 
     assert exc.value.status_code == 409
     assert exc.value.detail == "identity_mismatch: branch"
+
+
+def test_dismiss_is_refused_while_the_task_is_locked(workspace_root: Path) -> None:
+    sd = _make_task(workspace_root, project_id="proj", spec_id="001-x")
+    before = (sd / "status.json").read_bytes()
+    with task_lock.task_lock(sd):
+        with pytest.raises(_HTTPException) as caught:
+            dismiss_run("001-x")
+    assert caught.value.status_code == 409
+    assert (sd / "status.json").read_bytes() == before

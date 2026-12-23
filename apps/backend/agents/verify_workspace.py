@@ -36,6 +36,7 @@ terminal row exists, so a row that already said ``done`` could not be corrected.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -46,7 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents import source_identity
+from agents import source_identity, task_lock
 from agents.workspace_status import TERMINAL_STATUSES, worker_ref_lock
 from core.file_utils import write_json_atomic
 
@@ -533,7 +534,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                 is None
             ):
                 reason = "missing or invalid terminal archive status"
-            with worker_ref_lock(spec_dir):
+            with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
                 if reason is not None:
@@ -567,10 +568,13 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     return True
             # The receipt preserves the copied evidence across enqueue failures.
             return finish()
+    except task_lock.TaskBusyError:
+        return None  # the folder is being changed: next tick, no attempt counted
     except Exception as exc:  # noqa: BLE001 - retried; never swallowed
-        with worker_ref_lock(spec_dir):
-            if current():
-                return _record_restore_failure(spec_dir, job_id, limit, exc)
+        with contextlib.suppress(task_lock.TaskBusyError):
+            with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
+                if current():
+                    return _record_restore_failure(spec_dir, job_id, limit, exc)
     return None
 
 

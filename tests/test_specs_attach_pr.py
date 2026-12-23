@@ -16,7 +16,7 @@ if str(_WEB) not in sys.path:
 
 pytest.importorskip("fastapi")
 
-from agents import source_identity  # noqa: E402
+from agents import source_identity, task_lock  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from server.routes.specs import PrAttachRequest, attach_pr  # noqa: E402
 
@@ -79,3 +79,18 @@ async def test_attach_unknown_spec_404(tmp_path, monkeypatch) -> None:
     with pytest.raises(HTTPException) as ei:
         await attach_pr("demo", "nope", PrAttachRequest(pr_number=1, repo_slug=None))
     assert ei.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_attach_is_refused_while_the_task_is_locked(
+    tmp_path, monkeypatch
+) -> None:
+    spec_dir = _make_spec(tmp_path, monkeypatch)
+    before = (spec_dir / "context" / "source.json").read_bytes()
+    with task_lock.task_lock(spec_dir):
+        with pytest.raises(HTTPException) as caught:
+            await attach_pr(
+                "demo", "048-feat", PrAttachRequest(pr_number=383, repo_slug="o/r")
+            )
+    assert caught.value.status_code == 409
+    assert (spec_dir / "context" / "source.json").read_bytes() == before
