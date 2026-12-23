@@ -1107,6 +1107,7 @@ def create_spec_ingest_workspace(
     ref: str | None = None,
     signed_contract: dict[str, Any] | None = None,
     clone_url: str | None = None,
+    clone_url_cloned: bool = True,
     originator: str | None = None,
     agent_identity: str | None = None,
     pr_number: int | None = None,
@@ -1413,7 +1414,11 @@ def create_spec_ingest_workspace(
                 with contextlib.suppress(FileNotFoundError):
                     record_file.rename(old_record)
             source_identity.record(
-                spec_dir, source, clone_url or source_identity.origin_url(base_clone)
+                spec_dir,
+                source,
+                # The origin is the checkout's: a URL nobody cloned is not (#1828).
+                (clone_url if clone_url_cloned else None)
+                or source_identity.origin_url(base_clone),
             )
         except (OSError, ValueError):
             if not replace_stopped:

@@ -372,7 +372,8 @@ def test_envelope_correlation_id_from_source(
     _write_status_patch(tmp_path, status="triaged")
     env = _completed_envelope(tmp_path)
     assert env["correlation"]["issue_number"] == 412
-    assert env["branch"] == "feat/x" and env["repo"] == "o/r"
+    # No recorded checkout origin, so a named ``repo_slug`` is not a repo (#1828).
+    assert env["branch"] == "feat/x" and env["repo"] is None
 
 
 # ─── #282 additive envelope upgrade: id + CloudEvents-core + trace context ──
