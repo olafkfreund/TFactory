@@ -388,7 +388,7 @@ def reconcile_inline_orphans(
             continue
         if not _in_process(status):
             continue
-        prior = status.get("status")
+        prior = str(status.get("status"))
         owner = status.get("owner_instance")
         if owner == instance_id:
             continue
@@ -433,7 +433,7 @@ def reconcile_inline_orphans(
         if failed:
             # Sending takes the task lock itself, so only after it is released.
             notify_terminal(spec_dir)
-            reconciled.append((spec_dir, str(prior)))
+            reconciled.append((spec_dir, prior))
     return reconciled
 
 

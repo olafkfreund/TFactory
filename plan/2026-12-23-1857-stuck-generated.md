@@ -119,7 +119,8 @@ already failed by the sweep stay failed and can be rerun.
 ## Deviations
 
 - Step 1: `anchor_stage_task` passes `notify=True` explicitly, as it already did
-  with `condition=None`, for the type checker. No change in behaviour.
+  with `condition=None`, and the sweep reads the status as `str(...)`, for the
+  type checker. No change in behaviour.
 
 ## Evidence
 
