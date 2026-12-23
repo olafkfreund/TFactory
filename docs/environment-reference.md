@@ -150,7 +150,7 @@ the per-task Nix Kubernetes Job (RFC-0005 / RFC-0016). See
 | `TFACTORY_SANDBOX_NAMESPACE` | `factory` | No | — | Kubernetes namespace the Nix/verify Jobs are created in. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_JOB_CONCURRENCY` | `4` | No | — | Max Nix verify Jobs dispatched in parallel in the image-local regime (the fan-out is `S x (3 + M)` Jobs per spec). Clamped to a minimum of 1. | `agents/nix_env.py` |
 | `TFACTORY_DATA_ROOT` | unset | No | — | Data-root path used to derive the Nix Job's co-mount subPath. | `agents/nix_env.py` |
-| `TFACTORY_VERIFY_EXEC` | `inpod` | No | — | Verify execution mode: `kubejob` dispatches a separate verify Job; anything else runs in-pod. | `agents/verify_dispatch.py` |
+| `TFACTORY_VERIFY_EXEC` | `inpod` | No | — | Verify execution mode: `kubejob` dispatches a separate verify Job, and a task whose Job cannot be created fails and can be rerun; anything else, or no runner image, runs in-pod. | `agents/verify_dispatch.py` |
 | `TFACTORY_EQUIVALENCE_LANE` | off | No | Default OFF | Enable the source-vs-port equivalence lane. Truthy to enable. | `agents/evaluator.py` |
 | `TFACTORY_EQUIVALENCE_BACKEND` | `docker` | No | — | Equivalence-lane backend (`docker`, or a Nix backend). | `agents/equivalence_lane.py` |
 | `TFACTORY_EQUIVALENCE_IMAGE` | `tfactory-runner-nix:latest` / `tfactory-runner-pytest:latest` | No | — | Image for the equivalence lane (default depends on backend). | `agents/equivalence_lane.py` |

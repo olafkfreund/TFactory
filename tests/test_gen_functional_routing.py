@@ -14,6 +14,7 @@ drive ``_resolve_client`` with the heavy SDK seams (``create_client`` /
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,40 @@ def spec_dir(tmp_path: Path) -> Path:
 
 def _write_contract(spec_dir: Path, contract: dict) -> None:
     (spec_dir / "context" / "task_contract.json").write_text(json.dumps(contract))
+
+
+@pytest.mark.parametrize("fault", ["import", "dispatch"])
+@pytest.mark.parametrize("mode", ["kubejob", "inpod"])
+def test_unexpected_dispatch_error_never_verifies_in_container(
+    tmp_path, monkeypatch, fault, mode
+):
+    """#1850: in kubejob mode the task fails, with one completion event."""
+    spec = tmp_path / "spec"
+    spec.mkdir()
+    (spec / "status.json").write_text('{"status": "generated"}')
+    monkeypatch.setenv("TFACTORY_AUTO_EVALUATE", "1")
+    monkeypatch.setenv("TFACTORY_VERIFY_EXEC", mode)
+    if fault == "import":
+        monkeypatch.setitem(sys.modules, "agents.verify_dispatch", None)
+    else:
+        monkeypatch.setattr(gf, "_run_dispatch_blocking", lambda *_: 1 / 0)
+    in_container, sends = [], []
+    monkeypatch.setattr(
+        "agents.evaluator.schedule_evaluator", lambda *_, **__: in_container.append(1)
+    )
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _spec_dir, status: sends.append(status["phase"]),
+    )
+
+    gf._advance_to_evaluator(spec, tmp_path)
+
+    status = json.loads((spec / "status.json").read_text())
+    if mode == "kubejob":
+        assert (status["status"], in_container) == ("failed", [])
+        assert sends == ["verify_dispatch_failed"]
+    else:
+        assert (status["status"], in_container, sends) == ("generated", [1], [])
 
 
 def test_verify_dispatch_uses_the_resolved_workspace_identity(tmp_path, monkeypatch):

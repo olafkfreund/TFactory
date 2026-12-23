@@ -107,6 +107,7 @@ _KUBEJOB = "kubejob"
 _ATTEMPT_ANNOTATION = "factory.io/verify-attempt"
 _CREATE_REQUEST_SECONDS = 30
 _CREATE_GRACE_SECONDS = 60
+_REPLACE_POLL_SECONDS = 1.0
 
 # Verify orchestration entrypoint the Job runs (see agents/verify_pipeline.py).
 _VERIFY_MODULE = "agents.verify_pipeline"
@@ -960,10 +961,10 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
 ) -> VerifyDispatch | None:
     """Dispatch a verify Job for ``spec_dir`` and record its durable coordinates.
 
-    Returns the ``VerifyDispatch`` (job/namespace/worker_ref) on success, or
-    ``None`` when the Nix-lane sandbox isn't configured **or the apply failed**
-    (the caller then falls back to the in-pod path — the split never strands a
-    verify on a config/cluster gap). Writes a ``queued`` job-state row with
+    Returns the ``VerifyDispatch`` (job/namespace/worker_ref), or ``None`` when the
+    Nix-lane sandbox isn't configured (the caller then runs the in-pod path). A
+    failed create never does that (#1850): a taken name fails the attempt at once,
+    any other error leaves it to the reconciler. Writes a ``queued`` job-state row with
     ``worker_ref`` set to the Job *before* applying, so the control plane can
     reconcile by polling Postgres and the reaper can find an orphaned dispatch.
 
@@ -1113,16 +1114,23 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
         # Kubernetes may have accepted the create without returning a response.
         # Let the reconciler observe this attempt before it can start another.
         _log.warning("[verify-dispatch] create outcome unknown for Job %s", name)
-    except Exception:  # noqa: BLE001 — apply gap must not strand: fall back in-pod
-        await asyncio.to_thread(_unmark_spec_verifying, spec_dir, worker_ref)
+    except Exception as exc:  # noqa: BLE001 - every outcome ends this attempt
+        # Never verify in-container instead (#1850): the tests would block the
+        # event loop until the liveness probe restarts the server.
         _log.warning(
-            "[verify-dispatch] apply of verify Job %s failed; caller should fall "
-            "back to in-pod (the queued row will advance with the same job_id)",
-            name,
-            exc_info=True,
+            "[verify-dispatch] create of verify Job %s failed", name, exc_info=True
         )
-        return None
-
+        if getattr(exc, "status", None) == _HTTP_CONFLICT:
+            # This attempt has no Job, and the probe reads the Job that holds the
+            # name as ours and running, so only this can end the attempt.
+            await reap_if_orphaned(
+                job_id,
+                expected_worker_ref=worker_ref,
+                job_exists=False,
+                job_active=False,
+                store=store,
+                data_root=str(getattr(sandbox, "data_root", _DEFAULT_DATA_ROOT)),
+            )
     return VerifyDispatch(
         job_id=job_id, job_name=name, namespace=namespace, worker_ref=worker_ref
     )
@@ -1146,9 +1154,64 @@ async def _apply_verify_job(
         return
     api, batch = await _k8s_batch()
     try:
-        await batch.create_namespaced_job(namespace, manifest)
+        try:
+            await batch.create_namespaced_job(namespace, manifest)
+        except Exception as exc:
+            if getattr(exc, "status", None) != _HTTP_CONFLICT:
+                raise
+            try:
+                state = await _clear_job_name(batch, manifest, namespace)
+            except Exception:  # noqa: BLE001 - report the conflict, not the clean-up
+                _log.warning("[verify-dispatch] Job clean-up failed", exc_info=True)
+                raise exc from None
+            if state == "held":
+                raise
+            if state == "free":
+                await batch.create_namespaced_job(namespace, manifest)
     finally:
         await api.close()
+
+
+async def _clear_job_name(batch: Any, manifest: dict[str, Any], namespace: str) -> str:
+    """Delete the finished Job of the same task that holds this manifest's name.
+
+    Returns ``free`` (create again), ``ours`` (this attempt's create had landed) or
+    ``held`` (a running or foreign Job, which is never deleted).
+    """
+    meta = manifest["metadata"]
+    name = meta["name"]
+    try:
+        job = await batch.read_namespaced_job(name, namespace)
+        found = getattr(job.metadata, "annotations", None) or {}
+        attempt = meta["annotations"][_ATTEMPT_ANNOTATION]
+        if found.get(_ATTEMPT_ANNOTATION) == attempt:
+            return "ours"
+        if job_dispatch.job_owner(job) != job_dispatch.job_owner(manifest) or not (
+            _has_condition(job, "Complete") or _has_condition(job, "Failed")
+        ):
+            return "held"
+        uid = job.metadata.uid
+        await batch.delete_namespaced_job(
+            name,
+            namespace,
+            body={"propagationPolicy": "Background", "preconditions": {"uid": uid}},
+        )
+        # Bounded by the caller's create timeout.
+        while job.metadata.uid == uid:
+            await asyncio.sleep(_REPLACE_POLL_SECONDS)
+            job = await batch.read_namespaced_job(name, namespace)
+    except Exception as exc:
+        if getattr(exc, "status", None) != _HTTP_NOT_FOUND:
+            raise
+    return "free"
+
+
+def _has_condition(job: Any, kind: str) -> bool:
+    conditions = getattr(getattr(job, "status", None), "conditions", None) or ()
+    return any(
+        getattr(c, "type", None) == kind and getattr(c, "status", None) == "True"
+        for c in conditions
+    )
 
 
 async def _k8s_batch() -> tuple[Any, Any]:
@@ -1422,20 +1485,6 @@ def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
         condition=may_mark,
         status="evaluating",
         phase="verify_job_running",
-    )
-
-
-def _unmark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
-    write_status_patch(
-        spec_dir,
-        "verify_dispatch",
-        condition=lambda status: (
-            status.get("phase") == "verify_job_running"
-            and status.get("status") == "evaluating"
-            and _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE) == ref
-        ),
-        status="generated",
-        phase="gen_functional_complete",
     )
 
 
@@ -1722,6 +1771,7 @@ def _is_k8s_job_ref(record: dict[str, Any]) -> bool:
 #: A Job that finished is deleted by ``ttlSecondsAfterFinished``, so 404 is the
 #: normal end state of one that ran -- an ANSWER, not a probe gap.
 _HTTP_NOT_FOUND = 404
+_HTTP_CONFLICT = 409
 
 
 async def _probe_job(
@@ -1802,15 +1852,10 @@ async def _probe_job(
         )
         return True, True, False
     st = getattr(job, "status", None)
-    conditions = getattr(st, "conditions", None) or ()
-    succeeded = (getattr(st, "succeeded", None) or 0) > 0 or any(
-        getattr(c, "type", None) == "Complete" and getattr(c, "status", None) == "True"
-        for c in conditions
+    succeeded = (getattr(st, "succeeded", None) or 0) > 0 or _has_condition(
+        job, "Complete"
     )
-    failed = any(
-        getattr(c, "type", None) == "Failed" and getattr(c, "status", None) == "True"
-        for c in conditions
-    )
+    failed = _has_condition(job, "Failed")
     active = not (succeeded or failed)
     return True, active, succeeded
 
