@@ -165,6 +165,15 @@ Revert the commit. Leftover `findings/previous_run/` folders and
 
 ## Evidence
 
+- 1 red: `pytest tests/test_handback_rerun.py` on the old rerun.py → 3 failed (earlier verdict lost, twice; report lost after an early failure)
+- 1: `pytest tests/test_handback_rerun.py tests/test_handback_loop.py tests/test_handback_webhook.py tests/test_handback_283.py` → 115 passed
+- 2 red: `pytest tests/test_tfactory_routes_tasks.py` on the old routes → 1 failed (no such route)
+- 2: `pytest tests/test_tfactory_routes_tasks.py tests/test_project_authz_route_table.py tests/test_badges_route.py tests/test_bare_task_id.py` → 145 passed
+- 3: CHANGELOG.md
+- O1: `pytest -k "earlier_verdict_survives or early_failure_keeps"` → passed
+- O2: `pytest -k "earlier_verdict_survives or previous_run_routes"` → passed
+- O3: `pytest -k earlier_verdict_survives` → passed
+
 ## Review triage
 
 - agy-plan r1: 1 finding

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -264,6 +265,61 @@ def planner_running(spec_dir: Path) -> bool:
     return live_planner(spec_dir) is not None
 
 
+_RUN_REPORTS = (
+    "triage_report.md",
+    "triage_report.json",
+    "pr_comment_body.md",
+    "ac_fidelity.json",
+    "ac_fidelity.md",
+)
+
+
+def _keep_previous_run(spec_dir: Path, status: dict[str, Any]) -> None:
+    """Keep the finished run's verdict apart and set its reports aside (#1852).
+
+    A failed rerun deletes ``findings/verdicts.json``, and nothing deletes the
+    reports, which would then read as the new run's.
+    """
+    findings = spec_dir / "findings"
+    keep = findings / "previous_run"
+    verdicts = findings / "verdicts.json"
+    try:
+        rows = json.loads(verdicts.read_text()).get("verdicts")
+    except (OSError, ValueError, AttributeError):
+        rows = None
+    reports = [findings / n for n in _RUN_REPORTS if (findings / n).exists()]
+    # An empty result never replaces an older kept verdict.
+    if isinstance(rows, list) and rows:
+        kept = keep / verdicts.name
+        # A run that stopped before the Evaluator leaves the kept verdicts in place
+        # and writes no report: keep the older copy, its report and its label.
+        if (
+            not reports
+            and kept.is_file()
+            and kept.read_bytes() == verdicts.read_bytes()
+        ):
+            return
+        # Build the new copy first, so a failed copy leaves the older one.
+        new = findings / "previous_run.tmp"
+        shutil.rmtree(new, ignore_errors=True)
+        new.mkdir()
+        shutil.copy2(verdicts, new / verdicts.name)
+        if keep.exists():
+            shutil.rmtree(keep)
+        new.rename(keep)
+        status["previous_run"] = {
+            "status": status.get("status"),
+            "rerun_count": int(status.get("rerun_count", 0)),
+            "finished_at": status.get("updated_at"),
+        }
+    else:
+        rows = None
+    for report in reports:
+        report.replace(
+            keep / report.name if rows else findings / f"{report.name}.superseded"
+        )
+
+
 def rerun_pipeline(
     project_id: str,
     spec_id: str,
@@ -297,6 +353,7 @@ def rerun_pipeline(
         # Other status writers may hold only this lock (#1856).
         with worker_ref_lock(spec_dir):
             status = json.loads(status_file.read_text())
+            _keep_previous_run(spec_dir, status)
             # A stopped attempt's plan is discarded (#1785): move it aside, so the new
             # planner's result is never that file.
             plan_file = spec_dir / "test_plan.json"
