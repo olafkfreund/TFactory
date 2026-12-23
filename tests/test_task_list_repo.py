@@ -15,6 +15,7 @@ for extra in (ROOT / "apps" / "backend", ROOT / "apps" / "web-server"):
         sys.path.insert(0, str(extra))
 
 from agents import source_identity  # noqa: E402
+from agents.tools_pkg.tools import task_control  # noqa: E402
 from agents.triager import _build_completion_envelope  # noqa: E402
 from server.routes.specs import SpecIngestRequest, ingest_spec  # noqa: E402
 from server.routes.tfactory_tasks import list_tasks  # noqa: E402
@@ -90,6 +91,9 @@ async def test_git_url_that_was_never_cloned_is_not_the_repo(
         subprocess.run([*git, "remote", "add", "origin", checkout_origin], check=True)
     projects = {"p1": {"id": "p1", "path": str(checkout), "root_path": str(checkout)}}
     monkeypatch.setattr("server.routes.projects.load_projects", lambda: projects)
+    monkeypatch.setattr(  # it would ask the made-up origin over the network
+        task_control, "_default_branch", lambda *_a, **_k: ("no network", "")
+    )
 
     await ingest_spec(
         SpecIngestRequest(
