@@ -95,9 +95,16 @@ Revert the commit. There is no stored data and no migration.
 
 ## Deviations
 
-None yet.
+- Step 1: the MCP and portal tests are in `tests/test_tfactory_mcp_tools.py` and
+  `apps/web-server/tests/test_tfactory_tasks_scope.py`, next to the existing rerun
+  tests, instead of `tests/test_mcp_task_control.py`. Both files are not in `files:`.
 
 ## Evidence
+
+- 1: `pytest` on the five backend test files and the portal test file → all passed
+- 1 red: the new refusal tests on the old code → 7 failed
+- O1: tests/test_handback_rerun.py
+- O2: tests/test_handback_rerun.py
 
 ## Review triage
 

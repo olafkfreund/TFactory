@@ -2380,7 +2380,7 @@ def create_task_control_tools() -> list:
         # (also used by the inbound AIFactory completion webhook, epic #182).
         try:
             from agents.handback.rerun import (
-                NoBaseCloneError,
+                RerunRefusedError,
                 PlannerBusyError,
                 rerun_pipeline,
             )
@@ -2388,7 +2388,7 @@ def create_task_control_tools() -> list:
             result = rerun_pipeline(project_id, spec_id, lane=lane)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
-        except (PlannerBusyError, NoBaseCloneError, task_lock.TaskBusyError) as exc:
+        except (PlannerBusyError, RerunRefusedError, task_lock.TaskBusyError) as exc:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract

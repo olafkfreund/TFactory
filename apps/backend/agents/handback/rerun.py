@@ -46,13 +46,33 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-class NoBaseCloneError(RuntimeError):
+class RerunRefusedError(RuntimeError):
+    """A rerun that cannot succeed; raised before anything is written."""
+
+    def __init__(self, reason: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = reason
+        super().__init__(reason)
+
+
+class NoBaseCloneError(RerunRefusedError):
     """A spec has no worktree of its own and its project has no base clone."""
 
     def __init__(self, project_id: str) -> None:
-        # Server-authored text that routes may return, unlike str(exc).
-        self.reason = _no_base_clone(project_id)
-        super().__init__(self.reason)
+        super().__init__(_no_base_clone(project_id))
+
+
+class NoSourceRevisionError(RerunRefusedError):
+    """The criteria name a test file, but no source revision is recorded."""
+
+    def __init__(self) -> None:
+        super().__init__(_NO_SOURCE_REVISION)
+
+
+_NO_SOURCE_REVISION = (
+    "this task has no recorded source revision, which its acceptance criteria "
+    "need; create a new task from the same spec"
+)
 
 
 def _no_base_clone(project_id: str) -> str:
@@ -99,6 +119,15 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     Falls back to the shared clone when the worktree is absent (target-mode
     ingest, or a worktree GC'd / lost to a pod roll) — no worse than before #742.
     """
+    from agents import source_suite  # noqa: PLC0415
+
+    # The planner makes the same check, but only after a paid model call (#1849).
+    if source_suite.required_suites(spec_dir):
+        try:
+            source_suite.pinned_revision(spec_dir)
+        except ValueError as exc:
+            raise NoSourceRevisionError from exc
+
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
@@ -167,6 +196,7 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     if base_clone is None:
         return _no_base_clone(project_id)
 
+    from agents import source_suite  # noqa: PLC0415
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
         _add_spec_worktree,
     )
@@ -176,6 +206,11 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
         source_identity.read_for_update(spec_dir)
     except source_identity.IdentityMismatchError as exc:
         return exc.detail
+    # No record: update() cannot store the fix's revision, so the rerun is lost.
+    if source_identity.load(spec_dir).get(
+        "identity_missing"
+    ) and source_suite.required_suites(spec_dir):
+        return _NO_SOURCE_REVISION
 
     warning, _ = _add_spec_worktree(
         base_clone,
@@ -234,8 +269,8 @@ def rerun_pipeline(
 
     Raises ``FileNotFoundError`` if the task has no ``status.json``,
     ``PlannerBusyError`` while a planner for it is still running, and
-    ``NoBaseCloneError`` when the spec has no worktree and its project has no
-    base clone; all three before anything is written. Returns a
+    ``RerunRefusedError`` when the rerun cannot succeed (no base clone, or no
+    source revision for a named test file); all before anything is written. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
