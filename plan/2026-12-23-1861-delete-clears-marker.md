@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1861
 spec: spec/2026-12-23-1861-delete-clears-marker.md
 tiers:
@@ -122,3 +122,7 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 the restore ignores a worktree lock that cannot be released => fixed (9c3bef0cab)
+- agy-plan r1 F2 the O3 test is a guard and does not fail on the old code => fixed (9c3bef0cab)
