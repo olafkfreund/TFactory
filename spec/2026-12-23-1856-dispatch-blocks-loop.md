@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1856
 intent: intent/2026-12-23-1856-dispatch-blocks-loop.md
 ---
