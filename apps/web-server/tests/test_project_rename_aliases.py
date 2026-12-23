@@ -9,11 +9,11 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -363,7 +363,9 @@ def test_task_list_refuses_like_an_unknown_name(ref: str) -> None:
 @pytest.mark.parametrize("ref", ["shared", "unknown", A])
 @pytest.mark.usefixtures("only_b_visible")
 async def test_task_route_refuses_like_an_unknown_name(ref: str) -> None:
-    request = SimpleNamespace(state=SimpleNamespace(user={}), query_params={})
+    request = cast(
+        Request, SimpleNamespace(state=SimpleNamespace(user={}), query_params={})
+    )
 
     detail = await _refused(
         tfactory_tasks._authorize_spec_request(request, "s1", project_id=ref), 404
