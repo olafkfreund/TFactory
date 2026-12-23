@@ -58,6 +58,8 @@ Accepted limits:
 - A deleted Job whose pod is still ending reads as gone.
 - A ref written before this change has no `rerun_count`; the reaper can still
   fail a rerun accepted before its next pass.
+- A `worker_ref.json` that cannot be read refuses every rerun until someone
+  repairs or removes the file.
 - The in-pod evaluator and re-ingest of a stopped task were not examined.
 
 With #1852: it edits `rerun.py:298-318` (inside `rerun_pipeline`) and
@@ -89,7 +91,8 @@ Line numbers are at `afd8f647`. The tests go in the new file
      and it has `job_name`. Call `_probe_job(namespace or "factory", job_name)`
      inside `asyncio.timeout(_JOB_PROBE_SECONDS = 10)`. Turn `OSError`,
      `ValueError` and `TimeoutError` into the refusal. Raise it when the Job is
-     active, or absent with `time.time() < create_pending_until`. Import
+     active, or absent with `time.time() < create_pending_until` (only when that
+     field is a number: older refs do not have it). Import
      `verify_dispatch` inside the function.
    - `apps/web-server/server/routes/tfactory_tasks.py`, `_rerun_route`
      (1301-1316): inside `writer_lock`, before the `status.json.lock` flock, call
