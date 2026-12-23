@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -303,7 +304,7 @@ async def test_reruns_are_busy_during_the_dispatch(
 async def test_a_rerun_that_wins_the_gap_leaves_no_job(task: Task) -> None:
     attempt = gf._attempt(task.status())
     task.write("generated", rerun_count=1)
-    assert await gf._dispatch_locked(task.dir, task.root, attempt)
+    assert await gf._dispatch_when_free(task.dir, task.root, attempt)
     assert task.jobs == []
 
 
@@ -317,6 +318,31 @@ async def test_a_rerun_during_the_wait_for_the_lock_takes_over(task: Task) -> No
     await running
     assert (task.jobs, task.in_pod) == ([], [])
     assert task.status() == {"status": "pending", "rerun_count": 1}
+
+
+async def test_a_rerun_that_dispatches_during_the_wait_gets_its_job(task: Task) -> None:
+    with task_lock.writer_lock(task.dir):
+        old = asyncio.ensure_future(task.advance())
+        await _started(task)
+        await asyncio.sleep(0.1)
+        task.write("generated", rerun_count=1)
+        new = asyncio.ensure_future(task.advance())
+        await asyncio.sleep(0.1)
+    await asyncio.gather(old, new)
+    assert (task.jobs, task.in_pod) == (["spec1"], [])
+
+
+def test_a_rerun_waits_for_another_status_writer(task: Task) -> None:
+    task.write("failed")
+    again = threading.Thread(
+        target=rerun.rerun_pipeline, args=("proj", "spec1"), kwargs={"root": task.root}
+    )
+    with workspace_status.worker_ref_lock(task.dir):
+        again.start()
+        again.join(0.5)
+        assert task.status()["status"] == "failed"
+    again.join(10)
+    assert (task.status()["status"], task.status()["rerun_count"]) == ("pending", 1)
 
 
 async def test_a_second_caller_makes_no_second_job(task: Task) -> None:
@@ -375,8 +401,10 @@ async def test_a_lock_that_stays_busy_fails_once(
     task: Task, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gf, "_LOCK_WAIT_SECONDS", 1)
+    begin = time.monotonic()
     with task_lock.writer_lock(task.dir):
         await task.advance()
+    assert time.monotonic() - begin < 1.8  # no sleep after the last try
     assert (task.jobs, task.in_pod) == ([], [])
     assert task.status()["status"] == "failed"
     assert task.events == ["verify_dispatch_failed"]
@@ -393,6 +421,23 @@ async def test_a_task_deleted_during_the_wait_is_left_alone(
         await running
     assert not task.dir.exists()
     assert (task.jobs, task.in_pod, task.events) == ([], [], [])
+
+
+async def test_the_thread_keeps_the_lock_when_the_loop_goes_down(task: Task) -> None:
+    task.seconds = 1.0
+    running = asyncio.ensure_future(task.advance())
+    await _started(task)
+    await asyncio.sleep(0.2)
+    gf.DISPATCHING[task.dir][1].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert task.jobs == []
+    with pytest.raises(task_lock.TaskBusyError), task_lock.writer_lock(task.dir):
+        pass
+    await asyncio.sleep(1.2)
+    assert task.jobs == ["spec1"]
+    with task_lock.writer_lock(task.dir):
+        pass
 
 
 async def test_the_in_pod_answer_is_kept(
@@ -454,6 +499,18 @@ async def test_the_server_exit_waits_for_a_dispatch_a_stage_starts(
         running = asyncio.create_task(stage())
     assert task.jobs == ["spec1"]
     await running
+
+
+async def test_the_server_exit_does_not_wait_for_a_busy_executor(
+    task: Task, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    async with _server(task, monkeypatch, drain=0.5):
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        busy = loop.run_in_executor(None, time.sleep, 3)
+        begin = time.monotonic()
+    assert time.monotonic() - begin < 2.5
+    await busy
 
 
 async def test_the_server_exit_has_one_deadline(

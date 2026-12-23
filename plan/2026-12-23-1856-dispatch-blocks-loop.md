@@ -133,16 +133,30 @@ Revert the commits. No data, schema or setting changes.
 
 ## Deviations
 
-None yet.
+After the Codex diff review, all in step 1:
+
+- The task lock is taken inside the worker thread, not around the `await`, so a
+  loop that goes down cannot release it while the Job is being created.
+- `DISPATCHING` holds the attempt with the running dispatch. A caller for a newer
+  attempt waits for the older one and then dispatches; only a caller for the same
+  attempt does nothing.
+- `handback/rerun.py` (not in `files:`): the rerun reads and writes the status
+  under `worker_ref_lock` too, so giving up on the lock cannot overwrite it.
+- `server/main.py`: the wait for the inline stages has its own thread, because
+  dispatches can fill the shared pool.
+- Giving up on a deleted task writes nothing (`FileNotFoundError`), instead of a
+  check that the folder exists.
 
 ## Evidence
 
-- 1: `pytest tests/test_dispatch_off_loop.py -W error::RuntimeWarning` → 20 passed
+- 1: `pytest tests/test_dispatch_off_loop.py -W error::RuntimeWarning` → 24 passed
 - 1 red: `the health test on origin/dev, its synchronous dispatch called from a coroutine` → failed, loop blocked 3.0 s
 - 1 red: `pytest tests/test_dispatch_off_loop.py on origin/dev, before the deleted-task case was added` → 18 failed, 1 passed (the guard "stop before the dispatch"); most fail because the call is not async there
 - 1: `pytest test_evaluator test_gen_functional_routing test_gen_functional test_source_suite (188), test_planner (71), test_stop_during_ingest test_bare_task_id test_mcp_stdio_spec_tasks (53), test_verify_dispatch (160), test_liveness* test_web_liveness_sweep test_review_lane* test_process_hardening (85), test_handback_rerun test_handback_webhook test_task_lock (154)` → all passed
 - 2: `pytest tests/test_dispatch_off_loop.py -k review tests/test_review_lane.py` → passed
 - 2 red: `test_an_overlapping_review_write_keeps_evaluating on origin/dev` → failed, the status went back to generated
+- 1 red: `the five cases added after the diff review, on the reviewed commit` → 5 failed
+- 1: `after the review fixes: the files above plus test_verify_workspace, test_tfactory_routes_tasks, test_startup_hook_globals` → 815 passed
 - O1: `test_health_answers_while_a_job_is_created` → passed
 - O2: `test_a_stop_before_the_dispatch_makes_no_job, test_a_stop_during_the_dispatch_is_refused` → 3 passed
 - O3: `test_reruns_are_busy_during_the_dispatch, test_a_rerun_*, test_a_second_caller_makes_no_second_job` → 4 passed
@@ -161,3 +175,9 @@ None yet.
 - codex-plan r1 F6 the server exit can miss a dispatch started by a draining stage => fixed (plan/2026-12-23-1856-dispatch-blocks-loop.md)
 - codex-plan r1 F7 health request, busy message, handback and overlap are not tested => fixed (plan/2026-12-23-1856-dispatch-blocks-loop.md)
 - codex-plan r1 F8 the shared helper changes timestamps and the event guard => fixed (plan/2026-12-23-1856-dispatch-blocks-loop.md)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] the lock is released while the thread still works => fixed (apps/backend/agents/gen_functional.py)
+- codex-diff r1 F2 [blocker] a newer attempt is taken for a duplicate => fixed (apps/backend/agents/gen_functional.py)
+- codex-diff r1 F3 [blocker] giving up can overwrite a rerun => fixed (apps/backend/agents/handback/rerun.py); a folder swapped by an ingest within the write itself stays possible, as for every status writer today
+- codex-diff r1 F4 the exit deadline misses the wait for a free thread => fixed (apps/web-server/server/main.py)
+- codex-diff r1 F5 one sleep after the last try => fixed (apps/backend/agents/gen_functional.py)

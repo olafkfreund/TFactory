@@ -510,31 +510,39 @@ async def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
         )
 
 
+Attempt = tuple[Any, Any]
+
 # Tasks whose verify Job is being created: a stop is refused, a shutdown waits.
-DISPATCHING: dict[Path, asyncio.Future[bool]] = {}
+DISPATCHING: dict[Path, tuple[Attempt, asyncio.Future[bool]]] = {}
 _LOCK_WAIT_SECONDS = 60
 
 
-def _attempt(status: dict[str, Any]) -> tuple[Any, Any]:
+def _attempt(status: dict[str, Any]) -> Attempt:
     return status.get("status"), status.get("rerun_count")
 
 
-async def _dispatch_locked(
-    spec_dir: Path, project_dir: Path, attempt: tuple[Any, Any]
-) -> bool:
-    """Create the Job under the task lock; the answer is the caller's ``True``."""
+def _dispatch_attempt(spec_dir: Path, project_dir: Path, attempt: Attempt) -> bool:
+    """Create the Job under the task lock, held by this thread until it is done."""
     from agents import task_lock  # noqa: PLC0415 - lazy like the other agents imports
 
-    for _ in range(_LOCK_WAIT_SECONDS + 1):
-        try:
-            with task_lock.writer_lock(spec_dir):
-                if _attempt(_read_status(spec_dir)) != attempt:
-                    return True  # someone took over: neither a Job nor in-pod
-                return await asyncio.to_thread(
-                    _dispatch_verify_as_job_if_enabled, spec_dir, project_dir
-                )
-        except task_lock.TaskBusyError:
+    with task_lock.writer_lock(spec_dir):
+        if _attempt(_read_status(spec_dir)) != attempt:
+            return True  # someone took over: neither a Job nor in-pod
+        return _dispatch_verify_as_job_if_enabled(spec_dir, project_dir)
+
+
+async def _dispatch_when_free(
+    spec_dir: Path, project_dir: Path, attempt: Attempt
+) -> bool:
+    from agents import task_lock  # noqa: PLC0415 - lazy like the other agents imports
+
+    for second in range(_LOCK_WAIT_SECONDS + 1):
+        if second:
             await asyncio.sleep(1)
+        with contextlib.suppress(task_lock.TaskBusyError):
+            return await asyncio.to_thread(
+                _dispatch_attempt, spec_dir, project_dir, attempt
+            )
     with contextlib.suppress(FileNotFoundError):  # the task was deleted
         await asyncio.to_thread(  # waits for the status lock, so off the loop
             write_status_patch,
@@ -551,12 +559,14 @@ async def _dispatch_off_loop(spec_dir: Path, project_dir: Path) -> bool:
     """Dispatch in a thread (#1856); ``False`` means run the verify in-pod."""
     if os.environ.get("TFACTORY_VERIFY_EXEC") != "kubejob":
         return False
-    if spec_dir in DISPATCHING:
-        return True
     attempt = _attempt(_read_status(spec_dir))  # before anything else can run
-    work = DISPATCHING[spec_dir] = asyncio.ensure_future(
-        _dispatch_locked(spec_dir, project_dir, attempt)
-    )
+    while spec_dir in DISPATCHING:
+        running, earlier = DISPATCHING[spec_dir]
+        if running == attempt:
+            return True
+        await asyncio.wait({earlier})  # an older attempt that is giving way
+    work = asyncio.ensure_future(_dispatch_when_free(spec_dir, project_dir, attempt))
+    DISPATCHING[spec_dir] = attempt, work
     work.add_done_callback(lambda _: DISPATCHING.pop(spec_dir, None))
     return await asyncio.shield(work)
 
