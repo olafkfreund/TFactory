@@ -24,7 +24,7 @@ In `apps/backend/agents/tools_pkg/tools/task_control.py`: a public
 `_before_restore` that recovery uses. It moves the saved attempt and its
 identity record back, or drops the record a first ingest wrote. As in
 recovery, it then points the worktree's git registration at the folder again
-(`_keep_registration`), or refuses with 409. Without this a delete that dies
+(`_keep_registration`) and unlocks it, or refuses with 409. Without this a delete that dies
 after the restore leaves the registration on the old `.replaced/` path,
 unlocked, and the next `git worktree prune` drops the attempt's HEAD and index.
 

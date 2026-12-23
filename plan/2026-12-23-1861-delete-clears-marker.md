@@ -47,7 +47,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 |---|---|---|
 | O1 A qualified delete ends an interrupted ingest and frees the id | `tests/test_bare_task_id.py` (killed replacement, killed first ingest) and `apps/web-server/tests/test_delete_task_route.py` | pre-merge |
 | O2 While an ingest runs the delete is refused and nothing changes | `test_deleting_is_refused_while_the_ingest_is_alive` | pre-merge |
-| O3 A bare id never clears a marker | `test_a_bare_delete_never_clears_the_marker` | pre-merge |
+| O3 A bare id never clears a marker | `test_a_bare_delete_never_clears_the_marker` (a guard: it passes on the old code too) | pre-merge |
 | O4 The marker is not removed while the saved attempt needs it | `test_a_delete_that_dies_keeps_the_old_attempt`, `test_a_delete_keeps_the_worktree_of_the_old_attempt` | pre-merge |
 
 ## Steps
@@ -77,8 +77,9 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
      `_announces_failure` (1074): `restore_interrupted(spec_dir)`, which is
      `task_lock.undo(spec_dir, partial(_before_restore, spec_dir))`, called
      under the task lock; when it returns True and
-     `_keep_registration(spec_dir)` fails, raise `task_lock.unlockable`, as
-     `_recover` does.
+     `_keep_registration(spec_dir)` or
+     `task_lock.release_worktree(spec_dir / ".worktree")` fails, raise
+     `task_lock.unlockable`, as `_recover` does.
    - `apps/web-server/server/routes/tasks.py`, `_delete_task_dir` (1603): import
      `restore_interrupted` inside the function; inside the lock call it when
      `spec_dir` does not exist; keep `release_worktree`; `rmtree` only if the
