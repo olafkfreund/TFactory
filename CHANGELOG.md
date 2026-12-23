@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A handback for a run that left no verdict (`verdicts.json` missing, unreadable or empty) is refused (409 `no_verdict`) instead of being answered `passed`, and only a run that reached the Triager can be answered `passed`. The Evaluator now removes an earlier run's `verdicts.json` when it starts. (#1866)
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
   stuck before this release are not changed (#1857)

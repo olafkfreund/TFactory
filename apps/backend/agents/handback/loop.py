@@ -37,6 +37,8 @@ __all__ = [
     "LoopDecision",
     "decide_loop",
     "failure_signature",
+    "has_verdicts",
+    "judged_this_run",
     "max_cycles",
     "read_loop_state",
     "read_round1_ledger",
@@ -85,6 +87,30 @@ def failure_signature(verdicts: dict, ledger: dict[str, Any] | None = None) -> s
         and entry.get("verdict") in _FAILING_VERDICTS
         and (ledger is None or blocker_category(entry, ledger) is not None)
     }
+
+
+def has_verdicts(verdicts: Any) -> bool:
+    """True when ``verdicts.json`` was readable and judged at least one test."""
+    rows = verdicts.get("verdicts") if isinstance(verdicts, dict) else None
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and row.get("test_id")
+        and row.get("verdict") in ("accept", "reject", "flag")
+        for row in rows
+    )
+
+
+def judged_this_run(status: dict) -> bool:
+    """True when the run got as far as the Triager, so the verdicts are its own.
+
+    An allow-list (#1866): any other status (``generated_empty``, ``stalled``,
+    ``*_failed``...) may sit on an earlier run's ``verdicts.json``.
+    """
+    return status.get("status") in (
+        "triaged",
+        "triaged_empty",
+        "triager_failed",
+    ) and status.get("phase") not in ("identity_mismatch", "triager_no_candidates")
 
 
 def decide_loop(

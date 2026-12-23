@@ -177,12 +177,12 @@ None yet.
 
 ## Evidence
 
-Trial on a copy, 2026-12-23, after review of the first draft:
-
-- the command above: 881 passed;
-- the new tests without the source changes: 18 failed, 2 passed;
-- on a copy of the #1853 branch, new, handback, rerun and evaluator tests:
-  391 passed. There the patch's CHANGELOG and guide hunks need a hand merge.
+- 1 red: `pytest tests/test_handback_no_verdict.py` on the old code → 22 failed, 2 passed
+- 1: `pytest tests/test_handback_no_verdict.py` → 24 passed
+- 1: `pytest` on the handback, rerun, evaluator, triager, verify and pipeline test files → 946 passed
+- 2: guides/aifactory-handback.md
+- O1: `pytest tests/test_handback_no_verdict.py -k no_readable_verdict` → 11 passed
+- O2: `pytest tests/test_handback_no_verdict.py -k "not no_readable"` → 13 passed
 
 ## Review triage
 
