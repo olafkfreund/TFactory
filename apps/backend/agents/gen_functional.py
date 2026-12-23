@@ -536,6 +536,7 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
     The Job writes its terminal row under the same ID the control plane uses
     for dispatch, whether supplied by AgentService or derived from the workspace.
     """
+    rerun_count = _read_status(spec_dir).get("rerun_count")
     try:
         from agents.verify_dispatch import (  # noqa: PLC0415 - lazy by design
             verify_exec_mode,
@@ -557,9 +558,11 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
         write_status_patch(
             spec_dir,
             "verify_dispatch",
-            # An evaluating task has a registered attempt, which the reconciler ends.
+            # An evaluating task has a registered attempt, which the reconciler
+            # ends; another rerun_count means that a rerun has started since.
             condition=lambda status: (
                 status.get("status") not in TERMINAL_STATUSES | {"evaluating"}
+                and status.get("rerun_count") == rerun_count
             ),
             status="failed",
             phase="verify_dispatch_failed",

@@ -1105,7 +1105,9 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
         )
         await asyncio.to_thread(_mark_spec_verifying, spec_dir, worker_ref)
     except Exception as exc:
-        raise VerifyWorkspacePackError(
+        unregistered = isinstance(exc, VerifyNotRegisteredError)
+        kind = VerifyNotRegisteredError if unregistered else VerifyWorkspacePackError
+        raise kind(
             "verify ownership registration failed (failure_kind=environment)"
         ) from exc
     if _wall_time() + _CREATE_REQUEST_SECONDS >= create_pending_until:
@@ -1129,18 +1131,49 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
             # This attempt has no Job, and the probe reads the Job that holds the
             # name as ours and running, so only this can end the attempt. The
             # receipt lets the reconciler finish it after a store failure.
-            pending = await _stage_publication(
+            await _end_rejected_dispatch(
                 job_id,
                 worker_ref,
-                "verify Job name is taken by another Job",
+                int((baseline[1] or {}).get("rerun_count") or 0),
                 data_root=str(getattr(sandbox, "data_root", _DEFAULT_DATA_ROOT)),
-                create_rejected=True,
+                store=store,
             )
-            async with _store_for(store) as (s, _owned):
-                await _finish_orphan_retry(s, pending)
     return VerifyDispatch(
         job_id=job_id, job_name=name, namespace=namespace, worker_ref=worker_ref
     )
+
+
+async def _end_rejected_dispatch(
+    job_id: str,
+    ref: dict[str, Any],
+    rerun_count: int,
+    *,
+    data_root: str,
+    store: Any,
+) -> None:
+    """Fail an attempt whose Job name is held; a later rerun is left alone."""
+    reason = "verify Job name is taken by another Job"
+    pending = None
+    try:
+        pending = await _stage_publication(
+            job_id,
+            ref,
+            reason,
+            data_root=data_root,
+            create_rejected=True,
+            rerun_count=rerun_count,
+        )
+    except OSError:
+        _log.warning("[verify-dispatch] no receipt for %s", job_id, exc_info=True)
+    async with _store_for(store) as (s, _owned):
+        if pending is not None:
+            await _finish_orphan_retry(s, pending)
+            return
+        rec = await s.mark_stuck(job_id, reason, expected_worker_ref=ref)
+        if rec is not None:
+            await asyncio.to_thread(
+                _mark_spec_reaped, rec, reason, rerun_count=rerun_count
+            )
 
 
 async def _apply_verify_job(
@@ -1395,43 +1428,54 @@ async def _record_dispatch(  # noqa: PLR0913 - dispatch coordinates and pre-pack
 ) -> None:
     """Register each owner conditionally and verify both receipts before apply."""
     ref_path = spec_dir / SPEC_WORKER_REF_FILE
-    async with _store_for(store) as (s, _owned):
-        await s.enqueue(job_id, correlation_key=correlation_key)
-        await s.update_status(
-            job_id,
-            service_status="queued",
-            has_verdict=False,
-            worker_ref=worker_ref,
-            expected_worker_ref=previous["worker_ref"] if previous else None,
-        )
-        try:
-            await asyncio.to_thread(
-                _record_spec_worker_ref,
-                spec_dir,
-                worker_ref,
-                expected=previous_workspace,
+    registering = False
+    try:
+        async with _store_for(store) as (s, _owned):
+            await s.enqueue(job_id, correlation_key=correlation_key)
+            registering = True
+            await s.update_status(
+                job_id,
+                service_status="queued",
+                has_verdict=False,
+                worker_ref=worker_ref,
+                expected_worker_ref=previous["worker_ref"] if previous else None,
             )
-            workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
-            queued = await s.get(job_id)
-            if (
-                workspace != worker_ref
-                or not queued
-                or queued["worker_ref"] != worker_ref
-                or queued["lifecycle_state"] != "queued"
-            ):
-                raise ValueError("verify ownership superseded")
-        except Exception:
-            reason = "verify ownership registration failed (failure_kind=environment)"
-            if previous_workspace is None and (
-                previous is None or previous["worker_ref"] is None
-            ):
-                pending = await _stage_publication(
-                    job_id, worker_ref, reason, registration_failure=True
+            try:
+                await asyncio.to_thread(
+                    _record_spec_worker_ref,
+                    spec_dir,
+                    worker_ref,
+                    expected=previous_workspace,
                 )
-                await _finish_orphan_retry(s, pending)
-            else:
-                await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
+                workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
+                queued = await s.get(job_id)
+                if (
+                    workspace != worker_ref
+                    or not queued
+                    or queued["worker_ref"] != worker_ref
+                    or queued["lifecycle_state"] != "queued"
+                ):
+                    raise ValueError("verify ownership superseded")
+            except Exception:
+                reason = (
+                    "verify ownership registration failed (failure_kind=environment)"
+                )
+                if previous_workspace is None and (
+                    previous is None or previous["worker_ref"] is None
+                ):
+                    pending = await _stage_publication(
+                        job_id, worker_ref, reason, registration_failure=True
+                    )
+                    await _finish_orphan_retry(s, pending)
+                else:
+                    await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
+                raise
+    except Exception as exc:
+        if registering:
             raise
+        raise VerifyNotRegisteredError(
+            "verify ownership store unavailable (failure_kind=environment)"
+        ) from exc
 
 
 async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and ownership snapshot
@@ -1658,9 +1702,9 @@ async def _stage_publication(
     reason: str,
     *,
     data_root: str | None = None,
-    **flags: bool,  # registration_failure | create_rejected
+    **fields: Any,  # registration_failure | create_rejected + rerun_count
 ) -> Path:
-    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason, **flags}
+    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason, **fields}
     key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
     path = (
         Path(data_root or _control_plane_data_root()) / _ORPHAN_RETRIES / f"{key}.json"
@@ -1704,6 +1748,7 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
                     rec,
                     pending["reason"],
                     allow_absent=registration,
+                    rerun_count=pending.get("rerun_count"),
                 )
         await asyncio.to_thread(path.unlink, missing_ok=True)
     except Exception:  # noqa: BLE001 - retain the receipt on store failures
@@ -1721,12 +1766,13 @@ def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
     )
 
 
-def _mark_spec_reaped(
+def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
     record: dict[str, Any],
     reason: str,
     *,
     pack_baseline: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
     allow_absent: bool = False,
+    rerun_count: int | None = None,
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
@@ -1757,6 +1803,9 @@ def _mark_spec_reaped(
         if pack_baseline is not None and data != pack_baseline[1]:
             return
         if data["status"] in _SPEC_TERMINAL_STATUSES:
+            return
+        # A rerun resets the status first and replaces the ref only at dispatch.
+        if rerun_count is not None and rerun_count != int(data.get("rerun_count") or 0):
             return
         data.update(status="failed", phase=phase, reaped_reason=reason, **extra)
         write_json_atomic(path, data)

@@ -1342,8 +1342,9 @@ async def test_a_job_that_never_goes_away_ends_the_rerun(
     assert completions == ["failed"]
 
 
+@pytest.mark.parametrize("rerun_started", [False, True])
 async def test_a_taken_name_is_ended_after_a_store_failure(
-    store, tmp_path, monkeypatch, completions
+    store, tmp_path, monkeypatch, completions, rerun_started
 ):
     cluster = _JobCluster(_held_job("other-task", "Failed"))
 
@@ -1353,16 +1354,41 @@ async def test_a_taken_name_is_ended_after_a_store_failure(
     with monkeypatch.context() as outage:
         outage.setattr(store, "mark_stuck", unavailable)
         spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
-    status = json.loads((spec / "status.json").read_text())
-    assert (status["status"], completions) == ("evaluating", [])
+    path = spec / "status.json"
+    assert (json.loads(path.read_text())["status"], completions) == ("evaluating", [])
+    if rerun_started:  # the reset keeps the old worker_ref.json until dispatch
+        path.write_text('{"status": "pending", "rerun_count": 1}')
     monkeypatch.setattr(vd, "_k8s_batch", cluster.batch)
     for _ in range(2):
         await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
     await asyncio.sleep(0.05)
+    expected = ("pending", []) if rerun_started else ("failed", ["failed"])
+    assert (json.loads(path.read_text())["status"], completions) == expected
+    assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
+    assert not list((tmp_path / vd._ORPHAN_RETRIES).glob("*.json"))
+
+
+async def test_a_taken_name_is_ended_without_a_receipt(
+    store, tmp_path, monkeypatch, completions
+):
+    (tmp_path / vd._ORPHAN_RETRIES).write_text("not a directory")
+    cluster = _JobCluster(_held_job("other-task", "Failed"))
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
     assert json.loads((spec / "status.json").read_text())["status"] == "failed"
     assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
     assert completions == ["failed"]
-    assert not list((tmp_path / vd._ORPHAN_RETRIES).glob("*.json"))
+
+
+async def test_store_failure_before_the_registration_write_is_reported(
+    store, tmp_path, monkeypatch
+):
+    async def unavailable(*_args, **_kwargs):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(store, "enqueue", unavailable)
+    with pytest.raises(vd.VerifyNotRegisteredError):
+        await _rerun_against(_JobCluster(), store, tmp_path, monkeypatch)
 
 
 # ─── reconcile_verify_job + is_terminal_record ────────────────────────────────

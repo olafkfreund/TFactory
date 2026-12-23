@@ -124,6 +124,9 @@ Revert the commit. There is no migration and no stored data changes.
   Job that never goes away fails the task instead of counting as an unknown create.
 - Step 2: a new `VerifyNotRegisteredError` marks the failures that nothing has
   recorded yet, and the caller then fails the task.
+- Step 2: a failure is published only for the run that had it: the receipt and the
+  caller compare `rerun_count`. Without a receipt the store is updated directly
+  (codex diff r2).
 
 ## Evidence
 
@@ -163,3 +166,8 @@ Revert the commit. There is no migration and no stored data changes.
 - codex r4 F1 [blocker] a Job that never goes away leaves the rerun evaluating => fixed (apps/backend/agents/verify_dispatch.py)
 - codex r4 F2 [blocker] a store failure before registration leaves the task generated => fixed (apps/backend/agents/gen_functional.py)
 - codex r4 F3 [blocker] a store failure while ending a taken name is never retried => fixed (apps/backend/agents/verify_dispatch.py)
+- codex r5: 4 findings
+- codex r5 F1 [blocker] an old receipt can fail a rerun that was just accepted => fixed (apps/backend/agents/verify_dispatch.py)
+- codex r5 F2 [blocker] a store failure while registering leaves the task generated => fixed (apps/backend/agents/verify_dispatch.py)
+- codex r5 F3 [blocker] an unwritable receipt folder drops the known rejection => fixed (apps/backend/agents/verify_dispatch.py)
+- codex r5 F4 [blocker] a late dispatch error can fail a newer rerun => fixed (apps/backend/agents/gen_functional.py)

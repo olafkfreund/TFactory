@@ -71,6 +71,22 @@ def test_unexpected_dispatch_error_never_verifies_in_container(
         assert (status["status"], in_container, sends) == ("generated", [1], [])
 
 
+def test_late_dispatch_error_leaves_a_newer_rerun_alone(tmp_path, monkeypatch):
+    spec = tmp_path / "spec"
+    spec.mkdir()
+    path = spec / "status.json"
+    path.write_text('{"status": "generated"}')
+    monkeypatch.setenv("TFACTORY_VERIFY_EXEC", "kubejob")
+
+    def dispatch(*_args):
+        path.write_text('{"status": "pending", "rerun_count": 1}')
+        raise OSError("late")
+
+    monkeypatch.setattr(gf, "_run_dispatch_blocking", dispatch)
+    assert gf._dispatch_verify_as_job_if_enabled(spec, tmp_path)
+    assert json.loads(path.read_text())["status"] == "pending"
+
+
 def test_verify_dispatch_uses_the_resolved_workspace_identity(tmp_path, monkeypatch):
     root = tmp_path / "tfactory"
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(root))
