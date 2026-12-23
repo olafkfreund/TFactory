@@ -23,11 +23,11 @@ commit 2; verified here against the real planner).
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
 import asyncio
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from agents.planner import (
