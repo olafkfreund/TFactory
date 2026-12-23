@@ -384,3 +384,34 @@ def test_detail_shows_identity_from_the_record_only(env):
     assert source["source_sha"] is None
     assert source["repo_slug"] is None
     assert source["pr_number"] == 17
+
+
+def test_holders_are_the_visible_projects_only(env):
+    """#1844: a task being replaced has no row, but its project still holds it."""
+    client, _, write_task, _, monkeypatch = env
+    write_task("p2", "s", "two")
+    root = proxy.tfactory_tasks_routes._resolve_workspace_root() / "workspaces"
+    from agents import task_lock
+
+    for project in ("p1", "foreign"):
+        (root / project / "specs").mkdir(parents=True, exist_ok=True)
+        task_lock.start(root / project / "specs" / "s")
+
+    def listed(**params):
+        return client.get(
+            "/api/mcp-stdio/spec-tasks", params=params, headers=HEADERS
+        ).json()
+
+    assert "holders" not in listed()
+    answer = listed(task_id="s")
+    assert [row["project_id"] for row in answer["tasks"]] == ["p2"]
+    assert answer["holders"] == ["p1", "p2"]
+    assert listed(task_id="s", project_id="p2")["holders"] == ["p2"]
+    # A marker has no tenant: holders follow project visibility.
+    monkeypatch.setenv("TFACTORY_MULTI_TENANT", "1")
+    answer = client.get(
+        "/api/mcp-stdio/spec-tasks",
+        params={"task_id": "s"},
+        headers={**HEADERS, "X-Tenant-Id": "t"},
+    ).json()
+    assert (answer["tasks"], answer["holders"]) == ([], ["p1", "p2"])

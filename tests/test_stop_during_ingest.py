@@ -346,7 +346,7 @@ async def test_plan_that_arrives_after_an_accepted_stop_is_discarded(
             await release.wait()
         # What a retry and the replan's verify path do before the plan is in.
         planner._write_status_patch(spec_dir, status="planning", phase="retry")
-        planner._advance_to_evaluator(spec_dir, spec_dir)
+        await planner._advance_to_evaluator(spec_dir, spec_dir)
         (spec_dir / "test_plan.json").write_text("late plan")
         return True, object()
 

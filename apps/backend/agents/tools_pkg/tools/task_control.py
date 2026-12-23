@@ -259,6 +259,8 @@ def _find_tasks(
         return []
     found = []
     allowed = {project["id"] for project in _visible_local_projects(root)}
+    if task_id in ("", "..") or Path(task_id).name != task_id:  # one component
+        return []
     for project_dir in sorted(workspaces_root.iterdir()):
         if (
             not project_dir.is_dir()
@@ -266,7 +268,7 @@ def _find_tasks(
             or (project_id and project_dir.name != project_id)
         ):
             continue
-        if (project_dir / "specs" / task_id).is_dir():
+        if task_lock.holds(project_dir / "specs" / task_id):
             found.append((project_dir.name, task_id))
     return found
 
@@ -344,17 +346,24 @@ async def _remote_locate(
         project_id, task_id = task_id.split(":", 1)
     if project_id:
         return (project_id, task_id), None
-    rows = (await _api("GET", "/api/spec-tasks")).get("tasks", [])
-    hits = [r for r in rows if task_id in (r.get("spec_id"), r.get("task_id"))]
+    res = await _api("GET", "/api/spec-tasks", params={"task_id": task_id})
+    hits = {
+        str(r.get("project_id"))
+        for r in res.get("tasks", [])
+        if task_id in (r.get("spec_id"), r.get("task_id"))
+    }
     if not hits:
         return None, f"unknown task_id: {task_id!r}"
+    # A project whose folder is being replaced has no row (#1844). It makes the id
+    # ambiguous; alone it is no match, as the row may be hidden from this tenant.
+    hits |= set(res.get("holders") or [])
     if len(hits) > 1:
-        ids = ", ".join(sorted({str(r.get("project_id")) for r in hits}))
+        ids = ", ".join(sorted(hits))
         return None, (
             f"task_id {task_id!r} exists in several projects ({ids}); "
             "pass project_id to pick one"
         )
-    return (hits[0]["project_id"], task_id), None
+    return (hits.pop(), task_id), None
 
 
 async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str, Any]:

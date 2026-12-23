@@ -142,6 +142,7 @@ def test_project_name_is_authorized_as_the_uuid(ex: ModuleType, tmp_path: Path) 
     with (
         patch.object(ex, "require_task_access", return_value=_Rec()),
         patch.object(ex, "load_projects", return_value={"uuid-1": {"name": "my-proj"}}),
+        patch.object(ex, "visible_project_ids", AsyncMock(return_value={"uuid-1"})),
     ):
         assert TestClient(app).get("/api/tasks/my-proj:s1/status").status_code == 200
         assert TestClient(app).get("/api/tasks/s1/status").status_code == 200
@@ -173,7 +174,7 @@ def test_denied_caller_gets_nothing_and_unowned_bare_id_skips_check(
         # a bare id owned by no registered project reveals nothing and needs no check
         r = c.get("/api/tasks/s1/status")
         assert r.status_code == 200 and "secret-phase" not in r.text
-        with patch.object(ex, "load_projects", return_value={"p1": {}}):
+        with patch.object(ex, "visible_project_ids", AsyncMock(return_value={"p1"})):
             assert c.get("/api/tasks/s1/status").status_code == 403
 
 
