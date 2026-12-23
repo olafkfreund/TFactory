@@ -36,6 +36,7 @@ terminal row exists, so a row that already said ``done`` could not be corrected.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agents import source_identity, task_lock
 from agents.workspace_status import TERMINAL_STATUSES, worker_ref_lock
 from core.file_utils import write_json_atomic
 
@@ -340,9 +342,11 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
     """
+    marker = {"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}
+    if dispatch_id := os.environ.get("TFACTORY_DISPATCH_ID"):
+        marker["dispatch_id"] = dispatch_id
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
-        json.dumps({"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}),
-        encoding="utf-8",
+        json.dumps(marker), encoding="utf-8"
     )
 
 
@@ -429,6 +433,40 @@ def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | 
     return status
 
 
+def _refuse_archived_identity(
+    src: Path, spec_dir: Path, status: dict[str, Any] | None
+) -> None:
+    """Restore a disagreeing archive as failed, before the sentinel (#1825).
+
+    Marked in the unpacked copy, so the copy itself lands the failure.
+    """
+    try:
+        source_identity.check(src, record_of=spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        failed = {
+            "status": "triager_failed",
+            "phase": "identity_mismatch",
+            "identity_error": ", ".join(exc.fields),
+        }
+        write_json_atomic(
+            src / "status.json", {**_read_json(src / "status.json"), **failed}
+        )
+        if status is not None:
+            status.update(failed)
+
+
+def _marker_refusal(
+    marker: dict[str, Any], job_id: str, expected_ref: dict[str, Any]
+) -> str | None:
+    """Why the push-back marker does not vouch for this attempt, or None."""
+    if marker.get("job_id") != job_id:
+        return "no push-back: the object is still the dispatch-time pack"
+    # A marker without dispatch_id is a Job on an older image: accepted.
+    if marker.get("dispatch_id") not in (None, expected_ref.get("dispatch_id")):
+        return "push-back is from a replaced attempt"
+    return None
+
+
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
@@ -488,16 +526,15 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
             src = Path(tmp) / rel
             marker = _read_json(src / PUSHED_BACK_MARKER)
             status = None
-            reason = None
-            if marker.get("job_id") != job_id:
-                reason = "no push-back: the object is still the dispatch-time pack"
-            elif (
-                stage_completion is not None
+            reason = _marker_refusal(marker, job_id, expected_ref)
+            if (
+                reason is None
+                and stage_completion is not None
                 and (status := _archived_terminal_status(src, marker.get("pushed_at")))
                 is None
             ):
                 reason = "missing or invalid terminal archive status"
-            with worker_ref_lock(spec_dir):
+            with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
                 if reason is not None:
@@ -513,6 +550,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                         reason=reason,
                     )
                     return False
+                _refuse_archived_identity(src, spec_dir, status)
                 copied = _copy_spec_tree(src, spec_dir, skip)
                 finish = None
                 if stage_completion is not None and status is not None:
@@ -530,8 +568,14 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     return True
             # The receipt preserves the copied evidence across enqueue failures.
             return finish()
+    except task_lock.TaskBusyError:
+        return None  # the folder is being changed: next tick, no attempt counted
     except Exception as exc:  # noqa: BLE001 - retried; never swallowed
-        with worker_ref_lock(spec_dir):
+        with (
+            contextlib.suppress(task_lock.TaskBusyError),
+            task_lock.writer_lock(spec_dir),
+            worker_ref_lock(spec_dir),
+        ):
             if current():
                 return _record_restore_failure(spec_dir, job_id, limit, exc)
     return None

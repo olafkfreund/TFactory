@@ -19,7 +19,9 @@ if str(_WEB_SERVER) not in sys.path:
 from server.routes._specpath import (  # noqa: E402
     _require_safe_git_date,
     _require_safe_git_ref,
+    allowed_project_path,
     browse_roots,
+    project_roots,
     safe_join,
     safe_spec_dir,
     trusted_project_root,
@@ -143,6 +145,45 @@ def test_browse_roots_env_not_registry(tmp_path, monkeypatch):
     roots = browse_roots()
     assert tmp_path.resolve() in roots
     assert Path("/") not in roots  # a registered "/" must not widen the roots
+
+
+def test_project_roots_parses_comma_list(tmp_path, monkeypatch):
+
+    monkeypatch.delenv("APP_PROJECT_ROOTS", raising=False)
+    assert project_roots() == []
+    assert allowed_project_path("~/x/../y") == "~/x/../y"  # unset: not resolved
+    monkeypatch.setenv("APP_PROJECT_ROOTS", " , ")
+    assert project_roots() == []
+    a, b = tmp_path / "a", tmp_path / "b"
+    monkeypatch.setenv("APP_PROJECT_ROOTS", f" {a} ,, {b} ")
+    assert project_roots() == [str(a), str(b)]
+
+
+def test_allowed_project_path_canonical_inside_403_outside(tmp_path, monkeypatch):
+
+    monkeypatch.setenv("APP_PROJECT_ROOTS", str(tmp_path / "root"))
+    inside = tmp_path / "nope" / ".." / "root" / "p"
+    assert allowed_project_path(str(inside)) == str((tmp_path / "root" / "p").resolve())
+    with pytest.raises(HTTPException) as exc:
+        allowed_project_path(str(tmp_path / "other"))
+    assert exc.value.status_code == 403
+    assert "other" not in exc.value.detail
+    assert str(tmp_path) not in exc.value.detail
+
+
+def test_allowed_project_path_unresolvable_root_fails_closed(tmp_path, monkeypatch):
+
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    target = tmp_path / "root" / "p"
+    # A bad entry does not hide a good one.
+    monkeypatch.setenv("APP_PROJECT_ROOTS", f"{loop},{tmp_path / 'root'}")
+    assert allowed_project_path(str(target)) == str(target.resolve())
+    # Only an unresolvable entry: refuse (403), never unrestricted, never a 500.
+    monkeypatch.setenv("APP_PROJECT_ROOTS", str(loop))
+    with pytest.raises(HTTPException) as exc:
+        allowed_project_path(str(target))
+    assert exc.value.status_code == 403
 
 
 def test_contained_path_unknown_user_is_403(tmp_path):

@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 _ROOT = Path(__file__).resolve().parents[1]
 _WORKFLOWS = _ROOT / ".github/workflows"
 _STEP = re.compile(r"^(\s*)- (?:name|id|uses):.*$", re.M)
@@ -181,4 +183,83 @@ def test_the_application_dockerfile_does_not_touch_the_package_index():
     assert not hits, (
         f"root Dockerfile touches the Chainguard package index: {hits}. "
         "Install packages in docker/base.Dockerfile (Factory#3880)."
+    )
+
+
+def test_the_application_installs_the_wheel_the_base_builds() -> None:
+    # real_ladybug has no cp315 wheel: the base builds it, the application
+    # must take it from there and never compile it (Factory#4000).
+    base = _instructions((_ROOT / "docker/base.Dockerfile").read_text())
+    assert re.search(r"^COPY --from=ladybug-wheel /wheels /opt/wheels$", base, re.M)
+    # The compiled source archive is pinned by hash.
+    assert "--require-hashes" in base
+    assert re.search(r"real_ladybug==[\d.]+ --hash=sha256:[0-9a-f]{64}\b", base)
+    app = _instructions((_ROOT / "Dockerfile").read_text())
+    install = [
+        ln
+        for ln in app.splitlines()
+        if "pip install" in ln and "requirements.txt" in ln
+    ]
+    assert len(install) == 1, install
+    assert "--find-links /opt/wheels" in install[0]
+    assert "--only-binary real-ladybug" in install[0]
+    # find-links does not prefer the local wheel: it must be installed by path,
+    # before the requirements can pick a newer release from the index.
+    by_path = re.search(r"pip install [^\n;]*/opt/wheels/real_ladybug-\*\.whl", app)
+    assert by_path and by_path.start() < app.index(install[0])
+
+
+def test_base_bumps_merge_themselves_only_while_the_required_job_builds_them() -> None:
+    # Dependabot bumps of docker/base.Dockerfile merge without a person
+    # (Factory#4000). That is safe only while a required job builds the
+    # base and the application on it.
+    automerge = (_WORKFLOWS / "dependabot-digest-automerge.yml").read_text()
+    patterns = re.findall(r"grep -qvE '([^']+)'", automerge)
+    assert len(patterns) == 1, patterns
+    only_dockerfiles = re.compile(patterns[0])
+    assert only_dockerfiles.search("Dockerfile")
+    assert only_dockerfiles.search("docker/base.Dockerfile")
+    assert not only_dockerfiles.search("apps/backend/x.py")
+    # Only the base is built by the required job; other *.Dockerfile wait for a person.
+    assert not only_dockerfiles.search("docker/runners/python.Dockerfile")
+    assert not only_dockerfiles.search("docker/runners/base.Dockerfile")
+
+    ci = (_WORKFLOWS / "ci.yml").read_text()
+    job = ci[ci.index("\n  docker-acceptance:\n") + 1 :]
+    following = re.search(r"^  [A-Za-z0-9_-]+:\s*$", job[1:], re.M)
+    job = job[: following.start() + 1] if following else job
+    assert "name: docker (P0 acceptance)" in job  # the required check's name
+    # A skipped or forgiven job also satisfies a required check.
+    header = yaml.safe_load(ci)["jobs"]["docker-acceptance"]
+    assert not {"if", "needs", "continue-on-error"} & header.keys()
+    assert "fetch-depth: 2" in job
+    # The whole step is pinned: a dropped build or import, an `|| true`, an
+    # early exit, an `if:` or a `continue-on-error` must each fail this test.
+    start = job.index("- name: Base change, build the base and the application on it")
+    step = job[start : job.index("\n      - ", start)]
+    lines = [
+        line.strip()
+        for line in step.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert (
+        lines
+        == r"""
+- name: Base change, build the base and the application on it
+run: |
+set -euo pipefail
+if [ "$GITHUB_EVENT_NAME" != pull_request ] || git diff --quiet HEAD^1 HEAD -- docker/base.Dockerfile; then
+echo 'docker/base.Dockerfile is not changed by a pull request: nothing to build'
+exit 0
+fi
+df -h
+docker buildx build --builder default -f docker/base.Dockerfile --target runtime -t tfactory-base:pr .
+work="$(mktemp -d)"
+git archive HEAD | tar -x -C "$work"
+sed -i -E 's|^FROM ghcr\.io/olafkfreund/tfactory-base:[^ ]+ AS runtime$|FROM tfactory-base:pr AS runtime|' "$work/Dockerfile"
+grep -qx 'FROM tfactory-base:pr AS runtime' "$work/Dockerfile"
+docker buildx build --builder default -t tfactory:base-pr "$work"
+docker run --rm tfactory:base-pr /home/projects/MagesticAI/.venv/bin/python \
+-c 'import sys, real_ladybug; print("application on the changed base:", sys.version, real_ladybug.__version__)'
+""".strip().splitlines()
     )

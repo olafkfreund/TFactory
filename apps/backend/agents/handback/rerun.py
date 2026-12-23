@@ -18,9 +18,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from agents import source_identity, task_lock
+from core.file_utils import write_json_atomic
 
 _DEFAULT_ROOT = Path.home() / ".tfactory"
 
@@ -42,8 +46,29 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _project_root(project_id: str, root: Path | None = None) -> Path:
-    """The AIFactory project's checkout path, from projects.json (``.`` if absent)."""
+class NoBaseCloneError(RuntimeError):
+    """A spec has no worktree of its own and its project has no base clone."""
+
+    def __init__(self, project_id: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = _no_base_clone(project_id)
+        super().__init__(self.reason)
+
+
+def _no_base_clone(project_id: str) -> str:
+    return (
+        f"no base clone for project {project_id!r}: projects.json is unreadable, "
+        "does not list it, or lists it without a path"
+    )
+
+
+def _project_root(project_id: str, root: Path | None = None) -> Path | None:
+    """The AIFactory project's checkout path, from projects.json.
+
+    ``None`` when the registry is unreadable, does not list the project, or
+    lists it without a path: the server's own directory is never a base clone
+    (#1798).
+    """
     # Shared reader, not a second one: this used to assume the
     # ``{"projects": [...]}`` envelope and so resolved EVERY project to "."
     # against the map-shaped file the web-server writes — silently running the
@@ -56,11 +81,12 @@ def _project_root(project_id: str, root: Path | None = None) -> Path:
     try:
         data = _load_projects(_workspace_root(root))
     except ProjectsFileError:
-        return Path()
+        return None
     for p in data["projects"]:
         if p.get("id") == project_id:
-            return Path(p.get("root_path") or ".").expanduser()
-    return Path(".")
+            root_path = p.get("root_path")
+            return Path(root_path).expanduser() if root_path else None
+    return None
 
 
 def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) -> Path:
@@ -76,7 +102,10 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
-    return _project_root(project_id, root)
+    base = _project_root(project_id, root)
+    if base is None:
+        raise NoBaseCloneError(project_id)
+    return base
 
 
 def _git_head(worktree: Path) -> str:
@@ -112,29 +141,41 @@ def _update_json_file(path: Path, updates: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def advance_to_fix(
+def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     spec_dir: Path,
     project_id: str,
     head_sha: str,
     branch: str,
     root: Path | None = None,
+    *,
+    git_env: dict[str, str] | None = None,
 ) -> str | None:
     """Move ``spec_dir/.worktree`` onto a fixer commit and update spec metadata.
 
-    Returns ``None`` on success or a short failure reason string. Never touches
-    the shared project clone's checkout; refuses immediately when the spec has
-    no per-spec ``.worktree`` directory.
-    """
-    worktree = spec_dir / ".worktree"
-    if not worktree.is_dir():
-        return "no per-spec worktree to move"
+    ``git_env`` is extra environment for the git subprocesses only: the caller's
+    credential for fetching the commit from a private repository (#1797).
 
-    old = _git_head(worktree)
+    Returns ``None`` on success or a short failure reason string. Never touches
+    the shared project clone's checkout; a missing ``.worktree`` (startup GC,
+    #1795) is rebuilt on the fixer commit.
+    """
+    from agents.handback.send import _tested_sha  # noqa: PLC0415
+
+    worktree = spec_dir / ".worktree"
+    old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
     base_clone = _project_root(project_id, root)
+    if base_clone is None:
+        return _no_base_clone(project_id)
 
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
         _add_spec_worktree,
     )
+
+    # Refuse before the checkout moves: update() below would refuse after it.
+    try:
+        source_identity.read_for_update(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
 
     warning, _ = _add_spec_worktree(
         base_clone,
@@ -142,19 +183,43 @@ def advance_to_fix(
         branch,
         spec_dir.name,
         sha=head_sha,
+        git_env=git_env,
     )
     if warning is not None:
         return warning
 
-    _update_json_file(
-        spec_dir / "context" / "source.json",
-        {"source_sha": head_sha, "source_branch": branch},
-    )
+    from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
+
+    base_sha, base_kind = resolve_base_sha(spec_dir)
+    identity = {"source_sha": head_sha, "source_branch": branch}
+    # The Triager prefers ``branch``, so a recorded one moves with the fix.
+    if source_identity.load(spec_dir).get("branch"):
+        identity["branch"] = branch
+    extra = {}
+    if base_sha is not None and base_kind != "handback":
+        extra["guard_base_sha"] = base_sha
+    try:
+        source_identity.update(spec_dir, identity, extra)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
     _update_json_file(
         spec_dir / "status.json",
-        {"fix_shas": {"from": old, "to": head_sha}},
+        {"fix_shas": {"from": old or None, "to": head_sha}},
     )
     return None
+
+
+class PlannerBusyError(RuntimeError):
+    """A stopped planner of this spec has not ended yet (#1785)."""
+
+
+def planner_running(spec_dir: Path) -> bool:
+    """Whether this process still runs a planner for ``spec_dir``."""
+    try:
+        from agents.planner import live_planner  # noqa: PLC0415
+    except ImportError:  # minimal venv: no planner can be running
+        return False
+    return live_planner(spec_dir) is not None
 
 
 def rerun_pipeline(
@@ -163,30 +228,48 @@ def rerun_pipeline(
     *,
     lane: str = "unit",
     root: Path | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Reset a task's lane + status to pending and re-fire the Planner.
 
-    Raises ``FileNotFoundError`` if the task has no ``status.json``. Returns a
+    Raises ``FileNotFoundError`` if the task has no ``status.json``,
+    ``PlannerBusyError`` while a planner for it is still running, and
+    ``NoBaseCloneError`` when the spec has no worktree and its project has no
+    base clone; all three before anything is written. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
     later manual rerun is correct.
+
+    Takes the task lock (``task_lock.TaskBusyError``) unless ``locked`` says the
+    caller holds it.
     """
     spec_dir = spec_dir_for(project_id, spec_id, root)
-    status_file = spec_dir / "status.json"
-    if not status_file.exists():
-        raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
-    status = json.loads(status_file.read_text())
+    with nullcontext() if locked else task_lock.writer_lock(spec_dir):
+        status_file = spec_dir / "status.json"
+        if not status_file.exists():
+            raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
+        if planner_running(spec_dir):
+            raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
+        project_dir = _rerun_sut_dir(spec_dir, project_id, root)
+        status = json.loads(status_file.read_text())
+        # A stopped attempt's plan is discarded (#1785): move it aside, so the new
+        # planner's result is never that file.
+        plan_file = spec_dir / "test_plan.json"
+        if status.get("phase") == "stopped" and plan_file.exists():
+            plan_file.replace(spec_dir / "test_plan.stopped.json")
 
-    rerun_count = int(status.get("rerun_count", 0)) + 1
-    status["rerun_count"] = rerun_count
-    status.setdefault("lane_progress", {})[lane] = "pending"
-    status["status"] = "pending"
-    status["phase"] = "created"
-    status.pop("dismissed", None)
-    status.pop("dismissed_at", None)
-    status["updated_at"] = _now_iso()
-    status_file.write_text(json.dumps(status, indent=2))
+        rerun_count = int(status.get("rerun_count", 0)) + 1
+        status["rerun_count"] = rerun_count
+        status.setdefault("lane_progress", {})[lane] = "pending"
+        status["status"] = "pending"
+        status["phase"] = "created"
+        status.pop("dismissed", None)
+        status.pop("dismissed_at", None)
+        status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
+        status.pop("stop_state", None)
+        status["updated_at"] = _now_iso()
+        write_json_atomic(status_file, status)
 
     # Re-fire the Planner against the existing snapshot. schedule_planner is
     # gated by TFACTORY_AUTO_PLAN and each stage's success path auto-chains the
@@ -198,7 +281,7 @@ def rerun_pipeline(
 
         task = schedule_planner(
             spec_dir=spec_dir,
-            project_dir=_rerun_sut_dir(spec_dir, project_id, root),
+            project_dir=project_dir,
             mode="initial",
         )
         planner_scheduled = task is not None

@@ -130,6 +130,102 @@ Seam: `tools/runners/sandbox_credentials.resolve_sandbox_credentials(project_dir
 spec_dir, network)` → `DockerRunner.run(..., secret_files=…)`; wired into the
 Evaluator's pytest runner for the api lane.
 
+## CI-native verify lane (#1649)
+
+For repositories that already hold their test secrets in CI, TFactory can
+dispatch a trusted workflow on GitHub and read the result, instead of
+injecting credentials into its own sandbox. TFactory never reads or copies CI
+secrets. GitLab is not supported yet.
+
+Two opt-ins, both required:
+
+- the backend runs with `TFACTORY_CI_NATIVE_LANE=1` (optional
+  `TFACTORY_CI_NATIVE_TIMEOUT_S` sets the poll deadline);
+- the repository's default branch has a `.factory.yml` that lists the `ci`
+  lane.
+
+```yaml
+# .factory.yml on the default branch
+verify:
+  lanes: [ci, jobs]
+  ci:
+    workflow: factory-verify.yml
+    required_jobs: [test]
+    junit_artifact: junit
+  jobs:
+    secrets: [env:A, cloud:aws]
+```
+
+The result is one of four statuses: `passed`, `failed`, `blocked` (not
+dispatched or not trusted, for example a refused dispatch or a run waiting
+for approval) and `timeout`. The evidence is `ci_run` in
+`findings/ci_lane.json`, the job-state row and a `## CI-native lane` section
+at the top of the triage report.
+
+To switch the lane off, unset `TFACTORY_CI_NATIVE_LANE`. From then on the
+triage report leaves the section out, even for a spec that still has
+`findings/ci_lane.json`, so a report regenerated after switching off no longer
+shows the real CI result of an earlier run.
+
+Jobs lane rule: `jobs.secrets` lists credential **refs** (`env:NAME`,
+`cloud:<provider>`, ...), not names. With both opt-ins on, the two sandbox
+credential resolvers (the Jobs lane: `resolve_sandbox_credentials` and
+`resolve_test_target_credentials`) hand out only those refs for that verify. A
+policy that lists `ci` but not `jobs` (or lists `jobs` with no secrets) means
+they give no Jobs credentials.
+
+**The agent environment.** The same refs and providers limit which broker
+credentials `inject_task_credentials` adds to the environment of the agents
+TFactory starts. With `TFACTORY_CI_NATIVE_LANE=1` an agent gets broker
+credentials only inside a verify whose own policy lists them. Planner, generator
+and QA agents therefore get none, even for a repository with a policy, and
+repositories without a policy get none. Values the backend process already has
+in its environment, and MCP server credentials, are not affected.
+
+The limit on the two sandbox resolvers ends when no verify of that spec is still
+running in the process (agent environments go back to getting nothing). Two
+overlapping verifies of one spec can only narrow it (both allowlists are
+intersected), so one of them may be denied a credential its own policy allows;
+rerun it after the other finishes.
+
+Fail-closed rule: with the flag on, the backend `GITHUB_TOKEN` must be able to
+read every GitHub repository TFactory verifies; otherwise those runs get
+`blocked` and no Jobs credentials. Token permissions: `actions: write`,
+`actions: read`, `contents: read`.
+
+The workflow must be on the default branch, and `run-name` must contain the
+`candidate_sha` input so TFactory can check the run is for that commit:
+
+```yaml
+# .github/workflows/factory-verify.yml on the default branch
+name: factory-verify
+run-name: factory-verify ${{ inputs.candidate_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Commit to verify
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    environment: factory-verify   # protection rules decide who may run
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - run: make test-junit      # writes junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit
+          path: junit.xml
+```
+
 ## Workload-identity federation (#74)
 
 Instead of a long-lived secret, mint **short-lived scoped** creds from an OIDC

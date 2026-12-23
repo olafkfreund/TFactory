@@ -46,6 +46,22 @@ def _artifact_record(uri: str, role: str, path: Path) -> dict[str, Any]:
     return {"role": role, "uri": uri, "content_type": ctype, "bytes": size}
 
 
+# Side paths of a spec's worktree swap (#1788): never the tree that was verified.
+_WORKTREE_SIDE_PATHS = frozenset({".worktree.next", ".worktree.stale"})
+
+
+def _junit_reports(spec_dir: Path) -> list[Path]:
+    """The ``*.xml`` files under ``spec_dir`` to upload as test reports.
+
+    ``.worktree`` stays in: the Go lane writes its jUnit report inside it."""
+    return sorted(
+        report
+        for report in spec_dir.rglob("*.xml")
+        if report.is_file()
+        and report.relative_to(spec_dir).parts[0] not in _WORKTREE_SIDE_PATHS
+    )
+
+
 def emit_verify_artifacts(
     spec_dir: Path | str,
     *,
@@ -98,9 +114,7 @@ def emit_verify_artifacts(
             artifacts.append(_artifact_record(uri, "test-report", verdicts))
 
         # 2. Test reports: jUnit XML anywhere under the spec workspace.
-        for report in sorted(spec_dir.rglob("*.xml")):
-            if not report.is_file():
-                continue
+        for report in _junit_reports(spec_dir):
             rel = report.relative_to(spec_dir).as_posix()
             ref = ArtifactRef(
                 "tfactory",

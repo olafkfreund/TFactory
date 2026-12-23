@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from agents import source_identity
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -135,6 +136,10 @@ def env(tmp_path, monkeypatch):
                     "pr_number": 17,
                 }
             )
+        )
+        source_identity.record(
+            workspace_specs / name,  # the path the routes use
+            json.loads((task_dir / "context/source.json").read_text()),
         )
         (task_dir / "findings/triage_report.md").write_text(body)
         return task_dir
@@ -358,3 +363,24 @@ def test_archive_audits_successful_ids_before_write_error(env):
     assert not (second / "test_plan.json").exists()
     assert audits[-1]["action"] == ACTION_MCP_TASK_ARCHIVE
     assert audits[-1]["details"]["task_ids"] == ["p1:first"]
+
+
+def test_detail_shows_identity_from_the_record_only(env):
+    """#1825: a changed file shows the recorded value, an old task none."""
+    client, set_key, write_task, _, _ = env
+    task_dir = write_task("p1", "rec", "body")
+    path = task_dir / "context/source.json"
+    changed = json.loads(path.read_text()) | {"source_ref": "forged"}
+    path.write_text(json.dumps(changed))
+    set_key()
+    url = "/api/mcp-stdio/spec-tasks/p1/rec"
+
+    source = client.get(url, headers=HEADERS).json()["source"]
+    assert source["source_sha"] == "body"
+    assert source["source_ref"] is None  # never recorded: not shown
+
+    source_identity.record_path(task_dir.parents[2] / "specs" / "rec").unlink()
+    source = client.get(url, headers=HEADERS).json()["source"]
+    assert source["source_sha"] is None
+    assert source["repo_slug"] is None
+    assert source["pr_number"] == 17

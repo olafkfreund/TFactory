@@ -7,10 +7,12 @@ Handles CRUD operations for tasks (specs) within projects.
 import asyncio
 import json
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Optional, cast
 
+from agents import task_lock
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
@@ -1597,6 +1599,17 @@ async def update_task(task_id: str, update: TaskUpdate):
     return spec_to_task(project_id, spec_dir)
 
 
+def _delete_task_dir(spec_dir: Path) -> None:
+    """Remove a workspace task while no one is writing it (#1843)."""
+    try:
+        with task_lock.task_lock(spec_dir):
+            task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
+            shutil.rmtree(spec_dir)
+            task_lock.finish(spec_dir)
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+
+
 @router.delete(
     "/{task_id}",
     dependencies=[Depends(require_task_access("member"))],
@@ -1620,7 +1633,6 @@ async def delete_task(
         the spec.
     """
     import os as _os
-    import shutil
 
     projects = load_projects()
     if request is not None:
@@ -1658,7 +1670,7 @@ async def delete_task(
         if not matches and not projects:
             for sd in (_ws_root / "workspaces").glob(f"*/specs/{spec_id}"):
                 if sd.is_dir():
-                    shutil.rmtree(sd)
+                    _delete_task_dir(sd)
                     return
         if len(matches) > 1:
             raise HTTPException(409, "Specify project_id for this task")
@@ -1686,7 +1698,7 @@ async def delete_task(
         / safe_component(spec_id)
     )
     if ws_spec_dir.exists():
-        shutil.rmtree(ws_spec_dir)
+        _delete_task_dir(ws_spec_dir)
         return
 
     raise HTTPException(

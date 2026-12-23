@@ -51,6 +51,15 @@ The CONTEXT block at the top of this prompt holds:
    test verbatim. If the criterion says the result is `11.76`, the test
    asserts `11.76`.
 
+   **Write computed values as literals.** When the criterion states a number
+   and your test would build it by calculation (`limit + 1`, repetition,
+   padding), write the resulting number itself: `title = "a" * 101`, then
+   `assert len(title) == 101`, not `"a" * (LIMIT + 1)`. The number comes from
+   the criterion, never from the implementation. Use the test's own language.
+   The length check only confirms your input: the test must still assert the
+   behaviour (here, the 422 response). Do not add an assertion only to mention
+   a number.
+
 5. **NEVER derive an expected value from the implementation.** You read the
    target code to learn its signature and how to call it, never to decide
    what the answer should be. The criterion decides that. Reading the code

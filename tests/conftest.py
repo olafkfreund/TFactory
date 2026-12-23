@@ -1505,3 +1505,53 @@ def _reset_memory_trust_window():
     trust._state.clear()
     yield
     trust._state.clear()
+
+
+@pytest.fixture
+def seal_identity(monkeypatch: pytest.MonkeyPatch):
+    """Give a spec the identity record ingest would have written (#1825).
+
+    Sealed through the verify Job's env, so any tmp layout works. Call it after
+    ``context/source.json`` is written; ``values`` adds or replaces keys.
+    """
+
+    def seal(spec_dir: Path, **values: object) -> None:
+        from agents import source_identity
+
+        source = json.loads((spec_dir / "context" / "source.json").read_text())
+        spec_dir = Path(os.path.abspath(spec_dir))
+        monkeypatch.setenv(
+            source_identity.ENV,
+            json.dumps(
+                {
+                    "project_id": spec_dir.parent.parent.name,
+                    "spec_id": spec_dir.name,
+                    "record": {
+                        "values": source_identity._identity_of(source) | values,
+                        "superseded": {},
+                    },
+                }
+            ),
+        )
+
+    return seal
+
+
+@pytest.fixture
+def trust_identity_file() -> Generator[None, None, None]:
+    """For modules about something else that rewrite ``source.json`` as they go:
+    the record reads as whatever the file says (#1825). Never use it to test
+    identity handling."""
+    from agents import source_identity as si
+
+    def from_file(spec_dir: Path) -> dict:
+        spec_dir = Path(spec_dir)
+        return {
+            "values": si._identity_of(si._read_file(spec_dir)),
+            "superseded": {},
+        }
+
+    # Its own patcher: a test's ``monkeypatch.undo()`` must not drop this.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(si, "_read_record", from_file)
+        yield

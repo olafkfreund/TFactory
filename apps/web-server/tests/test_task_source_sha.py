@@ -14,6 +14,7 @@ for _p in (str(_WEB_SERVER), str(_BACKEND)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from agents import source_identity  # noqa: E402
 from server.routes import tfactory_tasks as tasks  # noqa: E402
 
 
@@ -32,5 +33,6 @@ def test_get_task_returns_source_sha(
     (spec / "status.json").write_text("{}")
     if source is not None:
         (spec / "context" / "source.json").write_text(json.dumps(source))
+        source_identity.record(spec, source)  # as ingest does (#1825)
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     assert tasks.get_task("048-feat")["source_sha"] == want

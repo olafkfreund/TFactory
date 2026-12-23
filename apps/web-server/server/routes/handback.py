@@ -18,16 +18,17 @@ fires on the running uvicorn event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException
-from fastapi import status as http_status
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, Header, HTTPException, status as http_status
+from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
 from ..rate_limit import FixedWindowLimiter
@@ -39,6 +40,7 @@ from .projects import load_projects
 # unbounded pipeline runs (#242). Generous — a healthy loop fires a handful of
 # times per task, bounded anyway by TFACTORY_HANDBACK_MAX_CYCLES.
 _RATE_LIMITER = FixedWindowLimiter(max_calls=10, window_seconds=60.0)
+_TASK_LOCKS: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
 # Make apps/backend importable for the loop guard + rerun core.
 _BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
@@ -70,6 +72,7 @@ class AIFactoryCompletePayload(BaseModel):
     spec_id: str | None = None
     status: str = "complete"  # "complete" | "failed"
     lane: str = "unit"
+    correction_message: str | None = Field(default=None, max_length=20000)
     head_sha: str | None = None
     source_branch: str | None = None
 
@@ -163,6 +166,42 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
         pass
 
 
+def _fix_fetch_auth(
+    resolved_id: str,
+) -> contextlib.AbstractContextManager[dict[str, str]]:
+    """Git auth for fetching a fix commit, built the way spec ingest builds it (#1797).
+
+    The pod token is offered only when the project's recorded ``clonedFrom`` is a
+    github.com URL AND the directory the fetch runs in is the folder the server
+    cloned that URL into. An admin can re-point a project's ``path`` and keep
+    ``clonedFrom``; that directory's origin was never set by the server.
+    """
+    from agents.handback.rerun import _project_root  # noqa: PLC0415 - backend path
+
+    from server.services.project_workspace_service import (  # noqa: PLC0415 - keeps handback's import light
+        pod_github_credential,
+        slug_from_git_url,
+        workspace_root,
+    )
+
+    from .specs import _pod_git_auth  # noqa: PLC0415 - specs pulls the DB layer
+
+    no_auth: contextlib.AbstractContextManager[dict[str, str]] = contextlib.nullcontext(
+        {}
+    )
+    git_url = (load_projects().get(resolved_id) or {}).get("clonedFrom")
+    if not isinstance(git_url, str) or pod_github_credential(git_url) is None:
+        return no_auth
+    base_clone = _project_root(resolved_id, _resolve_workspace_root())
+    try:
+        managed = workspace_root() / slug_from_git_url(git_url)
+        if base_clone is None or base_clone.resolve() != managed.resolve():
+            return no_auth
+    except (HTTPException, OSError):
+        return no_auth
+    return _pod_git_auth(git_url)
+
+
 async def _advance_worktree_for_fix(
     spec_dir: Path,
     resolved_id: str,
@@ -177,14 +216,18 @@ async def _advance_worktree_for_fix(
     else:
         from agents.handback.rerun import advance_to_fix  # noqa: PLC0415
 
-        reason = await asyncio.to_thread(
-            advance_to_fix,
-            spec_dir,
-            resolved_id,
-            payload.head_sha,
-            payload.source_branch,
-            root=_resolve_workspace_root(),
-        )
+        # The askpass helper must exist for the whole git run, so the ``with``
+        # encloses the await. The token stays in the git subprocess env.
+        with _fix_fetch_auth(resolved_id) as git_env:
+            reason = await asyncio.to_thread(
+                advance_to_fix,
+                spec_dir,
+                resolved_id,
+                payload.head_sha,
+                payload.source_branch,
+                root=_resolve_workspace_root(),
+                git_env=git_env,
+            )
     if reason:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
@@ -246,6 +289,44 @@ async def aifactory_complete(
             detail=f"unknown task {task_id}",
         )
 
+    # Let an in-flight scan finish under its lock even if the request is cancelled.
+    return await asyncio.shield(_complete_task(payload, task_id, resolved_id, spec_dir))
+
+
+def _require_task(spec_dir: Path) -> None:
+    """404 when a delete finished while this request waited for the lock."""
+    if not (spec_dir / "status.json").is_file():
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND, detail="task not found"
+        )
+
+
+async def _complete_task(
+    payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
+) -> dict[str, Any]:
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    async with _TASK_LOCKS.setdefault(spec_dir, asyncio.Lock()):
+        try:
+            with task_lock.writer_lock(spec_dir):
+                _require_task(spec_dir)
+                return await _complete_task_locked(
+                    payload, task_id, resolved_id, spec_dir
+                )
+        except task_lock.TaskBusyError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
+            ) from exc
+
+
+async def _complete_task_locked(
+    payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
+) -> dict[str, Any]:
+    from agents import source_identity  # noqa: PLC0415 - backend path
+    from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
+        check_correction,
+        resolve_base_sha,
+    )
     from agents.handback.loop import (
         decide_loop,
         failure_signature,
@@ -253,7 +334,40 @@ async def aifactory_complete(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import rerun_pipeline
+    from agents.handback.rerun import (
+        NoBaseCloneError,
+        _rerun_sut_dir,
+        planner_running,
+        rerun_pipeline,
+    )
+
+    def _refuse(exc: NoBaseCloneError) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "action": "checkout_failed",
+                "reason": exc.reason,
+                "task_id": task_id,
+            },
+        )
+
+    # Before every early return: a rewritten workspace gets no answer but 409.
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
+        ) from exc
+
+    status = _read_json(spec_dir / "status.json") or {}
+    # A stopped planner may still be unwinding (#1785): check before the
+    # correction moves the worktree.
+    if status.get("status") in _ACTIVE_STATUSES or planner_running(spec_dir):
+        return {
+            "action": "already_running",
+            "status": status.get("status"),
+            "task_id": task_id,
+        }
 
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
@@ -272,23 +386,51 @@ async def aifactory_complete(
         _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
 
-    # retest — guard against double-firing if a run is already in flight.
-    status = _read_json(spec_dir / "status.json") or {}
-    if status.get("status") in _ACTIVE_STATUSES:
+    baseline = resolve_base_sha(spec_dir)
+    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
+
+    try:
+        sut_dir = _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root())
+    except NoBaseCloneError as exc:
+        raise _refuse(exc) from exc
+    guard = await asyncio.to_thread(
+        check_correction,
+        spec_dir,
+        sut_dir,
+        payload.correction_message or "",
+        baseline,
+    )
+    if guard["status"] == "rejected":
+        # Git paths may contain bytes that cannot be returned as UTF-8 JSON.
+        undeclared = [
+            path.encode("utf-8", "backslashreplace").decode("utf-8")
+            for path in guard["undeclared"]
+        ]
+        reason = (
+            "correction changed tests without a 'Test changed:' line: "
+            + ", ".join(undeclared)
+        )
+        _mark_stuck(spec_dir, reason)
         return {
-            "action": "already_running",
-            "status": status.get("status"),
+            "action": "rejected",
+            "reason": reason,
+            "undeclared": undeclared,
             "task_id": task_id,
         }
-
-    await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
 
     record_cycle(
         spec_dir, cycle=cycle + 1, failure_signature=current, verdicts=verdicts
     )
-    result = rerun_pipeline(
-        resolved_id, spec_id, lane=payload.lane, root=_resolve_workspace_root()
-    )
+    try:
+        result = rerun_pipeline(
+            resolved_id,
+            spec_dir.name,
+            lane=payload.lane,
+            root=_resolve_workspace_root(),
+            locked=True,
+        )
+    except NoBaseCloneError as exc:  # registry changed since the guard
+        raise _refuse(exc) from exc
     return {
         "action": "retest",
         "reason": decision.reason,

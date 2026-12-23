@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from agents import source_identity
+
 # Single source of truth for the completion-envelope schema version (#360),
 # derived from the vendored JSON schema's ``$id`` so the Python literal and the
 # published contract can never silently drift. Imported at module scope (unlike
@@ -854,8 +856,12 @@ def _completion_evidence(status: dict[str, Any]) -> CompletionEvidence:
     }
 
 
-def _build_completion_envelope(
-    spec_dir: Path, status: dict, *, archived: bool = False
+def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the event
+    spec_dir: Path,
+    status: dict,
+    *,
+    archived: bool = False,
+    identity_spec_dir: Path | None = None,
 ) -> CompletionEnvelope:
     """Build the v1 normalized completion-event envelope (#198).
 
@@ -867,7 +873,7 @@ def _build_completion_envelope(
     from agents.completion_envelope import cloudevents_fields
     from usage import usage_block_from_status
 
-    source = _load_source_meta(spec_dir)
+    source = _load_source_meta(spec_dir, identity_spec_dir)
     status_value = status.get("status")
     issue_number = _correlation_issue_number(status, source)
     when = status.get("updated_at") or _now_iso()
@@ -885,6 +891,11 @@ def _build_completion_envelope(
     ceiling = None if archived else ceiling_exceeded(spec_dir)
     if ceiling:
         outcome, halt_reason = "failure", ceiling
+    # #1825: a rewritten workspace never reports success.
+    try:
+        source_identity.check(spec_dir, record_of=identity_spec_dir)
+    except source_identity.IdentityMismatchError:
+        outcome, halt_reason = "failure", "identity_mismatch"
 
     envelope: CompletionEnvelope = {
         # RFC-0001 core: the six required fields (Factory#4). `correlation_key`
@@ -995,9 +1006,16 @@ def _build_completion_envelope(
 
 
 def build_archived_completion(
-    spec_dir: Path, status: dict[str, Any], *, event_id: str, job_succeeded: bool
+    spec_dir: Path,
+    status: dict[str, Any],
+    *,
+    event_id: str,
+    job_succeeded: bool,
+    identity_spec_dir: Path | None = None,
 ) -> CompletionEnvelope | None:
-    payload = _build_completion_envelope(spec_dir, status, archived=True)
+    payload = _build_completion_envelope(
+        spec_dir, status, archived=True, identity_spec_dir=identity_spec_dir
+    )
     if not payload.get("correlation_key"):
         _triage_log.warning("completion event has no correlation key; not sent")
         return None
@@ -1455,6 +1473,7 @@ def _render_and_write_report(
     delivery_error: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
+    test_changes: Sequence[dict[str, Any]] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1489,6 +1508,7 @@ def _render_and_write_report(
         delivery_error=delivery_error,
         regenerated=regenerated,
         source_suites=source_suites,
+        test_changes=test_changes,
     )
     findings_dir = spec_dir / "findings"
     findings_dir.mkdir(parents=True, exist_ok=True)
@@ -1503,6 +1523,15 @@ def _render_and_write_report(
         if _claim:
             report_md = f"**Verification:** {_claim}\n\n{report_md}"
     except Exception:  # noqa: BLE001 - the claim header must never break the report
+        pass
+    # #1649: the CI-native lane's evidence leads the report. Best-effort.
+    try:
+        from agents.ci_native_lane import report_section  # noqa: PLC0415
+
+        _ci = report_section(spec_dir)
+        if _ci:
+            report_md = f"{_ci}\n\n{report_md}"
+    except Exception:  # noqa: BLE001, S110 - the lane section never breaks the report
         pass
     (findings_dir / "triage_report.md").write_text(report_md)
     return report, report_md
@@ -1618,6 +1647,11 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
     """
     if not (committed or flagged):
         return {"skipped": True, "reason": "no side-effect path"}
+    if source_meta.get("identity_missing"):
+        return {
+            "skipped": True,
+            "reason": "no ingest identity record; nothing is pushed",
+        }
 
     from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
@@ -1642,6 +1676,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
         commit_msg=(
             f"tfactory: add {len(committed)} accepted + {len(flagged)} flagged tests"
         ),
+        expected_origin=source_meta.get("origin"),
     )
     # push=True (#723): when git-write is live (TFACTORY_TRIAGER_GIT_WRITE=1) the
     # accepted tests are pushed to the PR branch, so they surface on the PR — a
@@ -1686,14 +1721,23 @@ def _run_pr_side_effect(project_dir, findings_dir, source_meta, report_md) -> di
             "provider": provider,
             "body_written_to": str(findings_dir / "pr_comment_body.md"),
         }
+    repo = source_identity.comment_repo(source_meta)
     if pr_number > 0 and report_md:
+        if source_meta.get("identity_missing") or not repo:
+            # Without -R, gh would take the repository from checkout config.
+            (findings_dir / "pr_comment_body.md").write_text(report_md)
+            return {
+                "skipped": True,
+                "reason": "no recorded repository (#1825); the report is on disk",
+                "body_written_to": str(findings_dir / "pr_comment_body.md"),
+            }
         from tools.pr_comment import PRCommentRequest, post_pr_comment
 
         request = PRCommentRequest(
             repo_dir=project_dir,
             pr_number=pr_number,
             body=report_md,
-            repo_slug=source_meta.get("repo_slug") or None,
+            repo_slug=repo,
         )
         pr_comment_result = post_pr_comment(request, dry_run=_pr_comment_dry_run())
         return {
@@ -1885,6 +1929,8 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
                   → triager_failed    (any hard error)
     """
     del verbose
+    if source_identity.halt(spec_dir, "triager"):
+        return False
     # git_writer commits the accepted tests back through ``project_dir``; if the
     # linked worktree's absolute gitdir pointer names another mount root, every
     # git command there fails (#868). Repair toward this process's view first.
@@ -1904,6 +1950,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             return False
         verdicts = verdicts_doc.get("verdicts") or []
         regenerated = _regenerated_entries(verdicts_doc)
+        raw_changes = verdicts_doc.get("test_changes")
+        test_changes = (
+            [t for t in raw_changes if isinstance(t, dict)]
+            if isinstance(raw_changes, list)
+            else []
+        )
         # RFC-0006 #75 VAL-3 lane + #650 dependency review (6th verdict
         # signal) — both best-effort side-effects recorded to findings/ before
         # the verification block / completion envelope are read.
@@ -1926,6 +1978,8 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
                 )
             ],
         )
+        # The steps above ran repository code, after the stage gate (#1825).
+        source_identity.check(spec_dir)
 
         if not (candidates or source_suites):
             # No verdicts at all — empty pass.
@@ -1960,6 +2014,9 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             project_dir, committed, flagged, source_meta
         )
         delivery_error = _delivery_error(git_result_summary)
+        # With no ingest record nothing was written, so nothing is "committed".
+        if committed and source_meta.get("identity_missing"):
+            delivery_error = git_result_summary["reason"]
         report, report_md = _render_and_write_report(
             spec_dir,
             mode,
@@ -1973,6 +2030,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             delivery_error=delivery_error,
             regenerated=regenerated,
             source_suites=source_suites,
+            test_changes=test_changes,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
@@ -2067,6 +2125,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         )
         return True
 
+    except source_identity.IdentityMismatchError as exc:
+        # Also a refused push target: no comment or status call follows.
+        _triage_log.error("triager stopped: %s", exc)
+        source_identity.fail(spec_dir, "triager", exc.fields)
+        return False
+
     except Exception as exc:
         _triage_log.error("triager failed: %s\n%s", exc, traceback.format_exc())
         _write_status_patch(
@@ -2119,15 +2183,9 @@ def _run_dependency_review_side_effect(spec_dir: Path, project_dir: Path) -> Non
         _triage_log.debug("triager: dependency review failed (degraded)", exc_info=True)
 
 
-def _load_source_meta(spec_dir: Path) -> dict:
-    """Load context/source.json. Returns {} on absence or parse failure."""
-    p = spec_dir / "context" / "source.json"
-    if not p.exists():
-        return {}
-    try:
-        return json.loads(p.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {}
+def _load_source_meta(spec_dir: Path, record_of: Path | None = None) -> dict:
+    """context/source.json with identity from the ingest record (#1825)."""
+    return source_identity.load(spec_dir, record_of)
 
 
 def _write_empty_report(

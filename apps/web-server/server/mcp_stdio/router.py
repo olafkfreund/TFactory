@@ -44,7 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.database.engine import get_db
 from server.error_ref import client_error
 from server.routes import specs as specs_routes, tfactory_tasks as tfactory_tasks_routes
-from server.routes._specpath import safe_component
+from server.routes._specpath import allowed_project_path, safe_component
 from server.routes.project_authz import (
     creator_org,
     require_project_role,
@@ -270,6 +270,10 @@ async def proxy_add_project(
     project = ProjectCreate(**body)
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
+        if not project.gitUrl:
+            project = project.model_copy(
+                update={"path": allowed_project_path(project.path or "")}
+            )
         target = (
             workspace_root() / slug_from_git_url(project.gitUrl)
             if project.gitUrl
@@ -418,9 +422,7 @@ async def proxy_get_spec_task(
         live = None
     if live is not None:
         status_doc["lane_progress"] = live
-    source_doc = (
-        tfactory_tasks_routes._read_json(spec_dir / "context" / "source.json") or {}
-    )
+    source_doc = importlib.import_module("agents.source_identity").load(spec_dir)
     result: dict[str, Any] = {
         "task_id": status_doc.get("task_id") or spec_id,
         "project_id": resolved_id,
@@ -528,7 +530,8 @@ async def proxy_stop_task(
 ):
     from ..routes.execution import stop_task
 
-    result = await stop_task(task_id)
+    request.state.user = acw_principal(key)  # a bare id resolves against it
+    result = await stop_task(task_id, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_STOP,

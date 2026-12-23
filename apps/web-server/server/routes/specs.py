@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import re
+from collections.abc import Iterator
+from itertools import count
+from pathlib import Path
 from typing import Any
 
+from agents import task_lock
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
@@ -30,7 +33,9 @@ from server.database.models import OrgMember
 from server.error_ref import InputRejectedError, client_error
 from server.services.project_workspace_service import (
     GitOperationError,
+    _bound_prompt_host,
     _git_askpass_env,
+    pod_github_credential,
 )
 
 from ._specpath import safe_component
@@ -38,7 +43,9 @@ from ._tenancy import resolve_tenant
 from .project_authz import (
     check_project_access,
     creator_org,
+    is_id_shaped,
     is_service_principal,
+    project_matches,
     require_project_role,
     resolve_project_id,
 )
@@ -237,10 +244,9 @@ async def _clone_and_register_project(  # noqa: PLR0913
     """Clone ``git_url`` (at ``branch``) into the TFactory workspace and register it.
 
     Returns ``(project_data, project_id)``. Reuses the same clone service
-    ``/api/projects`` uses. Private repos authenticate via ``GITHUB_TOKEN`` when set.
+    ``/api/projects`` uses. Private github.com repos use the pod ``GITHUB_TOKEN`` (#1778).
     Idempotent: an existing registration of the cloned path is reused.
     """
-    import os
     from datetime import datetime
     from pathlib import Path
     from uuid import uuid4
@@ -251,7 +257,15 @@ async def _clone_and_register_project(  # noqa: PLR0913
         workspace_root,
     )
 
-    from .projects import load_projects, save_projects
+    from .projects import (
+        NAME_HOLDS_ID,
+        alias_slugs,
+        holds_id,
+        load_projects,
+        registry_lock,
+        save_projects,
+        slug_key,
+    )
 
     candidate = (workspace_root() / slug_from_git_url(git_url)).resolve()
     for pdata in load_projects().values():
@@ -263,40 +277,57 @@ async def _clone_and_register_project(  # noqa: PLR0913
                 or owned in candidate.parents
             ) and (
                 candidate != owned
+                # An unknown id must not land in the project now at this path.
+                or (alias and is_id_shaped(alias))
                 or (not service_access and pdata.get("org_id") != org_id)
             ):
                 raise HTTPException(404, "Project not found")
 
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    credential = ("x-access-token", token) if token else None
     cloned = await clone_or_update(
-        git_url=git_url, branch=branch, credential=credential
+        git_url=git_url, branch=branch, credential=pod_github_credential(git_url)
     )
     path = str(Path(cloned).resolve())
 
-    projects = load_projects()
-    for pid, pdata in projects.items():
-        if pdata.get("path") == path:
-            if not service_access and pdata.get("org_id") != org_id:
-                raise HTTPException(404, "Project not found")
-            return pdata, pid  # already registered (e.g. a re-handoff)
-    now = datetime.now().isoformat()
-    pid = str(uuid4())
-    pdata: dict = {
-        "path": path,
-        "name": name,
-        "aliases": [alias] if alias else [],
-        "created_at": now,
-        "updated_at": now,
-        "clonedFrom": git_url,
-    }
-    if org_id:
-        pdata["org_id"] = org_id
-    if branch:
-        pdata["clonedBranch"] = branch
-    projects[pid] = pdata
-    save_projects(projects)
-    return pdata, pid
+    with registry_lock:
+        projects = load_projects()
+        for pid, pdata in projects.items():
+            if pdata.get("path") == path:
+                if not service_access and pdata.get("org_id") != org_id:
+                    raise HTTPException(404, "Project not found")
+                return pdata, pid  # already registered (e.g. a re-handoff)
+        if holds_id(name):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NAME_HOLDS_ID)
+        old_names = alias_slugs(projects)
+        # Every id, current name and old name already in use.
+        taken = old_names | {
+            slug_key(x)
+            for k, v in projects.items()
+            for x in (k, v.get("name") or Path(v.get("path") or "").name)
+        }
+        if slug_key(name) in old_names:
+            # A fork of a renamed project: suffix rather than refuse the handover.
+            name = next(
+                c for n in count(2) if slug_key(c := f"{name}-{n}") not in taken
+            )
+        if alias and (holds_id(alias) or slug_key(alias) in taken):
+            alias = None
+        now = datetime.now().isoformat()
+        pid = str(uuid4())
+        pdata: dict = {
+            "path": path,
+            "name": name,
+            "aliases": [alias] if alias else [],
+            "created_at": now,
+            "updated_at": now,
+            "clonedFrom": git_url,
+        }
+        if org_id:
+            pdata["org_id"] = org_id
+        if branch:
+            pdata["clonedBranch"] = branch
+        projects[pid] = pdata
+        save_projects(projects)
+        return pdata, pid
 
 
 def _existing_project_dir(configured: str | None) -> str | None:
@@ -337,7 +368,6 @@ async def _ensure_project_clone(
 
     Returns the resolved (possibly re-created) project path.
     """
-    import os
     from pathlib import Path
 
     from ..services.project_workspace_service import clone_or_update
@@ -360,10 +390,8 @@ async def _ensure_project_clone(
         )
 
     branch = entry.get("clonedBranch") or source_branch
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    credential = ("x-access-token", token) if token else None
     cloned = await clone_or_update(
-        git_url=git_url, branch=branch, credential=credential
+        git_url=git_url, branch=branch, credential=pod_github_credential(git_url)
     )
     path = str(Path(cloned).resolve())
 
@@ -414,13 +442,22 @@ async def _clone_named_repo(git_url: str) -> str:
         clone_or_update,
     )
 
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     cloned = await clone_or_update(
         git_url=git_url,
         branch=None,
-        credential=("x-access-token", token) if token else None,
+        credential=pod_github_credential(git_url),
     )
     return str(cloned.resolve())
+
+
+def _pod_git_auth(
+    git_url: str | None,
+) -> contextlib.AbstractContextManager[dict[str, str]]:
+    url = git_url or ""
+    cred = pod_github_credential(url)
+    if cred is None:
+        return contextlib.nullcontext({})
+    return _git_askpass_env(*cred, host=_bound_prompt_host(url, cred[0]))
 
 
 @router.post(
@@ -446,6 +483,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     principal = getattr(request.state, "user", None) if request is not None else None
     db_session = db if isinstance(db, AsyncSession) else None
     projects = load_projects()  # {id: project_data}
+    # Shared by several projects: refuse before any clone or registration.
+    if len(project_matches(req.project_id, projects)) > 1:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Project not found")
     resolved_id = resolve_project_id(req.project_id) or req.project_id
     entry = projects.get(resolved_id)
     if entry is not None and request is not None:
@@ -548,14 +588,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     # Only a checkout whose origin we just set from the validated URL may get the
     # token: a registered project's own directory has an origin we did not check.
     cluster_clone = bool(repo_slug or self_registered)
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     # The per-spec fetch runs after clone_or_update dropped its askpass helper;
     # give it the same credential, via env only (never argv or git config).
-    git_auth: contextlib.AbstractContextManager[dict[str, str]] = (
-        _git_askpass_env("x-access-token", token)
-        if cluster_clone and token
-        else contextlib.nullcontext({})
-    )
+    git_auth = _pod_git_auth(git_url) if cluster_clone else contextlib.nullcontext({})
 
     # Both ids become path segments under workspaces/<project_id>/specs/<spec_id>
     # inside create_spec_ingest_workspace; they originate from the request body,
@@ -585,6 +620,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 correlation_key=req.correlation_key,
                 git_env=git_env,
             )
+    except task_lock.TaskBusyError as exc:
+        # Its message holds the caller's spec id and no server path.
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except FileExistsError as exc:
         # The message names spec_dir's server-side path -- redact rather than
         # mark: unlike VisualBaselineError/provider_runtime's KeyError above,
@@ -621,11 +659,35 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     }
 
 
+async def _bound_repo(resolved_id: str) -> str | None:
+    """The GitHub repository the project is registered with, if it has one."""
+    import asyncio  # noqa: PLC0415
+
+    from .github import _get_repo_full_name  # noqa: PLC0415
+    from .projects import load_projects  # noqa: PLC0415
+
+    entry = load_projects().get(resolved_id)
+    bound_repo = _github_slug(entry.get("clonedFrom")) if entry else None
+    if not bound_repo and entry and entry.get("path"):
+        bound_repo = await asyncio.to_thread(_get_repo_full_name, entry["path"])
+    return bound_repo
+
+
+@contextlib.contextmanager
+def _writing(spec_dir: Path) -> Iterator[None]:
+    """The task's writer lock, answering 409 when it cannot be taken."""
+    try:
+        with task_lock.writer_lock(spec_dir):
+            yield
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+
+
 @router.post(
     "/{project_id}/{spec_id}/pr",
     summary="Attach the opened PR to an ingested spec so the verdict posts back",
 )
-async def attach_pr(
+async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     project_id: str,
     spec_id: str,
     req: PrAttachRequest,
@@ -640,7 +702,9 @@ async def attach_pr(
     """
     import json
 
+    from agents import source_identity  # noqa: PLC0415 - like its neighbours
     from agents.tools_pkg.tools.task_control import _spec_dir
+    from repo_ref import is_github  # noqa: PLC0415 - like its neighbours
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -668,24 +732,46 @@ async def attach_pr(
             detail=f"no ingested spec {spec_id!r} for project {project_id!r}",
         )
 
-    source = json.loads(source_path.read_text())
-    repo_slug = req.repo_slug or source.get("repo_slug")
-    if repo_slug and request is not None:
-        import asyncio  # noqa: PLC0415
-
-        from .github import _get_repo_full_name  # noqa: PLC0415
-        from .projects import load_projects  # noqa: PLC0415
-
-        entry = load_projects().get(resolved_id)
-        bound_repo = _github_slug(entry.get("clonedFrom")) if entry else None
-        if not bound_repo and entry and entry.get("path"):
-            bound_repo = await asyncio.to_thread(_get_repo_full_name, entry["path"])
-        if (bound_repo or "").lower() != str(repo_slug).lower():
+    # May run `gh`, so asked before the lock is taken.
+    bound_repo = await _bound_repo(resolved_id) if request is not None else None
+    with _writing(spec_dir):
+        if not source_path.exists():  # deleted meanwhile
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                detail=f"no ingested spec {spec_id!r} for project {project_id!r}",
+            )
+        try:
+            source_identity.check(spec_dir)
+        except source_identity.IdentityMismatchError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+        source = source_identity.load(spec_dir)
+        recorded = str(source.get("repo_slug") or "")
+        # The recorded slug, else the repository `origin` names: the project's
+        # registration can change after ingest, so it alone cannot fill an empty slug.
+        # A record with neither refuses the fill; only a task with no record skips this.
+        if (
+            req.repo_slug
+            and not source.get("identity_missing")
+            and (source_identity.comment_repo(source) or "").lower()
+            != req.repo_slug.lower()
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
+            )
+        repo_slug = req.repo_slug or recorded
+        if (
+            repo_slug
+            and request is not None
+            and (bound_repo or "").lower() != str(repo_slug).lower()
+        ):
             raise HTTPException(404, "Project not found")
-    source["pr_number"] = req.pr_number
-    if req.repo_slug:
-        source["repo_slug"] = req.repo_slug
-    source_path.write_text(json.dumps(source, indent=2))
+        fill = {"repo_slug": req.repo_slug} if req.repo_slug and not recorded else {}
+        try:
+            source_identity.update(spec_dir, fill, {"pr_number": req.pr_number})
+        except source_identity.IdentityMismatchError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+    # The request's repo, else the recorded one; never one only the file names.
+    target = req.repo_slug or source_identity.comment_repo(source)
 
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
@@ -695,7 +781,12 @@ async def attach_pr(
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
         body_path = spec_dir / "findings" / "pr_comment_body.md"
-        if st.get("status") in {"triaged", "triaged_empty"} and body_path.exists():
+        if (
+            st.get("status") in {"triaged", "triaged_empty"}
+            and body_path.exists()
+            and target
+            and is_github(source.get("provider"))
+        ):
             from agents.triager import _pr_comment_dry_run
             from tools.pr_comment import PRCommentRequest, post_pr_comment
 
@@ -704,7 +795,7 @@ async def attach_pr(
                     repo_dir=spec_dir,
                     pr_number=req.pr_number,
                     body=body_path.read_text(),
-                    repo_slug=req.repo_slug or None,
+                    repo_slug=target,
                 ),
                 dry_run=_pr_comment_dry_run(),
             )
