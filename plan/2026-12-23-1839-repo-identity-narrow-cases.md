@@ -138,6 +138,19 @@ again after a revert.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_source_identity_narrow.py` on the old code → 27 failed, 16 passed
+- 1: `pytest tests/test_source_identity_narrow.py tests/test_source_identity.py` → 150 passed
+- 1: `git ls-remote '[git@h.x:2222]:g/p'` with a fake ssh → git connects to port 2222, so the refusal is right
+- 2 red: the Kubernetes test, in the run on the old code above → failed
+- 2: `pytest tests/test_source_identity_narrow.py tests/test_verify_dispatch.py` → passed
+- 3 red: the two merge-order tests, in the run on the old code above → failed with 400 and 404
+- 3: `pytest tests/test_source_identity_narrow.py tests/test_tfactory_routes_tasks.py` → passed
+- 4: CHANGELOG.md
+- O1: `pytest tests/test_source_identity_narrow.py -k test_origin_forms` → passed
+- O2: `pytest tests/test_source_identity_narrow.py -k test_origin_forms` → passed
+- O3: `pytest tests/test_source_identity_narrow.py` → 43 passed
+- O4: `pytest tests/test_source_identity_narrow.py` → 43 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
