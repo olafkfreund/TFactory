@@ -38,6 +38,7 @@ _KEYS = (
 )
 _AI = "aifactory."
 _AI_KEYS = ("project_id", "spec_id", "task_id", "api_url")
+_GITHUB_ORIGIN_RE = re.compile(r"github\.com/([^/]+/[^/]+)")
 _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
 # ``[user@]host:path``, as git reads it: a colon before the first slash, and
 # the first colon ends the host, so a user part cannot hold one.
@@ -181,6 +182,18 @@ def comment_repo(source: dict[str, Any]) -> str | None:
     if not origin or origin.startswith("/"):
         return None
     return origin.removeprefix("github.com/")
+
+
+def event_repo(source: dict[str, Any]) -> str | None:
+    """The ``repo`` of a completion event and a task list row (#1828).
+
+    Only the recorded checkout ``origin``, when it is a GitHub ``owner/name``.
+    Never what the ingest caller named: CFactory decides who sees the task
+    from this value.
+    """
+    origin = source.get("origin")
+    match = _GITHUB_ORIGIN_RE.fullmatch(origin) if isinstance(origin, str) else None
+    return match[1] if match else None
 
 
 def _identity_of(source: dict[str, Any]) -> dict[str, Any]:

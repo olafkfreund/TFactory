@@ -24,6 +24,12 @@ Merged to `dev` since 0.14.8.
 
 ### Added
 
+- `GET /api/tfactory/tasks` rows carry `repo`, the same value as the task's
+  completion event: the GitHub `owner/name` of the origin TFactory recorded from
+  the checkout. It is `null` in every other case (no origin, local path, other
+  host). The event no longer repeats the `repo` the ingest caller named, and a
+  `git_url` that was never cloned is no longer recorded as the origin (#1828).
+
 - Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates the sandbox (Jobs lane) credentials by policy; the same policy limits broker credentials in agent environments, which get none while the lane is on and no policy grant is known; with the flag off the triage report ignores earlier CI records (Part of #1649, #1826)
 
 ### Fixed
