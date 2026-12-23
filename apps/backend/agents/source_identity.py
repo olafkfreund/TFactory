@@ -9,6 +9,7 @@ no identity is used at all.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -41,6 +42,14 @@ _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
 # ``[user@]host:path``, as git reads it: a colon before the first slash, and
 # the first colon ends the host, so a user part cannot hold one.
 _SCP_RE = re.compile(r"^(?:[^/@:]*@)?([^/:@]{2,}):(.*)$")
+# The transports whose host and path say what git opens; ``file`` is apart.
+_TRANSPORTS = ("https", "http", "ssh", "git", "git+ssh", "ssh+git")
+# ``name::address`` hands the address to a remote helper.
+_HELPER_RE = re.compile(r"^[^/:\[]+::")
+# A bracket before the first colon and slash.
+_BRACKETED_RE = re.compile(r"^[^/:]*[\[\]][^/]*:")
+# ``[user@][ipv6]:path``. Any other bracketed host is ambiguous, so refused.
+_SCP6_RE = re.compile(r"^(?:[^/@:\[\]]*@)?\[([0-9A-Fa-f:.]+)\]:(.*)$")
 
 
 class IdentityMismatchError(Exception):
@@ -61,6 +70,16 @@ def record_path(spec_dir: Path | str) -> Path:
     return path.parents[3] / "identity" / parts[-3] / f"{path.name}.json"
 
 
+def _ipv6_scp(text: str) -> tuple[str, str]:
+    """Host and path of ``[user@][ipv6]:path``; two empty strings if it is not one."""
+    match = _SCP6_RE.match(text)
+    try:
+        ipaddress.IPv6Address(match.group(1) if match else "")
+    except ValueError:
+        match = None
+    return (f"[{match.group(1).lower()}]", match.group(2)) if match else ("", "")
+
+
 def normalize_remote(url: str | None) -> str | None:
     """``host/path`` of a git URL: no user info, scheme or ``.git``.
 
@@ -71,10 +90,9 @@ def normalize_remote(url: str | None) -> str | None:
     """
     text = url or ""
     # Surrounding whitespace can be part of the path git opens: refuse, never trim.
-    if not text or text != text.strip():
+    if not text or text != text.strip() or _HELPER_RE.match(text):
         return None
     scheme, sep, rest = text.partition("://")
-    scheme = scheme.lower()
     if sep and scheme == "file":
         # As git does: percent-decode everything, then the path starts at the
         # first "/" ("#" and "?" belong to it) and any host is ignored.
@@ -93,13 +111,18 @@ def normalize_remote(url: str | None) -> str | None:
             return None
         # Only for http(s) does git leave the URL alone. Elsewhere it decodes
         # "%", in the host and the path, and keeps "?" and "#" in the path.
-        if scheme not in ("http", "https") and (
-            "%" in text or "?" in text or "#" in text
-        ):
+        lossy = scheme not in ("http", "https") and re.search("[%?#]", text)
+        # Exact case, as git matches it: "SSH://" runs a helper named SSH.
+        # Without a host, git reads one from "https:///host/path".
+        if lossy or scheme not in _TRANSPORTS or not parts.hostname:
             return None
-        host, path = (parts.hostname or "").lower(), parts.path
+        host, path = parts.hostname.lower(), parts.path
+        # IPv6: without brackets a port reads as address.
+        host = f"[{host}]" if ":" in host else host
         if host and port and port != _DEFAULT_PORTS.get(scheme):
             host = f"{host}:{port}"
+    elif _BRACKETED_RE.match(text):
+        host, path = _ipv6_scp(text)
     elif match := _SCP_RE.match(text):
         host, path = match.group(1).lower(), match.group(2)
     else:

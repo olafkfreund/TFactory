@@ -1177,6 +1177,13 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     if spec_dir is None:
         raise HTTPException(status_code=404, detail=f"spec not found: {spec_id}")
 
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+
     verdicts_doc = _read_json(spec_dir / "findings" / "verdicts.json")
     if not verdicts_doc:
         raise HTTPException(
@@ -1189,12 +1196,6 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     if not selected:
         raise HTTPException(status_code=400, detail="no accepted tests to merge")
 
-    from agents import source_identity  # noqa: PLC0415 - backend path
-
-    try:
-        source_identity.check(spec_dir)
-    except source_identity.IdentityMismatchError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail) from exc
     source = source_identity.load(spec_dir)
     branch = (body.target_branch or source.get("branch") or "").strip()
     if not branch:
