@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1850
 intent: intent/2026-12-23-1850-verify-job-name-clash.md
 ---
