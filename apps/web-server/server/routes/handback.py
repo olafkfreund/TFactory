@@ -335,13 +335,13 @@ async def _complete_task_locked(
         record_cycle,
     )
     from agents.handback.rerun import (
-        NoBaseCloneError,
+        RerunRefusedError,
         _rerun_sut_dir,
         planner_running,
         rerun_pipeline,
     )
 
-    def _refuse(exc: NoBaseCloneError) -> HTTPException:
+    def _refuse(exc: RerunRefusedError) -> HTTPException:
         return HTTPException(
             status_code=409,
             detail={
@@ -391,7 +391,7 @@ async def _complete_task_locked(
 
     try:
         sut_dir = _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root())
-    except NoBaseCloneError as exc:
+    except RerunRefusedError as exc:
         raise _refuse(exc) from exc
     guard = await asyncio.to_thread(
         check_correction,
@@ -429,7 +429,7 @@ async def _complete_task_locked(
             root=_resolve_workspace_root(),
             locked=True,
         )
-    except NoBaseCloneError as exc:  # registry changed since the guard
+    except RerunRefusedError as exc:  # registry changed since the guard
         raise _refuse(exc) from exc
     return {
         "action": "retest",

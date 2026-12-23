@@ -56,6 +56,7 @@ if not SDK_INSTALLED:
         allow_module_level=True,
     )
 
+from agents import source_identity  # noqa: E402
 from agents.tools_pkg.tools.task_control import create_task_control_tools  # noqa: E402
 
 
@@ -868,6 +869,41 @@ async def test_task_rerun_refused_without_a_base_clone(
 
     assert res.get("isError") is True
     assert f"no base clone for project '{DEMO}'" in _content(res)
+    assert (spec / "status.json").read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_task_rerun_refused_without_a_source_revision(
+    tools: dict,
+    workspace: Path,
+    aifactory_root: Path,
+    make_git_repo,
+) -> None:
+    """The caller gets the reason, and nothing is written (#1849)."""
+    _scaffold_aifactory_spec(aifactory_root, DEMO, "001")
+    repo = make_git_repo("f")
+    await tools["project_create"]({"id": DEMO, "name": "Demo", "root_path": repo})
+    await tools["task_create_and_run"](
+        {
+            "project_id": DEMO,
+            "spec_id": "001",
+            "branch": "f",
+            "base_ref": "main",
+            "confirm": True,
+        }
+    )
+    spec = workspace / "workspaces" / DEMO / "specs" / "001"
+    (spec / "context" / "aifactory_spec.md").unlink()  # read-only after ingest
+    (spec / "context" / "aifactory_spec.md").write_text(
+        "## Acceptance Criteria\n\n- `pytest tests/test_x.py` passes.\n"
+    )
+    source_identity.record_path(spec).unlink()
+    before = (spec / "status.json").read_bytes()
+
+    res = await tools["task_rerun"]({"task_id": "001", "lane": "functional"})
+
+    assert res.get("isError") is True
+    assert "create a new task from the same spec" in _content(res)
     assert (spec / "status.json").read_bytes() == before
 
 
