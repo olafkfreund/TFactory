@@ -168,6 +168,21 @@ def read_marker(spec_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def holds(spec_dir: Path) -> bool:
+    """Whether this project holds the task: its folder, or an unfinished
+    creation, during which the folder can be absent (#1844)."""
+    for _ in range(2):  # an ingest can finish, or recover and restart, in between
+        if spec_dir.is_dir():
+            return True
+        try:
+            marker = read_marker(spec_dir)
+            if marker is not None and marker["done"] is not True:
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return True  # an unreadable marker: refuse rather than guess
+    return spec_dir.is_dir()
+
+
 def _aside_of(spec_dir: Path, marker: dict[str, Any]) -> Path | None:
     name = marker["aside"]
     return spec_dir.parent.parent / ".replaced" / name if name else None
