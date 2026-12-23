@@ -130,6 +130,10 @@ Response `action` is one of:
 - `passed` — no failing tests remain.
 - `already_running` — a run is already in flight (idempotent; no double-fire).
 
+The endpoint answers **409** with `detail.action` = `verify_job_running` while the
+verify Job of the earlier run has not ended, or its state cannot be read. Nothing
+is changed and no cycle is counted; send the same request again later.
+
 The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.

@@ -15,10 +15,12 @@ avoids a circular import with ``task_control`` (which calls into here).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -252,6 +254,45 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     return None
 
 
+_JOB_PROBE_SECONDS = 10
+_JOB_UNFINISHED = (
+    "the earlier run's verify Job has not ended, or its state cannot be read; "
+    "nothing was changed, try again when it has ended"
+)
+
+
+class VerifyJobUnfinishedError(RerunRefusedError):
+    """An earlier attempt's verify Job can still write to this task (#1853)."""
+
+    def __init__(self) -> None:
+        super().__init__(_JOB_UNFINISHED)
+
+
+async def refuse_while_verify_job_runs(spec_dir: Path) -> None:
+    """Raise unless the task's last verify Job has ended. Every rerun entry calls
+    this under the task lock and before its first write; a dispatch holds that
+    lock, so no new Job can start before the rerun is done. A probe that fails or
+    times out refuses."""
+    from agents import verify_dispatch as vd  # noqa: PLC0415 - heavy
+
+    try:
+        ref = vd._read_spec_worker_ref(spec_dir / vd.SPEC_WORKER_REF_FILE)
+        if not ref or ref.get("kind") != "k8s-job" or not ref.get("job_name"):
+            return
+        async with asyncio.timeout(_JOB_PROBE_SECONDS):
+            exists, active, _ = await vd._probe_job(
+                ref.get("namespace") or "factory", ref["job_name"]
+            )
+    except (OSError, ValueError, TimeoutError) as exc:
+        raise VerifyJobUnfinishedError from exc
+    # A create with no answer yet may still land (the reconciler waits it out too).
+    pending = ref.get("create_pending_until")
+    if active or (
+        not exists and isinstance(pending, (int, float)) and time.time() < pending
+    ):
+        raise VerifyJobUnfinishedError
+
+
 class PlannerBusyError(RuntimeError):
     """A stopped planner of this spec has not ended yet (#1785)."""
 
@@ -371,6 +412,7 @@ def rerun_pipeline(
                 "stopped_at", None
             )  # a rerun attempt is not a stopped one (#1785)
             status.pop("stop_state", None)
+            status.pop("verify_pending", None)  # it belongs to one hand-off (#1857)
             status["updated_at"] = _now_iso()
             write_json_atomic(status_file, status)
 

@@ -58,6 +58,7 @@ from agents.source_suite import (
 from agents.workspace_status import (
     TERMINAL_STATUSES,
     now_iso,
+    patch_status_if,
     read_status,
     write_status_patch,
 )
@@ -492,7 +493,15 @@ async def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
     with the live one). One flag, both modes — and both callers, since
     ``planner._advance_to_evaluator`` delegates here.
     """
-    if os.environ.get("TFACTORY_AUTO_EVALUATE", "1") == "0":
+    enabled = os.environ.get("TFACTORY_AUTO_EVALUATE", "1") != "0"
+    # #1857: ``generated`` alone does not say that a verify is about to start.
+    patch_status_if(
+        spec_dir,
+        "gen_functional",
+        lambda status: status.get("status") == "generated",
+        verify_pending=enabled,
+    )
+    if not enabled:
         _gen_log.info(
             "auto-evaluate disabled (TFACTORY_AUTO_EVALUATE=0); not advancing to verify"
         )
