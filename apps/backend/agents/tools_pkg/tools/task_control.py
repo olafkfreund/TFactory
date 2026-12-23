@@ -1071,6 +1071,18 @@ def _recover(
     task_lock.abandon(spec_dir)
 
 
+def restore_interrupted(spec_dir: Path) -> None:
+    """Put back what a killed creation set aside, so that a delete can remove it
+    (#1861). Called under the task lock."""
+    # The registration follows the folder back, or a delete that dies after
+    # this leaves the old attempt for a prune to drop.
+    if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)) and not (
+        _keep_registration(spec_dir)
+        and task_lock.release_worktree(spec_dir / ".worktree")
+    ):
+        raise task_lock.unlockable(spec_dir.name)
+
+
 def _announces_failure(
     create: Callable[..., dict[str, Any]],
 ) -> Callable[..., dict[str, Any]]:
