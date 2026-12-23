@@ -940,3 +940,20 @@ def test_rerun_of_an_interrupted_creation_is_refused(tmp_path: Path) -> None:
     with pytest.raises(task_lock.TaskBusyError, match="was interrupted"):
         rerun_pipeline("proj", "spec1", root=tmp_path)
     assert (sd / "status.json").read_bytes() == before
+
+
+def test_record_is_back_before_the_folder(tmp_path: Path) -> None:
+    """A folder is never back beside the record of the failed attempt (#1845)."""
+    kw, _ = _stopped_git(tmp_path)
+    _kill_at(tmp_path, _at_recorded, lambda: _ingest(tmp_path, **kw))
+    spec_dir = _spec_dir(tmp_path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "replace", mock.Mock(side_effect=OSError("read-only")))
+        with pytest.raises(OSError, match="read-only"):
+            task_lock.undo(spec_dir)
+    assert not spec_dir.exists()
+    assert _aside(tmp_path)
+
+    assert task_lock.undo(spec_dir)
+    assert spec_dir.exists()
