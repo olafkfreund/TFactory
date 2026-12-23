@@ -116,7 +116,11 @@ def client() -> Iterator[TestClient]:
     app.include_router(tasks_worktree.router, prefix="/api/tasks")
     app.include_router(execution.router, prefix="/api/tasks")
     app.include_router(tfactory_tasks.router, prefix="/api/tfactory/tasks")
-    app.dependency_overrides[get_db] = lambda: SimpleNamespace()
+
+    def no_db() -> SimpleNamespace:
+        return SimpleNamespace()
+
+    app.dependency_overrides[get_db] = no_db
     with TestClient(app) as test_client:
         yield test_client
 
@@ -275,12 +279,14 @@ def test_an_id_that_names_the_project_works(replaced: Path, client: TestClient) 
     assert client.get("/api/tasks/proj:spec1/status").json()["phase"] is None
     hit, _ = task_control._locate_local({"task_id": "spec1", "project_id": "other"})
     assert hit == ("other", "spec1")
-    assert client.delete("/api/tasks/other:spec1").status_code == 204
+    deleted = client.delete("/api/tasks/other:spec1")
+    assert deleted.status_code == 204
     assert not _dir(replaced, "other").exists()
 
 
 def test_a_bare_id_with_one_holder_works(root: Path, client: TestClient) -> None:
-    assert client.delete("/api/tasks/proj:spec1").status_code == 204
+    deleted = client.delete("/api/tasks/proj:spec1")
+    assert deleted.status_code == 204
     assert client.get("/api/tasks/spec1/status").json()["phase"] == "stopped"
     assert _SECRET in client.get("/api/tfactory/tasks/spec1/triage-report.md").text
     assert task_control._locate_local({"task_id": "spec1"})[0] == ("other", "spec1")
