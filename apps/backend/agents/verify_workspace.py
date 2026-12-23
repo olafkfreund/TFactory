@@ -479,6 +479,16 @@ def _leave_one_announcer(src: Path, stage_completion: object) -> None:
         write_json_atomic(src / "status.json", doc)
 
 
+def _rerun_count(spec_dir: Path) -> int:
+    return int(_read_json(spec_dir / "status.json").get("rerun_count") or 0)
+
+
+def _superseded(spec_dir: Path, src: Path) -> str | None:
+    """Why ``src`` is stale: a rerun was accepted since it was packed (#1853)."""
+    newer = _rerun_count(spec_dir) > _rerun_count(src)
+    return "superseded by a rerun" if newer else None
+
+
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
@@ -549,6 +559,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
             with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
+                reason = _superseded(spec_dir, src) or reason
                 if reason is not None:
                     _log.warning(
                         "[verify-workspace] cannot restore job_id=%s: %s",
