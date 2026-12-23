@@ -397,10 +397,8 @@ def relay_once(
             entry.next_attempt_at = _iso(
                 now + timedelta(seconds=backoff_seconds(entry.attempts))
             )
-            try:
+            with suppress(OSError):
                 _atomic_write(path, entry.to_dict())
-            except OSError:
-                pass
             stats.failed += 1
 
     if stats.delivered or stats.failed or stats.dead_lettered:
