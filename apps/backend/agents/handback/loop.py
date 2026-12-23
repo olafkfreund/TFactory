@@ -100,7 +100,7 @@ def has_verdicts(verdicts: Any) -> bool:
     )
 
 
-def judged_this_run(status: dict) -> bool:
+def judged_this_run(status: dict[str, Any]) -> bool:
     """True when the run got as far as the Triager, so the verdicts are its own.
 
     An allow-list (#1866): any other status (``generated_empty``, ``stalled``,
