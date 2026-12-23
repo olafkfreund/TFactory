@@ -36,7 +36,7 @@ def _write_contract(spec_dir: Path, contract: dict) -> None:
 
 @pytest.mark.parametrize("fault", ["import", "dispatch", "store"])
 @pytest.mark.parametrize("mode", ["kubejob", "inpod"])
-def test_unexpected_dispatch_error_never_verifies_in_container(
+async def test_unexpected_dispatch_error_never_verifies_in_container(
     tmp_path, monkeypatch, fault, mode
 ):
     """#1850: in kubejob mode the task fails, with one completion event."""
@@ -61,7 +61,7 @@ def test_unexpected_dispatch_error_never_verifies_in_container(
         lambda _spec_dir, status: sends.append(status["phase"]),
     )
 
-    gf._advance_to_evaluator(spec, tmp_path)
+    await gf._advance_to_evaluator(spec, tmp_path)
 
     status = json.loads((spec / "status.json").read_text())
     if mode == "kubejob":

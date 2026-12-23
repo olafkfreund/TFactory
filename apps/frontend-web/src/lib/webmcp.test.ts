@@ -99,4 +99,24 @@ describe('registerWebmcpTools — enabled', () => {
     await mergeTool.execute({ spec_id: 's1' });
     expect(api.mergeAcceptedTests).toHaveBeenCalledWith('s1', { dry_run: true }); // dry-run default
   });
+
+  it('passes project_id on, and only when it is given', async () => {
+    vi.stubEnv('VITE_WEBMCP_TOOLS', 'true');
+    const registerTool = installModelContext();
+    registerWebmcpTools();
+    const tools = registerTool.mock.calls.map((c) => c[0]);
+
+    for (const [name, call, body] of [
+      ['tfactory_get_task', api.getTaskDetail, []],
+      ['tfactory_get_triage_report', api.getTriageReportJson, []],
+      ['tfactory_merge_tests', api.mergeAcceptedTests, [{ dry_run: true }]],
+      ['tfactory_dismiss_run', api.dismissRun, []],
+    ] as const) {
+      const tool = tools.find((t) => t.name === name);
+      await tool.execute({ spec_id: 's1', project_id: 'p1' });
+      expect(call).toHaveBeenLastCalledWith('s1', ...body, { projectId: 'p1' });
+      await tool.execute({ spec_id: 's1' });
+      expect(call).toHaveBeenLastCalledWith('s1', ...body);
+    }
+  });
 });

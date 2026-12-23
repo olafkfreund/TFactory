@@ -28,15 +28,16 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from agents.liveness import StallVerdict, check_and_mark
 from agents.workspace_status import (
     INLINE_STATUSES,
     INSTANCE_ID,
     mark_instance_registered,
-    notify_terminal,
-    now_iso,
+    patch_status_if,
 )
 
 __all__ = [
@@ -172,6 +173,10 @@ def purge_old_instances(
     return removed
 
 
+def _still_owned(prior: str, owner: str | None, status: dict[str, Any]) -> bool:
+    return status.get("status") == prior and status.get("owner_instance") == owner
+
+
 def drain_own_inline_stages(  # noqa: PLR0913 - sleep/monotonic are test seams
     root: Path | None = None,
     *,
@@ -203,33 +208,19 @@ def drain_own_inline_stages(  # noqa: PLR0913 - sleep/monotonic are test seams
             remaining = deadline - monotonic()
             if remaining <= 0:
                 for spec_dir, prior in active:
-                    status_path = spec_dir / "status.json"
-                    try:
-                        status = json.loads(status_path.read_text())
-                    except (json.JSONDecodeError, OSError):
-                        continue
-                    if (
-                        not isinstance(status, dict)
-                        or status.get("status") != prior
-                        or status.get("owner_instance") != instance_id
-                    ):
-                        continue
-                    status.update(
+                    if patch_status_if(
+                        spec_dir,
+                        "liveness",
+                        partial(_still_owned, prior, instance_id),
                         status="failed",
                         orphaned_from=prior,
                         phase="control_plane_restart",
                         failed_reason=(
-                            f"shut down mid-{prior}; the in-process stage did not finish "
-                            "within the grace period (#1599)"
+                            f"shut down mid-{prior}; the in-process stage did not "
+                            "finish within the grace period (#1599)"
                         ),
-                        updated_at=now_iso(),
-                    )
-                    try:
-                        status_path.write_text(json.dumps(status, indent=2))
-                    except OSError:
-                        continue
-                    notify_terminal(spec_dir)
-                    failed.append(spec_dir)
+                    ):
+                        failed.append(spec_dir)
                 break
             sleep(min(poll, remaining))
     finally:
@@ -347,7 +338,7 @@ def job_active_probe(spec_dir: Path) -> Callable[[], bool] | None:
     return _active
 
 
-def reconcile_inline_orphans(  # noqa: PLR0912 - owner/legacy/CAS branches
+def reconcile_inline_orphans(
     workspace_root: Path | None = None,
     *,
     now: datetime | None = None,
@@ -372,7 +363,6 @@ def reconcile_inline_orphans(  # noqa: PLR0912 - owner/legacy/CAS branches
     """
     root = workspace_root or default_workspace_root()
     when = now or datetime.now(UTC)
-    when_iso = now.isoformat(timespec="seconds") if now is not None else now_iso()
     reconciled: list[tuple[Path, str]] = []
     for spec_dir in iter_spec_dirs(root):
         status_path = spec_dir / "status.json"
@@ -404,30 +394,19 @@ def reconcile_inline_orphans(  # noqa: PLR0912 - owner/legacy/CAS branches
                 # unreadable updated_at: fall through and treat the stage as stale
                 pass
         # A stage may have changed owner while the heartbeat was checked.
-        try:
-            current = json.loads(status_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            continue
-        if (
-            not isinstance(current, dict)
-            or current.get("status") != prior
-            or current.get("owner_instance") != owner
+        if patch_status_if(
+            spec_dir,
+            "liveness",
+            partial(_still_owned, prior, owner),
+            status="failed",
+            orphaned_from=prior,
+            phase="control_plane_restart",
+            failed_reason=(
+                f"control plane restarted mid-{prior}; the in-process stage had "
+                "no Job to reconcile (#774)"
+            ),
         ):
-            continue
-        current["status"] = "failed"
-        current["orphaned_from"] = prior
-        current["phase"] = "control_plane_restart"
-        current["failed_reason"] = (
-            f"control plane restarted mid-{prior}; the in-process stage had no "
-            "Job to reconcile (#774)"
-        )
-        current["updated_at"] = when_iso
-        try:
-            status_path.write_text(json.dumps(current, indent=2))
-        except OSError:
-            continue
-        notify_terminal(spec_dir)
-        reconciled.append((spec_dir, str(prior)))
+            reconciled.append((spec_dir, str(prior)))
     return reconciled
 
 

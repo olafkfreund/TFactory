@@ -259,6 +259,8 @@ def _find_tasks(
         return []
     found = []
     allowed = {project["id"] for project in _visible_local_projects(root)}
+    if task_id in ("", "..") or Path(task_id).name != task_id:  # one component
+        return []
     for project_dir in sorted(workspaces_root.iterdir()):
         if (
             not project_dir.is_dir()
@@ -266,7 +268,7 @@ def _find_tasks(
             or (project_id and project_dir.name != project_id)
         ):
             continue
-        if (project_dir / "specs" / task_id).is_dir():
+        if task_lock.holds(project_dir / "specs" / task_id):
             found.append((project_dir.name, task_id))
     return found
 
@@ -344,17 +346,24 @@ async def _remote_locate(
         project_id, task_id = task_id.split(":", 1)
     if project_id:
         return (project_id, task_id), None
-    rows = (await _api("GET", "/api/spec-tasks")).get("tasks", [])
-    hits = [r for r in rows if task_id in (r.get("spec_id"), r.get("task_id"))]
+    res = await _api("GET", "/api/spec-tasks", params={"task_id": task_id})
+    hits = {
+        str(r.get("project_id"))
+        for r in res.get("tasks", [])
+        if task_id in (r.get("spec_id"), r.get("task_id"))
+    }
     if not hits:
         return None, f"unknown task_id: {task_id!r}"
+    # A project whose folder is being replaced has no row (#1844). It makes the id
+    # ambiguous; alone it is no match, as the row may be hidden from this tenant.
+    hits |= set(res.get("holders") or [])
     if len(hits) > 1:
-        ids = ", ".join(sorted({str(r.get("project_id")) for r in hits}))
+        ids = ", ".join(sorted(hits))
         return None, (
             f"task_id {task_id!r} exists in several projects ({ids}); "
             "pass project_id to pick one"
         )
-    return (hits[0]["project_id"], task_id), None
+    return (hits.pop(), task_id), None
 
 
 async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str, Any]:
@@ -902,35 +911,6 @@ def _handoff_key(contract: object) -> str | None:
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
-def _restore_spec_worktree(
-    spec_dir: Path, base_clone: Path, spec_id: str, git_env: dict[str, str] | None
-) -> None:
-    """Check a given-back attempt's worktree out on its own commit again (#1785).
-
-    The failed attempt's checkout prunes the old worktree's git registration and
-    takes its name, so the moved-back tree no longer answers for its commit."""
-    if why := source_identity.refusal(spec_dir):
-        logging.getLogger(__name__).warning(
-            "stopped attempt %r not restored to its commit: %s", spec_id, why
-        )
-        return
-    old = source_identity.load(spec_dir)
-    ref = old.get("source_ref")
-    if ref and old.get("worktree") and old.get("source_sha"):
-        warning, _ = _add_spec_worktree(
-            base_clone,
-            spec_dir / ".worktree",
-            ref,
-            spec_id,
-            sha=old["source_sha"],
-            git_env=git_env,
-        )
-        if warning:
-            logging.getLogger(__name__).warning(
-                "stopped attempt %r not restored to its commit: %s", spec_id, warning
-            )
-
-
 def _git_worktree(cwd: Path, *args: str) -> bool:
     """``git -C <cwd> worktree <args>``, best effort: True when it succeeded."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1082,11 +1062,33 @@ def _recover(
     ):
         _worktree_has_content(old / ".worktree.next")
     if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)):
-        _keep_registration(spec_dir)
+        if not (
+            _keep_registration(spec_dir)
+            and task_lock.release_worktree(spec_dir / ".worktree")
+        ):
+            raise task_lock.unlockable(spec_dir.name)
         _check_out_missing_worktree(spec_dir, base_clone, git_env)
     task_lock.abandon(spec_dir)
 
 
+def _announces_failure(
+    create: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Announce a failed ingest once the task lock is released (#1846)."""
+
+    @functools.wraps(create)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = create(*args, **kwargs)
+        if result["status"] == "failed":
+            from agents.workspace_status import notify_terminal  # noqa: PLC0415
+
+            notify_terminal(Path(result["spec_dir"]))
+        return result
+
+    return wrapper
+
+
+@_announces_failure
 @task_lock.holds_task_lock(_spec_dir)
 def create_spec_ingest_workspace(
     *,
@@ -1240,7 +1242,6 @@ def create_spec_ingest_workspace(
 
         aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
         old_record = aside.with_name(f"{aside.name}.identity.json")
-        record_moved = False
         aside.parent.mkdir(exist_ok=True)
     base_clone = Path(project_root).expanduser().resolve()
     task_lock.start(spec_dir, aside if replace_stopped else None)
@@ -1411,7 +1412,6 @@ def create_spec_ingest_workspace(
                 record_file = source_identity.record_path(spec_dir)
                 with contextlib.suppress(FileNotFoundError):
                     record_file.rename(old_record)
-                record_moved = True
             source_identity.record(
                 spec_dir, source, clone_url or source_identity.origin_url(base_clone)
             )
@@ -1460,39 +1460,24 @@ def create_spec_ingest_workspace(
             status["source_checkout_error"] = checkout_failed_reason
             status["verify"] = "not_run"
             status["failure_kind"] = "environment"
+        from agents.workspace_status import owe_completion  # noqa: PLC0415
+
+        owe_completion(status, None)
         write_json_atomic(_status_file(project_id, spec_id, root), status)
     except BaseException:
         # A failed write gives the stopped attempt back, so it can be retried.
         if replace_stopped:
-            shutil.rmtree(spec_dir, ignore_errors=True)
-            if record_moved:
-                # A rename, so a full disk cannot stop it. If it fails, the old
-                # attempt stays aside: here it would have the wrong record.
-                try:
-                    if old_record.exists():
-                        old_record.replace(record_file)
-                    else:
-                        record_file.unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).exception(
-                        "stopped attempt %r not given back; it is in %s", spec_id, aside
-                    )
-                    raise
-            _before_restore(spec_dir, aside)
-            _move_attempt(aside, spec_dir)
-            _restore_spec_worktree(
-                spec_dir, Path(project_root).expanduser(), spec_id, git_env
-            )
-            task_lock.abandon(spec_dir)
+            try:
+                _recover(spec_dir, project_root, git_env)
+            except Exception:
+                # The marker stays: the next ingest repeats the recovery.
+                logging.getLogger(__name__).exception(
+                    "stopped attempt %r not given back; it is in %s", spec_id, aside
+                )
         raise
     task_lock.finish(spec_dir)
     if replace_stopped:
         _git_worktree(base_clone, "prune")  # the discarded attempt's registration
-
-    if checkout_failed_reason:
-        from agents.workspace_status import notify_terminal  # noqa: PLC0415
-
-        notify_terminal(spec_dir)
 
     planner_scheduled = False
     planner_reason = (

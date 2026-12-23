@@ -10,7 +10,10 @@ Main entry point for the web server that provides:
 import asyncio
 import contextlib
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -333,11 +336,22 @@ async def lifespan(app: FastAPI):
     # keeps running meanwhile. Leftovers are failed with an accurate reason.
     try:
         _add_backend_to_path()
+        from agents.gen_functional import DISPATCHING  # noqa: PLC0415
         from agents.liveness_sweep import drain_own_inline_stages  # noqa: PLC0415
 
-        left = await asyncio.to_thread(
-            drain_own_inline_stages, timeout=settings.SHUTDOWN_DRAIN_SECONDS
-        )
+        deadline = time.monotonic() + settings.SHUTDOWN_DRAIN_SECONDS
+        with ThreadPoolExecutor(1) as own:  # dispatches can fill the shared one
+            left = await asyncio.get_running_loop().run_in_executor(
+                own,
+                partial(
+                    drain_own_inline_stages, timeout=settings.SHUTDOWN_DRAIN_SECONDS
+                ),
+            )
+        if DISPATCHING:  # after the stages: one of them may have started it
+            await asyncio.wait(
+                [work for _, work in DISPATCHING.values()],
+                timeout=max(0, deadline - time.monotonic()),
+            )
         if left:
             logger.warning(
                 "#1599 shutdown: failed %d inline stage(s) still running: %s",

@@ -241,3 +241,38 @@ async def test_local_duplicate_ids_require_project_and_single_hit_still_works(
     (tmp_path / "workspaces/p1/specs/same/findings").rmdir()
     (tmp_path / "workspaces/p1/specs/same").rmdir()
     assert _body(await tools["task_status"]({"task_id": "same"}))["project_id"] == "p2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("holders", "expected"),
+    [(["p1", "p2"], None), (["p1"], ("p1", "same")), (None, ("p1", "same"))],
+)
+async def test_locate_counts_holders_without_a_row(monkeypatch, holders, expected):
+    """#1844; an older server sends no ``holders``."""
+    sent = []
+
+    async def api(_method, path, **kwargs):
+        if path == "/api/projects":
+            return [{"id": "p1"}]
+        sent.append(kwargs.get("params"))
+        row = {"project_id": "p1", "spec_id": "same", "task_id": "same"}
+        return {"tasks": [row]} | ({"holders": holders} if holders else {})
+
+    monkeypatch.setattr(task_control, "_api", api)
+    hit, error = await task_control._remote_locate({"task_id": "same"})
+    assert hit == expected
+    assert (error is None) == (expected is not None)
+    assert sent == [{"task_id": "same"}]
+
+
+@pytest.mark.asyncio
+async def test_a_holder_without_any_row_is_no_match(monkeypatch):
+    """#1844: the row may be hidden from this tenant, so its data is not read."""
+
+    async def api(_method, path, **_kwargs):
+        return [{"id": "p1"}] if path == "/api/projects" else {"holders": ["p1"]}
+
+    monkeypatch.setattr(task_control, "_api", api)
+    hit, error = await task_control._remote_locate({"task_id": "same"})
+    assert hit is None and "unknown task_id" in error

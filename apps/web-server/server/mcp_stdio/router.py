@@ -368,11 +368,12 @@ async def proxy_ingest_spec(
 
 
 @router.get("/spec-tasks")
-async def proxy_list_spec_tasks(
+async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
     key: _ReadKey,
     db: _Db,
     project_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    task_id: str | None = Query(default=None),
     x_tenant_id: _Tenant = None,
 ) -> dict[str, Any]:
     resolved_id = None
@@ -389,7 +390,20 @@ async def proxy_list_spec_tasks(
         and (resolved_id is None or row["project_id"] == resolved_id)
         and (status is None or row["status"] == status)
     ]
-    return {"tasks": rows, "count": len(rows)}
+    result: dict[str, Any] = {"tasks": rows, "count": len(rows)}
+    if task_id is not None:
+        from agents import task_lock  # noqa: PLC0415 - backend path
+
+        root = tfactory_tasks_routes._resolve_workspace_root() / "workspaces"
+        result["holders"] = [
+            pid
+            for pid in sorted(allowed)
+            if resolved_id in (None, pid)
+            and task_lock.holds(
+                root / safe_component(pid) / "specs" / safe_component(task_id)
+            )
+        ]
+    return result
 
 
 @router.get("/spec-tasks/{project_id}/{spec_id}")

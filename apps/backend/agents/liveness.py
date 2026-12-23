@@ -79,10 +79,6 @@ def _deadline_seconds() -> float:
         return float(DEFAULT_DEADLINE_SECONDS)
 
 
-def _now_iso(now: datetime) -> str:
-    return now.astimezone(UTC).isoformat(timespec="seconds")
-
-
 def _parse_iso(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -184,7 +180,7 @@ def evaluate_liveness(
     return StallVerdict(False, st, phase, idle, f"active '{st}' idle {idle:.0f}s")
 
 
-def mark_stalled(spec_dir: Path, verdict: StallVerdict, *, now: datetime) -> bool:
+def mark_stalled(spec_dir: Path, verdict: StallVerdict) -> bool:
     """Flip a stalled task out of its active status (best-effort). Returns success.
 
     Re-reads ``status.json`` and only flips if it is *still* in an active
@@ -201,51 +197,44 @@ def mark_stalled(spec_dir: Path, verdict: StallVerdict, *, now: datetime) -> boo
     """
     if not verdict.stalled:
         return False
-    status_path = spec_dir / "status.json"
+    from agents.workspace_status import patch_status_if  # noqa: PLC0415
+
     try:
-        status = json.loads(status_path.read_text()) if status_path.exists() else {}
+        status = json.loads((spec_dir / "status.json").read_text())
     except (json.JSONDecodeError, OSError):
         return False
-    if not isinstance(status, dict) or status.get("status") not in ACTIVE_STATUSES:
+    if not isinstance(status, dict):
+        return False
+    prior = status.get("status")
+    if prior not in ACTIVE_STATUSES:
         # The stage advanced since the verdict was computed — leave it alone.
         return False
 
-    prior = status.get("status")
     idle = round(verdict.idle_seconds or 0.0)
     if prior in _INLINE_STALL_STATUSES:
-        status["status"] = "failed"
-        status["failed_from"] = prior
-        status["phase"] = "watchdog_failed_inline"
-        status["failed_reason"] = (
-            f"control-plane {prior} stage went idle {idle}s past the deadline; the "
-            "in-process session is gone with no Job to reconcile (#774)"
-        )
+        fields: dict[str, object] = {
+            "status": "failed",
+            "failed_from": prior,
+            "phase": "watchdog_failed_inline",
+            "failed_reason": (
+                f"control-plane {prior} stage went idle {idle}s past the deadline; "
+                "the in-process session is gone with no Job to reconcile (#774)"
+            ),
+        }
     else:
-        status["status"] = "stalled"
-        status["stalled_from"] = prior
-        status["phase"] = "watchdog_stalled"
-    status["stall_idle_seconds"] = idle
-    status["updated_at"] = _now_iso(now)
-    try:
-        status_path.write_text(json.dumps(status, indent=2))
-    except OSError:
-        return False
-
-    # Surface immediately to any #95 watcher (best-effort; never raises).
-    try:
-        from agents.stage_events import emit_stage_event
-
-        emit_stage_event(
-            spec_dir, status, stage=_STATUS_TO_STAGE.get(prior or "", "unknown")
-        )
-    except Exception:
-        pass
-    if prior in _INLINE_STALL_STATUSES:
-        # Terminal `failed` written outside write_status_patch: notify CFactory (#1366).
-        from agents.workspace_status import notify_terminal  # noqa: PLC0415
-
-        notify_terminal(spec_dir)
-    return True
+        fields = {
+            "status": "stalled",
+            "stalled_from": prior,
+            "phase": "watchdog_stalled",
+        }
+    # Locked and atomic; also emits the #95 event and announces `failed` (#1846).
+    return patch_status_if(
+        spec_dir,
+        _STATUS_TO_STAGE.get(prior, "unknown"),
+        lambda current: current.get("status") == prior,
+        stall_idle_seconds=idle,
+        **fields,
+    )
 
 
 def check_and_mark(
@@ -265,5 +254,5 @@ def check_and_mark(
         spec_dir, now=when, deadline_seconds=deadline_seconds, job_active=job_active
     )
     if verdict.stalled:
-        mark_stalled(spec_dir, verdict, now=when)
+        mark_stalled(spec_dir, verdict)
     return verdict
