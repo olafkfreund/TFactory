@@ -156,6 +156,9 @@ carry `rerun_count` are ignored by the old code.
 
 ## Deviations
 
+- Step 2: the archive check is a small helper, `_superseded`. Inline it added one
+  branch too many for the lint ratchet. Same behaviour.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_rerun_old_verify_job.py` on the old code → 14 failed
@@ -172,3 +175,4 @@ carry `rerun_count` are ignored by the old code.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 a ref without create_pending_until must not raise => fixed (178e21c7)
 - agy-plan r1 F2 a damaged worker ref blocks reruns, and the limits do not say so => fixed (178e21c7)
+- agy-diff r1: 0 findings
