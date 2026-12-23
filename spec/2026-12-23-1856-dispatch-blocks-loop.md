@@ -34,7 +34,9 @@ Paths are under `apps/backend/agents/`.
 4. **Stop is refused.** `planner.stop_planner` first looks in `DISPATCHING`. If
    the task is there it returns `"dispatching"`, cancels nothing and writes
    nothing. The stop route answers 409 "The verify Job is being started; it
-   cannot be stopped". This holds for both flows.
+   cannot be stopped". This holds for both flows. It looks again after waiting
+   for a cancelled planner: an agent session can swallow the cancel and go on to
+   dispatch.
 5. **Rerun is refused** by the task lock, a kernel `flock`. Web rerun, handback,
    the MCP tool, ingest replacement and delete already take it and report busy.
 6. Lock busy at the start (for example a workspace restore): retry each second
@@ -57,6 +59,7 @@ No Job is deleted. No setting, table or dependency is added.
 | Stop before the dispatch starts, planner flow | stopped; no dispatch | existing `_stop_accepted` |
 | Stop during the dispatch, either flow | 409, the Job is created | `DISPATCHING` |
 | Stop while waiting for the lock | 409 | `DISPATCHING` |
+| Planner ignores the cancel and dispatches | 409 | second look, step 4 |
 | Stop after the dispatch | "not running", as today | none |
 | Rerun or handback during the dispatch | refused busy; caller retries | task lock |
 | Rerun just before the lock is free | dispatch sees it and does nothing | recheck in step 6 |
@@ -96,7 +99,7 @@ on an error (same `except` path), and each failure has one writer of `failed`.
 
 About 60 lines in 5 files, plus tests. Tried in a throwaway copy without steps 6,
 7 and 8: longest pause of the loop 0.02 s with a 1.5 s dispatch; stop refused and
-rerun busy in both flows; 273 tests in the six affected files passed after 11
+rerun busy in both flows; 273 tests in the six affected files passed after 13
 calls or fakes were updated, assertions unchanged.
 
 ## Verification
@@ -108,7 +111,8 @@ Each test fails on today's code.
   (guard). Stop during it, both flows: 409, status unchanged.
 - O3: `rerun_pipeline` and the web route during a dispatch are refused busy, and
   one Job is created.
-- O4: the stop answer during a dispatch is never "stopped" or "stopping".
+- O4: the stop answer during a dispatch is never "stopped" or "stopping", also
+  when the planner swallows the cancel first.
 - O5: a review write overlapping the "evaluating" mark keeps `evaluating`.
 - O6: existing #1850 tests pass; giving up on the lock sends one completion event
   and starts no in-pod verify.
