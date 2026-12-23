@@ -116,7 +116,7 @@ describe('registerWebmcpTools — enabled', () => {
       await tool.execute({ spec_id: 's1', project_id: 'p1' });
       expect(call).toHaveBeenLastCalledWith('s1', ...body, { projectId: 'p1' });
       await tool.execute({ spec_id: 's1' });
-      expect(call).toHaveBeenLastCalledWith('s1', ...body, undefined);
+      expect(call).toHaveBeenLastCalledWith('s1', ...body);
     }
   });
 });

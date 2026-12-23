@@ -152,7 +152,8 @@ None yet.
 - 1: `pytest tests/test_bare_task_id.py tests/test_mcp_cluster_mode.py` → 22 and 8 passed
 - 1: `pytest tests/test_mcp_stdio_spec_tasks.py -k holders` → 1 passed
 - 1 red: `the same two files on the code before the change` → 20 failed and 2 passed (the O3 and O4 guards); 3 failed
-- 2: `vitest run src/lib/webmcp.test.ts` → passed
+- 2: `vitest run src/lib/webmcp.test.ts` → 5 passed; type check clean
+- 2 red: `the same file with the webmcp.ts before the change` → 1 failed, 4 passed
 - O1: `pytest tests/test_bare_task_id.py -k "action or local_mcp or delete or stop"` → passed
 - O2: `pytest tests/test_bare_task_id.py -k "read or log or status"` → passed
 - O3: `pytest tests/test_bare_task_id.py -k names_the_project` → passed
