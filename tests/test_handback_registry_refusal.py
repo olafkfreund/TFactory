@@ -17,7 +17,6 @@ from server.routes import handback as hb  # noqa: E402
 from server.routes import projects as projects_routes  # noqa: E402
 
 from tests.test_handback_project_root import (  # noqa: E402
-    _seed,
     _snapshot,
     _write_registry,
 )
@@ -72,6 +71,15 @@ async def test_handback_is_refused_409_and_writes_nothing(
     assert exc.value.detail["task_id"] == "demo:001-login"
     assert "no base clone for project 'demo'" in exc.value.detail["reason"]
     assert _snapshot(sd) == before
+
+
+async def test_a_bad_entry_does_not_refuse_the_projects_beside_it(
+    tmp_path: Path,
+) -> None:
+    _seed_route_task(tmp_path, failures=())
+    (tmp_path / "projects.json").write_text('{"x": null, "demo": {"name": "demo"}}')
+
+    assert (await _call())["action"] == "passed"
 
 
 @pytest.mark.parametrize("case", ("listed", "unlisted"))
