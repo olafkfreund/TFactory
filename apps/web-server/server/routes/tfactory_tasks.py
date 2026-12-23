@@ -1299,7 +1299,7 @@ async def _rerun_route(
     spec_dir = _spec_dir_or_404(spec_id, visible)
     from agents import task_lock  # noqa: PLC0415
     from agents.handback.rerun import (  # noqa: PLC0415
-        NoBaseCloneError,
+        RerunRefusedError,
         planner_running,
         rerun_pipeline,
     )
@@ -1355,7 +1355,7 @@ async def _rerun_route(
                         root=_resolve_workspace_root(),
                         locked=True,
                     )
-                except NoBaseCloneError as exc:
+                except RerunRefusedError as exc:
                     raise HTTPException(409, exc.reason) from exc
     except task_lock.TaskBusyError as exc:
         raise HTTPException(409, exc.detail) from exc
