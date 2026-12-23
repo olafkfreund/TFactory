@@ -10,6 +10,7 @@ files:
   - apps/web-server/server/routes/handback.py
   - apps/backend/agents/tools_pkg/tools/task_control.py
   - tests/test_handback_registry_refusal.py
+  - tests/test_task_tools_registry_refusal.py
   - guides/aifactory-handback.md
   - CHANGELOG.md
   - plan/2026-12-23-1837-registry-refusal.md
@@ -92,6 +93,8 @@ first read, so no change for that here.
    - `apps/web-server/server/routes/handback.py`, `aifactory_complete`: as in Design.
    - `apps/backend/agents/tools_pkg/tools/task_control.py`, `_locate_local`:
      wrap `_find_tasks` in `try/except ProjectsFileError`.
+   - `tests/test_task_tools_registry_refusal.py` (new): the MCP tools, without
+     web-server imports, so a backend-only test run keeps them.
    - `tests/test_handback_registry_refusal.py` (new): the real registry readers,
      nothing about the registry patched.
    - `guides/aifactory-handback.md`, section D: one paragraph on the 409 and 404.
@@ -108,7 +111,7 @@ first read, so no change for that here.
 
 ## Tests
 
-`HOME=$(mktemp -d) pytest tests/test_handback_registry_refusal.py tests/test_handback_*.py tests/test_mcp_task_control.py tests/test_mcp_projects_shape.py tests/test_bare_task_id.py`
+`HOME=$(mktemp -d) pytest tests/test_handback_registry_refusal.py tests/test_task_tools_registry_refusal.py tests/test_handback_*.py tests/test_mcp_task_control.py tests/test_mcp_projects_shape.py tests/test_bare_task_id.py`
 
 Expected: all pass. Tried in a copy of `dev`: the new file gives 20 failed, 2
 passed on the old code; the whole command gives 289 passed, 1 skipped with the fix.
