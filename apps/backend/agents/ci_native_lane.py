@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import yaml  # type: ignore[import-untyped]
-from agents import safe_xml
+from agents import safe_xml, source_identity
 from core.file_utils import write_json_atomic
 from repo_ref import is_github
 
@@ -153,8 +153,8 @@ def _eligible_source(spec_dir: Path) -> tuple[str, str] | None:
     """``(repo_slug, source_sha)`` when the lane applies to this spec."""
     if not _flag_on():
         return None
-    source = json.loads((spec_dir / "context" / "source.json").read_text("utf-8"))
-    if not isinstance(source, dict) or not is_github(source.get("provider")):
+    source = source_identity.load(spec_dir)
+    if source.get("identity_missing") or not is_github(source.get("provider")):
         return None
     slug, sha = source.get("repo_slug"), source.get("source_sha")
     if not isinstance(slug, str) or not isinstance(sha, str):

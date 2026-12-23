@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from agents import source_identity
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -125,7 +126,7 @@ def env(tmp_path, monkeypatch):
 
     calls: list[str] = []
 
-    async def _stop_task(task_id: str):
+    async def _stop_task(task_id: str, request: object = None):
         calls.append(task_id)
         return {"stopped": task_id}
 
@@ -767,6 +768,7 @@ def test_pr_attachment_checks_stored_repository_without_slug(
     source = tmp_path / "workspaces" / "p1" / "specs" / "s1" / "context" / "source.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"repo_slug":"b/hidden"}')
+    source_identity.record(source.parent.parent, {"repo_slug": "b/hidden"})
     env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
     response = env.client.post("/api/specs/p1/s1/pr", json={"pr_number": 1})
     assert (response.status_code, response.json()) == (

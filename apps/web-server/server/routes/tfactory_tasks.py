@@ -157,6 +157,13 @@ async def _authorize_spec_request(
 # ─── Helpers ────────────────────────────────────────────────────────────
 
 
+def _load_identity(spec_dir: Path) -> dict[str, Any]:
+    """source.json with identity from the ingest record, never the file (#1825)."""
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    return source_identity.load(spec_dir)
+
+
 def _read_json(path: Path) -> dict | None:
     """Best-effort JSON read. None on missing / parse failure."""
     if not path.exists():
@@ -230,7 +237,7 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
     # RFC-0001 correlation: surface the upstream GitHub issue (captured into
     # source.json at ingest) so the cockpit threads this test task with its
     # PFactory plan + AIFactory build.
-    source_doc = _read_json(spec_dir / "context" / "source.json") or {}
+    source_doc = _load_identity(spec_dir)
     aifactory_src = (
         source_doc.get("aifactory") if isinstance(source_doc, dict) else None
     )
@@ -418,7 +425,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
         live = None
     if live is not None:
         status_doc["lane_progress"] = live
-    source_doc = _read_json(spec_dir / "context" / "source.json") or {}
+    source_doc = _load_identity(spec_dir)
     project_id = spec_dir.parent.parent.name
     return {
         "task_id": status_doc.get("task_id") or spec_id,
@@ -1137,7 +1144,7 @@ def _verify_merge_destination(repo_dir: Path, project_id: str) -> None:
         raise HTTPException(404, "Project not found")
 
 
-def merge_accepted_tests(  # noqa: PLR0912
+def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     spec_id: str, body: MergeRequest, visible: set[str] | None = None
 ) -> dict[str, Any]:
     """Commit the accepted (and optionally flagged) tests to the feature
@@ -1160,7 +1167,13 @@ def merge_accepted_tests(  # noqa: PLR0912
     if not selected:
         raise HTTPException(status_code=400, detail="no accepted tests to merge")
 
-    source = _read_json(spec_dir / "context" / "source.json") or {}
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    source = source_identity.load(spec_dir)
     branch = (body.target_branch or source.get("branch") or "").strip()
     if not branch:
         raise HTTPException(
@@ -1247,17 +1260,26 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
     spec_dir = _find_spec_dir(_resolve_workspace_root(), spec_id, visible)
     if spec_dir is None:
         raise HTTPException(status_code=404, detail=f"spec not found: {spec_id}")
-    status_path = spec_dir / "status.json"
-    doc = _read_json(status_path) or {}
-    doc["dismissed"] = True
-    doc["dismissed_at"] = datetime.utcnow().isoformat() + "Z"
+    from agents import task_lock  # noqa: PLC0415 - backend path
+    from core.file_utils import write_json_atomic  # noqa: PLC0415 - backend path
+
     try:
-        status_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=client_error(logger, "could not write status.json", exc),
-        ) from exc
+        with task_lock.writer_lock(spec_dir):
+            status_path = spec_dir / "status.json"
+            if not status_path.is_file():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
+            doc = _read_json(status_path) or {}
+            doc["dismissed"] = True
+            doc["dismissed_at"] = datetime.utcnow().isoformat() + "Z"
+            try:
+                write_json_atomic(status_path, doc)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=client_error(logger, "could not write status.json", exc),
+                ) from exc
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(409, exc.detail) from exc
     return {"ok": True, "dismissed": True, "dismissed_at": doc["dismissed_at"]}
 
 
@@ -1275,52 +1297,68 @@ async def _rerun_route(
 ) -> dict[str, Any]:
     visible = await _authorize_spec_request(request, spec_id, "member", project_id)
     spec_dir = _spec_dir_or_404(spec_id, visible)
+    from agents import task_lock  # noqa: PLC0415
     from agents.handback.rerun import (  # noqa: PLC0415
-        NoBaseCloneError,
+        RerunRefusedError,
+        planner_running,
         rerun_pipeline,
     )
 
     # Lock the check and the status reset as one operation across workers.
-    with (spec_dir / "status.json.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        current = _read_json(spec_dir / "status.json") or {}
-        run_status = current.get("status")
-        active = {
-            "pending",
-            "planning",
-            "planned",
-            "generating",
-            "generated",
-            "executing",
-            "evaluating",
-            "evaluated",
-            "triaging",
-            "running",
-            "in_progress",
-        }
-        terminal = isinstance(run_status, str) and (
-            run_status.endswith("_failed")
-            or run_status
-            in {
-                "failed",
-                "stuck",
-                "stalled",
-                "replan_needed",
-                "completed",
-                "done",
-                "dismissed",
-            }
-        )
-        if (isinstance(run_status, str) and run_status in active) or not (
-            terminal or (current.get("dismissed") and isinstance(run_status, str))
-        ):
-            raise HTTPException(409, "Task is already active")
-        try:
-            return rerun_pipeline(
-                spec_dir.parent.parent.name, spec_id, root=_resolve_workspace_root()
-            )
-        except NoBaseCloneError as exc:
-            raise HTTPException(409, exc.reason) from exc
+    try:
+        with task_lock.writer_lock(spec_dir):
+            if not spec_dir.is_dir():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
+            with (spec_dir / "status.json.lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                current = _read_json(spec_dir / "status.json") or {}
+                run_status = current.get("status")
+                active = {
+                    "pending",
+                    "planning",
+                    "planned",
+                    "generating",
+                    "generated",
+                    "executing",
+                    "evaluating",
+                    "evaluated",
+                    "triaging",
+                    "running",
+                    "in_progress",
+                }
+                terminal = isinstance(run_status, str) and (
+                    run_status.endswith("_failed")
+                    or run_status
+                    in {
+                        "failed",
+                        "stuck",
+                        "stalled",
+                        "replan_needed",
+                        "completed",
+                        "done",
+                        "dismissed",
+                    }
+                )
+                if (
+                    (isinstance(run_status, str) and run_status in active)
+                    or not (
+                        terminal
+                        or (current.get("dismissed") and isinstance(run_status, str))
+                    )
+                    or planner_running(spec_dir)
+                ):
+                    raise HTTPException(409, "Task is already active")
+                try:
+                    return rerun_pipeline(
+                        spec_dir.parent.parent.name,
+                        spec_id,
+                        root=_resolve_workspace_root(),
+                        locked=True,
+                    )
+                except RerunRefusedError as exc:
+                    raise HTTPException(409, exc.reason) from exc
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(409, exc.detail) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────

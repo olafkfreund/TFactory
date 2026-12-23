@@ -293,16 +293,36 @@ async def aifactory_complete(
     return await asyncio.shield(_complete_task(payload, task_id, resolved_id, spec_dir))
 
 
+def _require_task(spec_dir: Path) -> None:
+    """404 when a delete finished while this request waited for the lock."""
+    if not (spec_dir / "status.json").is_file():
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND, detail="task not found"
+        )
+
+
 async def _complete_task(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
     async with _TASK_LOCKS.setdefault(spec_dir, asyncio.Lock()):
-        return await _complete_task_locked(payload, task_id, resolved_id, spec_dir)
+        try:
+            with task_lock.writer_lock(spec_dir):
+                _require_task(spec_dir)
+                return await _complete_task_locked(
+                    payload, task_id, resolved_id, spec_dir
+                )
+        except task_lock.TaskBusyError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
+            ) from exc
 
 
 async def _complete_task_locked(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
+    from agents import source_identity  # noqa: PLC0415 - backend path
     from agents.handback.change_guard import (  # noqa: PLC0415 - backend path
         check_correction,
         resolve_base_sha,
@@ -314,9 +334,14 @@ async def _complete_task_locked(
         read_round1_ledger,
         record_cycle,
     )
-    from agents.handback.rerun import NoBaseCloneError, _rerun_sut_dir, rerun_pipeline
+    from agents.handback.rerun import (
+        RerunRefusedError,
+        _rerun_sut_dir,
+        planner_running,
+        rerun_pipeline,
+    )
 
-    def _refuse(exc: NoBaseCloneError) -> HTTPException:
+    def _refuse(exc: RerunRefusedError) -> HTTPException:
         return HTTPException(
             status_code=409,
             detail={
@@ -326,8 +351,18 @@ async def _complete_task_locked(
             },
         )
 
+    # Before every early return: a rewritten workspace gets no answer but 409.
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
+        ) from exc
+
     status = _read_json(spec_dir / "status.json") or {}
-    if status.get("status") in _ACTIVE_STATUSES:
+    # A stopped planner may still be unwinding (#1785): check before the
+    # correction moves the worktree.
+    if status.get("status") in _ACTIVE_STATUSES or planner_running(spec_dir):
         return {
             "action": "already_running",
             "status": status.get("status"),
@@ -356,7 +391,7 @@ async def _complete_task_locked(
 
     try:
         sut_dir = _rerun_sut_dir(spec_dir, resolved_id, _resolve_workspace_root())
-    except NoBaseCloneError as exc:
+    except RerunRefusedError as exc:
         raise _refuse(exc) from exc
     guard = await asyncio.to_thread(
         check_correction,
@@ -392,8 +427,9 @@ async def _complete_task_locked(
             spec_dir.name,
             lane=payload.lane,
             root=_resolve_workspace_root(),
+            locked=True,
         )
-    except NoBaseCloneError as exc:  # registry changed since the guard
+    except RerunRefusedError as exc:  # registry changed since the guard
         raise _refuse(exc) from exc
     return {
         "action": "retest",

@@ -7,8 +7,11 @@ Pure-git unit tests for ``_add_spec_worktree(..., sha=...)`` run without
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,8 +19,16 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from agents import source_identity, task_lock
 
 from tests.sdk_stub import SDK_INSTALLED
+from tests.test_task_lock import (
+    _at_recorded,
+    _at_status_unpublished,
+    _kill_at,
+    _pause_after,
+    _paused_child,
+)
 
 _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
 # A new registration needs a UUID id (#1660).
@@ -27,7 +38,10 @@ DEMO = "11111111-0000-4000-8000-000000000000"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
-from agents.tools_pkg.tools.task_control import _add_spec_worktree  # noqa: E402
+from agents.tools_pkg.tools.task_control import (  # noqa: E402
+    _add_spec_worktree,
+    create_spec_ingest_workspace,
+)
 
 _requires_sdk = pytest.mark.skipif(
     not SDK_INSTALLED,
@@ -558,6 +572,9 @@ async def test_handover_o1_worktree_source_json_planner_dir_and_drift(
     assert src["sha_at_handover"] == shas["feature/o1"]
     assert src["source_sha"] == shas["feature/o1"]
     assert src["source_branch"] == "feature/o1"
+    recorded = source_identity.load(spec_dir)  # #1825
+    assert recorded["source_sha"] == shas["feature/o1"]
+    assert recorded["source_branch"] == "feature/o1"
 
     assert len(planner_calls) == 1
     assert planner_calls[0]["spec_dir"] == spec_dir
@@ -819,3 +836,148 @@ async def test_handover_unreadable_source_json_fails_and_unwinds(
     retry = await tools["task_create_and_run"](args)
     assert not retry.get("isError"), _tool_text(retry)
     assert (spec_dir / ".worktree").is_dir()
+
+
+# ── one writer per task folder, and recovery (#1843) ─────────────────────
+
+
+def _handover_args(branch: str = "feature/r") -> dict[str, object]:
+    return {
+        "project_id": DEMO,
+        "spec_id": "spec-r",
+        "branch": branch,
+        "base_ref": "main",
+        "confirm": True,
+    }
+
+
+def _prepare_handover(tmp_path: Path, env: dict) -> tuple[Path, Path]:
+    """A registered project with a build branch; (repo, spec_dir) of ``spec-r``."""
+    repo = tmp_path / "sut-repo"
+    _init_repo_with_branches(repo, {"feature/r": ("app.py", "v = 1\n")})
+    _scaffold_aifactory_spec(env["aifactory_root"], DEMO, "spec-r")
+    asyncio.run(
+        env["tools"]["project_create"](
+            {"id": DEMO, "name": "Demo", "root_path": str(repo)}
+        )
+    )
+    return repo, env["workspace"] / "workspaces" / DEMO / "specs" / "spec-r"
+
+
+def _handover(env: dict, **kw: str) -> dict:
+    return asyncio.run(env["tools"]["task_create_and_run"](_handover_args(**kw)))
+
+
+def _marker(spec_dir: Path) -> Path:
+    return spec_dir.parent.parent / ".locks" / f"{spec_dir.name}.ingest.json"
+
+
+@_requires_sdk
+def test_handover_is_refused_while_the_task_is_locked(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    _, spec_dir = _prepare_handover(tmp_path, handover_env)
+    lock = spec_dir.parent.parent / ".locks" / "spec-r.lock"
+    lock.parent.mkdir(parents=True)
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        res = _handover(handover_env)
+    assert res.get("isError") is True
+    assert "being created or changed" in _tool_text(res)
+    assert not spec_dir.exists()
+
+
+@_requires_sdk
+def test_ingest_during_a_running_handover_is_refused(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    repo, spec_dir = _prepare_handover(tmp_path, handover_env)
+
+    def handover(reached: Any, go: Any) -> None:
+        patch = pytest.MonkeyPatch()
+        _pause_after(patch, task_lock, "start", lambda *_a: True, reached, go)
+        res = _handover(handover_env)
+        assert not res.get("isError"), _tool_text(res)
+
+    with _paused_child(handover) as (resume, _child):
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            create_spec_ingest_workspace(
+                project_id=DEMO,
+                spec_id="spec-r",
+                spec_text="# S\n\n## Acceptance Criteria\n- it works\n",
+                project_root=str(repo),
+                schedule=False,
+            )
+        assert resume() == "ok"
+    assert (spec_dir / "status.json").is_file() and not _marker(spec_dir).exists()
+
+
+@_requires_sdk
+def test_handover_killed_before_status_is_repeated(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    _, spec_dir = _prepare_handover(tmp_path, handover_env)
+    _kill_at(tmp_path, _at_status_unpublished, lambda: _handover(handover_env))
+    assert spec_dir.exists() and not (spec_dir / "status.json").exists()
+    res = _handover(handover_env)
+    assert not res.get("isError"), _tool_text(res)
+    assert (spec_dir / "status.json").is_file()
+    assert not _marker(spec_dir).exists()
+
+
+@_requires_sdk
+def test_handover_over_an_interrupted_replacement_restores_the_old_attempt(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    repo, spec_dir = _prepare_handover(tmp_path, handover_env)
+    # The ingest checkout fetches from origin.
+    assert _git(repo, "remote", "add", "origin", str(repo)).returncode == 0
+
+    def reingest() -> None:
+        create_spec_ingest_workspace(
+            project_id=DEMO,
+            spec_id="spec-r",
+            spec_text="# S\n\n## Acceptance Criteria\n- it works\n",
+            project_root=str(repo),
+            source_branch="feature/r",
+            schedule=False,
+        )
+
+    reingest()
+    status = json.loads((spec_dir / "status.json").read_text())
+    status.update(status="planner_failed", phase="stopped")
+    (spec_dir / "status.json").write_text(json.dumps(status))
+    record = source_identity.record_path(spec_dir)
+    before = record.read_bytes()
+    (spec_dir / ".worktree" / "app.py").write_text("uncommitted\n")
+    (spec_dir / ".worktree" / "new.txt").write_text("untracked\n")
+    _kill_at(tmp_path, _at_recorded, reingest)
+
+    res = _handover(handover_env)
+
+    assert res.get("isError") is True and "already exists" in _tool_text(res)
+    assert json.loads((spec_dir / "status.json").read_text())["phase"] == "stopped"
+    assert record.read_bytes() == before
+    assert (spec_dir / ".worktree" / "app.py").read_text() == "uncommitted\n"
+    assert (spec_dir / ".worktree" / "new.txt").read_text() == "untracked\n"
+    assert not _marker(spec_dir).exists()
+
+
+@_requires_sdk
+def test_failed_handover_that_cannot_clean_up_is_recovered_next_time(
+    tmp_path: Path, handover_env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, spec_dir = _prepare_handover(tmp_path, handover_env)
+    real = shutil.rmtree
+
+    def keep(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) != spec_dir:
+            real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", keep)
+        assert _handover(handover_env, branch="missing").get("isError") is True
+    assert spec_dir.exists() and _marker(spec_dir).exists()
+    res = _handover(handover_env)
+    assert not res.get("isError"), _tool_text(res)
+    assert not _marker(spec_dir).exists()

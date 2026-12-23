@@ -75,7 +75,7 @@ from types import EllipsisType
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from agents import completion_outbox
+from agents import completion_outbox, source_identity
 from agents.workspace_status import (
     TERMINAL_STATUSES,
     worker_ref_lock,
@@ -107,6 +107,8 @@ _KUBEJOB = "kubejob"
 _ATTEMPT_ANNOTATION = "factory.io/verify-attempt"
 _CREATE_REQUEST_SECONDS = 30
 _CREATE_GRACE_SECONDS = 60
+_REPLACE_POLL_SECONDS = 1.0
+_REPLACE_MARGIN_SECONDS = 5  # of the create limit, kept for the second create
 
 # Verify orchestration entrypoint the Job runs (see agents/verify_pipeline.py).
 _VERIFY_MODULE = "agents.verify_pipeline"
@@ -628,6 +630,8 @@ class VerifyJobConfig:
     # materialized into the project worktree (like the lane path), so the develop
     # ref must point there. Defaults to the project subpath.
     flake_subpath: str | None = None
+    # The ingest identity record for the Job, or "null" (#1825).
+    source_identity: str = "null"
 
 
 # -- file-auth CLI credential seeding (#481) --------------------------------- #
@@ -795,6 +799,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
     env = [
         {"name": "JOB_ID", "value": cfg.job_id},
         {"name": "FACTORY_SERVICE", "value": SERVICE},
+        # Always set: the Job reads no record file of its own (#1825).
+        {"name": source_identity.ENV, "value": cfg.source_identity},
     ]
     # PYTHONPATH so ``python -m agents.verify_pipeline`` imports the TFactory
     # backend (``agents``) AND the web-server (``server.*``, for the terminal store
@@ -944,7 +950,11 @@ class VerifyWorkspacePackError(RuntimeError):
     """The verify workspace could not be staged; no Job was applied."""
 
 
-async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable seams
+class VerifyNotRegisteredError(VerifyWorkspacePackError):
+    """Dispatch stopped before anything recorded the failure; the caller must."""
+
+
+async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one launch sequence
     *,
     job_id: str,
     spec_dir: Path,
@@ -956,10 +966,10 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
 ) -> VerifyDispatch | None:
     """Dispatch a verify Job for ``spec_dir`` and record its durable coordinates.
 
-    Returns the ``VerifyDispatch`` (job/namespace/worker_ref) on success, or
-    ``None`` when the Nix-lane sandbox isn't configured **or the apply failed**
-    (the caller then falls back to the in-pod path — the split never strands a
-    verify on a config/cluster gap). Writes a ``queued`` job-state row with
+    Returns the ``VerifyDispatch`` (job/namespace/worker_ref), or ``None`` when the
+    Nix-lane sandbox isn't configured (the caller then runs the in-pod path). A
+    failed create never does that (#1850): a taken name fails the attempt at once,
+    any other error leaves it to the reconciler. Writes a ``queued`` job-state row with
     ``worker_ref`` set to the Job *before* applying, so the control plane can
     reconcile by polling Postgres and the reaper can find an orphaned dispatch.
 
@@ -981,6 +991,8 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
     they default to ``nix_runner_from_env()``, the durable store opened on a fresh
     engine bound to the calling loop, and the real ``create_namespaced_job`` apply.
     """
+    if await asyncio.to_thread(source_identity.halt, spec_dir, "gen_functional"):
+        raise VerifyWorkspacePackError("verify workspace identity mismatch")
     if sandbox is None:
         from agents.nix_env import nix_runner_from_env  # noqa: PLC0415 - lazy by design
 
@@ -997,7 +1009,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
             previous = await s.get(job_id)
         baseline = await asyncio.to_thread(_pack_baseline, spec_dir)
     except Exception as exc:
-        raise VerifyWorkspacePackError(
+        raise VerifyNotRegisteredError(
             "verify ownership unreadable (failure_kind=environment)"
         ) from exc
     workspace_uri = await asyncio.to_thread(
@@ -1016,7 +1028,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
             )
         except Exception as exc:
             # An uncertain ownership check cannot authorize an in-pod fallback.
-            raise VerifyWorkspacePackError(reason) from exc
+            raise VerifyNotRegisteredError(reason) from exc
         raise VerifyWorkspacePackError(reason)
 
     namespace = getattr(sandbox, "namespace", "factory")
@@ -1053,6 +1065,10 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
     spec_subpath = _pvc_subpath(spec_dir, sandbox)
     project_subpath = _pvc_subpath(project_dir, sandbox)
     verify_image = resolve_verify_image(getattr(sandbox, "image", ""))
+    try:
+        identity_env = await asyncio.to_thread(source_identity.job_env, spec_dir)
+    except (OSError, ValueError) as exc:
+        raise VerifyNotRegisteredError("verify identity record unreadable") from exc
     cfg = VerifyJobConfig(
         job_id=job_id,
         image=verify_image,
@@ -1066,6 +1082,7 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # image (it imports the backend); only the lanes it spawns nix-develop.
         nix_develop=False,
         workspace_uri=workspace_uri,
+        source_identity=identity_env,
         dispatch_id=str(worker_ref["dispatch_id"]),
     )
     manifest = build_verify_job_manifest(cfg)
@@ -1088,7 +1105,9 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         )
         await asyncio.to_thread(_mark_spec_verifying, spec_dir, worker_ref)
     except Exception as exc:
-        raise VerifyWorkspacePackError(
+        unregistered = isinstance(exc, VerifyNotRegisteredError)
+        kind = VerifyNotRegisteredError if unregistered else VerifyWorkspacePackError
+        raise kind(
             "verify ownership registration failed (failure_kind=environment)"
         ) from exc
     if _wall_time() + _CREATE_REQUEST_SECONDS >= create_pending_until:
@@ -1102,19 +1121,59 @@ async def dispatch_verify_job(  # noqa: PLR0913 - 3 domain args + injectable sea
         # Kubernetes may have accepted the create without returning a response.
         # Let the reconciler observe this attempt before it can start another.
         _log.warning("[verify-dispatch] create outcome unknown for Job %s", name)
-    except Exception:  # noqa: BLE001 — apply gap must not strand: fall back in-pod
-        await asyncio.to_thread(_unmark_spec_verifying, spec_dir, worker_ref)
+    except Exception as exc:  # noqa: BLE001 - every outcome ends this attempt
+        # Never verify in-container instead (#1850): the tests would block the
+        # event loop until the liveness probe restarts the server.
         _log.warning(
-            "[verify-dispatch] apply of verify Job %s failed; caller should fall "
-            "back to in-pod (the queued row will advance with the same job_id)",
-            name,
-            exc_info=True,
+            "[verify-dispatch] create of verify Job %s failed", name, exc_info=True
         )
-        return None
-
+        if getattr(exc, "status", None) == _HTTP_CONFLICT:
+            # This attempt has no Job, and the probe reads the Job that holds the
+            # name as ours and running, so only this can end the attempt. The
+            # receipt lets the reconciler finish it after a store failure.
+            await _end_rejected_dispatch(
+                job_id,
+                worker_ref,
+                int((baseline[1] or {}).get("rerun_count") or 0),
+                data_root=str(getattr(sandbox, "data_root", _DEFAULT_DATA_ROOT)),
+                store=store,
+            )
     return VerifyDispatch(
         job_id=job_id, job_name=name, namespace=namespace, worker_ref=worker_ref
     )
+
+
+async def _end_rejected_dispatch(
+    job_id: str,
+    ref: dict[str, Any],
+    rerun_count: int,
+    *,
+    data_root: str,
+    store: Any,
+) -> None:
+    """Fail an attempt whose Job name is held; a later rerun is left alone."""
+    reason = "verify Job name is taken by another Job"
+    pending = None
+    try:
+        pending = await _stage_publication(
+            job_id,
+            ref,
+            reason,
+            data_root=data_root,
+            create_rejected=True,
+            rerun_count=rerun_count,
+        )
+    except OSError:
+        _log.warning("[verify-dispatch] no receipt for %s", job_id, exc_info=True)
+    async with _store_for(store) as (s, _owned):
+        if pending is not None:
+            await _finish_orphan_retry(s, pending)
+            return
+        rec = await s.mark_stuck(job_id, reason, expected_worker_ref=ref)
+        if rec is not None:
+            await asyncio.to_thread(
+                _mark_spec_reaped, rec, reason, rerun_count=rerun_count
+            )
 
 
 async def _apply_verify_job(
@@ -1133,11 +1192,71 @@ async def _apply_verify_job(
     if apply_fn is not None:
         await apply_fn(namespace, manifest)
         return
+    clock = asyncio.get_running_loop().time
+    clear_until = clock() + _CREATE_REQUEST_SECONDS - _REPLACE_MARGIN_SECONDS
     api, batch = await _k8s_batch()
     try:
-        await batch.create_namespaced_job(namespace, manifest)
+        try:
+            await batch.create_namespaced_job(namespace, manifest)
+        except Exception as exc:
+            if getattr(exc, "status", None) != _HTTP_CONFLICT:
+                raise
+            try:
+                # Ends before the caller's limit: a timeout there means "the create
+                # may have landed", and here it certainly did not.
+                async with asyncio.timeout_at(clear_until):
+                    state = await _clear_job_name(batch, manifest, namespace)
+            except Exception:  # noqa: BLE001 - report the conflict, not the clean-up
+                _log.warning("[verify-dispatch] Job clean-up failed", exc_info=True)
+                raise exc from None
+            if state == "held":
+                raise
+            if state == "free":
+                await batch.create_namespaced_job(namespace, manifest)
     finally:
         await api.close()
+
+
+async def _clear_job_name(batch: Any, manifest: dict[str, Any], namespace: str) -> str:
+    """Delete the finished Job of the same task that holds this manifest's name.
+
+    Returns ``free`` (create again), ``ours`` (this attempt's create had landed) or
+    ``held`` (a running or foreign Job, which is never deleted).
+    """
+    meta = manifest["metadata"]
+    name = meta["name"]
+    try:
+        job = await batch.read_namespaced_job(name, namespace)
+        found = getattr(job.metadata, "annotations", None) or {}
+        attempt = meta["annotations"][_ATTEMPT_ANNOTATION]
+        if found.get(_ATTEMPT_ANNOTATION) == attempt:
+            return "ours"
+        if job_dispatch.job_owner(job) != job_dispatch.job_owner(manifest) or not (
+            _has_condition(job, "Complete") or _has_condition(job, "Failed")
+        ):
+            return "held"
+        uid = job.metadata.uid
+        await batch.delete_namespaced_job(
+            name,
+            namespace,
+            body={"propagationPolicy": "Background", "preconditions": {"uid": uid}},
+        )
+        # Bounded by the caller's timeout.
+        while job.metadata.uid == uid:
+            await asyncio.sleep(_REPLACE_POLL_SECONDS)
+            job = await batch.read_namespaced_job(name, namespace)
+    except Exception as exc:
+        if getattr(exc, "status", None) != _HTTP_NOT_FOUND:
+            raise
+    return "free"
+
+
+def _has_condition(job: Any, kind: str) -> bool:
+    conditions = getattr(getattr(job, "status", None), "conditions", None) or ()
+    return any(
+        getattr(c, "type", None) == kind and getattr(c, "status", None) == "True"
+        for c in conditions
+    )
 
 
 async def _k8s_batch() -> tuple[Any, Any]:
@@ -1309,43 +1428,54 @@ async def _record_dispatch(  # noqa: PLR0913 - dispatch coordinates and pre-pack
 ) -> None:
     """Register each owner conditionally and verify both receipts before apply."""
     ref_path = spec_dir / SPEC_WORKER_REF_FILE
-    async with _store_for(store) as (s, _owned):
-        await s.enqueue(job_id, correlation_key=correlation_key)
-        await s.update_status(
-            job_id,
-            service_status="queued",
-            has_verdict=False,
-            worker_ref=worker_ref,
-            expected_worker_ref=previous["worker_ref"] if previous else None,
-        )
-        try:
-            await asyncio.to_thread(
-                _record_spec_worker_ref,
-                spec_dir,
-                worker_ref,
-                expected=previous_workspace,
+    registering = False
+    try:
+        async with _store_for(store) as (s, _owned):
+            await s.enqueue(job_id, correlation_key=correlation_key)
+            registering = True
+            await s.update_status(
+                job_id,
+                service_status="queued",
+                has_verdict=False,
+                worker_ref=worker_ref,
+                expected_worker_ref=previous["worker_ref"] if previous else None,
             )
-            workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
-            queued = await s.get(job_id)
-            if (
-                workspace != worker_ref
-                or not queued
-                or queued["worker_ref"] != worker_ref
-                or queued["lifecycle_state"] != "queued"
-            ):
-                raise ValueError("verify ownership superseded")
-        except Exception:
-            reason = "verify ownership registration failed (failure_kind=environment)"
-            if previous_workspace is None and (
-                previous is None or previous["worker_ref"] is None
-            ):
-                pending = await _stage_publication(
-                    job_id, worker_ref, reason, registration_failure=True
+            try:
+                await asyncio.to_thread(
+                    _record_spec_worker_ref,
+                    spec_dir,
+                    worker_ref,
+                    expected=previous_workspace,
                 )
-                await _finish_orphan_retry(s, pending)
-            else:
-                await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
+                workspace = await asyncio.to_thread(_read_spec_worker_ref, ref_path)
+                queued = await s.get(job_id)
+                if (
+                    workspace != worker_ref
+                    or not queued
+                    or queued["worker_ref"] != worker_ref
+                    or queued["lifecycle_state"] != "queued"
+                ):
+                    raise ValueError("verify ownership superseded")
+            except Exception:
+                reason = (
+                    "verify ownership registration failed (failure_kind=environment)"
+                )
+                if previous_workspace is None and (
+                    previous is None or previous["worker_ref"] is None
+                ):
+                    pending = await _stage_publication(
+                        job_id, worker_ref, reason, registration_failure=True
+                    )
+                    await _finish_orphan_retry(s, pending)
+                else:
+                    await s.mark_stuck(job_id, reason, expected_worker_ref=worker_ref)
+                raise
+    except Exception as exc:
+        if registering:
             raise
+        raise VerifyNotRegisteredError(
+            "verify ownership store unavailable (failure_kind=environment)"
+        ) from exc
 
 
 async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and ownership snapshot
@@ -1411,20 +1541,6 @@ def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
         condition=may_mark,
         status="evaluating",
         phase="verify_job_running",
-    )
-
-
-def _unmark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
-    write_status_patch(
-        spec_dir,
-        "verify_dispatch",
-        condition=lambda status: (
-            status.get("phase") == "verify_job_running"
-            and status.get("status") == "evaluating"
-            and _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE) == ref
-        ),
-        status="generated",
-        phase="gen_functional_complete",
     )
 
 
@@ -1586,11 +1702,9 @@ async def _stage_publication(
     reason: str,
     *,
     data_root: str | None = None,
-    registration_failure: bool = False,
+    **fields: Any,  # registration_failure | create_rejected + rerun_count
 ) -> Path:
-    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason}
-    if registration_failure:
-        receipt["registration_failure"] = True
+    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason, **fields}
     key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
     path = (
         Path(data_root or _control_plane_data_root()) / _ORPHAN_RETRIES / f"{key}.json"
@@ -1618,7 +1732,7 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
             state = rec["lifecycle_state"]
             registration = pending.get("registration_failure") is True
             if state not in TERMINAL_STATES:
-                if not registration:
+                if not registration and pending.get("create_rejected") is not True:
                     return  # The staging replica may still be awaiting its SQL CAS.
                 rec = await store.mark_stuck(
                     pending["job_id"],
@@ -1634,6 +1748,7 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
                     rec,
                     pending["reason"],
                     allow_absent=registration,
+                    rerun_count=pending.get("rerun_count"),
                 )
         await asyncio.to_thread(path.unlink, missing_ok=True)
     except Exception:  # noqa: BLE001 - retain the receipt on store failures
@@ -1651,12 +1766,13 @@ def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
     )
 
 
-def _mark_spec_reaped(
+def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
     record: dict[str, Any],
     reason: str,
     *,
     pack_baseline: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
     allow_absent: bool = False,
+    rerun_count: int | None = None,
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
@@ -1688,6 +1804,9 @@ def _mark_spec_reaped(
             return
         if data["status"] in _SPEC_TERMINAL_STATUSES:
             return
+        # A rerun resets the status first and replaces the ref only at dispatch.
+        if rerun_count is not None and rerun_count != int(data.get("rerun_count") or 0):
+            return
         data.update(status="failed", phase=phase, reaped_reason=reason, **extra)
         write_json_atomic(path, data)
     notify_terminal(spec_dir, data)
@@ -1711,6 +1830,7 @@ def _is_k8s_job_ref(record: dict[str, Any]) -> bool:
 #: A Job that finished is deleted by ``ttlSecondsAfterFinished``, so 404 is the
 #: normal end state of one that ran -- an ANSWER, not a probe gap.
 _HTTP_NOT_FOUND = 404
+_HTTP_CONFLICT = 409
 
 
 async def _probe_job(
@@ -1791,15 +1911,10 @@ async def _probe_job(
         )
         return True, True, False
     st = getattr(job, "status", None)
-    conditions = getattr(st, "conditions", None) or ()
-    succeeded = (getattr(st, "succeeded", None) or 0) > 0 or any(
-        getattr(c, "type", None) == "Complete" and getattr(c, "status", None) == "True"
-        for c in conditions
+    succeeded = (getattr(st, "succeeded", None) or 0) > 0 or _has_condition(
+        job, "Complete"
     )
-    failed = any(
-        getattr(c, "type", None) == "Failed" and getattr(c, "status", None) == "True"
-        for c in conditions
-    )
+    failed = _has_condition(job, "Failed")
     active = not (succeeded or failed)
     return True, active, succeeded
 
@@ -1924,7 +2039,11 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
-        src, status, event_id=event_id, job_succeeded=job_succeeded
+        src,
+        status,
+        event_id=event_id,
+        job_succeeded=job_succeeded,
+        identity_spec_dir=Path(ref["spec_dir"]),
     )
     if envelope is None:
         return None

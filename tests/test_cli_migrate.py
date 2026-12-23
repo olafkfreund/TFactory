@@ -88,6 +88,26 @@ class TestMigrateV01Catalog:
         assert "test-login-flow" in test_ids
         assert "test-session-expiry" in test_ids
 
+    def test_a_planted_repo_path_does_not_move_the_catalog(
+        self, tmp_path: Path
+    ) -> None:
+        """#1825: no write target comes from the workspace's source.json."""
+        ws = tmp_path / "ws"
+        spec_dir = make_spec_dir(ws, "proj-a", "001-login")
+        add_test_file(spec_dir, "test_login_flow.py")
+        planted = tmp_path / "planted"
+        planted.mkdir()
+        (spec_dir / "context").mkdir()
+        (spec_dir / "context" / "source.json").write_text(
+            json.dumps({"repo_path": str(planted), "project_root": str(planted)})
+        )
+
+        result = run_migrate(ws)
+
+        assert result.exit_code == 0, result.output
+        assert (ws / "proj-a" / ".tfactory" / "tests-catalog.json").exists()
+        assert list(planted.iterdir()) == []
+
     def test_handles_empty_workspace(self, tmp_path: Path) -> None:
         ws = tmp_path / "empty_ws"
         ws.mkdir()

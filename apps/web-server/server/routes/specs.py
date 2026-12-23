@@ -16,9 +16,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
+from collections.abc import Iterator
 from itertools import count
+from pathlib import Path
 from typing import Any
 
+from agents import task_lock
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
@@ -617,6 +620,9 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 correlation_key=req.correlation_key,
                 git_env=git_env,
             )
+    except task_lock.TaskBusyError as exc:
+        # Its message holds the caller's spec id and no server path.
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except FileExistsError as exc:
         # The message names spec_dir's server-side path -- redact rather than
         # mark: unlike VisualBaselineError/provider_runtime's KeyError above,
@@ -653,11 +659,35 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     }
 
 
+async def _bound_repo(resolved_id: str) -> str | None:
+    """The GitHub repository the project is registered with, if it has one."""
+    import asyncio  # noqa: PLC0415
+
+    from .github import _get_repo_full_name  # noqa: PLC0415
+    from .projects import load_projects  # noqa: PLC0415
+
+    entry = load_projects().get(resolved_id)
+    bound_repo = _github_slug(entry.get("clonedFrom")) if entry else None
+    if not bound_repo and entry and entry.get("path"):
+        bound_repo = await asyncio.to_thread(_get_repo_full_name, entry["path"])
+    return bound_repo
+
+
+@contextlib.contextmanager
+def _writing(spec_dir: Path) -> Iterator[None]:
+    """The task's writer lock, answering 409 when it cannot be taken."""
+    try:
+        with task_lock.writer_lock(spec_dir):
+            yield
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+
+
 @router.post(
     "/{project_id}/{spec_id}/pr",
     summary="Attach the opened PR to an ingested spec so the verdict posts back",
 )
-async def attach_pr(
+async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     project_id: str,
     spec_id: str,
     req: PrAttachRequest,
@@ -672,7 +702,9 @@ async def attach_pr(
     """
     import json
 
+    from agents import source_identity  # noqa: PLC0415 - like its neighbours
     from agents.tools_pkg.tools.task_control import _spec_dir
+    from repo_ref import is_github  # noqa: PLC0415 - like its neighbours
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -700,24 +732,46 @@ async def attach_pr(
             detail=f"no ingested spec {spec_id!r} for project {project_id!r}",
         )
 
-    source = json.loads(source_path.read_text())
-    repo_slug = req.repo_slug or source.get("repo_slug")
-    if repo_slug and request is not None:
-        import asyncio  # noqa: PLC0415
-
-        from .github import _get_repo_full_name  # noqa: PLC0415
-        from .projects import load_projects  # noqa: PLC0415
-
-        entry = load_projects().get(resolved_id)
-        bound_repo = _github_slug(entry.get("clonedFrom")) if entry else None
-        if not bound_repo and entry and entry.get("path"):
-            bound_repo = await asyncio.to_thread(_get_repo_full_name, entry["path"])
-        if (bound_repo or "").lower() != str(repo_slug).lower():
+    # May run `gh`, so asked before the lock is taken.
+    bound_repo = await _bound_repo(resolved_id) if request is not None else None
+    with _writing(spec_dir):
+        if not source_path.exists():  # deleted meanwhile
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                detail=f"no ingested spec {spec_id!r} for project {project_id!r}",
+            )
+        try:
+            source_identity.check(spec_dir)
+        except source_identity.IdentityMismatchError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+        source = source_identity.load(spec_dir)
+        recorded = str(source.get("repo_slug") or "")
+        # The recorded slug, else the repository `origin` names: the project's
+        # registration can change after ingest, so it alone cannot fill an empty slug.
+        # A record with neither refuses the fill; only a task with no record skips this.
+        if (
+            req.repo_slug
+            and not source.get("identity_missing")
+            and (source_identity.comment_repo(source) or "").lower()
+            != req.repo_slug.lower()
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
+            )
+        repo_slug = req.repo_slug or recorded
+        if (
+            repo_slug
+            and request is not None
+            and (bound_repo or "").lower() != str(repo_slug).lower()
+        ):
             raise HTTPException(404, "Project not found")
-    source["pr_number"] = req.pr_number
-    if req.repo_slug:
-        source["repo_slug"] = req.repo_slug
-    source_path.write_text(json.dumps(source, indent=2))
+        fill = {"repo_slug": req.repo_slug} if req.repo_slug and not recorded else {}
+        try:
+            source_identity.update(spec_dir, fill, {"pr_number": req.pr_number})
+        except source_identity.IdentityMismatchError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
+    # The request's repo, else the recorded one; never one only the file names.
+    target = req.repo_slug or source_identity.comment_repo(source)
 
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
@@ -727,7 +781,12 @@ async def attach_pr(
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
         body_path = spec_dir / "findings" / "pr_comment_body.md"
-        if st.get("status") in {"triaged", "triaged_empty"} and body_path.exists():
+        if (
+            st.get("status") in {"triaged", "triaged_empty"}
+            and body_path.exists()
+            and target
+            and is_github(source.get("provider"))
+        ):
             from agents.triager import _pr_comment_dry_run
             from tools.pr_comment import PRCommentRequest, post_pr_comment
 
@@ -736,7 +795,7 @@ async def attach_pr(
                     repo_dir=spec_dir,
                     pr_number=req.pr_number,
                     body=body_path.read_text(),
-                    repo_slug=req.repo_slug or None,
+                    repo_slug=target,
                 ),
                 dry_run=_pr_comment_dry_run(),
             )

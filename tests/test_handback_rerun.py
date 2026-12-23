@@ -17,7 +17,13 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
-from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
+from agents import source_identity, task_lock
+from agents.handback.rerun import (
+    NoSourceRevisionError,
+    advance_to_fix,
+    rerun_pipeline,
+    spec_dir_for,
+)
 from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
 
@@ -63,6 +69,22 @@ def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     assert status["lane_progress"]["unit"] == "pending"
 
 
+def test_rerun_clears_stop_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rerun attempt must not look stopped to a later re-ingest (#1785).
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path, status="planner_failed")
+    status = json.loads((sd / "status.json").read_text())
+    status.update(stopped_at="2026-12-12T10:00:00Z", stop_state="cancel_pending")
+    (sd / "status.json").write_text(json.dumps(status))
+    rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
+    after = json.loads((sd / "status.json").read_text())
+    assert "stopped_at" not in after
+    assert "stop_state" not in after
+
+
 def test_rerun_missing_status_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         rerun_pipeline("nope", "404", root=tmp_path)
@@ -102,6 +124,49 @@ def test_rerun_sut_dir_falls_back_to_shared_clone(tmp_path):
     sd = spec_dir_for("proj", "001-x", tmp_path)
     sd.mkdir(parents=True)  # no .worktree
     assert _rerun_sut_dir(sd, "proj", tmp_path) == tmp_path / "clone"
+
+
+NAMES_A_TEST = "## Acceptance Criteria\n\n- `pytest tests/test_x.py` passes.\n"
+NAMES_NO_TEST = "## Acceptance Criteria\n\n- It returns `1st`.\n"
+
+
+@pytest.mark.parametrize(
+    ("criteria", "record", "refused"),
+    [
+        (NAMES_A_TEST, None, True),
+        (NAMES_A_TEST, {}, True),
+        (NAMES_A_TEST, {"source_sha": "a" * 40}, False),
+        (NAMES_NO_TEST, None, False),
+    ],
+)
+def test_rerun_without_a_source_revision_is_refused_before_the_planner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    criteria: str,
+    record: dict[str, str] | None,
+    refused: bool,
+) -> None:
+    # The planner found this out only after a paid model call (#1849).
+    planned: list[object] = []
+    monkeypatch.setattr(
+        "agents.planner.schedule_planner", lambda **kw: planned.append(kw)
+    )
+    _register(tmp_path)
+    sd = _seed(tmp_path)
+    (sd / "context").mkdir()
+    (sd / "context" / "aifactory_spec.md").write_text(criteria)
+    if record is not None:
+        source_identity.record(sd, record)
+    before = (sd / "status.json").read_bytes()
+
+    if refused:
+        with pytest.raises(NoSourceRevisionError, match="create a new task"):
+            rerun_pipeline("proj", "001-x", root=tmp_path)
+        assert (sd / "status.json").read_bytes() == before
+        assert planned == []
+    else:
+        assert rerun_pipeline("proj", "001-x", root=tmp_path)["rerun_count"] == 1
+        assert len(planned) == 1
 
 
 def _git_env() -> dict[str, str]:
@@ -193,6 +258,7 @@ def _seed_fix_repo(
         ),
         encoding="utf-8",
     )
+    source_identity.record(sd, json.loads((ctx_dir / "source.json").read_text()))
 
     if with_worktree:
         warn, landed = _add_spec_worktree(
@@ -230,6 +296,67 @@ def test_advance_to_fix_fetches_and_updates_worktree_and_metadata(
     assert status["status"] == "triaged"
 
     assert _git(base_clone, "rev-parse", "HEAD").stdout.strip() == clone_head_before
+
+
+def test_advance_to_fix_without_a_record_changes_nothing(tmp_path: Path) -> None:
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path)
+    (sd / "context" / "aifactory_spec.md").write_text(NAMES_A_TEST)
+    source_identity.record_path(sd).unlink()
+    files = [sd / "status.json", sd / "context" / "source.json"]
+    before = [f.read_bytes() for f in files]
+
+    reason = advance_to_fix(sd, "proj", sha_b, "aifactory/1767", root=tmp_path)
+
+    assert reason is not None
+    assert "create a new task" in reason
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert [f.read_bytes() for f in files] == before
+
+
+def test_unreadable_criteria_are_refused_before_anything_changes(
+    tmp_path: Path,
+) -> None:
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path)
+    (sd / "context" / "aifactory_spec.md").write_bytes(b"\xff\xfe")
+    before = (sd / "status.json").read_bytes()
+
+    reason = advance_to_fix(sd, "proj", sha_b, "aifactory/1767", root=tmp_path)
+    with pytest.raises(NoSourceRevisionError, match="cannot be read"):
+        rerun_pipeline("proj", "001-x", root=tmp_path)
+
+    assert reason is not None
+    assert "cannot be read" in reason
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert (sd / "status.json").read_bytes() == before
+
+
+def test_advance_to_fix_supplies_a_missing_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    sd, _, _, sha_b = _seed_fix_repo(tmp_path)
+    (sd / "context" / "aifactory_spec.md").write_text(NAMES_A_TEST)
+    source_identity.record(sd, {})
+
+    assert advance_to_fix(sd, "proj", sha_b, "aifactory/1767", root=tmp_path) is None
+    assert rerun_pipeline("proj", "001-x", root=tmp_path)["rerun_count"] == 1
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+def test_advance_to_fix_keeps_an_unreadable_source_file(
+    tmp_path: Path, content: str
+) -> None:
+    """Refused before the checkout moves, so it still matches the record."""
+    branch = "aifactory/1767"
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path, branch=branch)
+    source = sd / "context" / "source.json"
+    source.write_text(content, encoding="utf-8")
+
+    err = advance_to_fix(sd, "proj", sha_b, branch, root=tmp_path)
+
+    assert err == "identity_mismatch: source.json"
+    assert source.read_text(encoding="utf-8") == content
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
 
 
 def test_advance_to_fix_unknown_sha_preserves_worktree_and_files(
@@ -654,3 +781,14 @@ def test_advance_to_fix_after_startup_gc(tmp_path: Path) -> None:
     assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
     _assert_no_side_paths(sd)
     assert _worktree_count(base_clone) == 2
+
+
+def test_rerun_is_refused_while_the_task_is_locked(tmp_path, monkeypatch):
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path)
+    before = (sd / "status.json").read_bytes()
+    with task_lock.task_lock(sd):
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            rerun_pipeline("proj", "001-x", root=tmp_path)
+    assert (sd / "status.json").read_bytes() == before

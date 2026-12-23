@@ -18,9 +18,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from agents import source_identity, task_lock
+from core.file_utils import write_json_atomic
 
 _DEFAULT_ROOT = Path.home() / ".tfactory"
 
@@ -42,13 +46,49 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-class NoBaseCloneError(RuntimeError):
+class RerunRefusedError(RuntimeError):
+    """A rerun that cannot succeed; raised before anything is written."""
+
+    def __init__(self, reason: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = reason
+        super().__init__(reason)
+
+
+class NoBaseCloneError(RerunRefusedError):
     """A spec has no worktree of its own and its project has no base clone."""
 
     def __init__(self, project_id: str) -> None:
-        # Server-authored text that routes may return, unlike str(exc).
-        self.reason = _no_base_clone(project_id)
-        super().__init__(self.reason)
+        super().__init__(_no_base_clone(project_id))
+
+
+class NoSourceRevisionError(RerunRefusedError):
+    """The criteria name a test file, but no source revision is recorded."""
+
+
+def _revision_refusal(spec_dir: Path, *, fix: bool = False) -> str | None:
+    """Why the planner would refuse this task's source suite, or ``None``.
+
+    The planner makes the same check, but only after a paid model call (#1849).
+    With ``fix`` an existing record is enough: the fix supplies its revision.
+    """
+    from agents import source_suite  # noqa: PLC0415
+
+    try:
+        needed = bool(source_suite.required_suites(spec_dir))
+    except (OSError, ValueError):
+        return "this task's acceptance criteria cannot be read; create a new task"
+    if not needed:
+        return None
+    try:
+        if not (fix and not source_identity.load(spec_dir).get("identity_missing")):
+            source_suite.pinned_revision(spec_dir)
+    except ValueError:
+        return (
+            "this task has no recorded source revision, which its acceptance "
+            "criteria need; create a new task from the same spec"
+        )
+    return None
 
 
 def _no_base_clone(project_id: str) -> str:
@@ -95,6 +135,8 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     Falls back to the shared clone when the worktree is absent (target-mode
     ingest, or a worktree GC'd / lost to a pod roll) — no worse than before #742.
     """
+    if reason := _revision_refusal(spec_dir):
+        raise NoSourceRevisionError(reason)
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
@@ -157,6 +199,9 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     """
     from agents.handback.send import _tested_sha  # noqa: PLC0415
 
+    if reason := _revision_refusal(spec_dir, fix=True):
+        return reason
+
     worktree = spec_dir / ".worktree"
     old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
     base_clone = _project_root(project_id, root)
@@ -166,6 +211,12 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
         _add_spec_worktree,
     )
+
+    # Refuse before the checkout moves: update() below would refuse after it.
+    try:
+        source_identity.read_for_update(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
 
     warning, _ = _add_spec_worktree(
         base_clone,
@@ -181,15 +232,35 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
     base_sha, base_kind = resolve_base_sha(spec_dir)
-    source_updates: dict[str, Any] = {"source_sha": head_sha, "source_branch": branch}
+    identity = {"source_sha": head_sha, "source_branch": branch}
+    # The Triager prefers ``branch``, so a recorded one moves with the fix.
+    if source_identity.load(spec_dir).get("branch"):
+        identity["branch"] = branch
+    extra = {}
     if base_sha is not None and base_kind != "handback":
-        source_updates["guard_base_sha"] = base_sha
-    _update_json_file(spec_dir / "context" / "source.json", source_updates)
+        extra["guard_base_sha"] = base_sha
+    try:
+        source_identity.update(spec_dir, identity, extra)
+    except source_identity.IdentityMismatchError as exc:
+        return exc.detail
     _update_json_file(
         spec_dir / "status.json",
         {"fix_shas": {"from": old or None, "to": head_sha}},
     )
     return None
+
+
+class PlannerBusyError(RuntimeError):
+    """A stopped planner of this spec has not ended yet (#1785)."""
+
+
+def planner_running(spec_dir: Path) -> bool:
+    """Whether this process still runs a planner for ``spec_dir``."""
+    try:
+        from agents.planner import live_planner  # noqa: PLC0415
+    except ImportError:  # minimal venv: no planner can be running
+        return False
+    return live_planner(spec_dir) is not None
 
 
 def rerun_pipeline(
@@ -198,33 +269,48 @@ def rerun_pipeline(
     *,
     lane: str = "unit",
     root: Path | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Reset a task's lane + status to pending and re-fire the Planner.
 
-    Raises ``FileNotFoundError`` if the task has no ``status.json``, and
-    ``NoBaseCloneError`` before anything is written when the spec has no
-    worktree and its project has no base clone. Returns a
+    Raises ``FileNotFoundError`` if the task has no ``status.json``,
+    ``PlannerBusyError`` while a planner for it is still running, and
+    ``RerunRefusedError`` when the rerun cannot succeed (no base clone, or no
+    source revision for a named test file); all before anything is written. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a
     later manual rerun is correct.
+
+    Takes the task lock (``task_lock.TaskBusyError``) unless ``locked`` says the
+    caller holds it.
     """
     spec_dir = spec_dir_for(project_id, spec_id, root)
-    status_file = spec_dir / "status.json"
-    if not status_file.exists():
-        raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
-    project_dir = _rerun_sut_dir(spec_dir, project_id, root)
-    status = json.loads(status_file.read_text())
+    with nullcontext() if locked else task_lock.writer_lock(spec_dir):
+        status_file = spec_dir / "status.json"
+        if not status_file.exists():
+            raise FileNotFoundError(f"no status.json for {project_id}:{spec_id}")
+        if planner_running(spec_dir):
+            raise PlannerBusyError(f"planner still running for {project_id}:{spec_id}")
+        project_dir = _rerun_sut_dir(spec_dir, project_id, root)
+        status = json.loads(status_file.read_text())
+        # A stopped attempt's plan is discarded (#1785): move it aside, so the new
+        # planner's result is never that file.
+        plan_file = spec_dir / "test_plan.json"
+        if status.get("phase") == "stopped" and plan_file.exists():
+            plan_file.replace(spec_dir / "test_plan.stopped.json")
 
-    rerun_count = int(status.get("rerun_count", 0)) + 1
-    status["rerun_count"] = rerun_count
-    status.setdefault("lane_progress", {})[lane] = "pending"
-    status["status"] = "pending"
-    status["phase"] = "created"
-    status.pop("dismissed", None)
-    status.pop("dismissed_at", None)
-    status["updated_at"] = _now_iso()
-    status_file.write_text(json.dumps(status, indent=2))
+        rerun_count = int(status.get("rerun_count", 0)) + 1
+        status["rerun_count"] = rerun_count
+        status.setdefault("lane_progress", {})[lane] = "pending"
+        status["status"] = "pending"
+        status["phase"] = "created"
+        status.pop("dismissed", None)
+        status.pop("dismissed_at", None)
+        status.pop("stopped_at", None)  # a rerun attempt is not a stopped one (#1785)
+        status.pop("stop_state", None)
+        status["updated_at"] = _now_iso()
+        write_json_atomic(status_file, status)
 
     # Re-fire the Planner against the existing snapshot. schedule_planner is
     # gated by TFACTORY_AUTO_PLAN and each stage's success path auto-chains the

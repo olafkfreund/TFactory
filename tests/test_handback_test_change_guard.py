@@ -13,6 +13,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "apps" / "backend"))
 from agents.handback import change_guard as g  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 
 def _git(sut: Path, *a: str) -> str:
     return subprocess.run(
