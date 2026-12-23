@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -818,16 +819,29 @@ def test_a_replacement_leaves_other_worktrees_alone(tmp_path: Path) -> None:
     assert not (other / ".git").exists()
 
 
+def _full_disk(backlink: Path) -> Any:
+    """Fail the swap of ``backlink`` after its new text was written."""
+    swap = os.replace
+
+    def _replace(src: Any, dst: Any, **kw: Any) -> None:
+        if Path(dst) == backlink:
+            raise OSError(28, "No space left on device")
+        swap(src, dst, **kw)
+
+    return mock.patch("os.replace", _replace)
+
+
 def test_a_replacement_is_refused_when_repair_fails(tmp_path: Path) -> None:
     kw, _ = _stopped_git(tmp_path)
     state = _staged_and_unstaged(tmp_path)
     backlink = _lock_file(_spec_dir(tmp_path) / ".worktree").parent / "gitdir"
-    backlink.chmod(0o400)
-    try:
-        with pytest.raises(task_lock.TaskBusyError, match="cannot be locked"):
-            _ingest(tmp_path, **kw)
-    finally:
-        backlink.chmod(0o600)
+    before = backlink.read_text()
+    with (
+        _full_disk(backlink),
+        pytest.raises(task_lock.TaskBusyError, match="cannot be locked"),
+    ):
+        _ingest(tmp_path, **kw)
+    assert backlink.read_text() == before
     _git(Path(kw["project_root"]), "worktree", "prune")
     assert _git_state(_spec_dir(tmp_path)) == state
     assert not _marker(tmp_path).exists()
@@ -848,12 +862,13 @@ def test_recovery_keeps_the_lock_when_repair_fails(
     _kill_at(tmp_path, _at_moved, lambda: _ingest(tmp_path, **kw))
     reason = locked.read_text()
     backlink = locked.parent / "gitdir"
-    backlink.chmod(0o400)
-    try:
-        with pytest.raises(task_lock.TaskBusyError, match="cannot be locked"):
-            _ingest(tmp_path, **kw)
-    finally:
-        backlink.chmod(0o600)
+    before = backlink.read_text()
+    with (
+        _full_disk(backlink),
+        pytest.raises(task_lock.TaskBusyError, match="cannot be locked"),
+    ):
+        _ingest(tmp_path, **kw)
+    assert backlink.read_text() == before
     assert locked.read_text() == reason
     _git(base, "worktree", "prune")
     _refused_retry(tmp_path, kw)

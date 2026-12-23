@@ -66,7 +66,7 @@ from agents.contract_signature import (
 )
 from agents.task_contract import validate_task_contract
 from agents.workspace_status import now_iso as _now_iso
-from core.file_utils import write_json_atomic
+from core.file_utils import atomic_write, write_json_atomic
 from repo_ref import project_of, provider_of
 
 try:
@@ -974,7 +974,8 @@ def _keep_registration(spec_dir: Path) -> bool:
             # Not `git worktree repair`: it rewrites every tree of the clone.
             backlink, here = admin / "gitdir", f"{tree.absolute() / '.git'}\n"
             if backlink.read_text() != here:
-                backlink.write_text(here)
+                with atomic_write(backlink) as fh:
+                    fh.write(here)
     except OSError:
         return False
     task_lock.release_worktree(tree)
