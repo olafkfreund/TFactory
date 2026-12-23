@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1845
 tiers:
   1: "standard — data loss fix that reuses the #1843 recovery under the lock already held; real-git regression checks"
