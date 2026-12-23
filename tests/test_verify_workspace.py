@@ -1233,7 +1233,7 @@ _FORGED = {**_IDENTITY, "repo_slug": "other/repo"}
 def _ingested(data_root: Path) -> Path:
     spec = data_root / _SPEC_REL
     _write(spec / "context" / "source.json", json.dumps(_IDENTITY))
-    source_identity.record(spec, _IDENTITY)
+    source_identity.record(spec, _IDENTITY, "https://github.com/acme/widgets.git")
     return spec
 
 

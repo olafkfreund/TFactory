@@ -614,6 +614,8 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 repo_ref=repo_slug or req.repo,
                 signed_contract=req.signed_contract,
                 clone_url=entry.get("clonedFrom") or git_url,
+                # Without either, ``git_url`` is only what the caller named.
+                clone_url_cloned=cluster_clone or bool(entry.get("clonedFrom")),
                 originator=req.originator,
                 agent_identity=req.agent_identity,
                 pr_number=req.pr_number,
