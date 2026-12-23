@@ -1588,18 +1588,18 @@ async def stop_planner(spec_dir: Path) -> str | None:
     if spec_dir in DISPATCHING:
         return "dispatching"
     after = _read_status(spec_dir)
-    if after.get("status") == "failed" and str(after.get("phase")).startswith(
-        "verify_"
-    ):
-        return None  # it dispatched, and that failed: the status is not ours
     # Only a planner that ended cleanly WITH a plan outran the stop. The agent
     # session's cleanup can turn the cancel into another error, or swallow it;
     # the spec is then left unfinished, and that is this stop's doing.
-    if (
+    # A dispatch it made that has already failed is not ours to overwrite either.
+    dispatch_failed = after.get("status") == "failed" and str(
+        after.get("phase")
+    ).startswith("verify_")
+    if dispatch_failed or (
         done
         and not task.cancelled()
         and task.exception() is None
-        and _read_status(spec_dir).get("status") not in _UNFINISHED
+        and after.get("status") not in _UNFINISHED
     ):
         return None
     _write_status_patch(

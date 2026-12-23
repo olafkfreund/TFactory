@@ -32,6 +32,7 @@ v0.1 Task 6 commits (all landed):
 """
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -534,7 +535,7 @@ async def _dispatch_locked(
                 )
         except task_lock.TaskBusyError:
             await asyncio.sleep(1)
-    if spec_dir.is_dir():
+    with contextlib.suppress(FileNotFoundError):  # the task was deleted
         await asyncio.to_thread(  # waits for the status lock, so off the loop
             write_status_patch,
             spec_dir,

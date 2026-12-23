@@ -137,9 +137,9 @@ None yet.
 
 ## Evidence
 
-- 1: `pytest tests/test_dispatch_off_loop.py -W error::RuntimeWarning` → 19 passed
+- 1: `pytest tests/test_dispatch_off_loop.py -W error::RuntimeWarning` → 20 passed
 - 1 red: `the health test on origin/dev, its synchronous dispatch called from a coroutine` → failed, loop blocked 3.0 s
-- 1 red: `pytest tests/test_dispatch_off_loop.py on origin/dev` → 18 failed, 1 passed (the guard "stop before the dispatch"); most fail because the call is not async there
+- 1 red: `pytest tests/test_dispatch_off_loop.py on origin/dev, before the deleted-task case was added` → 18 failed, 1 passed (the guard "stop before the dispatch"); most fail because the call is not async there
 - 1: `pytest test_evaluator test_gen_functional_routing test_gen_functional test_source_suite (188), test_planner (71), test_stop_during_ingest test_bare_task_id test_mcp_stdio_spec_tasks (53), test_verify_dispatch (160), test_liveness* test_web_liveness_sweep test_review_lane* test_process_hardening (85), test_handback_rerun test_handback_webhook test_task_lock (154)` → all passed
 - 2: `pytest tests/test_dispatch_off_loop.py -k review tests/test_review_lane.py` → passed
 - 2 red: `test_an_overlapping_review_write_keeps_evaluating on origin/dev` → failed, the status went back to generated

@@ -382,6 +382,19 @@ async def test_a_lock_that_stays_busy_fails_once(
     assert task.events == ["verify_dispatch_failed"]
 
 
+async def test_a_task_deleted_during_the_wait_is_left_alone(
+    task: Task, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gf, "_LOCK_WAIT_SECONDS", 1)
+    with task_lock.writer_lock(task.dir):
+        running = asyncio.ensure_future(task.advance())
+        await _started(task)
+        task.dir.rename(task.root / "gone")
+        await running
+    assert not task.dir.exists()
+    assert (task.jobs, task.in_pod, task.events) == ([], [], [])
+
+
 async def test_the_in_pod_answer_is_kept(
     task: Task, monkeypatch: pytest.MonkeyPatch
 ) -> None:
