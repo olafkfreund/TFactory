@@ -22,6 +22,7 @@ from server.database.engine import get_db
 
 from ._specpath import safe_component, safe_spec_dir
 from .project_authz import (
+    authorized_task_ref,
     require_project_role,
     require_task_access,
     resolve_task_project,
@@ -1639,7 +1640,9 @@ async def delete_task(
         principal = getattr(request.state, "user", None)
         db_session = db if isinstance(db, AsyncSession) else None
         visible = await visible_project_ids(principal, db_session)
-        project_id, spec_id = resolve_task_project(task_id, visible)
+        project_id, spec_id = resolve_task_project(
+            authorized_task_ref(task_id, request), visible
+        )
         await require_project_role(principal, project_id, "member", db_session)
     elif ":" in task_id:
         project_id, spec_id = task_id.split(":", 1)
@@ -1661,7 +1664,7 @@ async def delete_task(
         matches = [
             pid
             for pid, pdata in projects.items()
-            if (_ws_root / "workspaces" / pid / "specs" / spec_id).is_dir()
+            if task_lock.holds(_ws_root / "workspaces" / pid / "specs" / spec_id)
             or (
                 pdata.get("path")
                 and (Path(pdata["path"]) / ".tfactory" / "specs" / spec_id).is_dir()
@@ -1673,7 +1676,9 @@ async def delete_task(
                     _delete_task_dir(sd)
                     return
         if len(matches) > 1:
-            raise HTTPException(409, "Specify project_id for this task")
+            raise HTTPException(
+                409, "Specify project_id for this task (project_id:spec_id)"
+            )
         if not matches:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

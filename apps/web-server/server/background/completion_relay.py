@@ -26,7 +26,7 @@ _BACKEND_PATH = Path(__file__).resolve().parents[3] / "backend"
 if str(_BACKEND_PATH) not in sys.path:
     sys.path.insert(0, str(_BACKEND_PATH))
 
-from agents.completion_outbox import relay_once  # noqa: E402  (after sys.path insert)
+from agents.completion_outbox import outbox_root, relay_once  # noqa: E402
 
 # The completion-envelope schema version is owned by the backend's
 # single-source-of-truth module (#360), derived from the vendored JSON schema.
@@ -35,6 +35,7 @@ from agents.completion_outbox import relay_once  # noqa: E402  (after sys.path i
 from agents.completion_schema import (  # noqa: E402  (after sys.path insert)
     COMPLETION_SCHEMA_VERSION,
 )
+from agents.workspace_status import replay_completions  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ def run_one_relay() -> dict:
     Returns the relay stats dict (delivered / failed / dead_lettered / skipped).
     """
     stats = relay_once()
+    replay_completions(outbox_root().parent)
     return stats.as_dict()
 
 

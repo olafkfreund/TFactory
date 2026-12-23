@@ -48,7 +48,11 @@ from pathlib import Path
 from typing import Any
 
 from agents import source_identity, task_lock
-from agents.workspace_status import TERMINAL_STATUSES, worker_ref_lock
+from agents.workspace_status import (
+    TERMINAL_STATUSES,
+    owe_completion,
+    worker_ref_lock,
+)
 from core.file_utils import write_json_atomic
 
 _log = logging.getLogger(__name__)
@@ -448,9 +452,10 @@ def _refuse_archived_identity(
             "phase": "identity_mismatch",
             "identity_error": ", ".join(exc.fields),
         }
-        write_json_atomic(
-            src / "status.json", {**_read_json(src / "status.json"), **failed}
-        )
+        old = _read_json(src / "status.json")
+        doc = {**old, **failed}
+        owe_completion(doc, None)  # a new result, whatever the archive said
+        write_json_atomic(src / "status.json", doc)
         if status is not None:
             status.update(failed)
 
@@ -465,6 +470,13 @@ def _marker_refusal(
     if marker.get("dispatch_id") not in (None, expected_ref.get("dispatch_id")):
         return "push-back is from a replaced attempt"
     return None
+
+
+def _leave_one_announcer(src: Path, stage_completion: object) -> None:
+    """The packed receipt announces this result, so the owed send must not."""
+    doc = _read_json(src / "status.json")
+    if stage_completion is not None and doc.pop("completion_id", None):
+        write_json_atomic(src / "status.json", doc)
 
 
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
@@ -551,6 +563,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     )
                     return False
                 _refuse_archived_identity(src, spec_dir, status)
+                _leave_one_announcer(src, stage_completion)
                 copied = _copy_spec_tree(src, spec_dir, skip)
                 finish = None
                 if stage_completion is not None and status is not None:

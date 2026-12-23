@@ -142,7 +142,7 @@ def test_mark_stalled_flips_and_preserves_prior(tmp_path: Path) -> None:
         updated_at=_iso(_NOW - timedelta(seconds=2000)),
     )
     v = evaluate_liveness(tmp_path, now=_NOW, deadline_seconds=_DEADLINE)
-    assert mark_stalled(tmp_path, v, now=_NOW) is True
+    assert mark_stalled(tmp_path, v) is True
 
     after = json.loads((tmp_path / "status.json").read_text())
     assert after["status"] == "stalled"
@@ -165,7 +165,7 @@ def test_mark_stalled_takes_inline_stages_terminal_failed(
         updated_at=_iso(_NOW - timedelta(seconds=2000)),
     )
     v = evaluate_liveness(tmp_path, now=_NOW, deadline_seconds=_DEADLINE)
-    assert mark_stalled(tmp_path, v, now=_NOW) is True
+    assert mark_stalled(tmp_path, v) is True
 
     after = json.loads((tmp_path / "status.json").read_text())
     assert after["status"] == "failed"
@@ -179,7 +179,7 @@ def test_mark_stalled_noop_when_not_stalled(tmp_path: Path) -> None:
     _write_status(tmp_path, status="evaluating", updated_at=_iso(_NOW))
     v = evaluate_liveness(tmp_path, now=_NOW, deadline_seconds=_DEADLINE)
     assert v.stalled is False
-    assert mark_stalled(tmp_path, v, now=_NOW) is False
+    assert mark_stalled(tmp_path, v) is False
 
 
 def test_mark_stalled_does_not_clobber_advanced_stage(tmp_path: Path) -> None:
@@ -189,7 +189,7 @@ def test_mark_stalled_does_not_clobber_advanced_stage(tmp_path: Path) -> None:
         stalled=True, status="triaging", phase="x", idle_seconds=2000.0, reason="t"
     )
     _write_status(tmp_path, status="triaged", updated_at=_iso(_NOW))
-    assert mark_stalled(tmp_path, stale_verdict, now=_NOW) is False
+    assert mark_stalled(tmp_path, stale_verdict) is False
     assert json.loads((tmp_path / "status.json").read_text())["status"] == "triaged"
 
 
