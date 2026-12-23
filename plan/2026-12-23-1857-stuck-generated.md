@@ -1,0 +1,117 @@
+---
+status: draft
+issue: 1857
+spec: spec/2026-12-23-1857-stuck-generated.md
+tiers:
+  1: "heavy — concurrency: restart recovery fails tasks across replicas"
+  2: "light — one changelog entry"
+reviewers:
+  - agy (plan)  # read-only review of the draft; step 1 is heavy
+  - agy (diff)  # another provider than the implementer
+files:
+  - apps/backend/agents/gen_functional.py
+  - apps/backend/agents/liveness_sweep.py
+  - apps/backend/agents/workspace_status.py
+  - tests/test_stuck_generated.py
+  - tests/test_dispatch_off_loop.py
+  - CHANGELOG.md
+  - intent/2026-12-23-1857-stuck-generated.md
+  - spec/2026-12-23-1857-stuck-generated.md
+  - plan/2026-12-23-1857-stuck-generated.md
+dependencies: []
+---
+
+# Plan: a task must not stay at generated after a server death (#1857)
+
+A server that dies while creating a verify Job leaves the task at `generated`.
+The restart sweep only knows `planning` and `generating`.
+
+Approved decisions:
+
+- The stuck task is **failed** with a reason, not dispatched again. Decided by
+  the manager under the owner's delegation of 2026-12-23.
+- A field `verify_pending` in `status.json` separates "a verify is starting" from
+  a resting `generated`. No new status, setting, table or dependency.
+- The owner follows `write_status_patch`'s rule: none without a heartbeat.
+- The sweep takes the task lock first, so a running dispatch is never failed.
+  The shutdown drain is unchanged.
+- A task owned by a live replica is never failed.
+- Out of scope: tasks already stuck before this change (no marker, handle by
+  hand), and in-server verifies at `evaluating` or `triaging` (own issue).
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 After a restart, a task whose verify was about to start fails with a reason | `test_task_killed_while_dispatching_is_failed` | pre-merge |
+| O2 A task resting at `generated` on purpose is left alone | `test_resting_generated_is_left_alone`, `test_live_owner_is_left_alone`, `test_unregistered_process_claims_no_owner`, `test_running_dispatch_is_not_failed` | pre-merge |
+| O3 Both have a test | `pytest tests/test_stuck_generated.py` | pre-merge |
+
+## Steps
+
+1. Mark the hand-off and reconcile it. Write `tests/test_stuck_generated.py`
+   first and see it fail (4 of 8 on the old code) → verify by
+   `pytest tests/test_stuck_generated.py tests/test_dispatch_off_loop.py tests/test_liveness_sweep.py`.
+   - `workspace_status.py`, `write_status_patch` (140): stamp the owner when
+     `fields.get("status") in INLINE_STATUSES or fields.get("verify_pending")`.
+     Under the status lock, before `status.update`, pop `verify_pending` when
+     `"status" in fields`.
+   - `gen_functional.py`: import `patch_status_if`. In `_advance_to_evaluator`
+     (495), before the gate: `enabled = TFACTORY_AUTO_EVALUATE != "0"`, then
+     `patch_status_if(spec_dir, "gen_functional",
+     lambda s: s.get("status") == "generated", verify_pending=enabled)`, then
+     return if not enabled. Keep it before `_dispatch_off_loop`.
+   - `liveness_sweep.py`:
+     - add `_in_process(status)`: `status == "generated"` gives
+       `verify_pending is True`, else `status in INLINE_STATUSES`.
+     - `_still_owned` also requires `_in_process(status)`.
+     - `reconcile_inline_orphans` (376): skip unless `_in_process(status)`. For
+       prior `generated`, patch inside `task_lock.writer_lock(spec_dir)` and
+       skip the task when the lock cannot be taken.
+     - `drain_own_inline_stages`: no change.
+   - `tests/test_stuck_generated.py`, new: a task killed inside
+     `_dispatch_attempt` is failed by a new pod; a live owner is not, even with
+     no grace; an unregistered process stamps no owner and gets the grace; a
+     gate-off task is left alone; a running dispatch is not failed by a peer; a
+     marker cleared during the sweep is left alone; a task that is not
+     `generated` is not marked; a new status write drops a stale marker.
+   - `tests/test_dispatch_off_loop.py`,
+     `test_a_stop_during_the_dispatch_is_refused`: take `before = task.status()`
+     after `await _started(task)`, because the hand-off now writes the marker
+     before the dispatch. The stop must still change nothing.
+   Deps: none
+   Traps: run tests with a temporary `HOME`; the suite writes to `~/.tfactory`.
+   `verify_pending` is not a status, so status lists need no change.
+   Skills: none
+2. `CHANGELOG.md`, under `## Unreleased`, add `### Fixed`: a server that dies
+   while starting a verify no longer leaves the task at `generated`; it is failed
+   with `control_plane_restart` and can be rerun; tasks stuck before the release
+   are not changed (#1857) → verify by `grep -n "#1857" CHANGELOG.md`.
+   Deps: 1
+   Traps: none
+   Skills: none
+
+## Tests
+
+- `pytest tests/test_stuck_generated.py`: 8 pass; 4 fail before the change.
+- `pytest tests/test_dispatch_off_loop.py tests/test_liveness_sweep.py
+  tests/test_planner.py tests/test_gen_functional_routing.py
+  tests/test_completion_owed.py`: all pass.
+- `test_reruns_are_busy_during_the_dispatch` failed once in a loaded run and
+  passed in four others. Rerun it alone if it fails.
+- `tests/test_spec_ingest_workspace.py`: `test_scheduler_failure_has_reason` and
+  `test_gherkin_creates_workspace` fail with and without the change.
+- `ruff check` and `ruff format --check` on the changed files: clean.
+
+## Rollback
+
+Revert the PR. A leftover `verify_pending` field is ignored by the old code. Tasks
+already failed by the sweep stay failed and can be rerun.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
