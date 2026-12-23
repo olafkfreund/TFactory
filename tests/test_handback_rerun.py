@@ -792,3 +792,116 @@ def test_rerun_is_refused_while_the_task_is_locked(tmp_path, monkeypatch):
         with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
             rerun_pipeline("proj", "001-x", root=tmp_path)
     assert (sd / "status.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("first_status", ["triaged", "triager_failed"])
+def test_earlier_verdict_survives_a_failed_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_status: str
+) -> None:
+    from agents import evaluator
+
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path, status=first_status)
+    findings = sd / "findings"
+    findings.mkdir()
+    first = {"verdicts": [{"test_id": "t1", "verdict": "accept"}]}
+    (findings / "verdicts.json").write_text(json.dumps(first))
+    (findings / "triage_report.md").write_text("first report")
+    others = (
+        "triage_report.json",
+        "pr_comment_body.md",
+        "ac_fidelity.json",
+        "ac_fidelity.md",
+    )
+    for name in others:
+        (findings / name).write_text(name)
+    seeded = json.loads((sd / "status.json").read_text())
+    seeded["updated_at"] = "2026-01-01T00:00:00Z"
+    (sd / "status.json").write_text(json.dumps(seeded))
+
+    rerun_pipeline("proj", "001-x", root=tmp_path)
+
+    # The rerun's Evaluator finds nothing it can run: the real failure path.
+    monkeypatch.setattr(
+        evaluator,
+        "_filter_completed_subtasks",
+        lambda *a: [{"language": "x", "framework": "y", "lane": "z"}],
+    )
+    assert evaluator._finish_without_completed(sd, {}, "initial") is False
+
+    kept = findings / "previous_run"
+    assert not (findings / "verdicts.json").exists()
+    assert not (findings / "triage_report.md").exists()
+    assert json.loads((kept / "verdicts.json").read_text()) == first
+    assert (kept / "triage_report.md").read_text() == "first report"
+    status = json.loads((sd / "status.json").read_text())
+    assert status["previous_run"]["status"] == first_status
+    assert status["previous_run"]["rerun_count"] == 0
+    assert status["previous_run"]["finished_at"] == "2026-01-01T00:00:00Z"
+    for name in others:
+        assert not (findings / name).exists()
+        assert (kept / name).read_text() == name
+
+    # A rerun of the failed run, with an empty result, keeps the older copy.
+    (findings / "verdicts.json").write_text(json.dumps({"verdicts": []}))
+    (findings / "triage_report.md").write_text("empty report")
+    rerun_pipeline("proj", "001-x", root=tmp_path)
+
+    assert json.loads((kept / "verdicts.json").read_text()) == first
+    assert (kept / "triage_report.md").read_text() == "first report"
+    assert not (findings / "triage_report.md").exists()
+    assert (findings / "triage_report.md.superseded").read_text() == "empty report"
+    status = json.loads((sd / "status.json").read_text())
+    assert status["previous_run"]["rerun_count"] == 0
+
+
+def test_rerun_after_an_early_failure_keeps_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path, status="triaged")
+    findings = sd / "findings"
+    findings.mkdir()
+    verdicts = findings / "verdicts.json"
+    first = {"verdicts": [{"test_id": "t1", "verdict": "accept"}]}
+    verdicts.write_text(json.dumps(first))
+    (findings / "triage_report.md").write_text("first report")
+    kept = findings / "previous_run"
+
+    def fail_and_rerun() -> dict:
+        status = json.loads((sd / "status.json").read_text())
+        status["status"] = "planner_failed"
+        (sd / "status.json").write_text(json.dumps(status))
+        rerun_pipeline("proj", "001-x", root=tmp_path)
+        return json.loads((sd / "status.json").read_text())
+
+    rerun_pipeline("proj", "001-x", root=tmp_path)
+    # The Planner fails: verdicts.json stays and no report is written.
+    status = fail_and_rerun()
+    assert (kept / "triage_report.md").read_text() == "first report"
+    assert status["previous_run"]["status"] == "triaged"
+    assert status["previous_run"]["rerun_count"] == 0
+
+    # A later run with its own verdicts replaces the copy, but only once the
+    # new copy is written.
+    second = {"verdicts": [{"test_id": "t2", "verdict": "reject"}]}
+    verdicts.write_text(json.dumps(second))
+    (findings / "triage_report.md").write_text("second report")
+    with monkeypatch.context() as m:
+
+        def full_disk(*_args: object) -> None:
+            raise OSError("disk full")
+
+        m.setattr("shutil.copy2", full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            fail_and_rerun()
+    assert json.loads((kept / "verdicts.json").read_text()) == first
+    assert (kept / "triage_report.md").read_text() == "first report"
+
+    status = fail_and_rerun()
+    assert json.loads((kept / "verdicts.json").read_text()) == second
+    assert (kept / "triage_report.md").read_text() == "second report"
+    assert status["previous_run"]["rerun_count"] == 2
