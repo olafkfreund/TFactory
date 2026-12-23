@@ -76,7 +76,9 @@ def unlockable(spec_id: str) -> TaskBusyError:
 
 
 def worktree_admin(tree: Path) -> Path | None:
-    """Where ``tree`` is registered; None if it is broken or another tree's."""
+    """Where ``tree`` is registered; None if it is broken or another tree's.
+
+    An ``OSError`` means it could not be looked at, which is neither."""
     link = tree / ".git"
     try:
         if tree.is_symlink() or not link.is_file():
@@ -85,17 +87,17 @@ def worktree_admin(tree: Path) -> Path | None:
         claimed = admin / (admin / "gitdir").read_text().strip()
         if claimed.exists() and not claimed.samefile(link):
             return None
-    except (OSError, UnicodeDecodeError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
         return None
     return admin
 
 
 def release_worktree(tree: Path) -> None:
     """Drop our own lock on ``tree``'s registration; anyone else's stays."""
-    if admin := worktree_admin(tree):
-        with contextlib.suppress(OSError, UnicodeDecodeError):
-            if (admin / "locked").read_text().strip() == OUR_LOCK:
-                (admin / "locked").unlink()
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        admin = worktree_admin(tree)
+        if admin and (admin / "locked").read_text().strip() == OUR_LOCK:
+            (admin / "locked").unlink()
 
 
 def unrecoverable(spec_id: str) -> TaskBusyError:

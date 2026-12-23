@@ -951,7 +951,11 @@ def _hold_registration(tree: Path) -> None:
     """Lock ``tree``'s registration before a move, from inside it: its owner may
     not be the clone of this request. Refuse if it cannot be locked; a lock
     someone else holds already serves, and stays theirs."""
-    if (admin := task_lock.worktree_admin(tree)) and not (
+    try:
+        admin = task_lock.worktree_admin(tree)
+    except OSError as exc:
+        raise task_lock.unlockable(tree.parent.name) from exc
+    if admin and not (
         _git_worktree(
             tree, "lock", "--reason", task_lock.OUR_LOCK, str(tree.absolute())
         )
@@ -960,15 +964,23 @@ def _hold_registration(tree: Path) -> None:
         raise task_lock.unlockable(tree.parent.name)
 
 
-def _keep_registration(spec_dir: Path) -> None:
-    """Point the registration of ``spec_dir``'s worktree at where it now is."""
+def _keep_registration(spec_dir: Path) -> bool:
+    """Point the registration of ``spec_dir``'s worktree at where it now is.
+
+    False if it still points elsewhere; its lock then stays."""
     tree = spec_dir / ".worktree"
-    if task_lock.worktree_admin(tree):
-        _git_worktree(tree, "repair", str(tree.absolute()))
-        task_lock.release_worktree(tree)
+    try:
+        if admin := task_lock.worktree_admin(tree):
+            _git_worktree(tree, "repair", str(tree.absolute()))
+            if not (admin / (admin / "gitdir").read_text().strip()).exists():
+                return False
+    except OSError:
+        return False
+    task_lock.release_worktree(tree)
+    return True
 
 
-def _move_attempt(source: Path, target: Path) -> None:
+def _move_attempt(source: Path, target: Path) -> bool:
     """Rename an attempt's folder without losing its worktree's HEAD and index.
 
     A prune drops the registration of a tree that is not where it says (#1843).
@@ -980,14 +992,15 @@ def _move_attempt(source: Path, target: Path) -> None:
     except OSError:
         task_lock.release_worktree(source / ".worktree")
         raise
-    _keep_registration(target)
+    return _keep_registration(target)
 
 
 def _before_restore(spec_dir: Path, aside: Path) -> None:
     """With the failed attempt's folder gone, drop its registration, so that
     only the old one claims ``spec_dir`` when the old folder moves back."""
     tree = aside / ".worktree"
-    _keep_registration(aside)
+    if not _keep_registration(aside):
+        raise task_lock.unlockable(spec_dir.name)
     # Locked if the kill was inside ``git worktree add``.
     _git_worktree(tree, "unlock", str((spec_dir / ".worktree").absolute()))
     _git_worktree(tree, "prune")
@@ -1231,16 +1244,18 @@ def create_spec_ingest_workspace(
     task_lock.start(spec_dir, aside if replace_stopped else None)
     if replace_stopped:
         try:
-            _move_attempt(spec_dir, aside)
+            repaired = _move_attempt(spec_dir, aside)
         except task_lock.TaskBusyError:
             task_lock.abandon(spec_dir)
             raise
         except OSError as exc:
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
-        if not _is_stopped(aside):
+        if not (repaired and _is_stopped(aside)):
             _move_attempt(aside, spec_dir)
             task_lock.abandon(spec_dir)
+            if not repaired:  # a new checkout here would drop the registration
+                raise task_lock.unlockable(spec_id)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
     try:
