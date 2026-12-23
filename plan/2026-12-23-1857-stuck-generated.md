@@ -12,6 +12,7 @@ files:
   - apps/backend/agents/gen_functional.py
   - apps/backend/agents/liveness_sweep.py
   - apps/backend/agents/workspace_status.py
+  - apps/backend/agents/handback/rerun.py
   - tests/test_stuck_generated.py
   - tests/test_dispatch_off_loop.py
   - CHANGELOG.md
@@ -35,6 +36,8 @@ Approved decisions:
 - The owner follows `write_status_patch`'s rule: none without a heartbeat.
 - The sweep takes the task lock first, so a running dispatch is never failed.
   The shutdown drain is unchanged.
+- The completion event is sent only after that lock is released, so it is sent
+  once.
 - A task owned by a live replica is never failed.
 - Out of scope: tasks already stuck before this change (no marker, handle by
   hand), and in-server verifies at `evaluating` or `triaging` (own issue).
@@ -50,12 +53,15 @@ Approved decisions:
 ## Steps
 
 1. Mark the hand-off and reconcile it. Write `tests/test_stuck_generated.py`
-   first and see it fail (4 of 8 on the old code) → verify by
+   first and see it fail (6 of 10 on the old code) → verify by
    `pytest tests/test_stuck_generated.py tests/test_dispatch_off_loop.py tests/test_liveness_sweep.py`.
    - `workspace_status.py`, `write_status_patch` (140): stamp the owner when
      `fields.get("status") in INLINE_STATUSES or fields.get("verify_pending")`.
      Under the status lock, before `status.update`, pop `verify_pending` when
-     `"status" in fields`.
+     `"status" in fields`. New argument `notify: bool = True`; false skips
+     `notify_terminal`.
+   - `handback/rerun.py`, `rerun_pipeline`: pop `verify_pending` with the other
+     fields of the earlier attempt.
    - `gen_functional.py`: import `patch_status_if`. In `_advance_to_evaluator`
      (495), before the gate: `enabled = TFACTORY_AUTO_EVALUATE != "0"`, then
      `patch_status_if(spec_dir, "gen_functional",
@@ -67,14 +73,16 @@ Approved decisions:
      - `_still_owned` also requires `_in_process(status)`.
      - `reconcile_inline_orphans` (376): skip unless `_in_process(status)`. For
        prior `generated`, patch inside `task_lock.writer_lock(spec_dir)` and
-       skip the task when the lock cannot be taken.
+       skip the task when the lock cannot be taken. Pass `notify=False`, and
+       call `notify_terminal(spec_dir)` after the lock is released.
      - `drain_own_inline_stages`: no change.
    - `tests/test_stuck_generated.py`, new: a task killed inside
      `_dispatch_attempt` is failed by a new pod; a live owner is not, even with
      no grace; an unregistered process stamps no owner and gets the grace; a
      gate-off task is left alone; a running dispatch is not failed by a peer; a
      marker cleared during the sweep is left alone; a task that is not
-     `generated` is not marked; a new status write drops a stale marker.
+     `generated` is not marked; a new status write and a
+     rerun drop a stale marker; the failure is sent once.
    - `tests/test_dispatch_off_loop.py`,
      `test_a_stop_during_the_dispatch_is_refused`: take `before = task.status()`
      after `await _started(task)`, because the hand-off now writes the marker
@@ -93,7 +101,7 @@ Approved decisions:
 
 ## Tests
 
-- `pytest tests/test_stuck_generated.py`: 8 pass; 4 fail before the change.
+- `pytest tests/test_stuck_generated.py`: 10 pass; 6 fail before the change.
 - `pytest tests/test_dispatch_off_loop.py tests/test_liveness_sweep.py
   tests/test_planner.py tests/test_gen_functional_routing.py
   tests/test_completion_owed.py`: all pass.

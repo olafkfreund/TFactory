@@ -21,8 +21,8 @@ intent: intent/2026-12-23-1857-stuck-generated.md
   process (CLI, stdio) therefore falls under the legacy grace period
   (`TFACTORY_LEGACY_ORPHAN_SECONDS`, 900 s) and is not failed at once.
 - `liveness_sweep` gets one predicate, `_in_process`: `planning`, `generating`,
-  or `generated` with `verify_pending` true. The restart sweep, `_still_owned`
-  and the shutdown drain use it.
+  or `generated` with `verify_pending` true. The restart sweep and
+  `_still_owned` use it.
 - The restart sweep fails such a task as it fails the other stages:
   `failed`, `control_plane_restart`, `orphaned_from=generated`. The completion
   event follows from `owe_completion` (#1846).
@@ -34,6 +34,10 @@ intent: intent/2026-12-23-1857-stuck-generated.md
 - `write_status_patch` drops `verify_pending` on every write that sets
   `status`. A marker belongs to one hand-off, so a value left by an earlier run
   or a rollback cannot mark a later `generated`.
+- The completion event is sent after the task lock is released: the sender takes
+  that lock itself to record `completion_sent`. `write_status_patch` gets
+  `notify=False` for this, and the sweep then calls `notify_terminal`.
+- `rerun_pipeline` writes `status.json` itself, so it drops the marker too.
 - The shutdown drain is unchanged. `main.py` already waits for running
   dispatches (#1856).
 
@@ -62,9 +66,9 @@ has no Job for this attempt. A verify Job sets `TFACTORY_AUTO_EVALUATE=0`
   stuck, as today. The two writes are adjacent.
 - The lock is a `flock` on the shared workspace volume, the same one #1843
   relies on between replicas. It was tested in one process only.
-- The sweep holds the task lock while it writes `failed`, so the completion
-  sender cannot take it to record `completion_sent`. The completion relay sends
-  the event a second time, with the same `completion_id` (seen in a test).
+- At shutdown the heartbeat goes before running dispatches are awaited. A task
+  marked in that moment whose dispatch does not hold the lock yet can be failed
+  by a peer. No Job is created then: `_dispatch_attempt` checks the attempt again.
 - A dispatch that fails without writing a result still rests at `generated`
   until the next restart.
 - Each hand-off does one more status write and one more stage event.
