@@ -121,6 +121,15 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_bare_task_id.py apps/web-server/tests/test_delete_task_route.py` on the old code → 6 failed, 35 passed
+- 1: `pytest tests/test_bare_task_id.py apps/web-server/tests/test_delete_task_route.py` → 41 passed
+- 1: `pytest` on the lock, ingest and task route tests → 302 passed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_bare_task_id.py apps/web-server/tests/test_delete_task_route.py` → 41 passed
+- O2: `pytest tests/test_bare_task_id.py -k while_the_ingest_is_alive` → passed
+- O3: `pytest tests/test_bare_task_id.py -k bare_delete_never` → passed
+- O4: `pytest tests/test_bare_task_id.py -k "dies_keeps or keeps_the_worktree"` → passed
+
 ## Review triage
 
 - agy-plan r1: 2 findings

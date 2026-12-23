@@ -132,7 +132,7 @@ def test_delete_of_an_interrupted_replacement_removes_all_of_it(tmp_path: Path) 
     assert task_lock.read_marker(spec_dir) is None
 
 
-def test_delete_of_a_task_moved_aside_is_404_and_changes_nothing(
+def test_delete_of_a_task_moved_aside_removes_it_and_the_marker(
     tmp_path: Path,
 ) -> None:
     spec_dir = _ws_task(tmp_path)
@@ -141,8 +141,7 @@ def test_delete_of_a_task_moved_aside_is_404_and_changes_nothing(
     task_lock.start(spec_dir, aside)
     spec_dir.rename(aside)
 
-    with pytest.raises(HTTPException) as ei:
-        _delete(tmp_path, "p1:001-x", {"p1": {"path": str(tmp_path / "p1")}})
+    _delete(tmp_path, "p1:001-x", {"p1": {"path": str(tmp_path / "p1")}})
 
-    assert ei.value.status_code == 404
-    assert aside.exists() and task_lock.read_marker(spec_dir) is not None
+    assert not spec_dir.exists() and not aside.exists()
+    assert task_lock.read_marker(spec_dir) is None

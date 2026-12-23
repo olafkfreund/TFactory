@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import shutil
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -21,6 +22,8 @@ from agents.tools_pkg.tools import task_control
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+
+from tests import test_task_lock as lock_tests
 
 _WEB = Path(__file__).parent.parent / "apps" / "web-server"
 if str(_WEB) not in sys.path:
@@ -360,3 +363,104 @@ def test_the_local_mcp_looks_up_one_path_component_only(
     monkeypatch.setattr(task_lock, "holds", looked.append)
     assert task_control._find_tasks(task_id, root) == []
     assert looked == []
+
+
+# ── #1861: deleting proj:spec1 ends the interrupted ingest ───────────────────
+
+
+def _left_of(root: Path) -> list[str]:
+    workspace = root / "workspaces" / "proj"
+    return sorted(
+        str(p.relative_to(workspace))
+        for p in workspace.rglob("*")
+        if p.parent.name in ("specs", ".replaced") or p.name.endswith(".ingest.json")
+    )
+
+
+def test_deleting_the_named_task_frees_the_id(
+    replaced: Path, client: TestClient
+) -> None:
+    before = _snapshot(_dir(replaced, "other"))
+    assert any(name.startswith(".replaced/") for name in _left_of(replaced))
+    answer = client.delete("/api/tasks/proj:spec1")
+    assert answer.status_code == 204, answer.text
+    assert _left_of(replaced) == []
+    assert _snapshot(_dir(replaced, "other")) == before
+    assert client.delete("/api/tasks/spec1").status_code == 204  # other's, now
+    assert not _dir(replaced, "other").exists()
+
+
+def test_deleting_clears_the_marker_of_a_first_ingest(
+    root: Path, client: TestClient
+) -> None:
+    shutil.rmtree(_dir(root, "proj"))
+    task_lock.start(_dir(root, "proj"))  # killed before it made the folder
+    answer = client.delete("/api/tasks/proj:spec1")
+    assert answer.status_code == 204, answer.text
+    assert task_lock.read_marker(_dir(root, "proj")) is None
+    assert client.delete("/api/tasks/proj:spec1").status_code == 404
+
+
+def test_deleting_is_refused_while_the_ingest_is_alive(
+    replaced: Path, client: TestClient
+) -> None:
+    before = _left_of(replaced)
+    with task_lock.task_lock(_dir(replaced, "proj")):
+        answer = client.delete("/api/tasks/proj:spec1")
+    assert answer.status_code == 409, answer.text
+    assert _left_of(replaced) == before
+
+
+async def test_a_bare_delete_never_clears_the_marker(
+    replaced: Path, client: TestClient
+) -> None:
+    shutil.rmtree(_dir(replaced, "other"))  # proj is now the only holder
+    before = _left_of(replaced)
+    assert client.delete("/api/tasks/spec1").status_code == 404
+    with pytest.raises(HTTPException) as exc:
+        await tasks.delete_task("spec1")
+    assert exc.value.status_code == 404
+    assert _left_of(replaced) == before
+
+
+def test_a_delete_that_dies_keeps_the_old_attempt(
+    replaced: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old attempt is back, and the marker still guards it, before removal."""
+
+    def die(*_a: Any, **_k: Any) -> None:
+        raise OSError("disk")
+
+    monkeypatch.setattr(shutil, "rmtree", die)
+    with pytest.raises(OSError, match="disk"):
+        tasks._delete_task_dir(_dir(replaced, "proj"))
+    assert (_dir(replaced, "proj") / "status.json").is_file()
+    assert task_lock.read_marker(_dir(replaced, "proj"))["done"] is False
+
+
+def test_a_delete_keeps_the_worktree_of_the_old_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a real worktree: a prune after a delete that dies loses nothing."""
+    kw, sha = lock_tests._stopped_git(tmp_path)
+    spec_dir = lock_tests._spec_dir(tmp_path)
+    tree = spec_dir / ".worktree"
+    (tree / "built.py").write_text("x = 2\n")
+    lock_tests._git(tree, "add", "built.py")
+    moved = lock_tests._die_after(task_control, "_move_attempt", lambda *_: True)
+    lock_tests._kill_at(tmp_path, moved, lambda: lock_tests._ingest(tmp_path, **kw))
+
+    def die(*_a: Any, **_k: Any) -> None:
+        raise OSError("disk")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", die)
+        with pytest.raises(OSError, match="disk"):
+            tasks._delete_task_dir(spec_dir)
+    lock_tests._git(tmp_path / "clone", "worktree", "prune")
+    assert lock_tests._git(tree, "status", "--porcelain").startswith("M  built.py")
+
+    tasks._delete_task_dir(spec_dir)
+    assert lock_tests._ingest(tmp_path, **kw)["status"] == "pending"
+    lock_tests._assert_clean(tmp_path, sha)
+    assert (tree / "built.py").read_text() == "x = 1\n"
