@@ -339,8 +339,10 @@ async def _complete_task_locked(
     )
     from agents.handback.rerun import (
         RerunRefusedError,
+        VerifyJobUnfinishedError,
         _rerun_sut_dir,
         planner_running,
+        refuse_while_verify_job_runs,
         rerun_pipeline,
     )
 
@@ -388,6 +390,19 @@ async def _complete_task_locked(
     if decision.action == "stuck":
         await _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
+
+    # Before the worktree moves and the cycle is counted (#1853).
+    try:
+        await refuse_while_verify_job_runs(spec_dir)
+    except VerifyJobUnfinishedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "action": "verify_job_running",
+                "reason": exc.reason,
+                "task_id": task_id,
+            },
+        ) from exc
 
     baseline = resolve_base_sha(spec_dir)
     await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)
