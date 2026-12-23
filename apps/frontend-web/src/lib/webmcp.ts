@@ -61,6 +61,11 @@ export function webmcpAvailable(): boolean {
 
 // ─── Tool definitions (wrap the existing tfactory-api client) ──────────────
 
+/** A spec_id can exist in several projects; naming one picks it (#1844). */
+function projectOf(input: Record<string, unknown>): { projectId: string } | undefined {
+  return input.project_id ? { projectId: String(input.project_id) } : undefined;
+}
+
 function buildTools(): ModelContextTool[] {
   return [
     {
@@ -93,22 +98,22 @@ function buildTools(): ModelContextTool[] {
       description: "Get a TFactory task's status + artefact metadata by spec_id.",
       inputSchema: {
         type: 'object',
-        properties: { spec_id: { type: 'string' } },
+        properties: { spec_id: { type: 'string' }, project_id: { type: 'string' } },
         required: ['spec_id'],
       },
       annotations: { readOnlyHint: true },
-      execute: async (input) => getTaskDetail(String(input.spec_id)),
+      execute: async (input) => getTaskDetail(String(input.spec_id), projectOf(input)),
     },
     {
       name: 'tfactory_get_triage_report',
       description: "Get a TFactory task's triage report (verdicts + ranking) by spec_id.",
       inputSchema: {
         type: 'object',
-        properties: { spec_id: { type: 'string' } },
+        properties: { spec_id: { type: 'string' }, project_id: { type: 'string' } },
         required: ['spec_id'],
       },
       annotations: { readOnlyHint: true },
-      execute: async (input) => getTriageReportJson(String(input.spec_id)),
+      execute: async (input) => getTriageReportJson(String(input.spec_id), projectOf(input)),
     },
     {
       name: 'tfactory_merge_tests',
@@ -119,6 +124,7 @@ function buildTools(): ModelContextTool[] {
         type: 'object',
         properties: {
           spec_id: { type: 'string' },
+          project_id: { type: 'string' },
           dry_run: { type: 'boolean' },
         },
         required: ['spec_id'],
@@ -126,17 +132,18 @@ function buildTools(): ModelContextTool[] {
       execute: async (input) =>
         mergeAcceptedTests(String(input.spec_id), {
           dry_run: input.dry_run === undefined ? true : Boolean(input.dry_run),
-        }),
+        }, projectOf(input)),
     },
     {
       name: 'tfactory_dismiss_run',
       description: 'Mark a TFactory task run dismissed by spec_id.',
       inputSchema: {
         type: 'object',
-        properties: { spec_id: { type: 'string' } },
+        properties: { spec_id: { type: 'string' }, project_id: { type: 'string' } },
         required: ['spec_id'],
       },
-      execute: async (input) => dismissRun(String(input.spec_id)),
+      execute: async (input) =>
+        dismissRun(String(input.spec_id), projectOf(input)),
     },
   ];
 }

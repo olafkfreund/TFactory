@@ -132,7 +132,7 @@ def _status_file(project_id: str, spec_id: str) -> Path:
     )
 
 
-def _ingest_path(task_id: str) -> Path | None:
+def _ingest_path(task_id: str, visible: set[str] | None = None) -> Path | None:
     """``status.json`` of a spec-ingest task, or None (#1597).
 
     ``POST /api/specs/ingest`` returns ``task_id`` = the bare spec_id and keys
@@ -145,14 +145,17 @@ def _ingest_path(task_id: str) -> Path | None:
     project_id, sep, spec_id = task_id.partition(":")
     if not sep:
         spec = safe_component(task_id)
-        known = load_projects()
+        known = load_projects() if visible is None else visible
         # Literal join, not a glob: safe_component permits * ? [ in an id.
-        hits = [
-            p
+        from agents import task_lock  # noqa: PLC0415 - backend path
+
+        holders = [
+            d / "specs" / spec
             for d in (root.iterdir() if root.is_dir() else [])
-            if d.name in known and (p := d / "specs" / spec / "status.json").is_file()
+            if d.name in known and task_lock.holds(d / "specs" / spec)
         ]
-        return hits[0] if len(hits) == 1 else None
+        path = holders[0] / "status.json" if len(holders) == 1 else None
+        return path if path and path.is_file() else None
     path = _status_file(_project_key(project_id), spec_id)
     return path if path.is_file() else None
 
@@ -178,7 +181,8 @@ async def _status_access(
         request.state.ingest_task_id = task_id
         request.state.ingest_path = _status_file(key, spec_id)
     else:
-        path = _ingest_path(task_id)
+        principal = getattr(request.state, "user", None)
+        path = _ingest_path(task_id, await visible_project_ids(principal, db))
         if path is None:
             request.state.ingest_missing = True
             return
@@ -734,6 +738,10 @@ async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
     else:
         allowed = await visible_project_ids(getattr(request.state, "user", None))
         project_id, spec_id = resolve_task_project(task_id, allowed)
+        # A second lookup: authorise what this one found, not the first.
+        await require_project_role(
+            getattr(request.state, "user", None), project_id, "member"
+        )
     return await stop_planner(_ingest_spec_dir(project_id, spec_id))
 
 

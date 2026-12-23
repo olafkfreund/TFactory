@@ -1661,7 +1661,7 @@ async def delete_task(
         matches = [
             pid
             for pid, pdata in projects.items()
-            if (_ws_root / "workspaces" / pid / "specs" / spec_id).is_dir()
+            if task_lock.holds(_ws_root / "workspaces" / pid / "specs" / spec_id)
             or (
                 pdata.get("path")
                 and (Path(pdata["path"]) / ".tfactory" / "specs" / spec_id).is_dir()
@@ -1673,7 +1673,9 @@ async def delete_task(
                     _delete_task_dir(sd)
                     return
         if len(matches) > 1:
-            raise HTTPException(409, "Specify project_id for this task")
+            raise HTTPException(
+                409, "Specify project_id for this task (project_id:spec_id)"
+            )
         if not matches:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

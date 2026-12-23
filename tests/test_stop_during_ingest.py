@@ -128,6 +128,7 @@ async def test_stop_resolves_a_bare_task_id(
         return {"proj"}
 
     monkeypatch.setattr(execution, "visible_project_ids", _visible)
+    monkeypatch.setattr(execution, "require_project_role", _visible)
     monkeypatch.setattr(
         execution, "resolve_task_project", lambda _t, _a: ("proj", "spec1")
     )

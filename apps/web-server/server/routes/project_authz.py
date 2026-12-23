@@ -364,6 +364,8 @@ def resolve_task_project(
             return project_id, spec_id
         raise HTTPException(404, "Task not found")
     spec_id = safe_component(task_id)
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
     workspace_root = (
         Path(
             os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory"
@@ -373,14 +375,18 @@ def resolve_task_project(
     matches = [
         pid
         for pid in allowed
-        if (workspace_root / pid / "specs" / spec_id).is_dir()
+        if task_lock.holds(workspace_root / pid / "specs" / spec_id)
         or (
             projects[pid].get("path")
             and (Path(projects[pid]["path"]) / ".tfactory" / "specs" / spec_id).is_dir()
         )
     ]
     if len(matches) > 1:
-        raise HTTPException(409, "Specify project_id for this task")
+        raise HTTPException(
+            409,
+            "Specify project_id for this task (project_id:spec_id under /api/tasks, "
+            "?project_id= elsewhere)",
+        )
     if not matches:
         raise HTTPException(404, "Task not found")
     return matches[0], spec_id
