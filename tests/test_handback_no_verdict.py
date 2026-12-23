@@ -1,12 +1,21 @@
 """A run that left no readable verdict is never answered ``passed`` (#1866)."""
 
 import json
+from pathlib import Path
 
 import pytest
 from agents.evaluator import run_evaluator
 from fastapi import HTTPException
 
 from tests.test_handback_webhook import _call, _env, _seed  # noqa: F401 - fixture
+
+
+def _state(sd: Path) -> list[bytes]:
+    """The run status, and the record that counts the correction cycles."""
+    return [
+        path.read_bytes() if path.exists() else b""
+        for path in (sd / "status.json", sd / "context" / "source.json")
+    ]
 
 
 def _refused(res: pytest.ExceptionInfo) -> None:
@@ -37,13 +46,13 @@ async def test_no_readable_verdict_is_not_passed(tmp_path, content):
     path.unlink()
     if content is not None:
         path.write_bytes(content)
-    before = (sd / "status.json").read_text()
+    before = _state(sd)
 
     with pytest.raises(HTTPException) as res:
         await _call()
 
     _refused(res)
-    assert (sd / "status.json").read_text() == before
+    assert _state(sd) == before
 
 
 @pytest.mark.parametrize(
@@ -61,13 +70,13 @@ async def test_no_readable_verdict_is_not_passed(tmp_path, content):
 )
 async def test_unjudged_run_is_not_passed_by_a_leftover_file(tmp_path, status):
     sd = _seed(tmp_path, status=status, failures=())
-    before = (sd / "status.json").read_text()
+    before = _state(sd)
 
     with pytest.raises(HTTPException) as res:
         await _call()
 
     _refused(res)
-    assert (sd / "status.json").read_text() == before
+    assert _state(sd) == before
 
 
 async def test_triager_failed_keeps_this_runs_verdict(tmp_path):

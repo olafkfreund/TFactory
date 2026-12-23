@@ -94,7 +94,7 @@ def has_verdicts(verdicts: Any) -> bool:
     rows = verdicts.get("verdicts") if isinstance(verdicts, dict) else None
     return isinstance(rows, list) and any(
         isinstance(row, dict)
-        and row.get("test_id")
+        and row.get("test_id") not in (None, "")
         and row.get("verdict") in ("accept", "reject", "flag")
         for row in rows
     )

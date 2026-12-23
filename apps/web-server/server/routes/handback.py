@@ -386,7 +386,7 @@ async def _complete_task_locked(
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
     verdicts = _read_json(spec_dir / "findings" / "verdicts.json")
-    if not has_verdicts(verdicts):
+    if verdicts is None or not has_verdicts(verdicts):
         raise _no_verdict(
             "findings/verdicts.json is missing, unreadable or holds no verdict"
         )
