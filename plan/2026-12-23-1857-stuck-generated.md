@@ -118,7 +118,8 @@ already failed by the sweep stay failed and can be rerun.
 
 ## Deviations
 
-None yet.
+- Step 1: `anchor_stage_task` passes `notify=True` explicitly, as it already did
+  with `condition=None`, for the type checker. No change in behaviour.
 
 ## Evidence
 
@@ -139,3 +140,4 @@ None yet.
 - agy-plan r1 F3 a peer can fail a task in a short shutdown window => rejected: no Job is created then and the task can be rerun; now listed in the spec risks
 - agy-plan r1 F4 a rerun does not drop the marker => fixed (4e6abe51)
 - agy-plan r1 F5 the resting test should assert that a stale marker is cleared => rejected: it already does, test_resting_generated_is_left_alone starts with a stale true and asserts false
+- agy-diff r1: 0 findings

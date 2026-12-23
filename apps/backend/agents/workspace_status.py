@@ -310,6 +310,7 @@ def anchor_stage_task(
                 stage,
                 status=failed_status,
                 condition=None,
+                notify=True,
                 **{f"{stage}_error": f"{stage} task crashed: {exc!r}"[:500]},
             )
             if failed_status not in TERMINAL_STATUSES:
