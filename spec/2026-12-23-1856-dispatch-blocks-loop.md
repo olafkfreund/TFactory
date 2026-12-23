@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1856
 intent: intent/2026-12-23-1856-dispatch-blocks-loop.md
 ---
@@ -12,6 +12,12 @@ only a planner's task. In the normal flow Gen-Functional dispatches in its own
 task, so the stop answered "Task is not running" and the Job was created. The
 owner chose to refuse the stop instead ("do A", 2026-12-23), which intent
 question 1 names as the alternative.
+
+Revised again after the plan review (Codex, 8 findings), changed from the version
+approved the same day: the attempt is checked on every start, not only after a
+wait; a stop does not overwrite a dispatch that already failed; the server exit
+waits for dispatches after the inline stages, within one deadline; the review
+lane keeps its own writer and takes the status lock.
 
 ## Design
 
@@ -36,19 +42,23 @@ Paths are under `apps/backend/agents/`.
    nothing. The stop route answers 409 "The verify Job is being started; it
    cannot be stopped". This holds for both flows. It looks again after waiting
    for a cancelled planner: an agent session can swallow the cancel and go on to
-   dispatch.
+   dispatch. If that dispatch has already failed (`failed`, phase `verify_…`), the
+   stop writes nothing and answers "not running".
 5. **Rerun is refused** by the task lock, a kernel `flock`. Web rerun, handback,
    the MCP tool, ingest replacement and delete already take it and report busy.
 6. Lock busy at the start (for example a workspace restore): retry each second
-   without blocking, for at most 60 s. After a wait, dispatch only if the status
-   is still `generated` and `rerun_count` is unchanged; otherwise do nothing and
-   do not run in-pod. On giving up, use the existing `verify_dispatch_failed`
-   write.
-7. **Server exit.** The web lifespan (`server/main.py`, beside
-   `drain_own_inline_stages`) waits for `DISPATCHING`, bounded by
-   `SHUTDOWN_DRAIN_SECONDS`.
-8. `review_lane._write_status_patch` (46-57) uses the locked
-   `workspace_status.write_status_patch(spec_dir, "review", ...)`.
+   without blocking, for at most 60 s. Status and `rerun_count` are read before
+   the first `await`. Each time the lock is taken, dispatch only if both are
+   unchanged; otherwise do nothing and do not run in-pod. A second caller for the
+   same folder finds it in `DISPATCHING` and does nothing. On giving up, write
+   `verify_dispatch_failed` under the same condition, in a thread because it
+   waits for the status lock, and only if the task folder still exists.
+7. **Server exit.** The web lifespan (`server/main.py`) waits for `DISPATCHING`
+   after `drain_own_inline_stages`, because one of those stages may start a
+   dispatch. Both share one `SHUTDOWN_DRAIN_SECONDS`.
+8. `review_lane._write_status_patch` (46-57) reads and writes under
+   `worker_ref_lock` and writes by rename. Its timestamps and its guard around
+   the stage event stay.
 
 No Job is deleted. No setting, table or dependency is added.
 
@@ -62,9 +72,11 @@ No Job is deleted. No setting, table or dependency is added.
 | Planner ignores the cancel and dispatches | 409 | second look, step 4 |
 | Stop after the dispatch | "not running", as today | none |
 | Rerun or handback during the dispatch | refused busy; caller retries | task lock |
-| Rerun just before the lock is free | dispatch sees it and does nothing | recheck in step 6 |
+| Rerun just before the lock is free, or before it is first taken | dispatch sees it and does nothing | check in step 6 |
+| Second caller for the same task | does nothing | `DISPATCHING`, check in step 6 |
+| Planner ignores the cancel, dispatch fails at once | its failure stays, one event | step 4 |
 | Late review write | only review fields, status kept | status lock |
-| SIGTERM during the dispatch | server exit waits for it | step 7 |
+| SIGTERM during the dispatch, or before an inline stage starts one | server exit waits for it | step 7 |
 | SIGKILL before "evaluating" | stays `generated` (as today; TF#1857) | none |
 | SIGKILL after "evaluating" | reconciler ends it after the create grace | existing reaper |
 | Two replicas dispatch one task | the second waits, then finds `evaluating` | lock |
@@ -93,24 +105,33 @@ on an error (same `except` path), and each failure has one writer of `failed`.
 - Tests that replace `_advance_to_evaluator` with a plain function must change.
   A call that is not awaited passes without running: every direct call in the
   tests is updated, also those that do not fail.
+- A server exit that runs out of time cancels the caller. If the dispatch then
+  answers "run in-pod", nobody does; the task stays `generated` (TF#1857).
+- **CFactory** shows a refused stop as "stop accepted" and the card as stopping
+  until the task ends, then as stopped. It does so today too, because TFactory
+  answers "not running" in the normal flow. It needs its own CFactory issue.
+- An interrupted ingest also counts as a busy lock. It ends after 60 s in
+  `verify_dispatch_failed`, or in nothing if the folder is gone.
 - Rollback: revert the PR. No data or schema changes.
 
 ## Size and trial
 
-About 60 lines in 5 files, plus tests. Tried in a throwaway copy without steps 6,
-7 and 8: longest pause of the loop 0.02 s with a 1.5 s dispatch; stop refused and
-rerun busy in both flows; 273 tests in the six affected files passed after 13
-calls or fakes were updated, assertions unchanged.
+About 75 lines in 5 files, plus tests. The full design was tried in a throwaway
+copy: every case in the table except the web rerun route, the real server exit
+and SIGKILL; also the real `dispatch_verify_job` with a fake cluster. 13 calls or
+fakes in existing tests were updated, assertions unchanged. Not tried: a real
+Kubernetes cluster.
 
 ## Verification
 
 Each test fails on today's code.
 
-- O1: a ticker on the loop with a 3 s fake dispatch never gaps over 1 s.
+- O1: `GET /api/health` answers within 1 s while a 3 s fake dispatch runs, and a
+  ticker on the loop never gaps over 1 s.
 - O2: stop in the planner flow before the dispatch: no Job, status `stopped`
   (guard). Stop during it, both flows: 409, status unchanged.
-- O3: `rerun_pipeline` and the web route during a dispatch are refused busy, and
-  one Job is created.
+- O3: `rerun_pipeline`, the web route and a real handback during a dispatch are
+  refused with the lock's own message, and one Job is created.
 - O4: the stop answer during a dispatch is never "stopped" or "stopping", also
   when the planner swallows the cancel first.
 - O5: a review write overlapping the "evaluating" mark keeps `evaluating`.
