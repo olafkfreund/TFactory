@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1857
 intent: intent/2026-12-23-1857-stuck-generated.md
 ---
