@@ -161,3 +161,4 @@ again after a revert.
 - agy-plan r1 F1 [blocker] balanced bracket forms compare equal to other repositories => fixed (ecfd54045c)
 - agy-plan r1 F2 [blocker] remote helper names with other characters are let through => fixed (ecfd54045c)
 - agy-plan r1 F3 the refused scheme rows need a host and path to fail first => fixed (ecfd54045c)
+- agy-diff r1: 0 findings
