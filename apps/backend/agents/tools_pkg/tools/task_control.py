@@ -1053,7 +1053,10 @@ def _recover(
     ):
         _worktree_has_content(old / ".worktree.next")
     if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)):
-        if not _keep_registration(spec_dir):
+        if not (
+            _keep_registration(spec_dir)
+            and task_lock.release_worktree(spec_dir / ".worktree")
+        ):
             raise task_lock.unlockable(spec_dir.name)
         _check_out_missing_worktree(spec_dir, base_clone, git_env)
     task_lock.abandon(spec_dir)

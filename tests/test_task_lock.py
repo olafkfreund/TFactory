@@ -957,3 +957,23 @@ def test_record_is_back_before_the_folder(tmp_path: Path) -> None:
 
     assert task_lock.undo(spec_dir)
     assert spec_dir.exists()
+
+
+def test_a_lock_that_cannot_be_dropped_keeps_the_marker(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    _kill_at(tmp_path, _at_moved, lambda: _ingest(tmp_path, **kw))
+    spec_dir, unlink = _spec_dir(tmp_path), Path.unlink
+
+    def _unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.name == "locked":
+            raise PermissionError(path)
+        unlink(path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", _unlink)
+        with pytest.raises(task_lock.TaskBusyError):
+            task_control._recover(spec_dir, kw["project_root"])
+    assert task_lock.read_marker(spec_dir)
+
+    task_control._recover(spec_dir, kw["project_root"])
+    assert task_lock.read_marker(spec_dir) is None

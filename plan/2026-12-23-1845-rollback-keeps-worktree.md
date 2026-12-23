@@ -116,9 +116,18 @@ Revert the commit. No data or schema changes.
 
 ## Deviations
 
-None yet.
+- Step 1: `task_lock.release_worktree` now says whether our lock is gone, and
+  `_recover` keeps the marker when it is not. O2 needs it: a lock that could not be
+  removed was reported as released (Codex diff review).
 
 ## Evidence
+
+- 1: `pytest tests/test_spec_ingest_workspace.py tests/test_task_lock.py tests/test_source_identity.py tests/test_handover_worktree.py tests/test_stop_during_ingest.py` → all passed
+- 1 red: `pytest tests/test_spec_ingest_workspace.py -k "failed_reingest or unfinished_rollback or cannot_judge"` → 5 failed, 4 passed before the change
+- O1: `pytest tests/test_spec_ingest_workspace.py -k keeps_the_work` → 3 passed
+- O2: `pytest tests/test_spec_ingest_workspace.py tests/test_task_lock.py -k "keeps_the_work or unfinished_rollback or cannot_be_dropped"` → passed
+- O3: `pytest tests/test_spec_ingest_workspace.py -k missing_worktree` → passed
+- O4: `pytest tests/test_spec_ingest_workspace.py -k cannot_judge` → passed
 
 ## Review triage
 
@@ -127,3 +136,7 @@ None yet.
 - codex-plan r1 F2 a failed registration repair is reported as a completed rollback => fixed (plan/2026-12-23-1845-rollback-keeps-worktree.md)
 - codex-plan r1 F3 the original error can be hidden and this is untested => fixed (plan/2026-12-23-1845-rollback-keeps-worktree.md)
 - codex-plan r1 F4 the empty worktree case is not tested => fixed (plan/2026-12-23-1845-rollback-keeps-worktree.md)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 a lock that cannot be removed is reported as released => fixed (apps/backend/agents/task_lock.py)
+- codex-diff r1 F2 a failed checkout of a missing worktree drops the marker => rejected: as before and as in #1843; nothing is lost, and keeping the marker would refuse every later ingest when the commit is gone
+- codex-diff r1 F3 an interrupt during the rollback replaces the ingest error => rejected: an interrupt must win; the marker stays, so the next ingest recovers, and Python keeps the first error as context

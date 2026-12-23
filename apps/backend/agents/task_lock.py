@@ -93,12 +93,19 @@ def worktree_admin(tree: Path) -> Path | None:
     return admin
 
 
-def release_worktree(tree: Path) -> None:
-    """Drop our own lock on ``tree``'s registration; anyone else's stays."""
-    with contextlib.suppress(OSError, UnicodeDecodeError):
+def release_worktree(tree: Path) -> bool:
+    """Drop our own lock on ``tree``'s registration; anyone else's stays.
+
+    False if ours may still be there."""
+    try:
         admin = worktree_admin(tree)
         if admin and (admin / "locked").read_text().strip() == OUR_LOCK:
             (admin / "locked").unlink()
+    except (FileNotFoundError, UnicodeDecodeError):  # no lock, or not ours
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def unrecoverable(spec_id: str) -> TaskBusyError:
