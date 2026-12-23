@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1837
 tiers:
   1: "standard — local error handling in two lookups, with regression tests; auth and loop logic unchanged"
