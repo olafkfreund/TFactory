@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1853
 spec: spec/2026-12-23-1853-old-verify-job-overwrites.md
 tiers:
@@ -159,3 +159,7 @@ carry `rerun_count` are ignored by the old code.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 a ref without create_pending_until must not raise => fixed (178e21c7)
+- agy-plan r1 F2 a damaged worker ref blocks reruns, and the limits do not say so => fixed (178e21c7)
