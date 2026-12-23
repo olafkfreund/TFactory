@@ -59,7 +59,8 @@ def _body(**fields: Any) -> projects.ProjectCreate:
 
 
 def _stored() -> dict[str, dict[str, Any]]:
-    return projects.load_projects()
+    stored: dict[str, dict[str, Any]] = projects.load_projects()
+    return stored
 
 
 async def _put(
