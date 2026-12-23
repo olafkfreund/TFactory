@@ -40,6 +40,10 @@ Approved decisions:
   verification inside the container.
 - The fallback stays only where no Job can be used: `TFACTORY_VERIFY_EXEC` is not
   `kubejob`, or no runner image is set.
+- One improvement on the spec: it lets a rerun that meets a running old Job stay
+  `evaluating` until that Job ends. Here it fails at once, because a 409 proves that
+  the attempt has no Job. Without this, a foreign Job with the name could keep the
+  task active for ever.
 - The Job name, the archive and the hub-shared files do not change.
 - Protection against an old Job that still runs is #1853; the lost first verdict is
   #1852.
@@ -60,24 +64,33 @@ Approved decisions:
    owner annotation is this job id and it has a true `Complete` or `Failed`
    condition, delete it with a uid precondition and background propagation, poll
    until a 404 or another uid, then create once more. In every other case raise the
-   409 → verify by tests with a fake batch client: finished Job is replaced;
-   running Job, Job of another task and Job without an owner are not deleted; own
-   attempt is accepted; a second 409 is raised; a 404 on the read or the delete
-   goes on to the second create
+   409, also when the read or the delete fails → verify by tests with a fake batch
+   client: a finished Job is replaced, and the delete carries its uid; a running
+   Job, a Job of another task, a Job without an owner and a Job with `succeeded=1`
+   but no condition are not deleted; own attempt is accepted; a second 409 is
+   raised; a 404 on the read or the delete goes on to the second create; a poll that
+   runs into the time limit sends no second create
    Deps: none
-   Traps: all of it stays inside the existing 30 second limit, so no create can happen after the reconciler's 60 second grace; share the finished rule with `_probe_job` instead of copying it; close the API client on every path
+   Traps: all of it is awaited inside the existing 30 second limit, so no create can happen after the reconciler's 60 second grace; share only the condition check with `_probe_job`, whose success count stays as it is; close the API client on every path
    Skills: none
-2. No fallback after a failed create. `verify_dispatch.py:1116`: log the error and
-   return the `VerifyDispatch`, as the timeout branch does; remove
-   `_unmark_spec_verifying`, which then has no caller.
-   `gen_functional.py:547`: when the mode is `kubejob`, an unexpected dispatch error
-   marks the task `evaluator_failed` and returns `True` → verify by tests: after a
-   500 and after a 409 of a running Job, the evaluator is not started; one reconcile
-   pass after the grace period gives a failed task and one completion event; before
-   the grace period nothing changes; an unexpected error gives `evaluator_failed`
-   and one event; `inpod` mode and a missing runner image still verify in-container
+2. No fallback after a failed create. `verify_dispatch.py:1116`, two cases, and both
+   return the `VerifyDispatch`:
+   a 409 means that this attempt has no Job, so call `reap_if_orphaned` for exactly
+   this ref with `job_exists=False`; the task fails at once with one completion
+   event. Any other error is uncertain, so log it and leave the attempt to the
+   reconciler, as the timeout branch does. Remove `_unmark_spec_verifying`.
+   `gen_functional.py:547`: when `TFACTORY_VERIFY_EXEC` is `kubejob`, read from the
+   environment there and not through the import that may have failed, an unexpected
+   error writes status `failed` with phase `verify_dispatch_failed`, unless the
+   status is already terminal, and returns `True` → verify by tests: after a 409 of
+   a running and of a foreign Job the task is failed, the evaluator is not started,
+   and two more reconcile passes leave one completion event; after a 500 nothing
+   changes before the grace period, and one pass after it gives a failed task and one
+   event; an error before registration and a failing import, both through
+   `_advance_to_evaluator`, give `failed` and one event; `inpod` mode and a missing
+   runner image still verify in-container
    Deps: 1
-   Traps: `test_dispatch_falls_back_to_inpod_when_apply_fails` asserts the old behaviour and must be changed, not deleted; an error in the mode check itself must not count as `kubejob`
+   Traps: `evaluator_failed` sends no event by itself, `failed` does; the data root for the reap must be the one the reconciler uses; `tests/test_verify_dispatch.py:1012,1076,1091` assert the old behaviour and must be rewritten, not deleted
    Skills: none
 3. Describe it. `docs/environment-reference.md:153,172`: a failed create fails the
    task, it does not verify in-container → verify by reading the rendered text
@@ -126,3 +139,9 @@ None yet.
 - codex r2 F6 the child changes triage and completion events => fixed (spec/2026-12-23-1850-verify-job-name-clash.md)
 - codex r2 F7 the review lane can overwrite the final status => deferred: #1853
 - codex r2 F8 a Job on the old image bypasses the result check => rejected: the design no longer has that check; tracked in #1853
+- codex r3: 5 findings
+- codex r3 F1 [blocker] a name that stays taken leaves the task evaluating for ever => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
+- codex r3 F2 [blocker] evaluator_failed sends no completion event => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
+- codex r3 F3 the shared finished rule could delete a Job too early => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
+- codex r3 F4 a failing import still verifies in-container => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
+- codex r3 F5 two more tests assert the old behaviour => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
