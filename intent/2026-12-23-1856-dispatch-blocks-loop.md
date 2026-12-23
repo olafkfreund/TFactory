@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1856
 author: olafkfreund
 ---
@@ -57,6 +57,8 @@ stays at `generated`. No sweep and no shutdown step gives it an end.
 - The liveness probe settings stay as they are.
 
 ## Open questions
+
+The owner accepted every recommendation below on 2026-12-23.
 
 1. What should a stop do when it arrives while the Job is being created, too
    late to prevent it? Recommendation: answer "stopping" as a slow planner stop
