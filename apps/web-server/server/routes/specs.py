@@ -622,7 +622,7 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
             )
     except task_lock.TaskBusyError as exc:
         # Its message holds the caller's spec id and no server path.
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except FileExistsError as exc:
         # The message names spec_dir's server-side path -- redact rather than
         # mark: unlike VisualBaselineError/provider_runtime's KeyError above,
@@ -680,7 +680,7 @@ def _writing(spec_dir: Path) -> Iterator[None]:
         with task_lock.writer_lock(spec_dir):
             yield
     except task_lock.TaskBusyError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
 
 
 @router.post(

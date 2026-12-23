@@ -1279,7 +1279,7 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
                     detail=client_error(logger, "could not write status.json", exc),
                 ) from exc
     except task_lock.TaskBusyError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, exc.detail) from exc
     return {"ok": True, "dismissed": True, "dismissed_at": doc["dismissed_at"]}
 
 
@@ -1358,7 +1358,7 @@ async def _rerun_route(
                 except NoBaseCloneError as exc:
                     raise HTTPException(409, exc.reason) from exc
     except task_lock.TaskBusyError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, exc.detail) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────

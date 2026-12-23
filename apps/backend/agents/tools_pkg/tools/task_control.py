@@ -931,48 +931,67 @@ def _restore_spec_worktree(
             )
 
 
-def _worktree_git(base_clone: Path, verb: str, tree: Path | None = None) -> None:
-    """``git worktree <verb> [tree]``, best effort: not every task has one."""
-    path = [str(tree.absolute())] if tree else []
+def _git_worktree(cwd: Path, *args: str) -> bool:
+    """``git -C <cwd> worktree <args>``, best effort: True when it succeeded."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(  # noqa: S603 - fixed argv; the path is the spec's own
-            ["git", "-C", str(base_clone), "worktree", verb, *path],  # noqa: S607
-            check=False,
-            capture_output=True,
-            timeout=60,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        return (
+            subprocess.run(  # noqa: S603 - fixed argv; paths are the spec's own
+                ["git", "-C", str(cwd), "worktree", *args],  # noqa: S607
+                check=False,
+                capture_output=True,
+                timeout=60,
+                env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            ).returncode
+            == 0
         )
+    return False
 
 
-def _keep_registration(base_clone: Path, spec_dir: Path) -> None:
+def _hold_registration(tree: Path) -> None:
+    """Lock ``tree``'s registration before a move, from inside it: its owner may
+    not be the clone of this request. Refuse if it cannot be locked; a lock
+    someone else holds already serves, and stays theirs."""
+    if (admin := task_lock.worktree_admin(tree)) and not (
+        _git_worktree(
+            tree, "lock", "--reason", task_lock.OUR_LOCK, str(tree.absolute())
+        )
+        or (admin / "locked").exists()
+    ):
+        raise task_lock.unlockable(tree.parent.name)
+
+
+def _keep_registration(spec_dir: Path) -> None:
     """Point the registration of ``spec_dir``'s worktree at where it now is."""
-    _worktree_git(base_clone, "repair", spec_dir / ".worktree")
-    _worktree_git(base_clone, "unlock", spec_dir / ".worktree")
+    tree = spec_dir / ".worktree"
+    if task_lock.worktree_admin(tree):
+        _git_worktree(tree, "repair", str(tree.absolute()))
+        task_lock.release_worktree(tree)
 
 
-def _move_attempt(base_clone: Path, source: Path, target: Path) -> None:
+def _move_attempt(source: Path, target: Path) -> None:
     """Rename an attempt's folder without losing its worktree's HEAD and index.
 
     A prune drops the registration of a tree that is not where it says (#1843).
     The lock keeps a prune out until the registration has followed the folder;
-    a kill in between leaves it locked, and recovery unlocks it."""
-    _worktree_git(base_clone, "lock", source / ".worktree")
+    a kill in between leaves it locked, and recovery or delete releases it."""
+    _hold_registration(source / ".worktree")
     try:
         source.rename(target)
     except OSError:
-        _worktree_git(base_clone, "unlock", source / ".worktree")
+        task_lock.release_worktree(source / ".worktree")
         raise
-    _keep_registration(base_clone, target)
+    _keep_registration(target)
 
 
-def _before_restore(base_clone: Path, spec_dir: Path, aside: Path) -> None:
+def _before_restore(spec_dir: Path, aside: Path) -> None:
     """With the failed attempt's folder gone, drop its registration, so that
     only the old one claims ``spec_dir`` when the old folder moves back."""
-    _worktree_git(base_clone, "repair", aside / ".worktree")
+    tree = aside / ".worktree"
+    _keep_registration(aside)
     # Locked if the kill was inside ``git worktree add``.
-    _worktree_git(base_clone, "unlock", spec_dir / ".worktree")
-    _worktree_git(base_clone, "prune")
-    _worktree_git(base_clone, "lock", aside / ".worktree")
+    _git_worktree(tree, "unlock", str((spec_dir / ".worktree").absolute()))
+    _git_worktree(tree, "prune")
+    _hold_registration(tree)
 
 
 def _worktree_has_content(tree: Path) -> bool:
@@ -1047,8 +1066,8 @@ def _recover(
         old / ".worktree"
     ):
         _worktree_has_content(old / ".worktree.next")
-    if task_lock.undo(spec_dir, partial(_before_restore, base_clone, spec_dir)):
-        _keep_registration(base_clone, spec_dir)
+    if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)):
+        _keep_registration(spec_dir)
         _check_out_missing_worktree(spec_dir, base_clone, git_env)
     task_lock.abandon(spec_dir)
 
@@ -1212,12 +1231,15 @@ def create_spec_ingest_workspace(
     task_lock.start(spec_dir, aside if replace_stopped else None)
     if replace_stopped:
         try:
-            _move_attempt(base_clone, spec_dir, aside)
+            _move_attempt(spec_dir, aside)
+        except task_lock.TaskBusyError:
+            task_lock.abandon(spec_dir)
+            raise
         except OSError as exc:
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
         if not _is_stopped(aside):
-            _move_attempt(base_clone, aside, spec_dir)
+            _move_attempt(aside, spec_dir)
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
@@ -1439,8 +1461,8 @@ def create_spec_ingest_workspace(
                         "stopped attempt %r not given back; it is in %s", spec_id, aside
                     )
                     raise
-            _before_restore(base_clone, spec_dir, aside)
-            _move_attempt(base_clone, aside, spec_dir)
+            _before_restore(spec_dir, aside)
+            _move_attempt(aside, spec_dir)
             _restore_spec_worktree(
                 spec_dir, Path(project_root).expanduser(), spec_id, git_env
             )
@@ -1448,7 +1470,7 @@ def create_spec_ingest_workspace(
         raise
     task_lock.finish(spec_dir)
     if replace_stopped:
-        _worktree_git(base_clone, "prune")  # the discarded attempt's registration
+        _git_worktree(base_clone, "prune")  # the discarded attempt's registration
 
     if checkout_failed_reason:
         from agents.workspace_status import notify_terminal  # noqa: PLC0415

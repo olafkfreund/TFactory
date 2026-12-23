@@ -1603,10 +1603,11 @@ def _delete_task_dir(spec_dir: Path) -> None:
     """Remove a workspace task while no one is writing it (#1843)."""
     try:
         with task_lock.task_lock(spec_dir):
+            task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
             shutil.rmtree(spec_dir)
             task_lock.finish(spec_dir)
     except task_lock.TaskBusyError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
 
 
 @router.delete(

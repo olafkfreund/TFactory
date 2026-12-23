@@ -50,12 +50,52 @@ _CLEANUP = (
 )
 
 
+_UNLOCKABLE = (
+    "task {!r}: its checkout cannot be locked, so it was not moved; nothing was changed"
+)
+# Marks a worktree lock as this code's own, so that only that one is released.
+OUR_LOCK = "tfactory: moving this checkout (#1843)"
+
+
 class TaskBusyError(FileExistsError):
-    """The task cannot be touched now; nothing was changed."""
+    """The task cannot be touched now; nothing was changed.
+
+    ``detail`` is one of the fixed messages here: safe to show a caller."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
 
 
 def cleanup_pending(spec_id: str, leftover: str) -> TaskBusyError:
     return TaskBusyError(_CLEANUP.format(spec_id, leftover))
+
+
+def unlockable(spec_id: str) -> TaskBusyError:
+    return TaskBusyError(_UNLOCKABLE.format(spec_id))
+
+
+def worktree_admin(tree: Path) -> Path | None:
+    """Where ``tree`` is registered; None if it is broken or another tree's."""
+    link = tree / ".git"
+    try:
+        if tree.is_symlink() or not link.is_file():
+            return None
+        admin = tree / link.read_text().removeprefix("gitdir:").strip()
+        claimed = admin / (admin / "gitdir").read_text().strip()
+        if claimed.exists() and not claimed.samefile(link):
+            return None
+    except (OSError, UnicodeDecodeError):
+        return None
+    return admin
+
+
+def release_worktree(tree: Path) -> None:
+    """Drop our own lock on ``tree``'s registration; anyone else's stays."""
+    if admin := worktree_admin(tree):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            if (admin / "locked").read_text().strip() == OUR_LOCK:
+                (admin / "locked").unlink()
 
 
 def unrecoverable(spec_id: str) -> TaskBusyError:
@@ -167,6 +207,7 @@ def finish(spec_dir: Path) -> None:
     if not marker["done"]:
         write_json_atomic(_marker_file(spec_dir), {**marker, "done": True})
     if aside := _aside_of(spec_dir, marker):
+        release_worktree(aside / ".worktree")
         shutil.rmtree(aside, ignore_errors=True)
         with contextlib.suppress(OSError):
             _sidecar(aside).unlink(missing_ok=True)

@@ -315,7 +315,7 @@ async def _complete_task(
                 )
         except task_lock.TaskBusyError as exc:
             raise HTTPException(
-                status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)
+                status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
             ) from exc
 
 

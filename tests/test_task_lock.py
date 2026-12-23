@@ -699,6 +699,74 @@ def test_a_stray_staging_path_does_not_block_an_intact_tree(tmp_path: Path) -> N
     assert (tmp_path / "origin" / "built.py").exists()
 
 
+def _second_clone(root: Path) -> str:
+    _git(root, "clone", "-q", str(root / "origin"), str(root / "clone2"))
+    return str(root / "clone2")
+
+
+def _lock_file(tree: Path) -> Path:
+    return Path(_git(tree, "rev-parse", "--git-dir")) / "locked"
+
+
+def test_a_move_is_locked_in_the_clone_that_owns_the_checkout(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    state = _staged_and_unstaged(tmp_path)
+    other = {**kw, "project_root": _second_clone(tmp_path)}
+    _kill_at(tmp_path, _at_moved, lambda: _ingest(tmp_path, **other))
+    _git(Path(kw["project_root"]), "worktree", "prune")  # a task of the owner
+    _refused_retry(tmp_path, other)
+    assert _git_state(_spec_dir(tmp_path)) == state
+
+
+def test_a_checkout_that_cannot_be_locked_is_not_moved(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    admin = _lock_file(_spec_dir(tmp_path) / ".worktree").parent
+    before = _tree(tmp_path)
+    admin.chmod(0o500)
+    try:
+        with pytest.raises(task_lock.TaskBusyError, match="cannot be locked"):
+            _ingest(tmp_path, **kw)
+    finally:
+        admin.chmod(0o700)
+    assert _tree(tmp_path) == before
+    assert not _aside(tmp_path) and not _marker(tmp_path).exists()
+
+
+def test_a_broken_checkout_can_still_be_replaced(tmp_path: Path) -> None:
+    kw, sha = _stopped_git(tmp_path)
+    shutil.rmtree(_lock_file(_spec_dir(tmp_path) / ".worktree").parent)
+    _ingest(tmp_path, **kw)
+    _assert_clean(tmp_path, sha)
+
+
+@pytest.mark.parametrize("point", [_at_marker, _at_moved, _at_recorded])
+def test_an_operators_lock_is_kept(tmp_path: Path, point: Hook) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    tree = _spec_dir(tmp_path) / ".worktree"
+    _git(Path(kw["project_root"]), "worktree", "lock", "--reason", "mine", str(tree))
+    _kill_at(tmp_path, point, lambda: _ingest(tmp_path, **kw))
+    _refused_retry(tmp_path, kw)
+    assert _lock_file(tree).read_text().strip() == "mine"
+
+
+def _at_locked(patch: pytest.MonkeyPatch, root: Path) -> None:
+    _die_after(subprocess, "run", lambda args, *_: "lock" in args)(patch, root)
+
+
+def test_delete_releases_the_lock_of_a_killed_move(tmp_path: Path) -> None:
+    sys.path.insert(0, str(_BACKEND.parent / "web-server"))
+    from server.routes.tasks import _delete_task_dir
+
+    kw, _ = _stopped_git(tmp_path)
+    tree = _spec_dir(tmp_path) / ".worktree"
+    locked = _lock_file(tree)
+    _kill_at(tmp_path, _at_locked, lambda: _ingest(tmp_path, **kw))
+    assert locked.exists()
+    _delete_task_dir(_spec_dir(tmp_path))
+    assert not locked.exists()
+    _git(Path(kw["project_root"]), "worktree", "add", "-q", "--detach", str(tree))
+
+
 # --- step 4: the writers that are not creators --------------------------------
 
 
