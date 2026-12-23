@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1850
 author: olafkfreund
 ---
@@ -44,5 +44,7 @@ AIFactory sends back within five minutes.
 
 ## Open questions
 
-1. O3: the cause is inferred from two gaps in the log (39 s and 33 s), not proven. The spec must first find the blocking call. Recommended: keep O3 in this task, because any other failed Job creation takes the same path.
-2. The first verdict is lost when a rerun fails. Recommended: leave that out and file it separately.
+None. The owner decided on 2026-12-23:
+
+1. O3 stays in this task. The spec must first find the blocking call: the cause is inferred from two gaps in the log (39 s and 33 s), not proven.
+2. The lost first verdict is a separate issue, #1852.
