@@ -17,6 +17,11 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   when the task is ingested and the project's `.tfactory/specs` has no spec of
   that name. A planner task keeps today's path: recover uses the authorized ref
   only for an ingested task, so a bare-id recover of a planner task stays 400.
+- **Task references.** `ingest_only_dir` takes only `project:spec` and gives
+  None for a bare id. Recover, stop and reject pass it the authorized ref.
+  Create-pr and merge do the same when there is a request, and use it only to
+  refuse. So a bare id reaches no planner task and no other project by a new
+  way. The one exception is the new reject route, which only refuses.
 - **Recover** reruns the ingested task through the gate of
   `POST /api/tfactory/tasks/{spec_id}/rerun`: task lock, verify Job probe,
   status check, `rerun_pipeline`. That body moves unchanged into
@@ -62,10 +67,20 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ## Verification
 
-All in `tests/test_ingested_task_actions.py`, over HTTP with the real access check.
+In `tests/test_ingested_task_actions.py`, over HTTP. The task lookup of the
+access check is real there; the role check is stubbed. The role is proven in
+`tests/test_task_route_rbac.py`, with the real access checker.
 
 - O1: recover by bare and qualified id sets `pending` and `rerun_count` 1; an active task is 409 and unchanged.
 - O2: stop with an active Job is 409; with an ended Job 404.
-- O3: apply-correction is 409 and the status is unchanged; unknown id 404.
-- O4: create-pr and merge answer `success: false`.
+- O3: apply-correction is 409 and the status is unchanged. An unknown id is 404
+  with "Task/spec not found", not an unrouted 404. A viewer gets 403.
+- O4: create-pr and merge answer `success: false`, and the error names
+  `POST /api/tfactory/tasks/{spec_id}/merge`. `success: false` alone is also
+  true on `dev`.
 - O5: hidden project 404, two holders 409, nothing changed.
+- With automatic planning off, the recover message says the planner was not started.
+
+Decided by the manager on the owner's pre-approval of 2026-12-23: the reject
+route needs the member role, proven by a viewer's 403; the approve test asserts
+the refusal text that names the route to use.
