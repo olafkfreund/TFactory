@@ -210,9 +210,9 @@ async def test_a_stop_during_the_dispatch_is_refused(
     run: Callable[[Task, pytest.MonkeyPatch], asyncio.Task[Any]],
 ) -> None:
     task.seconds = 1.0
-    before = task.status()
     running = run(task, monkeypatch)
     await _started(task)
+    before = task.status()  # after the dispatch's own marker (#1857)
     answer = await client.post("/api/tasks/proj:spec1/stop")
     assert (answer.status_code, answer.json()["detail"]) == (409, _JOB_STARTING)
     assert task.status() == before
