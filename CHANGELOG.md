@@ -26,6 +26,8 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A rerun no longer loses the earlier verdict: it is kept as the previous run (`previous-run/verdicts.json` and `previous-run/triage-report.md`), and the earlier run's reports are no longer shown as the new run's (#1852).
+
 - A task is now reserved while it is created, replaced, changed or deleted: a second request for the same task is refused (409) instead of colliding with the first, and an ingest that was interrupted recovers on the next try. A task folder already left stuck by an older version still has to be removed by hand. (#1843)
 
 ## 0.14.8 — top-bar project dropdown fix (2026-11-25)

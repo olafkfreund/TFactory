@@ -575,6 +575,36 @@ def test_get_verdicts_404_when_missing(workspace_root: Path) -> None:
     assert exc.value.status_code == 404
 
 
+def test_previous_run_routes_serve_the_kept_copy(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.routes import tfactory_tasks as routes
+
+    _make_task(workspace_root, project_id="demo", spec_id="042-x")
+    spec_dir = workspace_root / "workspaces" / "demo" / "specs" / "042-x"
+    roles = []
+
+    async def allow(request, spec_id, role, project_id):
+        roles.append(role)
+        return None
+
+    monkeypatch.setattr(routes, "_authorize_spec_request", allow)
+    served = (
+        (routes._get_previous_verdicts_route, "verdicts.json"),
+        (routes._get_previous_triage_report_route, "triage_report.md"),
+    )
+    for route, name in served:
+        with pytest.raises(_HTTPException) as exc:
+            asyncio.run(route("042-x", None))
+        assert exc.value.status_code == 404
+
+        kept = spec_dir / "findings" / "previous_run"
+        kept.mkdir(exist_ok=True)
+        (kept / name).write_text("kept")
+        assert asyncio.run(route("042-x", None)).body == b"kept"
+    assert roles == ["viewer"] * 4  # each route, both times
+
+
 def test_get_triage_report_json_returns_file(
     workspace_root: Path,
 ) -> None:
