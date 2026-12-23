@@ -116,9 +116,10 @@ def normalize_remote(url: str | None) -> str | None:
         if host and port and port != _DEFAULT_PORTS.get(scheme):
             host = f"{host}:{port}"
     elif _BRACKETED_RE.match(text):
-        match = _SCP6_RE.match(text)
+        if not (match := _SCP6_RE.match(text)):
+            return None
         try:
-            ipaddress.IPv6Address(match.group(1) if match else "")
+            ipaddress.IPv6Address(match.group(1))
         except ValueError:
             return None
         host, path = f"[{match.group(1).lower()}]", match.group(2)
