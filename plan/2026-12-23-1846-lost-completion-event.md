@@ -206,7 +206,12 @@ attempts.
 
 ## Deviations
 
-None yet.
+- Step 3: the three "change it only if it is still ours" writers share
+  `patch_status_if` in `workspace_status.py`. `mark_stalled` loses its `now`
+  argument, because the shared writer stamps the time.
+- Step 4: the packed-verify rule is a small function, `_leave_one_announcer`.
+- Test files not in `files:`: `tests/test_liveness.py` and
+  `tests/test_terminal_completion_wiring.py` (the dropped argument only).
 
 ## Evidence
 
@@ -219,8 +224,12 @@ Temporary HOME. On `dev` with #1856 merged in.
 - 2 red: the same run
 - 3: `pytest tests/test_handback_webhook.py tests/test_liveness.py tests/test_liveness_sweep.py tests/test_liveness_job_corroboration.py tests/test_web_liveness_sweep.py` → 125 passed
 - 3 red: the same run
+- 3: `pytest tests/test_spec_ingest_workspace.py` → 62 passed
 - 4: `pytest tests/test_verify_dispatch.py tests/test_verify_workspace.py` → 226 passed
 - `pytest tests/test_dispatch_off_loop.py tests/test_planner.py` (#1856) → 95 passed
+
+- 4 red: the packed cases of the same red run
+- `ratchet_lint.py --base origin/dev` (ruff and mypy) → passed
 
 Not run: a real pod kill, a real CFactory, the full suite (CI).
 
