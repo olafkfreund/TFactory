@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1853
 intent: intent/2026-12-23-1853-old-verify-job-overwrites.md
 ---
