@@ -210,7 +210,19 @@ None yet.
 
 ## Evidence
 
-None yet.
+Temporary HOME. On `dev` with #1856 merged in.
+
+- 1: `pytest tests/test_completion_owed.py` → 36 passed
+- 1: `pytest tests/test_web_completion_relay.py tests/test_terminal_completion_wiring.py tests/test_completion_outbox.py` → 51 passed
+- 1 red: `pytest tests/test_completion_owed.py` on `origin/dev` → 32 failed, 4 passed (the 4 guard cases)
+- 2: `pytest tests/test_completion_owed.py` → 36 passed
+- 2 red: the same run
+- 3: `pytest tests/test_handback_webhook.py tests/test_liveness.py tests/test_liveness_sweep.py tests/test_liveness_job_corroboration.py tests/test_web_liveness_sweep.py` → 125 passed
+- 3 red: the same run
+- 4: `pytest tests/test_verify_dispatch.py tests/test_verify_workspace.py` → 226 passed
+- `pytest tests/test_dispatch_off_loop.py tests/test_planner.py` (#1856) → 95 passed
+
+Not run: a real pod kill, a real CFactory, the full suite (CI).
 
 ## Review triage
 

@@ -1776,7 +1776,10 @@ def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
     phase: str = "verify_job_reaped",
     **extra: Any,
 ) -> None:
-    from agents.workspace_status import notify_terminal  # noqa: PLC0415 - event seam
+    from agents.workspace_status import (  # noqa: PLC0415 - event seam
+        notify_terminal,
+        owe_completion,
+    )
 
     ref = record["worker_ref"]
     spec_dir = Path(ref["spec_dir"])
@@ -1807,7 +1810,9 @@ def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
         # A rerun resets the status first and replaces the ref only at dispatch.
         if rerun_count is not None and rerun_count != int(data.get("rerun_count") or 0):
             return
+        previous = data["status"]
         data.update(status="failed", phase=phase, reaped_reason=reason, **extra)
+        owe_completion(data, previous)
         write_json_atomic(path, data)
     notify_terminal(spec_dir, data)
 
@@ -2056,8 +2061,8 @@ def _deliver_packed_completion(
     path: Path, spec_dir: Path, pending: dict[str, Any]
 ) -> bool:
     from agents import verify_workspace as vw  # noqa: PLC0415 - packed only
+    from agents.workspace_status import read_status  # noqa: PLC0415
 
-    completion_outbox.enqueue(pending["event"], if_absent=True)
     job_id = pending["job_id"]
     restored = False
     try:
@@ -2065,6 +2070,12 @@ def _deliver_packed_completion(
             if json.loads(path.read_text()) != pending:
                 return False
             ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
+            # A newer final result on this task carries a mark: the receipt's is
+            # older. Writers mark under this lock, so none can slip in between.
+            if not read_status(spec_dir).get("completion_id"):
+                if ref == pending.get("worker_ref"):
+                    completion_outbox.discard_superseded(pending["event"])
+                completion_outbox.enqueue(pending["event"], if_absent=True)
             if (
                 ref is not None
                 and ref == pending.get("worker_ref")
@@ -2082,6 +2093,7 @@ def _deliver_packed_completion(
             and path.exists()
             and json.loads(path.read_text()) == pending
         ):
+            completion_outbox.enqueue(pending["event"], if_absent=True)
             path.unlink(missing_ok=True)
     return restored
 

@@ -148,22 +148,19 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
     same ``correlation_key`` as every other transition in this loop. Emission is
     best-effort — a failing webhook must never break the handback handler.
     """
-    status_file = spec_dir / "status.json"
-    status = _read_json(status_file) or {}
-    status["status"] = "stuck"
-    status["stuck_reason"] = reason
-    status["needs_human"] = True
-    status_file.write_text(json.dumps(status, indent=2))
+    from agents.workspace_status import (  # noqa: PLC0415 - backend path
+        notify_terminal,
+        write_status_patch,
+    )
 
-    # Terminal completion event so the cockpit sees the human-handoff. phase
-    # carries the explicit needs_human signal; status stays "stuck" (its outcome
-    # already maps to failure) so existing consumers are unaffected.
-    try:
-        from agents.triager import _notify_completion
+    write_status_patch(
+        spec_dir, "handback", status="stuck", stuck_reason=reason, needs_human=True
+    )
 
-        _notify_completion(spec_dir, {**status, "phase": "needs_human"})
-    except Exception:  # noqa: BLE001 — notification is best-effort
-        pass
+    # Terminal completion event so the cockpit sees the human-handoff: the envelope
+    # carries phase=needs_human, status stays "stuck" (its outcome maps to failure).
+    with contextlib.suppress(Exception):  # notification is best-effort
+        notify_terminal(spec_dir)
 
 
 def _fix_fetch_auth(

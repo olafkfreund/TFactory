@@ -2427,16 +2427,17 @@ async def test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion(
     with monkeypatch.context() as down:
         down.setattr(vd.completion_outbox, "enqueue", refuse)
         await sweep()
-    assert [e.id for e in ob.pending(outbox)] == queued
+    # #1846: the replaced attempt is dropped before the newer one is queued.
+    assert ob.pending(outbox) == []
     (pending,) = (tmp_path / vd._PACKED_COMPLETIONS / spec_rel).glob("*.json")
     assert sent == [json.loads(pending.read_text())["event"]["id"]]
 
     await sweep()
     assert json.loads((spec / "status.json").read_text())["status"] == "triager_failed"
     assert queued == [event_id(first)]
-    delivered = sorted(e.id for e in ob.pending(outbox))
     assert event_id(first) != event_id(second)
-    assert delivered == sorted([event_id(first), event_id(second)])
+    # #1846: the never-sent older attempt is dropped, so it cannot arrive last.
+    assert [e.id for e in ob.pending(outbox)] == [event_id(second)]
     assert sent == [event_id(second)]
 
 
@@ -2965,3 +2966,101 @@ async def test_an_unreadable_identity_record_submits_no_job(store, tmp_path) -> 
         )
 
     assert apply.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish", [True, False])
+async def test_packed_restore_leaves_one_announcer(
+    tmp_path,
+    store,
+    monkeypatch,
+    fake_s3,
+    _fake_workspace_pack,  # noqa: F811 - fixture
+    publish,
+):
+    """#1846: the receipt announces a published result; else the mark stays owed."""
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
+    monkeypatch.delenv("JOB_ID", raising=False)
+    monkeypatch.setattr(vd, "_pack_workspace_for", _fake_workspace_pack)
+    spec_rel = Path("workspaces/project-a/specs/spec-1")
+    spec = tmp_path / spec_rel
+    (spec / ".worktree").mkdir(parents=True)
+    (spec / "context").mkdir()
+    (spec / "context" / "source.json").write_text('{"correlation_key": "a#1"}')
+    (spec / "status.json").write_text('{"status": "planned"}')
+    job_id = gf._verify_job_id(spec)
+    result = await vd.dispatch_verify_job(
+        job_id=job_id,
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        correlation_key="a#1",
+        sandbox=_FakeSandbox(data_root=str(tmp_path)),
+        store=store,
+        apply_fn=_RecordingApply(),
+    )
+    monkeypatch.setenv("TFACTORY_DISPATCH_ID", result.worker_ref["dispatch_id"])
+    root = vw.restore_workspace(
+        uri=result.worker_ref["workspace_uri"], root=str(tmp_path / "job")
+    )
+    job_spec = root / spec_rel
+    (job_spec / "status.json").write_text(
+        json.dumps(
+            {
+                "status": "triaged",
+                "updated_at": "2026-11-28T01:00:00+00:00",
+                "task_id": spec.name,
+                "completion_id": "job-side",
+            }
+        )
+    )
+    vw.mark_pushed_back(job_spec, job_id)
+    vw.push_back_workspace(root=root, job_id=job_id, correlation_key="a#1")
+    await store.update_status(job_id, service_status="triaged", has_verdict=True)
+
+    assert (
+        await vd.restore_packed_workspaces_once(
+            store, str(tmp_path), publish_completion=publish
+        )
+        == 1
+    )
+
+    restored = json.loads((spec / "status.json").read_text())
+    assert ("completion_id" in restored) is (not publish)
+    assert len(ob.pending(tmp_path / "outbox")) == int(publish)
+
+
+@pytest.mark.asyncio
+async def test_stale_packed_receipt_does_not_follow_a_newer_result(
+    tmp_path,
+    store,
+    monkeypatch,
+    fake_s3,
+    _fake_workspace_pack,  # noqa: F811 - fixture
+):
+    """#1846: a receipt retried after a newer result is dropped, not published."""
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    spec = tmp_path / "workspaces" / "project-a" / "specs" / "spec-1"
+    spec.mkdir(parents=True)
+    ref = {
+        "spec_dir": str(spec),
+        "job_id": "j1",
+        "job_name": "n",
+        "namespace": "ns",
+    }
+    (spec / vd.SPEC_WORKER_REF_FILE).write_text(json.dumps(ref))
+    (spec / "status.json").write_text('{"status": "failed", "completion_id": "newer"}')
+    ob.enqueue({"id": "newer", "status": "failed"})
+    receipt = tmp_path / "receipt.json"
+    pending = {
+        "job_id": "j1",
+        "worker_ref": ref,
+        "files": 1,
+        "event": {"id": "older", "status": "triaged"},
+    }
+    receipt.write_text(json.dumps(pending))
+
+    vd._deliver_packed_completion(receipt, spec, pending)
+
+    assert [e.id for e in ob.pending(tmp_path / "outbox")] == ["newer"]
+    assert not receipt.exists()

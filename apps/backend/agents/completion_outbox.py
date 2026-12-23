@@ -42,11 +42,12 @@ import logging
 import os
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -54,7 +55,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 from urllib.parse import urlsplit
 
-from agents.workspace_status import truthy as _truthy
+from agents.workspace_status import FINAL_STATUSES, truthy
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ _DEFAULT_MAX_ATTEMPTS = 20
 
 def outbox_enabled() -> bool:
     """True when the outbox relay path is opted in (``TFACTORY_COMPLETION_OUTBOX``)."""
-    return _truthy(os.environ.get(_ENV_OUTBOX_ENABLED))
+    return truthy(os.environ.get(_ENV_OUTBOX_ENABLED))
 
 
 def _auth_headers(url: str) -> dict[str, str]:
@@ -155,7 +156,7 @@ def backoff_seconds(attempts: int) -> float:
     """
     if attempts <= 0:
         return 0.0
-    delay = _backoff_base() * (2 ** (attempts - 1))
+    delay = _backoff_base() * (2 ** min(attempts - 1, 30))  # no float overflow
     return min(delay, _backoff_cap())
 
 
@@ -263,6 +264,19 @@ def enqueue(
     return entry_id
 
 
+def discard_superseded(
+    envelope: Mapping[str, Any], *, root: Path | str | None = None
+) -> None:
+    """Drop this task's queued older events, so none arrives after ``envelope``."""
+    key = ("correlation_key", "project_id", "spec_id")
+    for entry in pending(root):
+        old = entry.envelope
+        if entry.id != envelope.get("id") and all(
+            old.get(k) == envelope.get(k) for k in key
+        ):
+            (outbox_root(root) / entry.path_name).unlink(missing_ok=True)
+
+
 def pending(root: Path | str | None = None) -> list[OutboxEntry]:
     """Return all undelivered entries (excludes dead-lettered), oldest first."""
     root_dir = outbox_root(root)
@@ -322,12 +336,13 @@ def relay_once(
             stats.skipped += 1
             continue
 
-        ok = False
+        ok = rejected = False
         err: str | None = None
         try:
             ok = bool(deliver(entry.envelope, entry.id))
         except Exception as exc:  # noqa: BLE001 — delivery must never raise out
             err = f"{type(exc).__name__}: {str(exc)[:200]}"
+            rejected = getattr(exc, "code", None) in (400, 422)
 
         with _state_lock(root_dir):
             # Delivery runs outside the lock. Another pass may have updated the entry.
@@ -347,7 +362,9 @@ def relay_once(
 
             entry.attempts += 1
             entry.last_error = err or "delivery returned falsy"
-            if entry.attempts >= max_attempts:
+            # A final result waits as long as it takes; a rejected body never passes.
+            final = entry.envelope.get("status") in FINAL_STATUSES
+            if rejected or (entry.attempts >= max_attempts and not final):
                 _dead_letter(root_dir, path, entry)
                 stats.dead_lettered += 1
                 continue

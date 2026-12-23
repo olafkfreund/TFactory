@@ -194,7 +194,12 @@ async def test_failing_verdict_drives_bounded_loop_to_needs_human(
     status = json.loads((sd / "status.json").read_text())
     assert status["status"] == "stuck" and status["needs_human"] is True
     # RFC-0001 terminal completion event fired with the needs_human phase.
-    env = json.loads((sd / "findings" / "COMPLETED.json").read_text())
+    sentinel = sd / "findings" / "COMPLETED.json"
+    for _ in range(100):  # sent off the event loop (#1366)
+        if sentinel.exists():
+            break
+        await asyncio.sleep(0.05)
+    env = json.loads(sentinel.read_text())
     assert env["service"] == "tfactory" and env["phase"] == "needs_human"
 
 

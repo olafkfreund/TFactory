@@ -155,7 +155,7 @@ def test_enqueue_if_absent_preserves_concurrent_retry_and_dead_letter(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TFACTORY_COMPLETION_OUTBOX_MAX_ATTEMPTS", "2")
-    envelope = {"id": "verify-1", "status": "triaged"}
+    envelope = {"id": "verify-1", "status": "running"}  # not final (#1846)
     ob.enqueue(envelope, root=tmp_path, if_absent=True)
     start = datetime.now(UTC)
     snapshots = []
@@ -223,7 +223,7 @@ def test_not_due_entry_is_skipped(tmp_path):
 def test_entry_dead_lettered_after_max_attempts(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_COMPLETION_OUTBOX_MAX_ATTEMPTS", "3")
     monkeypatch.setenv("TFACTORY_COMPLETION_OUTBOX_BACKOFF_BASE", "0")
-    ob.enqueue({"id": "evt-5", "status": "triaged"}, root=tmp_path)
+    ob.enqueue({"id": "evt-5", "status": "running"}, root=tmp_path)  # not final
 
     # Three failing passes (each due because backoff base = 0).
     for _ in range(3):

@@ -145,7 +145,9 @@ def write_status_patch(
         status = read_status(spec_dir, strict_io=True)
         if condition is not None and not condition(status):
             return
+        previous = status.get("status")
         status.update(fields)
+        owe_completion(status, previous)
         status["updated_at"] = now_iso()
         write_json_atomic(spec_dir / "status.json", status)
     # Lazy import: stage_events imports this module at top-level, so importing
@@ -157,6 +159,51 @@ def write_status_patch(
     emit_stage_event(spec_dir, status, stage=stage)
     if fields.get("status") in TERMINAL_STATUSES:
         notify_terminal(spec_dir, status)
+
+
+def patch_status_if(
+    spec_dir: Path,
+    stage: str,
+    still: Callable[[dict[str, Any]], bool],
+    **fields: Any,
+) -> bool:
+    """:func:`write_status_patch` if ``still`` holds under the lock; False when it
+    does not, or when the status cannot be read or written."""
+    matched: list[bool] = []
+
+    def condition(status: dict[str, Any]) -> bool:
+        matched.append(still(status))
+        return matched[0]
+
+    try:
+        write_status_patch(spec_dir, stage, condition=condition, **fields)
+    except (json.JSONDecodeError, OSError):
+        return False
+    return matched[:1] == [True]
+
+
+FINAL_STATUSES = TERMINAL_STATUSES | {"evaluator_failed", "stuck"}
+
+
+def owe_completion(status: dict[str, Any], previous: object) -> None:
+    """A new final result owes one completion event, under one id (#1846)."""
+    if status.get("status") in FINAL_STATUSES and status["status"] != previous:
+        status["completion_id"] = str(uuid.uuid4())
+
+
+def replay_completions(root: Path) -> None:
+    """Send every final result that no receiver has accepted yet (#1846)."""
+    waiting = 0
+    for path in root.glob("workspaces/*/specs/*/status.json"):
+        status = read_status(path.parent)
+        if status.get("completion_id") != status.get("completion_sent"):
+            _send_completion(path.parent, None)
+            status = read_status(path.parent)
+            waiting += status.get("status") in FINAL_STATUSES and status.get(
+                "completion_id"
+            ) != status.get("completion_sent")
+    if waiting:
+        _log.warning("%d completion events are still waiting to be sent", waiting)
 
 
 def notify_terminal(spec_dir: Path, status: dict[str, Any] | None = None) -> None:
@@ -180,12 +227,41 @@ def notify_terminal(spec_dir: Path, status: dict[str, Any] | None = None) -> Non
         _log.debug("terminal notify failed for %s", spec_dir, exc_info=True)
 
 
-def _send_completion(spec_dir: Path, status: dict[str, Any]) -> None:
+def _send_completion(spec_dir: Path, status: dict[str, Any] | None) -> None:
     try:
+        import fcntl  # noqa: PLC0415
+
         # Lazy import: triager imports this module at top-level.
         from agents.triager import _notify_completion  # noqa: PLC0415
 
-        _notify_completion(spec_dir, status)
+        # One sender per task, outside the task folder so a re-ingest keeps it.
+        locks = spec_dir.parent.parent / ".completion-locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / spec_dir.name).open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            from agents import task_lock  # noqa: PLC0415
+
+            current = read_status(spec_dir)
+            marker = task_lock.read_marker(spec_dir)
+            if marker is not None and not marker["done"]:
+                return  # the creation is not committed: recovery may remove it
+            owed = current.get("completion_id")
+            if not owed:  # written before #1846: only a live notification sends it
+                if status is not None:
+                    _notify_completion(spec_dir, status)
+                return
+            if current.get("status") not in FINAL_STATUSES:
+                return  # replaced by a new attempt
+            if current.get("completion_sent") == owed:
+                return
+            if not _notify_completion(spec_dir, current):
+                return
+            # rerun and dismiss write under the task lock; busy means resend later.
+            with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
+                latest = read_status(spec_dir, strict_io=True)
+                if latest.get("completion_id") == owed:
+                    latest["completion_sent"] = owed
+                    write_json_atomic(spec_dir / "status.json", latest)
     except Exception:  # noqa: BLE001 — notification is best-effort
         _log.debug("terminal notify failed for %s", spec_dir, exc_info=True)
 

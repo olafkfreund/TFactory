@@ -254,7 +254,7 @@ def test_inline_stall_failure_notifies(tmp_path: Path, calls: list[str]) -> None
 
     spec_dir = _spec(tmp_path, "generating")
     verdict = StallVerdict(True, "generating", None, 900.0, "idle")
-    assert mark_stalled(spec_dir, verdict, now=datetime.now(UTC))
+    assert mark_stalled(spec_dir, verdict)
     assert calls == ["failed"]
 
 
@@ -265,7 +265,7 @@ def test_job_stage_stall_does_not_notify(tmp_path: Path, calls: list[str]) -> No
 
     spec_dir = _spec(tmp_path, "evaluating")
     verdict = StallVerdict(True, "evaluating", None, 900.0, "idle")
-    assert mark_stalled(spec_dir, verdict, now=datetime.now(UTC))
+    assert mark_stalled(spec_dir, verdict)
     assert calls == []
 
 

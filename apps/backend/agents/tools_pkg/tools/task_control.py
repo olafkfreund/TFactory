@@ -1071,6 +1071,24 @@ def _recover(
     task_lock.abandon(spec_dir)
 
 
+def _announces_failure(
+    create: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Announce a failed ingest once the task lock is released (#1846)."""
+
+    @functools.wraps(create)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = create(*args, **kwargs)
+        if result["status"] == "failed":
+            from agents.workspace_status import notify_terminal  # noqa: PLC0415
+
+            notify_terminal(Path(result["spec_dir"]))
+        return result
+
+    return wrapper
+
+
+@_announces_failure
 @task_lock.holds_task_lock(_spec_dir)
 def create_spec_ingest_workspace(
     *,
@@ -1442,6 +1460,9 @@ def create_spec_ingest_workspace(
             status["source_checkout_error"] = checkout_failed_reason
             status["verify"] = "not_run"
             status["failure_kind"] = "environment"
+        from agents.workspace_status import owe_completion  # noqa: PLC0415
+
+        owe_completion(status, None)
         write_json_atomic(_status_file(project_id, spec_id, root), status)
     except BaseException:
         # A failed write gives the stopped attempt back, so it can be retried.
@@ -1457,11 +1478,6 @@ def create_spec_ingest_workspace(
     task_lock.finish(spec_dir)
     if replace_stopped:
         _git_worktree(base_clone, "prune")  # the discarded attempt's registration
-
-    if checkout_failed_reason:
-        from agents.workspace_status import notify_terminal  # noqa: PLC0415
-
-        notify_terminal(spec_dir)
 
     planner_scheduled = False
     planner_reason = (
