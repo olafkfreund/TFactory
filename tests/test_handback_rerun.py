@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
-from agents import source_identity
+from agents import source_identity, task_lock
 from agents.handback.rerun import advance_to_fix, rerun_pipeline, spec_dir_for
 from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import _add_spec_worktree
@@ -689,3 +689,14 @@ def test_advance_to_fix_after_startup_gc(tmp_path: Path) -> None:
     assert status["fix_shas"] == {"from": sha_a, "to": sha_b}
     _assert_no_side_paths(sd)
     assert _worktree_count(base_clone) == 2
+
+
+def test_rerun_is_refused_while_the_task_is_locked(tmp_path, monkeypatch):
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path)
+    before = (sd / "status.json").read_bytes()
+    with task_lock.task_lock(sd):
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            rerun_pipeline("proj", "001-x", root=tmp_path)
+    assert (sd / "status.json").read_bytes() == before

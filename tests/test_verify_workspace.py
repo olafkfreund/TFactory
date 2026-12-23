@@ -24,9 +24,10 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 from agents import completion_outbox as ob
-from agents import source_identity
+from agents import source_identity, task_lock
 from agents import verify_dispatch as vd
 from agents import verify_workspace as vw
+from agents.tools_pkg.tools.task_control import create_spec_ingest_workspace
 from tools.runners.artifact_store import ArtifactStore, StoreConfig
 
 _ENDPOINT = "http://minio.invalid:9000"
@@ -1333,3 +1334,59 @@ def test_a_packed_completion_takes_identity_from_the_canonical_record(
     assert entry.envelope["outcome"] == outcome
     assert entry.envelope["repo"] == "acme/widgets"
     assert entry.envelope["branch"] == ("feat/b" if superseded else "feat/a")
+
+
+# ── #1843: a restore and a replacing ingest never share the folder ───────
+
+
+def test_no_ingest_can_replace_the_task_during_a_restore(
+    fake_s3, data_root, tmp_path, monkeypatch
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri)
+    spec = data_root / _SPEC_REL
+    real = vw._refuse_archived_identity
+    refused = []
+
+    def reingest_then_check(*args: Any) -> None:
+        # Runs right after current() said the folder is still this attempt's.
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            create_spec_ingest_workspace(
+                project_id=spec.parent.parent.name,
+                spec_id=spec.name,
+                spec_text="# S\n\n## Acceptance Criteria\n- it works\n",
+                project_root=str(tmp_path),
+                root=data_root,
+                schedule=False,
+            )
+        refused.append(True)
+        real(*args)
+
+    monkeypatch.setattr(vw, "_refuse_archived_identity", reingest_then_check)
+
+    assert _restore(data_root, uri) is True
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("fetch_fails", [False, True])
+def test_a_locked_task_leaves_the_restore_for_the_next_tick(
+    fake_s3, data_root, tmp_path, monkeypatch, fetch_fails
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri)
+    spec = data_root / _SPEC_REL
+    _worker_ref(data_root, uri)
+    before = (spec / "status.json").read_bytes()
+    if fetch_fails:
+
+        def boom(**_kw: Any) -> None:
+            raise OSError("no archive")
+
+        monkeypatch.setattr(fake_s3, "get_object", boom)
+
+    with task_lock.task_lock(spec):
+        assert _restore(data_root, uri) is None
+
+    assert _sentinel(data_root) is None
+    assert not (spec / vw._RESTORE_ATTEMPTS).exists()
+    assert (spec / "status.json").read_bytes() == before

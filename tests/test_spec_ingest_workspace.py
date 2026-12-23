@@ -543,13 +543,21 @@ def test_killed_reingest_is_never_paired_with_the_old_record(
     pid = os.fork()
     if pid == 0:  # no unwinding: the rollback never runs
         write = Path.write_text
+        publish = os.replace
 
         def _die(self: Path, *a: object, **k: object) -> int:
             if self.name == dies_writing:
                 os._exit(9)
             return write(self, *a, **k)
 
+        def _die_publishing(src: str, dst: str) -> None:
+            # status.json is published atomically, not through write_text.
+            if Path(dst).name == dies_writing:
+                os._exit(9)
+            publish(src, dst)
+
         Path.write_text = _die
+        os.replace = _die_publishing
         try:
             _ingest(tmp_path, _MARKDOWN, **kw)
         finally:

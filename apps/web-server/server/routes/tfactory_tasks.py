@@ -1260,17 +1260,26 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
     spec_dir = _find_spec_dir(_resolve_workspace_root(), spec_id, visible)
     if spec_dir is None:
         raise HTTPException(status_code=404, detail=f"spec not found: {spec_id}")
-    status_path = spec_dir / "status.json"
-    doc = _read_json(status_path) or {}
-    doc["dismissed"] = True
-    doc["dismissed_at"] = datetime.utcnow().isoformat() + "Z"
+    from agents import task_lock  # noqa: PLC0415 - backend path
+    from core.file_utils import write_json_atomic  # noqa: PLC0415 - backend path
+
     try:
-        status_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=client_error(logger, "could not write status.json", exc),
-        ) from exc
+        with task_lock.writer_lock(spec_dir):
+            status_path = spec_dir / "status.json"
+            if not status_path.is_file():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
+            doc = _read_json(status_path) or {}
+            doc["dismissed"] = True
+            doc["dismissed_at"] = datetime.utcnow().isoformat() + "Z"
+            try:
+                write_json_atomic(status_path, doc)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=client_error(logger, "could not write status.json", exc),
+                ) from exc
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(409, exc.detail) from exc
     return {"ok": True, "dismissed": True, "dismissed_at": doc["dismissed_at"]}
 
 
@@ -1288,6 +1297,7 @@ async def _rerun_route(
 ) -> dict[str, Any]:
     visible = await _authorize_spec_request(request, spec_id, "member", project_id)
     spec_dir = _spec_dir_or_404(spec_id, visible)
+    from agents import task_lock  # noqa: PLC0415
     from agents.handback.rerun import (  # noqa: PLC0415
         NoBaseCloneError,
         planner_running,
@@ -1295,50 +1305,60 @@ async def _rerun_route(
     )
 
     # Lock the check and the status reset as one operation across workers.
-    with (spec_dir / "status.json.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        current = _read_json(spec_dir / "status.json") or {}
-        run_status = current.get("status")
-        active = {
-            "pending",
-            "planning",
-            "planned",
-            "generating",
-            "generated",
-            "executing",
-            "evaluating",
-            "evaluated",
-            "triaging",
-            "running",
-            "in_progress",
-        }
-        terminal = isinstance(run_status, str) and (
-            run_status.endswith("_failed")
-            or run_status
-            in {
-                "failed",
-                "stuck",
-                "stalled",
-                "replan_needed",
-                "completed",
-                "done",
-                "dismissed",
-            }
-        )
-        if (
-            (isinstance(run_status, str) and run_status in active)
-            or not (
-                terminal or (current.get("dismissed") and isinstance(run_status, str))
-            )
-            or planner_running(spec_dir)
-        ):
-            raise HTTPException(409, "Task is already active")
-        try:
-            return rerun_pipeline(
-                spec_dir.parent.parent.name, spec_id, root=_resolve_workspace_root()
-            )
-        except NoBaseCloneError as exc:
-            raise HTTPException(409, exc.reason) from exc
+    try:
+        with task_lock.writer_lock(spec_dir):
+            if not spec_dir.is_dir():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
+            with (spec_dir / "status.json.lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                current = _read_json(spec_dir / "status.json") or {}
+                run_status = current.get("status")
+                active = {
+                    "pending",
+                    "planning",
+                    "planned",
+                    "generating",
+                    "generated",
+                    "executing",
+                    "evaluating",
+                    "evaluated",
+                    "triaging",
+                    "running",
+                    "in_progress",
+                }
+                terminal = isinstance(run_status, str) and (
+                    run_status.endswith("_failed")
+                    or run_status
+                    in {
+                        "failed",
+                        "stuck",
+                        "stalled",
+                        "replan_needed",
+                        "completed",
+                        "done",
+                        "dismissed",
+                    }
+                )
+                if (
+                    (isinstance(run_status, str) and run_status in active)
+                    or not (
+                        terminal
+                        or (current.get("dismissed") and isinstance(run_status, str))
+                    )
+                    or planner_running(spec_dir)
+                ):
+                    raise HTTPException(409, "Task is already active")
+                try:
+                    return rerun_pipeline(
+                        spec_dir.parent.parent.name,
+                        spec_id,
+                        root=_resolve_workspace_root(),
+                        locked=True,
+                    )
+                except NoBaseCloneError as exc:
+                    raise HTTPException(409, exc.reason) from exc
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(409, exc.detail) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────

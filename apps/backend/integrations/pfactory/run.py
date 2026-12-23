@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agents import source_identity
+from agents import source_identity, task_lock
+from core.file_utils import write_json_atomic
 
 from .oracle import PFactoryOracle, build_oracle
 from .pickup import classify_issue
@@ -116,35 +117,36 @@ def prepare_workspace(
     root = Path(workspace_root) if workspace_root else tc._workspace_root()
     plan_id = _resolve_plan_id(oracle, target)
     spec_dir = tc._spec_dir(project_id, plan_id, root)
-    for sub in ("context", "tests", "findings", "logs"):
-        (spec_dir / sub).mkdir(parents=True, exist_ok=True)
+    with task_lock.writer_lock(spec_dir):
+        for sub in ("context", "tests", "findings", "logs"):
+            (spec_dir / sub).mkdir(parents=True, exist_ok=True)
 
-    title = target.get("title") or plan_id
-    (spec_dir / "context" / "aifactory_spec.md").write_text(
-        spec_markdown_from_oracle(oracle, title=title)
-    )
-    # source.json — `issue_number` is the spine correlation key the Triager's
-    # completion envelope (#198) reports back on; `pfactory: true` marks provenance.
-    source = {
-        "plan_id": plan_id,
-        "pfactory": True,
-        "issue_number": target.get("issue_number"),
-        "priority": oracle.priority,
-        "horizon": oracle.horizon,
-        "taxonomy": oracle.taxonomy_version,
-        "repo": repo,
-        "branch": branch,
-        "base_ref": base_ref,
-    }
-    (spec_dir / "context" / "source.json").write_text(json.dumps(source, indent=2))
-    # A re-pickup rewrites file and record together (#1825).
-    source_identity.record(
-        spec_dir,
-        source,
-        source_identity.origin_url(project_dir) if project_dir else None,
-    )
-    (spec_dir / "status.json").write_text(
-        json.dumps(
+        title = target.get("title") or plan_id
+        (spec_dir / "context" / "aifactory_spec.md").write_text(
+            spec_markdown_from_oracle(oracle, title=title)
+        )
+        # source.json — `issue_number` is the spine correlation key the Triager's
+        # completion envelope (#198) reports back on; `pfactory: true` marks provenance.
+        source = {
+            "plan_id": plan_id,
+            "pfactory": True,
+            "issue_number": target.get("issue_number"),
+            "priority": oracle.priority,
+            "horizon": oracle.horizon,
+            "taxonomy": oracle.taxonomy_version,
+            "repo": repo,
+            "branch": branch,
+            "base_ref": base_ref,
+        }
+        (spec_dir / "context" / "source.json").write_text(json.dumps(source, indent=2))
+        # A re-pickup rewrites file and record together (#1825).
+        source_identity.record(
+            spec_dir,
+            source,
+            source_identity.origin_url(project_dir) if project_dir else None,
+        )
+        write_json_atomic(
+            spec_dir / "status.json",
             {
                 "task_id": plan_id,
                 "project_id": project_id,
@@ -152,9 +154,7 @@ def prepare_workspace(
                 "status": "pending",
                 "phase": "pfactory_picked_up",
             },
-            indent=2,
         )
-    )
     return spec_dir
 
 

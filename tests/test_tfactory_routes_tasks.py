@@ -16,7 +16,10 @@ Covered:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import shutil
 import sys
 import types
 from pathlib import Path
@@ -106,7 +109,7 @@ if "fastapi" not in sys.modules:
     sys.modules["fastapi"] = _fastapi
     sys.modules["fastapi.status"] = _status
 
-from agents import source_identity  # noqa: E402
+from agents import source_identity, task_lock  # noqa: E402
 from fastapi import HTTPException as _HTTPException  # noqa: E402
 
 # Add apps/web-server/ to sys.path so ``from server.routes...`` resolves.
@@ -1134,3 +1137,67 @@ def test_merge_with_a_disagreeing_identity_file_writes_nothing(
 
     assert exc.value.status_code == 409
     assert exc.value.detail == "identity_mismatch: branch"
+
+
+def test_dismiss_is_refused_while_the_task_is_locked(workspace_root: Path) -> None:
+    sd = _make_task(workspace_root, project_id="proj", spec_id="001-x")
+    before = (sd / "status.json").read_bytes()
+    with task_lock.task_lock(sd):
+        with pytest.raises(_HTTPException) as caught:
+            dismiss_run("001-x")
+    assert caught.value.status_code == 409
+    assert (sd / "status.json").read_bytes() == before
+
+
+def _delete_before_lock(monkeypatch, spec_dir) -> None:
+    """A web delete finishing just before the writer takes the task lock."""
+    real = task_lock.writer_lock
+
+    @contextlib.contextmanager
+    def late(path):
+        shutil.rmtree(spec_dir)
+        with real(path):
+            yield
+
+    monkeypatch.setattr(task_lock, "writer_lock", late)
+
+
+def test_dismiss_of_a_task_deleted_meanwhile_is_404(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sd = _make_task(workspace_root, project_id="proj", spec_id="001-x")
+    _delete_before_lock(monkeypatch, sd)
+    with pytest.raises(_HTTPException) as caught:
+        dismiss_run("001-x")
+    assert caught.value.status_code == 404
+    assert not sd.exists()
+
+
+def _call_rerun_route(monkeypatch: pytest.MonkeyPatch) -> int:
+    from server.routes import tfactory_tasks as routes
+
+    async def allow(*_a: object) -> None:
+        return None
+
+    monkeypatch.setattr(routes, "_authorize_spec_request", allow)
+    with pytest.raises(_HTTPException) as caught:
+        asyncio.run(routes._rerun_route("001-x", None))
+    return caught.value.status_code
+
+
+def test_refused_rerun_creates_nothing_in_the_task(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sd = _make_task(workspace_root, project_id="proj", spec_id="001-x")
+    with task_lock.task_lock(sd):
+        assert _call_rerun_route(monkeypatch) == 409
+    assert not (sd / "status.json.lock").exists()
+
+
+def test_rerun_of_a_task_deleted_meanwhile_is_404(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sd = _make_task(workspace_root, project_id="proj", spec_id="001-x")
+    _delete_before_lock(monkeypatch, sd)
+    assert _call_rerun_route(monkeypatch) == 404
+    assert not sd.exists()
