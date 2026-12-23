@@ -1053,6 +1053,8 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
         "job_id": job_id,
         "workspace_uri": workspace_uri,
         "project_dir": str(project_dir),
+        # Lets the reaper leave a rerun of this attempt alone (#1853).
+        "rerun_count": int((baseline[1] or {}).get("rerun_count") or 0),
     }
 
     # Build the verify-orchestration manifest from the sandbox coordinates and
@@ -1808,6 +1810,8 @@ def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
         if data["status"] in _SPEC_TERMINAL_STATUSES:
             return
         # A rerun resets the status first and replaces the ref only at dispatch.
+        if rerun_count is None:
+            rerun_count = ref.get("rerun_count")
         if rerun_count is not None and rerun_count != int(data.get("rerun_count") or 0):
             return
         previous = data["status"]
