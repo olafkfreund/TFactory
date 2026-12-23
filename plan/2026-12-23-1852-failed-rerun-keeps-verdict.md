@@ -108,8 +108,9 @@ Not covered:
    - Add `import shutil` (imports, lines 19-25).
    - Add `_RUN_REPORTS` and `_keep_previous_run` just before
      `def rerun_pipeline` (line 267).
-   - Call it at line 305, after the `test_plan.stopped.json` move and before
-     `rerun_count` is bumped (line 306), inside `worker_ref_lock` (line 298).
+   - Call it right after `status` is read (line 299), inside `worker_ref_lock`
+     (line 298) and before the `test_plan.stopped.json` move, so that a failed
+     copy leaves nothing half done.
    - Add two tests to the end of `tests/test_handback_rerun.py`. The first
      uses the real `evaluator._finish_without_completed`, then reruns the
      failed run with an empty result; it checks all five reports and
