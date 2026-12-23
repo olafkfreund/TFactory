@@ -286,6 +286,27 @@ def test_tfactory_tasks_rerun_auth_active_and_dismiss(scoped_tasks):
     )
 
 
+def test_rerun_without_a_source_revision_is_refused_with_the_reason(
+    scoped_tasks: tuple[TestClient, Path],
+) -> None:
+    client, root = scoped_tasks
+    spec = root / "workspaces/uuid-a/specs/same-spec"
+    (spec / "context").mkdir(exist_ok=True)
+    (spec / "context/aifactory_spec.md").write_text(
+        "## Acceptance Criteria\n\n- `pytest tests/test_x.py` passes.\n"
+    )
+    params = {"project_id": "uuid-a"}
+    url = "/api/tfactory/tasks/same-spec"
+    assert client.post(url + "/dismiss", params=params).status_code == 200
+    before = (spec / "status.json").read_bytes()
+
+    response = client.post(url + "/rerun", params=params)
+
+    assert response.status_code == 409
+    assert "create a new task from the same spec" in response.text
+    assert (spec / "status.json").read_bytes() == before
+
+
 @pytest.mark.parametrize("run_status", ["planned", "generated", "evaluated"])
 def test_inflight_run_refuses_rerun(
     scoped_tasks: tuple[TestClient, Path], run_status: str

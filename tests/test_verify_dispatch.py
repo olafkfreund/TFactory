@@ -34,6 +34,7 @@ import json
 import re
 import sys
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
@@ -1006,20 +1007,20 @@ async def test_dispatch_applies_the_verify_job_manifest(monkeypatch, store, spec
     assert _BACKEND_PATH in env["PYTHONPATH"].split(":")
 
 
-async def test_dispatch_falls_back_to_inpod_when_apply_fails(store, spec_dir):
-    # A cluster/apply gap must NOT strand the verify: dispatch returns None so the
-    # caller runs the in-pod path instead.
-    sandbox = _FakeSandbox(namespace="factory")
+async def test_dispatch_does_not_fall_back_to_inpod_when_apply_fails(store, spec_dir):
+    # A cluster gap leaves the attempt to the reconciler. ``None`` would verify
+    # in the server container and get it restarted (#1850).
     apply = _RecordingApply(fail=True)
     result = await vd.dispatch_verify_job(
         job_id="proj:043",
         spec_dir=spec_dir,
         project_dir=spec_dir.parent,
-        sandbox=sandbox,
+        sandbox=_FakeSandbox(namespace="factory"),
         store=store,
         apply_fn=apply,
     )
-    assert result is None  # → caller falls back to in-pod
+    assert result is not None
+    assert len(apply.calls) == 1
 
 
 def _dispatch_spec(tmp_path, status="generated"):
@@ -1073,32 +1074,321 @@ async def test_dispatch_leaves_terminal_status_untouched(store, tmp_path):
     assert (after["status"], after["phase"]) == ("triaged", "gen_functional_complete")
 
 
-async def test_dispatch_restores_generated_after_apply_failure(store, tmp_path):
+class _ApiError(Exception):
+    def __init__(self, status):
+        self.status = status
+
+
+@pytest.fixture
+def completions(monkeypatch):
+    sends = []
+    monkeypatch.setattr(
+        "agents.workspace_status._send_completion",
+        lambda _spec_dir, status: sends.append(status["status"]),
+    )
+    return sends
+
+
+async def test_uncertain_create_error_is_ended_by_the_reconciler(
+    store, tmp_path, monkeypatch, completions
+):
     spec = _dispatch_spec(tmp_path)
+
+    async def apply(_namespace, _manifest):
+        raise _ApiError(500)
+
+    async def gone(_namespace, _name):
+        return False, False, False
+
     result = await vd.dispatch_verify_job(
-        job_id="apply-failed-status",
+        job_id="create-500",
         spec_dir=spec,
         project_dir=tmp_path,
         sandbox=_FakeSandbox(data_root=str(tmp_path)),
         store=store,
-        apply_fn=_RecordingApply(fail=True),
+        apply_fn=apply,
     )
-    assert result is None
-    after = json.loads((spec / "status.json").read_text())
-    assert (after["status"], after["phase"]) == ("generated", "gen_functional_complete")
+    tick = partial(
+        vd.reconcile_and_reap_once,
+        store=store,
+        probe_fn=gone,
+        data_root=str(tmp_path),
+    )
+    await tick()
+    status = json.loads((spec / "status.json").read_text())
+    assert (status["status"], status["phase"]) == ("evaluating", "verify_job_running")
+    assert completions == []
+
+    until = result.worker_ref["create_pending_until"]
+    monkeypatch.setattr(vd, "_wall_time", lambda: until + 1)
+    await tick()
+    await tick()
+    await asyncio.sleep(0.05)
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert completions == ["failed"]
 
 
-def test_apply_failure_restore_leaves_reaped_status_untouched(tmp_path):
-    spec = _dispatch_spec(tmp_path, status="failed")
-    status_path = spec / "status.json"
-    status_path.write_text(
-        json.dumps({"status": "failed", "phase": "verify_job_reaped"})
+async def test_create_failure_leaves_a_terminal_status_untouched(store, tmp_path):
+    spec = _dispatch_spec(tmp_path)
+    reaped = {"status": "failed", "phase": "verify_job_reaped"}
+
+    async def apply(_namespace, _manifest):
+        (spec / "status.json").write_text(json.dumps(reaped))
+        raise _ApiError(409)
+
+    await vd.dispatch_verify_job(
+        job_id="terminal-during-create",
+        spec_dir=spec,
+        project_dir=tmp_path,
+        sandbox=_FakeSandbox(data_root=str(tmp_path)),
+        store=store,
+        apply_fn=apply,
     )
-    vd._unmark_spec_verifying(spec, {})
-    assert json.loads(status_path.read_text()) == {
-        "status": "failed",
-        "phase": "verify_job_reaped",
-    }
+    assert json.loads((spec / "status.json").read_text()) == reaped
+
+
+class _JobCluster:
+    """One namespace of Jobs, with the name and uid rules of the real API."""
+
+    def __init__(self, held=None):
+        self.held = held
+        self.creates = 0
+        self.deletes = []
+        self.errors = {}  # verb -> status it fails with
+        self.reads_until_gone = 1
+        self.taken_after_delete = None
+
+    async def batch(self):
+        async def close():
+            return None
+
+        return SimpleNamespace(close=close), self
+
+    def _fail(self, verb):
+        if verb in self.errors:
+            raise _ApiError(self.errors[verb])
+
+    async def create_namespaced_job(self, _namespace, manifest):
+        self.creates += 1
+        if self.held is not None:
+            raise _ApiError(409)
+        self.held = SimpleNamespace(
+            metadata=SimpleNamespace(
+                uid="new", annotations=manifest["metadata"]["annotations"]
+            ),
+            status=None,
+        )
+
+    async def read_namespaced_job(self, _name, _namespace):
+        self._fail("read")
+        if self.deletes:
+            if self.reads_until_gone == 0:
+                self.held = self.taken_after_delete
+            self.reads_until_gone -= 1
+        if self.held is None:
+            raise _ApiError(404)
+        return self.held
+
+    async def delete_namespaced_job(self, _name, _namespace, body):
+        self.deletes.append(body)
+        if self.errors.get("delete") == 404:
+            self.held = None
+        self._fail("delete")
+
+
+def _held_job(owner="rerun", *conditions, succeeded=None, status="True"):
+    annotations = job_dispatch.job_annotations(owner) if owner else None
+    return SimpleNamespace(
+        metadata=SimpleNamespace(uid="old", annotations=annotations),
+        status=SimpleNamespace(
+            succeeded=succeeded,
+            conditions=[SimpleNamespace(type=c, status=status) for c in conditions],
+        ),
+    )
+
+
+async def _rerun_against(cluster, store, tmp_path, monkeypatch):
+    spec = _dispatch_spec(tmp_path)
+    monkeypatch.setattr(vd, "_k8s_batch", cluster.batch)
+    monkeypatch.setattr(vd, "_REPLACE_POLL_SECONDS", 0)
+    result = await vd.dispatch_verify_job(
+        job_id="rerun",
+        spec_dir=spec,
+        project_dir=tmp_path,
+        sandbox=_FakeSandbox(data_root=str(tmp_path)),
+        store=store,
+    )
+    assert result is not None  # never the in-container fallback
+    return spec, result
+
+
+@pytest.mark.parametrize("condition", ["Complete", "Failed"])
+@pytest.mark.parametrize("delete_status", [None, 404])
+async def test_rerun_replaces_the_finished_job(
+    store, tmp_path, monkeypatch, completions, condition, delete_status
+):
+    cluster = _JobCluster(_held_job("rerun", condition))
+    if delete_status:
+        cluster.errors["delete"] = delete_status
+    spec, result = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    assert cluster.deletes == [
+        {"propagationPolicy": "Background", "preconditions": {"uid": "old"}}
+    ]
+    assert cluster.creates == 2
+    attempt = cluster.held.metadata.annotations[vd._ATTEMPT_ANNOTATION]
+    assert attempt == result.worker_ref["dispatch_id"]
+    assert json.loads((spec / "status.json").read_text())["status"] == "evaluating"
+    assert completions == []
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        _held_job("rerun"),
+        _held_job("rerun", succeeded=1),
+        _held_job("rerun", "Complete", status="False"),
+        _held_job("other-task", "Failed"),
+        _held_job(None, "Complete"),
+    ],
+    ids=["running", "no-condition", "false-condition", "foreign", "no-owner"],
+)
+async def test_rerun_fails_once_when_the_name_is_held(
+    store, tmp_path, monkeypatch, completions, held
+):
+    cluster = _JobCluster(held)
+    spec, result = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    until = result.worker_ref["create_pending_until"]
+    monkeypatch.setattr(vd, "_wall_time", lambda: until + 1)
+    for _ in range(2):
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+    await asyncio.sleep(0.05)
+    assert (cluster.creates, cluster.deletes, cluster.held) == (1, [], held)
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
+    assert completions == ["failed"]
+
+
+@pytest.mark.parametrize(
+    ("verb", "status"), [("read", 500), ("delete", 409), ("delete", 500)]
+)
+async def test_failed_clean_up_ends_the_rerun(
+    store, tmp_path, monkeypatch, completions, verb, status
+):
+    cluster = _JobCluster(_held_job("rerun", "Complete"))
+    cluster.errors[verb] = status
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
+    assert cluster.creates == 1
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert completions == ["failed"]
+
+
+async def test_another_job_that_takes_the_name_is_kept(
+    store, tmp_path, monkeypatch, completions
+):
+    cluster = _JobCluster(_held_job("rerun", "Complete"))
+    cluster.taken_after_delete = _held_job("rerun", "Complete")
+    cluster.taken_after_delete.metadata.uid = "third"
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
+    assert (cluster.creates, len(cluster.deletes)) == (2, 1)
+    assert cluster.held.metadata.uid == "third"
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert completions == ["failed"]
+
+
+async def test_name_freed_before_the_read_creates_again(store, tmp_path, monkeypatch):
+    cluster = _JobCluster(_held_job("rerun", "Complete"))
+
+    async def read(_name, _namespace):
+        cluster.held = None
+        raise _ApiError(404)
+
+    monkeypatch.setattr(cluster, "read_namespaced_job", read)
+    await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    assert (cluster.creates, cluster.deletes) == (2, [])
+    assert cluster.held.metadata.uid == "new"
+
+
+async def test_create_that_landed_before_the_conflict_counts(
+    store, tmp_path, monkeypatch, completions
+):
+    cluster = _JobCluster()
+    create = cluster.create_namespaced_job
+
+    async def landed(namespace, manifest):
+        await create(namespace, manifest)
+        raise _ApiError(409)
+
+    monkeypatch.setattr(cluster, "create_namespaced_job", landed)
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    assert (cluster.creates, cluster.deletes) == (1, [])
+    assert json.loads((spec / "status.json").read_text())["status"] == "evaluating"
+    assert completions == []
+
+
+async def test_a_job_that_never_goes_away_ends_the_rerun(
+    store, tmp_path, monkeypatch, completions
+):
+    # A finalizer can keep a deleted Job. No second create may follow.
+    cluster = _JobCluster(_held_job("rerun", "Complete"))
+    cluster.reads_until_gone = -1  # never
+    monkeypatch.setattr(vd, "_CREATE_REQUEST_SECONDS", 0.5)
+    monkeypatch.setattr(vd, "_REPLACE_MARGIN_SECONDS", 0.4)
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
+    assert (cluster.creates, len(cluster.deletes)) == (1, 1)
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert completions == ["failed"]
+
+
+@pytest.mark.parametrize("rerun_started", [False, True])
+async def test_a_taken_name_is_ended_after_a_store_failure(
+    store, tmp_path, monkeypatch, completions, rerun_started
+):
+    cluster = _JobCluster(_held_job("other-task", "Failed"))
+
+    async def unavailable(*_args, **_kwargs):
+        raise OSError("database unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(store, "mark_stuck", unavailable)
+        spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    path = spec / "status.json"
+    assert (json.loads(path.read_text())["status"], completions) == ("evaluating", [])
+    if rerun_started:  # the reset keeps the old worker_ref.json until dispatch
+        path.write_text('{"status": "pending", "rerun_count": 1}')
+    monkeypatch.setattr(vd, "_k8s_batch", cluster.batch)
+    for _ in range(2):
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+    await asyncio.sleep(0.05)
+    expected = ("pending", []) if rerun_started else ("failed", ["failed"])
+    assert (json.loads(path.read_text())["status"], completions) == expected
+    assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
+    assert not list((tmp_path / vd._ORPHAN_RETRIES).glob("*.json"))
+
+
+async def test_a_taken_name_is_ended_without_a_receipt(
+    store, tmp_path, monkeypatch, completions
+):
+    (tmp_path / vd._ORPHAN_RETRIES).write_text("not a directory")
+    cluster = _JobCluster(_held_job("other-task", "Failed"))
+    spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
+    assert completions == ["failed"]
+
+
+async def test_store_failure_before_the_registration_write_is_reported(
+    store, tmp_path, monkeypatch
+):
+    async def unavailable(*_args, **_kwargs):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(store, "enqueue", unavailable)
+    with pytest.raises(vd.VerifyNotRegisteredError):
+        await _rerun_against(_JobCluster(), store, tmp_path, monkeypatch)
 
 
 # ─── reconcile_verify_job + is_terminal_record ────────────────────────────────

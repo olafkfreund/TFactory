@@ -46,13 +46,49 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-class NoBaseCloneError(RuntimeError):
+class RerunRefusedError(RuntimeError):
+    """A rerun that cannot succeed; raised before anything is written."""
+
+    def __init__(self, reason: str) -> None:
+        # Server-authored text that routes may return, unlike str(exc).
+        self.reason = reason
+        super().__init__(reason)
+
+
+class NoBaseCloneError(RerunRefusedError):
     """A spec has no worktree of its own and its project has no base clone."""
 
     def __init__(self, project_id: str) -> None:
-        # Server-authored text that routes may return, unlike str(exc).
-        self.reason = _no_base_clone(project_id)
-        super().__init__(self.reason)
+        super().__init__(_no_base_clone(project_id))
+
+
+class NoSourceRevisionError(RerunRefusedError):
+    """The criteria name a test file, but no source revision is recorded."""
+
+
+def _revision_refusal(spec_dir: Path, *, fix: bool = False) -> str | None:
+    """Why the planner would refuse this task's source suite, or ``None``.
+
+    The planner makes the same check, but only after a paid model call (#1849).
+    With ``fix`` an existing record is enough: the fix supplies its revision.
+    """
+    from agents import source_suite  # noqa: PLC0415
+
+    try:
+        needed = bool(source_suite.required_suites(spec_dir))
+    except (OSError, ValueError):
+        return "this task's acceptance criteria cannot be read; create a new task"
+    if not needed:
+        return None
+    try:
+        if not (fix and not source_identity.load(spec_dir).get("identity_missing")):
+            source_suite.pinned_revision(spec_dir)
+    except ValueError:
+        return (
+            "this task has no recorded source revision, which its acceptance "
+            "criteria need; create a new task from the same spec"
+        )
+    return None
 
 
 def _no_base_clone(project_id: str) -> str:
@@ -99,6 +135,8 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     Falls back to the shared clone when the worktree is absent (target-mode
     ingest, or a worktree GC'd / lost to a pod roll) — no worse than before #742.
     """
+    if reason := _revision_refusal(spec_dir):
+        raise NoSourceRevisionError(reason)
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
@@ -160,6 +198,9 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     #1795) is rebuilt on the fixer commit.
     """
     from agents.handback.send import _tested_sha  # noqa: PLC0415
+
+    if reason := _revision_refusal(spec_dir, fix=True):
+        return reason
 
     worktree = spec_dir / ".worktree"
     old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
@@ -234,8 +275,8 @@ def rerun_pipeline(
 
     Raises ``FileNotFoundError`` if the task has no ``status.json``,
     ``PlannerBusyError`` while a planner for it is still running, and
-    ``NoBaseCloneError`` when the spec has no worktree and its project has no
-    base clone; all three before anything is written. Returns a
+    ``RerunRefusedError`` when the rerun cannot succeed (no base clone, or no
+    source revision for a named test file); all before anything is written. Returns a
     summary dict (``task_id``, ``rerun_count``, ``status``, ``planner_scheduled``).
     ``planner_scheduled`` is ``False`` when ``TFACTORY_AUTO_PLAN=0`` or the
     Planner isn't importable (minimal venv / tests) — state is still reset so a

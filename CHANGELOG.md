@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.16 - 2026-12-23
+
+Merged to `dev` since 0.14.15.
+
+### Fixed
+
+- A rerun started within five minutes of the last one no longer restarts TFactory: the finished verify Job is replaced, and in Job mode a verification never falls back to the server container. A task whose Job cannot be created fails and can be rerun. (#1850, #1854)
+- A rerun that cannot succeed, because the source revision was never recorded, is refused before any model call. (#1849, #1851)
+
 ## 0.14.15 - 2026-12-23
 
 Merged to `dev` since 0.14.14.
