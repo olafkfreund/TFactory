@@ -281,9 +281,8 @@ async def aifactory_complete(
         projects = load_projects()
     except (OSError, ValueError):  # unreadable, bad JSON or bad UTF-8
         projects = None
-    readable = isinstance(projects, dict)
     resolved_id = None
-    if readable:
+    if isinstance(projects, dict):
         # An entry that is not an object (the {"projects": [...]} envelope) lists nothing.
         entries = {k: v for k, v in projects.items() if isinstance(v, dict)}
         resolved_id = resolve_project_id(project_id, entries)
@@ -294,7 +293,7 @@ async def aifactory_complete(
         / "specs"
         / spec_id
     )
-    if readable and not (spec_dir / "status.json").exists():
+    if isinstance(projects, dict) and not (spec_dir / "status.json").exists():
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"unknown task {task_id}",
