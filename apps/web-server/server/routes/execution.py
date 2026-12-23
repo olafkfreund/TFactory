@@ -758,6 +758,11 @@ async def stop_task(task_id: str, request: Request):
             )
         if stopped == "stopped":
             return {"success": True, "task_id": task_id, "message": "Planner stopped"}
+        if stopped == "dispatching":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The verify Job is being started; it cannot be stopped",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task is not running",

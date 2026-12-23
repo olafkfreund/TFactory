@@ -962,7 +962,7 @@ def _apply_auth_and_truncate(
     return warnings, subtask_count
 
 
-def _finalize_replan(
+async def _finalize_replan(
     spec_dir: Path, project_dir: Path, plan_after, replan_request: dict
 ) -> None:
     """Bump replan_count, truncate if over budget, persist, and chain forward.
@@ -1053,7 +1053,7 @@ def _finalize_replan(
                 last_replan_stuck=became_stuck,
                 total_replans=total_replans,
             )
-            _advance_to_evaluator(spec_dir, project_dir)
+            await _advance_to_evaluator(spec_dir, project_dir)
             return
         _write_status_patch(
             spec_dir,
@@ -1371,7 +1371,7 @@ async def _run_planner_replan(
             return False
 
         # 5. Bump replan-count, truncate if over budget, persist, chain forward.
-        _finalize_replan(spec_dir, project_dir, plan_after, replan_request)
+        await _finalize_replan(spec_dir, project_dir, plan_after, replan_request)
         return True
 
     except Exception as exc:
@@ -1481,7 +1481,7 @@ def _committed_test_subtasks_for_verify(
         return []
 
 
-def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
+async def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
     """Schedule the verify (evaluate→triage) to run on the committed tests.
 
     Reuses Gen-Functional's ``_advance_to_evaluator`` so the kubejob/in-pod
@@ -1496,7 +1496,7 @@ def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
             _advance_to_evaluator as _gf_advance,
         )
 
-        _gf_advance(spec_dir, project_dir)
+        await _gf_advance(spec_dir, project_dir)
     except Exception as exc:  # noqa: BLE001 — advisory; never break the caller
         _planner_log.warning("could not auto-schedule evaluator: %s", exc)
 
@@ -1573,21 +1573,33 @@ async def stop_planner(spec_dir: Path) -> str | None:
     ``stop_state: cancel_pending`` until it does; the stop stands, and a plan it
     finishes later is discarded), and ``None`` when no planner
     is running for this spec or it finished its plan before the cancel landed:
-    the status is then the planner's and nothing is written.
+    the status is then the planner's and nothing is written. ``"dispatching"``
+    refuses the stop while the spec's verify Job is being created (#1856).
     """
+    from agents.gen_functional import DISPATCHING  # noqa: PLC0415 - circular import
+
+    if spec_dir in DISPATCHING:
+        return "dispatching"
     task = live_planner(spec_dir)
     if task is None:
         return None
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)
+    if spec_dir in DISPATCHING:
+        return "dispatching"
+    after = _read_status(spec_dir)
     # Only a planner that ended cleanly WITH a plan outran the stop. The agent
     # session's cleanup can turn the cancel into another error, or swallow it;
     # the spec is then left unfinished, and that is this stop's doing.
-    if (
+    # A dispatch it made that has already failed is not ours to overwrite either.
+    dispatch_failed = after.get("status") == "failed" and str(
+        after.get("phase")
+    ).startswith("verify_")
+    if dispatch_failed or (
         done
         and not task.cancelled()
         and task.exception() is None
-        and _read_status(spec_dir).get("status") not in _UNFINISHED
+        and after.get("status") not in _UNFINISHED
     ):
         return None
     _write_status_patch(

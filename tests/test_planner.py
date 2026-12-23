@@ -27,6 +27,7 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from agents.planner import (
@@ -1501,7 +1502,7 @@ async def test_run_planner_clears_an_earlier_tested_sha(
     assert json.loads(status_path.read_text())["tested_sha"] is None
 
 
-def test_replan_budget_partial_verify_records_tests_generated(
+async def test_replan_budget_partial_verify_records_tests_generated(
     spec_dir: Path, project_dir: Path, monkeypatch
 ) -> None:
     """#1023: the count must be written, as gen_functional's twin path does.
@@ -1532,9 +1533,9 @@ def test_replan_budget_partial_verify_records_tests_generated(
 
     # The branch chains forward into the evaluator; stub it so the test asserts
     # the status patch rather than driving a whole verify.
-    monkeypatch.setattr(planner, "_advance_to_evaluator", lambda *a, **k: None)
+    monkeypatch.setattr(planner, "_advance_to_evaluator", AsyncMock())
 
-    planner._finalize_replan(
+    await planner._finalize_replan(
         spec_dir, project_dir, plan, {"subtask_id": target.id, "reason": "budget"}
     )
 
