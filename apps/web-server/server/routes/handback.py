@@ -277,8 +277,16 @@ async def aifactory_complete(
             status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
             detail="rate limit exceeded for this task; retry shortly",
         )
-    projects = load_projects()
-    resolved_id = resolve_project_id(project_id, projects)
+    try:
+        projects = load_projects()
+    except (OSError, ValueError):  # unreadable, bad JSON or bad UTF-8
+        projects = None
+    readable = isinstance(projects, dict)
+    resolved_id = None
+    if readable:
+        # An entry that is not an object (the {"projects": [...]} envelope) lists nothing.
+        entries = {k: v for k, v in projects.items() if isinstance(v, dict)}
+        resolved_id = resolve_project_id(project_id, entries)
     spec_dir = (
         _resolve_workspace_root()
         / "workspaces"
@@ -286,10 +294,22 @@ async def aifactory_complete(
         / "specs"
         / spec_id
     )
-    if resolved_id is None or not (spec_dir / "status.json").exists():
+    if readable and not (spec_dir / "status.json").exists():
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"unknown task {task_id}",
+        )
+    # A task whose project cannot be looked up is refused, not "unknown" (#1837).
+    if resolved_id is None:
+        from agents.handback.rerun import NoBaseCloneError  # noqa: PLC0415
+
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={
+                "action": "checkout_failed",
+                "reason": NoBaseCloneError(project_id).reason,
+                "task_id": task_id,
+            },
         )
 
     # Let an in-flight scan finish under its lock even if the request is cancelled.

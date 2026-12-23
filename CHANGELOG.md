@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- An unreadable project registry, or a project it does not list, no longer makes the AIFactory handback webhook answer 500 or 404 for an existing task: it is refused with 409 and the reason, and nothing is written. The MCP tools `task_rerun`, `task_status` and `report_get` answer an unreadable registry with an error result instead of raising. (#1837)
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
   stuck before this release are not changed (#1857)

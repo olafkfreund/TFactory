@@ -130,6 +130,13 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_handback_registry_refusal.py tests/test_task_tools_registry_refusal.py` on the old code → 20 failed, 2 passed
+- 1: `pytest tests/test_handback_registry_refusal.py tests/test_task_tools_registry_refusal.py tests/test_mcp_stdio_authz.py` → 88 passed
+- 1: `pytest` on the handback, MCP, rerun, registry and task control test files → passed
+- O1: `pytest tests/test_handback_registry_refusal.py` → passed
+- O2: `pytest tests/test_handback_registry_refusal.py` → passed
+- O3: `pytest tests/test_task_tools_registry_refusal.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 1 finding

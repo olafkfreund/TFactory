@@ -282,7 +282,10 @@ def _find_task(task_id: str, root: Path | None = None) -> tuple[str, str] | None
 def _locate_local(args: dict[str, Any]) -> tuple[tuple[str, str] | None, str | None]:
     """Resolve a task from ``task_id`` (+ optional ``project_id``): (hit, error)."""
     task_id = args["task_id"]
-    found = _find_tasks(task_id, project_id=args.get("project_id"))
+    try:
+        found = _find_tasks(task_id, project_id=args.get("project_id"))
+    except ProjectsFileError as exc:
+        return None, str(exc)
     if not found:
         return None, f"unknown task_id: {task_id!r}"
     if len(found) > 1:

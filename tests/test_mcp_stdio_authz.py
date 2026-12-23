@@ -717,7 +717,9 @@ def test_handback_rejects_unregistered_disk_status(env, tmp_path, monkeypatch):
         json={"project_id": "orphan", "spec_id": "s1"},
         headers={"X-TFactory-Handback-Token": "test"},
     )
-    assert response.status_code == 404
+    assert response.status_code == 409
+    assert response.json()["detail"]["action"] == "checkout_failed"
+    assert status.read_text() == '{"status":"failed"}'
 
 
 def test_ingest_does_not_reuse_foreign_registered_clone(env, tmp_path, monkeypatch):
