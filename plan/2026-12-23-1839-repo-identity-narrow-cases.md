@@ -136,6 +136,10 @@ again after a revert.
 
 ## Deviations
 
+- Step 1: the IPv6 scp rule is a small helper, `_ipv6_scp`, and three refusals
+  of the `://` branch share one `if`. The lint ratchet limits branches and
+  returns per function. The rules are the approved ones.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_source_identity_narrow.py` on the old code → 27 failed, 16 passed

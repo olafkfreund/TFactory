@@ -70,6 +70,16 @@ def record_path(spec_dir: Path | str) -> Path:
     return path.parents[3] / "identity" / parts[-3] / f"{path.name}.json"
 
 
+def _ipv6_scp(text: str) -> tuple[str, str]:
+    """Host and path of ``[user@][ipv6]:path``; two empty strings if it is not one."""
+    match = _SCP6_RE.match(text)
+    try:
+        ipaddress.IPv6Address(match.group(1) if match else "")
+    except ValueError:
+        match = None
+    return (f"[{match.group(1).lower()}]", match.group(2)) if match else ("", "")
+
+
 def normalize_remote(url: str | None) -> str | None:
     """``host/path`` of a git URL: no user info, scheme or ``.git``.
 
@@ -94,9 +104,6 @@ def normalize_remote(url: str | None) -> str | None:
         unclear = "[" in authority or "\0" in rest
         host, path = "", "" if unclear else slash + tail
     elif sep:
-        # Exact case, as git matches it: "SSH://" runs a helper named SSH.
-        if scheme not in _TRANSPORTS:
-            return None
         try:
             parts = urlsplit(text)
             port = parts.port
@@ -104,25 +111,18 @@ def normalize_remote(url: str | None) -> str | None:
             return None
         # Only for http(s) does git leave the URL alone. Elsewhere it decodes
         # "%", in the host and the path, and keeps "?" and "#" in the path.
-        if scheme not in ("http", "https") and (
-            "%" in text or "?" in text or "#" in text
-        ):
-            return None
-        if not parts.hostname:  # git reads one from "https:///host/path"
+        lossy = scheme not in ("http", "https") and re.search("[%?#]", text)
+        # Exact case, as git matches it: "SSH://" runs a helper named SSH.
+        # Without a host, git reads one from "https:///host/path".
+        if lossy or scheme not in _TRANSPORTS or not parts.hostname:
             return None
         host, path = parts.hostname.lower(), parts.path
-        if ":" in host:  # IPv6: without brackets a port reads as address
-            host = f"[{host}]"
+        # IPv6: without brackets a port reads as address.
+        host = f"[{host}]" if ":" in host else host
         if host and port and port != _DEFAULT_PORTS.get(scheme):
             host = f"{host}:{port}"
     elif _BRACKETED_RE.match(text):
-        if not (match := _SCP6_RE.match(text)):
-            return None
-        try:
-            ipaddress.IPv6Address(match.group(1))
-        except ValueError:
-            return None
-        host, path = f"[{match.group(1).lower()}]", match.group(2)
+        host, path = _ipv6_scp(text)
     elif match := _SCP_RE.match(text):
         host, path = match.group(1).lower(), match.group(2)
     else:
