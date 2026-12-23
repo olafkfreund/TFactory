@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1861
 intent: intent/2026-12-23-1861-delete-clears-marker.md
 ---
