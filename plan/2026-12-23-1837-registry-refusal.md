@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1837
 tiers:
   1: "standard — local error handling in two lookups, with regression tests; auth and loop logic unchanged"
@@ -127,3 +127,6 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 1 finding
+- agy-plan r1 F1 a backend-only run would skip the task tool tests => fixed (9750872059)
