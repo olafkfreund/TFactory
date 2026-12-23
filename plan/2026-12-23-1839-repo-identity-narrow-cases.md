@@ -26,7 +26,7 @@ dependencies: []
 
 TFactory, branch `fix/1839-origin-check` off `origin/dev`; the PR targets `dev`
 and says `Closes #1839`. Lines read at `33f28ef9`. No `coders:`. A tried patch
-of all four steps passed 611 tests; the steps below are the whole of it.
+of all four steps passed 618 tests; the steps below are the whole of it.
 
 ## Decisions carried from the spec
 
@@ -35,9 +35,11 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - **D1** A host containing `:` (IPv6) keeps `[...]`, with or without a port.
 - **D2** A `://` URL is accepted only for exactly (lower case) `https`, `http`,
   `ssh`, `git`, `git+ssh`, `ssh+git` or `file`, and all but `file` need a host.
-  `name::address` is refused. An scp form whose `[` and `]` counts differ is
-  refused. Balanced scp `[address]:path` and `[host:port]:path`, and local
-  paths, are unchanged.
+  `name::address` is refused. A bracket before the first colon of
+  an scp form must hold an IPv6 address: `[user@][IPv6]:path` gives
+  `[IPv6]/path`, like its `ssh://` form. Any other bracketed host is refused,
+  because git can read a port in it (`[git@h:2222]:g/p` opens port 2222).
+  Other scp forms and local paths are unchanged.
 - **D3** Only the manifest value is escaped (`$` to `$$`). `job_env` and
   `VerifyJobConfig.source_identity` stay raw.
 - **D4** Identity is checked before verdicts are read. A missing spec is still 404.
@@ -62,24 +64,27 @@ Traps for all: run tests with a temporary `HOME`; never contact a cluster;
 1. `apps/backend/agents/source_identity.py:40-112` (cases 1 and 2):
    - Beside `_SCP_RE` add
      `_TRANSPORTS = ("https", "http", "ssh", "git", "git+ssh", "ssh+git")` and
-     `_HELPER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+.-]*::")`.
+     `_HELPER_RE = re.compile(r"^[^/:\[]+::")`, plus `_BRACKETED_RE` (a bracket
+     before the first colon and slash) and `_SCP6_RE` (`[user@][ipv6]:path`).
    - In `normalize_remote`, also return `None` when `_HELPER_RE.match(text)`;
      delete `scheme = scheme.lower()`; in the `elif sep:` branch (after `file`)
      return `None` when `scheme not in _TRANSPORTS`, and when `parts.hostname`
-     is empty; in the `_SCP_RE` branch return `None` when
-     `text.count("[") != text.count("]")`; after reading `hostname`,
+     is empty; before the `_SCP_RE` branch,
+     a `_BRACKETED_RE` match returns `None` unless `_SCP6_RE` matches with an
+     address `ipaddress.IPv6Address` accepts; after reading `hostname`,
      wrap it in `[...]` when it contains `:`, before the port is added.
    - Test: `test_origin_forms`, with these rows. IPv6:
      `ssh://git@[2001:db8::1]:2222/g/p.git`, `ssh://git@[2001:db8::1:2222]/g/p`,
      `https://[2001:DB8::1]:443/g/p`, `git://[::1]:9418/g/p`. Refused:
      `ftp://`, `ftps://`, `rsync://`, `foo://`, `HTTPS://`, `FILE:///`, `://`,
      `ext::sh -c anything`, `hg::https://...`, `foo::github.com/...`,
-     `https:///srv/repo`, `ssh:///srv/repo`, `git@host:2222]:g/p`,
-     `[git@host]:2222]:g/p`. Still
+     `my_helper::...`, `user@host::...`,
+     `https:///srv/repo`, `ssh:///srv/repo`, and bracketed hosts that are not
+     an IPv6 address (six rows, such as `[git@host:2222]:g/p`). The scheme rows
+     carry a host and path. `git@[2001:DB8::1]:g/p` gives `[2001:db8::1]/g/p`. Still
      working: `https`, `http` with port, `ssh`, `git+ssh`, `ssh+git`, `git`,
-     `ssh` IPv4 with port, scp with and without user, scp
-     `[user@host:port]:path`, `user@[host:port]:path` and `user@[IPv6]:path`, `::` inside an scp path
-     or a local path, `file:///`, local path.
+     `ssh` IPv4 with port, scp with and without user, `::` or a bracket
+     inside an scp path or a local path, `file:///`, local path.
    → verify by `pytest tests/test_source_identity_narrow.py tests/test_source_identity.py tests/test_git_writer.py`
    The new file puts `apps/web-server` on `sys.path` itself, as
    `tests/test_tfactory_routes_tasks.py` does, so it goes red and green alone.
@@ -106,7 +111,7 @@ Traps for all: run tests with a temporary `HOME`; never contact a cluster;
   port cannot read as part of the address; an origin with a transport other
   than `http`, `https`, `ssh`, `git`, `git+ssh`, `ssh+git` or `file` (lower
   case), a network URL with no host, or one with a `name::address` remote helper, is refused, as
-  is an scp form with unbalanced brackets; a branch name holding a Kubernetes
+  is an scp form with a bracketed host that is not an IPv6 address; a branch name holding a Kubernetes
   variable reference reaches the verify Job unchanged; and the merge route
   reports an identity mismatch (409) before any verdict error. A task whose
   recorded origin is an IPv6 URL is not pushed to until ingested again; one
@@ -121,7 +126,7 @@ tests/test_verify_workspace.py tests/test_tfactory_routes_tasks.py
 tests/test_bare_task_id.py tests/test_git_writer.py tests/test_task_lock.py
 tests/test_pfactory_run.py tests/test_project_clone_pod_token.py
 tests/test_git_metadata_baseline.py` passes. On the old code the new file, run alone, has
-19 failures and 17 passes; the two merge tests fail on 400 and 404 instead of 409.
+27 failures and 16 passes; the two merge tests fail on 400 and 404 instead of 409.
 
 ## Rollback
 

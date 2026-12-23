@@ -14,11 +14,13 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   `[...]` back around a host that contains `:`, with or without a port.
 - **D2** It returns `None` (refused) for a `://` URL whose scheme is not exactly
   one of `https`, `http`, `ssh`, `git`, `git+ssh`, `ssh+git`, `file`, and for
-  any `name::address` form, which git hands to a remote helper. A URL other
-  than `file` with no host is refused (git reads one from `https:///host/p`),
-  and so is an scp form whose `[` and `]` counts differ: `git@h:2222]:g/p`
-  compared equal to `[git@h:2222]:g/p`, which is another port and path. Other
-  scp forms and local paths are unchanged.
+  any form with `::` right after its first part (`name::address`), which git
+  hands to a remote helper. A URL other than `file` with no host is refused
+  (git reads one from `https:///host/p`). A bracket before the first colon of
+  an scp form must hold an IPv6 address: `[user@][IPv6]:path` gives
+  `[IPv6]/path`, like its `ssh://` form. Any other bracketed host is refused,
+  because git can read a port in it (`[git@h:2222]:g/p` opens port 2222). Other scp
+  forms and local paths are unchanged.
 - **D3** `build_verify_job_manifest` writes the identity value with every `$`
   doubled. Kubernetes turns `$$` back into `$` and expands nothing else.
 - **D4** `merge_accepted_tests` runs the identity check straight after it finds
@@ -32,9 +34,10 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - Passing the identity through a ConfigMap or Secret: more objects for a
   one-line escape.
 - Accepting both the old and the new IPv6 form: the old form is the ambiguous one.
-- Parsing or refusing balanced scp bracket forms. `[user@host:port]:path`
-  carries a port, and it and `user@[IPv6]:path` are normalised oddly. They work
-  today and compare equal to themselves; parsing them would change records.
+- Keeping balanced scp bracket forms as they are: `[git@h:2222]:g/p` compared
+  equal to `git@h:2222]:g/p`, another port and path.
+- Reading the port from `[user@host:port]:path`: a rare old form. Its owner can
+  use `ssh://user@host:port/path`, which works.
 
 ## Risks
 
