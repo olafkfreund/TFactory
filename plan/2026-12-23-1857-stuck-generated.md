@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1857
 spec: spec/2026-12-23-1857-stuck-generated.md
 tiers:
@@ -123,3 +123,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] the completion is sent while the task lock is held, so it is sent twice => fixed (4e6abe51)
+- agy-plan r1 F2 the spec contradicts itself on the shutdown drain => fixed (4e6abe51)
+- agy-plan r1 F3 a peer can fail a task in a short shutdown window => rejected: no Job is created then and the task can be rerun; now listed in the spec risks
+- agy-plan r1 F4 a rerun does not drop the marker => fixed (4e6abe51)
+- agy-plan r1 F5 the resting test should assert that a stale marker is cleared => rejected: it already does, test_resting_generated_is_left_alone starts with a stale true and asserts false
