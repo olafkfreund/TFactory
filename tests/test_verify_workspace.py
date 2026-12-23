@@ -1128,10 +1128,12 @@ def test_sweep_retries_a_copied_receipt_after_workspace_changes(
         spec.rename(tmp_path / "removed-spec")
     rows = _Rows({"job-2": {"lifecycle_state": "running"}})
     assert _sweep(data_root, rows, publish=True) == 0
-    (entry,) = ob.pending(packed_completion)
-    assert entry.envelope["task_id"] == _TERMINAL["task_id"]
-    if change == "redispatch":
+    sent = [e.envelope["task_id"] for e in ob.pending(packed_completion)]
+    if change == "redispatch":  # a replaced attempt is not announced (#1846)
+        assert sent == []
         assert (spec / "status.json").read_text() == newer_status
+    else:
+        assert sent == [_TERMINAL["task_id"]]
     assert _sentinel(data_root) is None
     assert not list((data_root / vd._PACKED_COMPLETIONS).rglob("*.json"))
 

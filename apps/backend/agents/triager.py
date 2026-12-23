@@ -906,7 +906,9 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
         "service": "tfactory",
         "task_id": status.get("task_id") or spec_dir.name,
         "status": status_value,
-        "phase": status.get("phase") or "test",
+        "phase": "needs_human"
+        if status.get("needs_human") and status_value == "stuck"
+        else status.get("phase") or "test",
         # RFC-0001 §4 optional chain block (upstream/downstream links).
         "correlation": {
             "issue_number": issue_number,
@@ -1144,12 +1146,17 @@ def _deploy_gate_annotation(spec_dir: Path) -> dict | None:
         return None
 
 
-def _notify_completion(spec_dir: Path, status: dict) -> None:
+def _notify_completion(spec_dir: Path, status: dict) -> bool:
     """Best-effort terminal callback. Writes a local sentinel (opt-in) and
     POSTs an env-gated webhook (opt-in), both carrying the v1 normalized
     completion-event envelope (#198). Every failure is swallowed so the
     pipeline can never break on notification."""
     payload: CompletionEnvelope = _build_completion_envelope(spec_dir, status)
+    if status.get("completion_id"):
+        payload["id"] = status["completion_id"]
+        from agents.completion_outbox import discard_superseded  # noqa: PLC0415
+
+        discard_superseded(payload)  # even when this send goes direct
 
     if _completion_sentinel_enabled():
         try:
@@ -1161,10 +1168,10 @@ def _notify_completion(spec_dir: Path, status: dict) -> None:
                 "triager: completion sentinel write failed (degraded)", exc_info=True
             )
 
-    _deliver_completion(payload)
+    return _deliver_completion(payload)
 
 
-def _deliver_completion(payload: CompletionEnvelope) -> None:
+def _deliver_completion(payload: CompletionEnvelope) -> bool:
     """POST the completion envelope to the env-gated webhook — the durable outbox
     (at-least-once, #281) when ``TFACTORY_COMPLETION_OUTBOX`` is set, else a direct
     best-effort POST. Shared by the terminal notifier and the running-cost usage
@@ -1172,10 +1179,10 @@ def _deliver_completion(payload: CompletionEnvelope) -> None:
     if not payload.get("correlation_key"):
         # CFactory requires the key: sending would retry for a day, then abandon.
         _triage_log.warning("completion event has no correlation key; not sent")
-        return
+        return True  # never sendable: owe nothing
     url = _completion_webhook_url()
     if not url:
-        return
+        return False
 
     # At-least-once path (#281): when TFACTORY_COMPLETION_OUTBOX is set, persist
     # the event to the durable outbox *before* attempting delivery, then drain
@@ -1188,7 +1195,7 @@ def _deliver_completion(payload: CompletionEnvelope) -> None:
         if outbox_enabled():
             enqueue(payload)
             relay_once()  # best-effort immediate delivery; undelivered persist
-            return
+            return True
     except Exception:  # noqa: BLE001 - outbox must never break the pipeline
         # Fall through to the legacy direct POST below.
         _triage_log.debug(
@@ -1210,9 +1217,19 @@ def _deliver_completion(payload: CompletionEnvelope) -> None:
             method="POST",
         )
         urllib.request.urlopen(req, timeout=timeout).close()  # noqa: S310
-    except Exception:
+        return True
+    except Exception as exc:
         # Webhook is best-effort; never surface failures into the pipeline.
-        pass
+        # A rejected body cannot succeed later, so stop owing it.
+        code = getattr(exc, "code", None)
+        if code in (400, 422):
+            _triage_log.warning(
+                "completion event rejected with HTTP %s; not resent: %s",
+                code,
+                payload.get("id"),
+            )
+            return True
+        return False
 
 
 def emit_usage_snapshot(spec_dir: Path, status: dict[str, object]) -> None:
