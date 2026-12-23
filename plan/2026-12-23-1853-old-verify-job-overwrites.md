@@ -158,6 +158,15 @@ carry `rerun_count` are ignored by the old code.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_rerun_old_verify_job.py` on the old code → 14 failed
+- 1: `pytest tests/test_rerun_old_verify_job.py` with the handback tests → 286 passed
+- 2 red: `pytest tests/test_rerun_old_verify_job.py -k "attempt_number or old_attempt_alone or old_archive"` on the old code → 3 failed
+- 2: `pytest` over the verify, dispatch and status tests → 243 passed
+- 3: guides/aifactory-handback.md
+- O1: `pytest tests/test_rerun_old_verify_job.py -k test_every_entry_refuses` → passed
+- O2: `pytest tests/test_rerun_old_verify_job.py -k "attempt_number or old_attempt_alone or old_archive"` → passed
+- O3: `pytest tests/test_rerun_old_verify_job.py -k test_an_ended_job_does_not_block_a_rerun` → passed
+
 ## Review triage
 
 - agy-plan r1: 2 findings

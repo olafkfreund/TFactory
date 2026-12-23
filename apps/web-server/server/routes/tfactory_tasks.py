@@ -1301,6 +1301,7 @@ async def _rerun_route(
     from agents.handback.rerun import (  # noqa: PLC0415
         RerunRefusedError,
         planner_running,
+        refuse_while_verify_job_runs,
         rerun_pipeline,
     )
 
@@ -1309,6 +1310,11 @@ async def _rerun_route(
         with task_lock.writer_lock(spec_dir):
             if not spec_dir.is_dir():  # deleted while we waited for the lock
                 raise HTTPException(404, f"spec not found: {spec_id}")
+            # Before the flock: this waits on the cluster.
+            try:
+                await refuse_while_verify_job_runs(spec_dir)
+            except RerunRefusedError as exc:
+                raise HTTPException(409, exc.reason) from exc
             with (spec_dir / "status.json.lock").open("a+b") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 current = _read_json(spec_dir / "status.json") or {}
