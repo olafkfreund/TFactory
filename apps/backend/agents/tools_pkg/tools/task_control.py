@@ -902,35 +902,6 @@ def _handoff_key(contract: object) -> str | None:
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
-def _restore_spec_worktree(
-    spec_dir: Path, base_clone: Path, spec_id: str, git_env: dict[str, str] | None
-) -> None:
-    """Check a given-back attempt's worktree out on its own commit again (#1785).
-
-    The failed attempt's checkout prunes the old worktree's git registration and
-    takes its name, so the moved-back tree no longer answers for its commit."""
-    if why := source_identity.refusal(spec_dir):
-        logging.getLogger(__name__).warning(
-            "stopped attempt %r not restored to its commit: %s", spec_id, why
-        )
-        return
-    old = source_identity.load(spec_dir)
-    ref = old.get("source_ref")
-    if ref and old.get("worktree") and old.get("source_sha"):
-        warning, _ = _add_spec_worktree(
-            base_clone,
-            spec_dir / ".worktree",
-            ref,
-            spec_id,
-            sha=old["source_sha"],
-            git_env=git_env,
-        )
-        if warning:
-            logging.getLogger(__name__).warning(
-                "stopped attempt %r not restored to its commit: %s", spec_id, warning
-            )
-
-
 def _git_worktree(cwd: Path, *args: str) -> bool:
     """``git -C <cwd> worktree <args>``, best effort: True when it succeeded."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1082,7 +1053,11 @@ def _recover(
     ):
         _worktree_has_content(old / ".worktree.next")
     if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)):
-        _keep_registration(spec_dir)
+        if not (
+            _keep_registration(spec_dir)
+            and task_lock.release_worktree(spec_dir / ".worktree")
+        ):
+            raise task_lock.unlockable(spec_dir.name)
         _check_out_missing_worktree(spec_dir, base_clone, git_env)
     task_lock.abandon(spec_dir)
 
@@ -1240,7 +1215,6 @@ def create_spec_ingest_workspace(
 
         aside = spec_dir.parent.parent / ".replaced" / f"{spec_id}-{uuid.uuid4().hex}"
         old_record = aside.with_name(f"{aside.name}.identity.json")
-        record_moved = False
         aside.parent.mkdir(exist_ok=True)
     base_clone = Path(project_root).expanduser().resolve()
     task_lock.start(spec_dir, aside if replace_stopped else None)
@@ -1411,7 +1385,6 @@ def create_spec_ingest_workspace(
                 record_file = source_identity.record_path(spec_dir)
                 with contextlib.suppress(FileNotFoundError):
                     record_file.rename(old_record)
-                record_moved = True
             source_identity.record(
                 spec_dir, source, clone_url or source_identity.origin_url(base_clone)
             )
@@ -1464,26 +1437,13 @@ def create_spec_ingest_workspace(
     except BaseException:
         # A failed write gives the stopped attempt back, so it can be retried.
         if replace_stopped:
-            shutil.rmtree(spec_dir, ignore_errors=True)
-            if record_moved:
-                # A rename, so a full disk cannot stop it. If it fails, the old
-                # attempt stays aside: here it would have the wrong record.
-                try:
-                    if old_record.exists():
-                        old_record.replace(record_file)
-                    else:
-                        record_file.unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).exception(
-                        "stopped attempt %r not given back; it is in %s", spec_id, aside
-                    )
-                    raise
-            _before_restore(spec_dir, aside)
-            _move_attempt(aside, spec_dir)
-            _restore_spec_worktree(
-                spec_dir, Path(project_root).expanduser(), spec_id, git_env
-            )
-            task_lock.abandon(spec_dir)
+            try:
+                _recover(spec_dir, project_root, git_env)
+            except Exception:
+                # The marker stays: the next ingest repeats the recovery.
+                logging.getLogger(__name__).exception(
+                    "stopped attempt %r not given back; it is in %s", spec_id, aside
+                )
         raise
     task_lock.finish(spec_dir)
     if replace_stopped:

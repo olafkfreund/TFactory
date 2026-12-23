@@ -93,12 +93,19 @@ def worktree_admin(tree: Path) -> Path | None:
     return admin
 
 
-def release_worktree(tree: Path) -> None:
-    """Drop our own lock on ``tree``'s registration; anyone else's stays."""
-    with contextlib.suppress(OSError, UnicodeDecodeError):
+def release_worktree(tree: Path) -> bool:
+    """Drop our own lock on ``tree``'s registration; anyone else's stays.
+
+    False if ours may still be there."""
+    try:
         admin = worktree_admin(tree)
         if admin and (admin / "locked").read_text().strip() == OUR_LOCK:
             (admin / "locked").unlink()
+    except (FileNotFoundError, UnicodeDecodeError):  # no lock, or not ours
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def unrecoverable(spec_id: str) -> TaskBusyError:
@@ -255,13 +262,14 @@ def undo(spec_dir: Path, before_restore: Callable[[Path], None] | None = None) -
     if (aside is None or moved) and spec_dir.exists():
         _log.warning("removing the folder of an interrupted creation: %s", spec_dir)
         shutil.rmtree(spec_dir)
-    if moved and aside:
-        if before_restore:
-            before_restore(aside)
-        aside.rename(spec_dir)
     record = source_identity.record_path(spec_dir)
     if not marker["had_record"]:
         record.unlink(missing_ok=True)
     elif aside is not None and _sidecar(aside).exists():
         _sidecar(aside).replace(record)
+    # After the record: a folder must never be back beside the wrong one.
+    if moved and aside:
+        if before_restore:
+            before_restore(aside)
+        aside.rename(spec_dir)
     return aside is not None and spec_dir.exists()

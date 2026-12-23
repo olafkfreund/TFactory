@@ -10,6 +10,7 @@ Planner scheduling is disabled (schedule=False) so no SDK is needed.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -19,10 +20,13 @@ _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from agents import task_lock
+from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import (
     create_spec_ingest_workspace,  # noqa: E402
 )
 
+_TC = "agents.tools_pkg.tools.task_control"
 _GHERKIN = """Feature: Login
   Scenario: Successful login
     Given a registered user
@@ -488,6 +492,125 @@ def test_failed_write_gives_a_stopped_git_spec_back_on_its_commit(
     monkeypatch.undo()
     assert first_head
     assert _git(worktree, "rev-parse", "HEAD").stdout == first_head
+
+
+def _stopped_with_work(tmp_path):
+    """A stopped attempt whose worktree holds work that git does not have."""
+    origin, sha = _origin_with_build(tmp_path)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    kw = {"project_root": str(clone), "source_branch": "aifactory/999"}
+    _ingest(tmp_path, _MARKDOWN, **kw)
+    _mark(tmp_path, **_STOPPED)
+    tree = _spec_dir(tmp_path) / ".worktree"
+    with (clone / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("*.ignored\n")
+    (tree / "built.rs").write_text("modified")
+    (tree / "untracked.txt").write_text("untracked")
+    (tree / "cache.ignored").write_text("ignored")
+    (tree / "staged.txt").write_text("staged")
+    _git(tree, "add", "staged.txt")
+    return clone, tree, sha, kw
+
+
+def _work(tree):
+    names = ("built.rs", "untracked.txt", "cache.ignored", "staged.txt")
+    return (
+        {n: (tree / n).read_text() if (tree / n).exists() else None for n in names},
+        _git(tree, "status", "--porcelain", "--ignored").stdout,
+        _git(tree, "rev-parse", "HEAD").stdout,
+    )
+
+
+def _full_disk(*_a, **_k):
+    raise OSError("disk full")
+
+
+def _failed_reingest(tmp_path, monkeypatch, kw, failing=f"{_TC}._status_file"):
+    with monkeypatch.context() as m:
+        m.setattr(failing, _full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            _ingest(tmp_path, _MARKDOWN, **kw)
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [
+        "spec_sources.write_spec_markdown",
+        f"{_TC}._status_file",
+        f"{_TC}.source_identity.record",
+    ],
+)
+def test_failed_reingest_keeps_the_work_in_the_old_worktree(
+    tmp_path, monkeypatch, failing
+):
+    """The rollback replaced the tree with a fresh checkout (#1845)."""
+    _, tree, _, kw = _stopped_with_work(tmp_path)
+    before = _work(tree)
+
+    _failed_reingest(tmp_path, monkeypatch, kw, failing)
+
+    assert _work(tree) == before
+    admin = Path((tree / ".git").read_text().split(":", 1)[1].strip())
+    assert (admin / "gitdir").read_text().strip() == str(tree / ".git")
+    assert not (admin / "locked").exists()
+    assert task_lock.read_marker(_spec_dir(tmp_path)) is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_failed_reingest_checks_out_a_missing_worktree_on_its_commit(
+    tmp_path, monkeypatch, empty
+):
+    clone, tree, _, kw = _stopped_with_work(tmp_path)
+    sha = _git(tree, "rev-parse", "HEAD").stdout
+    shutil.rmtree(tree)
+    if empty:
+        tree.mkdir()
+    origin = tmp_path / "origin"
+    _git(origin, "checkout", "-q", "aifactory/999")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", "moved on")
+    assert _git(origin, "rev-parse", "HEAD").stdout != sha
+
+    _failed_reingest(tmp_path, monkeypatch, kw)
+
+    assert _git(tree, "rev-parse", "HEAD").stdout == sha
+    assert (tree / "built.rs").exists()
+
+
+def test_unfinished_rollback_keeps_the_marker_and_is_repeated(tmp_path, monkeypatch):
+    clone, tree, _, kw = _stopped_with_work(tmp_path)
+    before, spec_dir = _work(tree), _spec_dir(tmp_path)
+    keep = task_control._keep_registration
+    with monkeypatch.context() as m:
+        m.setattr(f"{_TC}._keep_registration", lambda d: d != spec_dir and keep(d))
+        _failed_reingest(tmp_path, monkeypatch, kw)
+    assert task_lock.read_marker(spec_dir)
+
+    task_control._recover(spec_dir, str(clone))
+
+    assert task_lock.read_marker(spec_dir) is None
+    assert _work(tree) == before
+
+
+def test_rollback_that_cannot_judge_the_tree_reports_the_first_error(
+    tmp_path, monkeypatch
+):
+    """The staging path is a link: nothing behind it is touched, and the caller
+    still learns why the ingest failed."""
+    _, tree, _, kw = _stopped_with_work(tmp_path)
+    shutil.rmtree(tree)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "keep.txt").write_text("mine")
+    staged = _spec_dir(tmp_path) / ".worktree.next"
+    staged.symlink_to(other)
+
+    _failed_reingest(tmp_path, monkeypatch, kw)
+
+    assert (other / "keep.txt").read_text() == "mine"
+    assert task_lock.read_marker(_spec_dir(tmp_path))
+    old = task_lock.old_attempt(_spec_dir(tmp_path))
+    assert (old / ".worktree.next").is_symlink()
 
 
 @pytest.mark.parametrize("failing", ["_status_file", "source_identity.record"])
