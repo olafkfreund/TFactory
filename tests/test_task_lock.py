@@ -783,6 +783,20 @@ def test_an_unreadable_gitfile_refuses_the_move_not_the_delete(
     assert not _spec_dir(tmp_path).exists()
 
 
+def test_a_worktree_that_cannot_be_searched_is_not_moved(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    tree = _spec_dir(tmp_path) / ".worktree"
+    tree.chmod(0o600)
+    try:
+        with pytest.raises(task_lock.TaskBusyError, match="cannot be locked"):
+            _ingest(tmp_path, **kw)
+    finally:
+        for left in (tree, *(a / ".worktree" for a in _aside(tmp_path))):
+            if left.exists():
+                left.chmod(0o700)
+    assert tree.exists() and not _aside(tmp_path)
+
+
 def test_a_gitfile_with_a_nul_byte_can_be_deleted(tmp_path: Path) -> None:
     sys.path.insert(0, str(_BACKEND.parent / "web-server"))
     from server.routes.tasks import _delete_task_dir
@@ -791,6 +805,17 @@ def test_a_gitfile_with_a_nul_byte_can_be_deleted(tmp_path: Path) -> None:
     (_spec_dir(tmp_path) / ".worktree" / ".git").write_bytes(b"gitdir: a\0b\n")
     _delete_task_dir(_spec_dir(tmp_path))
     assert not _spec_dir(tmp_path).exists()
+
+
+def test_a_replacement_leaves_other_worktrees_alone(tmp_path: Path) -> None:
+    # `git worktree repair` rewrites every tree of the clone, also one that
+    # another task is deleting at that moment.
+    kw, _ = _stopped_git(tmp_path)
+    other = tmp_path / "other"
+    _git(Path(kw["project_root"]), "worktree", "add", "-q", "--detach", str(other))
+    (other / ".git").unlink()
+    _ingest(tmp_path, **kw)
+    assert not (other / ".git").exists()
 
 
 def test_a_replacement_is_refused_when_repair_fails(tmp_path: Path) -> None:

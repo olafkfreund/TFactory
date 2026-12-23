@@ -967,13 +967,14 @@ def _hold_registration(tree: Path) -> None:
 def _keep_registration(spec_dir: Path) -> bool:
     """Point the registration of ``spec_dir``'s worktree at where it now is.
 
-    False if it still points elsewhere; its lock then stays."""
+    False if that fails; its lock then stays."""
     tree = spec_dir / ".worktree"
     try:
         if admin := task_lock.worktree_admin(tree):
-            _git_worktree(tree, "repair", str(tree.absolute()))
-            if not (admin / (admin / "gitdir").read_text().strip()).exists():
-                return False
+            # Not `git worktree repair`: it rewrites every tree of the clone.
+            backlink, here = admin / "gitdir", f"{tree.absolute() / '.git'}\n"
+            if backlink.read_text() != here:
+                backlink.write_text(here)
     except OSError:
         return False
     task_lock.release_worktree(tree)

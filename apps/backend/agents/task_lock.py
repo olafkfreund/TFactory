@@ -19,6 +19,7 @@ import functools
 import json
 import logging
 import shutil
+import stat
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,7 @@ def worktree_admin(tree: Path) -> Path | None:
     An ``OSError`` means it could not be looked at, which is neither."""
     link = tree / ".git"
     try:
-        if tree.is_symlink() or not link.is_file():
+        if tree.is_symlink() or not stat.S_ISREG(link.stat().st_mode):
             return None
         admin = tree / link.read_text().removeprefix("gitdir:").strip()
         claimed = admin / (admin / "gitdir").read_text().strip()
