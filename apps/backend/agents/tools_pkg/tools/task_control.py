@@ -2367,10 +2367,15 @@ def create_task_control_tools() -> list:
             from agents.handback.rerun import (
                 PlannerBusyError,
                 RerunRefusedError,
+                refuse_while_verify_job_runs,
                 rerun_pipeline,
+                spec_dir_for,
             )
 
-            result = rerun_pipeline(project_id, spec_id, lane=lane)
+            spec_dir = spec_dir_for(project_id, spec_id)
+            with task_lock.writer_lock(spec_dir):
+                await refuse_while_verify_job_runs(spec_dir)
+                result = rerun_pipeline(project_id, spec_id, lane=lane, locked=True)
         except FileNotFoundError:
             return _format_error(f"task {task_id!r} has no status.json")
         except (PlannerBusyError, RerunRefusedError, task_lock.TaskBusyError) as exc:
