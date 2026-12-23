@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1852
 tiers:
   1: "standard — new copy and move step in the rerun path, with a regression test"
@@ -166,3 +166,6 @@ Revert the commit. Leftover `findings/previous_run/` folders and
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 1 finding
+- agy-plan r1 F1 a failed copy comes after the stopped plan was moved aside => fixed (f725e242)
