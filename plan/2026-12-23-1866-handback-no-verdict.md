@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1866
 tiers:
   1: "standard — new refusal path in the handback route and one unlink in the Evaluator, with regression tests"
@@ -186,7 +186,7 @@ Trial on a copy, 2026-12-23, after review of the first draft:
 
 ## Review triage
 
-- Failed-status check missed `generated_empty`, `stalled` and others (two
-  reviewers): confirmed, now an allow-list.
-- A failed Evaluator could leave the old file to be triaged: confirmed by
-  reading the code, now removed at the start of `run_evaluator`.
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 the old verdict file is removed before the identity gate => fixed (2512496926)
+- agy-plan r1 F2 unknown verdict values and a run without candidates can still answer passed => fixed (2512496926)
+- agy-plan r1 F3 a handback between two stages is refused and never sent again => rejected: named under Not covered; answering already_running would keep a dead run running for ever
