@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1844
 intent: intent/2026-12-23-1844-bare-id-wrong-project.md
 ---
