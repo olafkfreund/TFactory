@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1870
 intent: intent/2026-12-23-1870-ingested-task-actions.md
 ---
