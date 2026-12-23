@@ -22,13 +22,8 @@ from fastapi import HTTPException  # noqa: E402
 from server.routes import handback as hb  # noqa: E402
 from server.routes import tfactory_tasks as routes  # noqa: E402
 
+from tests import test_verify_dispatch as dispatch_tests  # noqa: E402
 from tests.test_handback_webhook import _call, _env, _seed  # noqa: E402, F401
-from tests.test_verify_dispatch import (  # noqa: E402, F401
-    _FakeSandbox,
-    _RecordingApply,
-    spec_dir,
-    store,
-)
 from tests.test_verify_workspace import (  # noqa: E402, F401
     _SPEC_REL,
     _job_runs,
@@ -37,6 +32,11 @@ from tests.test_verify_workspace import (  # noqa: E402, F401
     data_root,
     fake_s3,
 )
+
+_FakeSandbox = dispatch_tests._FakeSandbox
+_RecordingApply = dispatch_tests._RecordingApply
+spec_dir = dispatch_tests.spec_dir  # fixture
+store = dispatch_tests.store  # fixture
 
 
 class _ApiError(Exception):
@@ -74,7 +74,8 @@ def _cluster(
             )
 
     class _Api:
-        async def close(self) -> None: ...
+        async def close(self) -> None:
+            return None
 
     async def _k8s_batch() -> tuple[object, object]:
         return _Api(), _Batch()

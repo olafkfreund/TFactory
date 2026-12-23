@@ -11,16 +11,14 @@ Merged to `dev` since 0.14.8.
 ## Unreleased
 
 ### Security
-
 - A task's repository identity (provider, repository, branch, commit, callback address) is now recorded at ingest, outside the workspace, and only that record is trusted. A `context/source.json` that holds a value never recorded fails the stage (`identity_mismatch`). Until ingested again, tasks created before this release and tasks in flight at deploy still run and report, but TFactory no longer pushes their tests, posts their PR comment (it is written to `findings/pr_comment_body.md`) or commit status, sends a handback or regression revert request, or runs the CI-native lane; a merge needs an explicit `target_branch`, and the completion event and task detail carry no repository, branch or commit. A push is also refused when the checkout's `origin` differs from the recorded clone URL. (#1825)
 
 ### Added
-
 - Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates the sandbox (Jobs lane) credentials by policy; the same policy limits broker credentials in agent environments, which get none while the lane is on and no policy grant is known; with the flag off the triage report ignores earlier CI records (Part of #1649, #1826)
 
 ### Fixed
-
 - A rerun is now refused (409) while the verify Job of the earlier run has not ended, or its state cannot be read. An earlier run's late result no longer replaces a rerun. (#1853)
+- A rerun no longer loses the earlier verdict: it is kept as the previous run (`previous-run/verdicts.json` and `previous-run/triage-report.md`), and the earlier run's reports are no longer shown as the new run's (#1852).
 - A task is now reserved while it is created, replaced, changed or deleted: a second request for the same task is refused (409) instead of colliding with the first, and an ingest that was interrupted recovers on the next try. A task folder already left stuck by an older version still has to be removed by hand. (#1843)
 
 ## 0.14.8 — top-bar project dropdown fix (2026-11-25)

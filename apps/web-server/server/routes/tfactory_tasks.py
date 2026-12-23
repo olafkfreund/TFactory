@@ -579,6 +579,28 @@ async def _get_triage_report_md_route(
     return get_triage_report_md(spec_id, visible)
 
 
+@router.get("/{spec_id}/previous-run/verdicts.json")
+async def _get_previous_verdicts_route(
+    spec_id: str, request: Request, project_id: str | None = None
+) -> Response:
+    """The verdicts of the last run before a rerun that had any (#1852)."""
+    visible = await _authorize_spec_request(request, spec_id, "viewer", project_id)
+    return _serve_artefact_file(
+        spec_id, "findings/previous_run/verdicts.json", "application/json", visible
+    )
+
+
+@router.get("/{spec_id}/previous-run/triage-report.md")
+async def _get_previous_triage_report_route(
+    spec_id: str, request: Request, project_id: str | None = None
+) -> Response:
+    """The triage report that belongs to the previous-run verdicts (#1852)."""
+    visible = await _authorize_spec_request(request, spec_id, "viewer", project_id)
+    return _serve_artefact_file(
+        spec_id, "findings/previous_run/triage_report.md", "text/markdown", visible
+    )
+
+
 def get_test_plan(spec_id: str, visible: set[str] | None = None) -> Response:
     """Stream the Planner's test_plan.json verbatim."""
     return _serve_artefact_file(
