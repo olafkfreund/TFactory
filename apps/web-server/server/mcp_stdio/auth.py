@@ -131,6 +131,7 @@ def require_acw_access(
 
                 visible = await visible_project_ids(acw_principal(key), db)
                 project_id = resolve_task_project(task_id, visible)[0]
+                request.state.task_ref = f"{project_id}:{task_id}"
         if project_id is None:
             project_id = request.query_params.get("project_id")
         await require_project_role(acw_principal(key), project_id, min_role, db)

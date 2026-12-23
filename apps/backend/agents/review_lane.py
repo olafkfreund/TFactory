@@ -19,7 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from agents.workspace_status import read_status
+from agents.workspace_status import read_status, worker_ref_lock
+from core.file_utils import write_json_atomic
 
 _log = logging.getLogger(__name__)
 
@@ -44,10 +45,11 @@ def _read_status(spec_dir: Path) -> dict:
 
 
 def _write_status_patch(spec_dir: Path, **fields: object) -> None:
-    status = _read_status(spec_dir)
-    status.update(fields)
-    status["updated_at"] = _now_iso()
-    (spec_dir / "status.json").write_text(json.dumps(status, indent=2))
+    with worker_ref_lock(spec_dir):
+        status = _read_status(spec_dir)
+        status.update(fields)
+        status["updated_at"] = _now_iso()
+        write_json_atomic(spec_dir / "status.json", status)
     # Best-effort push-based progress event; no-op unless opted in.
     try:
         from agents.stage_events import emit_stage_event

@@ -676,12 +676,12 @@ async def test_gen_functional_success_path_schedules_evaluator(
 
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _capture)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
     assert captured["spec_dir"] == spec_dir
     assert captured["mode"] == "initial"
 
 
-def test_advance_to_evaluator_swallows_import_errors(
+async def test_advance_to_evaluator_swallows_import_errors(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -700,7 +700,7 @@ def test_advance_to_evaluator_swallows_import_errors(
         return original_import(name, *args, **kwargs)
 
     with patch("builtins.__import__", side_effect=_selective_raiser):
-        gen_functional._advance_to_evaluator(spec_dir, project_dir)
+        await gen_functional._advance_to_evaluator(spec_dir, project_dir)
 
 
 # ── RFC-0016/0017 #466 — kubejob verify dispatch wiring ────────────────────────
@@ -710,7 +710,7 @@ def test_advance_to_evaluator_swallows_import_errors(
 # back to in-pod so the verify is never stranded.
 
 
-def test_advance_kubejob_dispatches_job_and_skips_inpod(
+async def test_advance_kubejob_dispatches_job_and_skips_inpod(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -749,12 +749,12 @@ def test_advance_kubejob_dispatches_job_and_skips_inpod(
 
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _boom)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
     assert seen["job_id"] == "proj:042"
     assert seen["spec_dir"] == spec_dir
 
 
-def test_advance_unset_uses_inpod_path(
+async def test_advance_unset_uses_inpod_path(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -779,11 +779,11 @@ def test_advance_unset_uses_inpod_path(
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _capture)
     monkeypatch.setattr(vd_mod, "dispatch_verify_job", _no_dispatch)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
     assert called.get("inpod") is True
 
 
-def test_advance_kubejob_falls_back_to_inpod_when_dispatch_returns_none(
+async def test_advance_kubejob_falls_back_to_inpod_when_dispatch_returns_none(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -811,7 +811,7 @@ def test_advance_kubejob_falls_back_to_inpod_when_dispatch_returns_none(
     monkeypatch.setattr(vd_mod, "dispatch_verify_job", _none_dispatch)
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _capture)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
     assert called.get("inpod") is True
 
 
@@ -822,7 +822,7 @@ def test_advance_kubejob_falls_back_to_inpod_when_dispatch_returns_none(
 # kubejob branch ran first and applied a real verify Job regardless.
 
 
-def test_auto_evaluate_off_blocks_kubejob_dispatch(
+async def test_auto_evaluate_off_blocks_kubejob_dispatch(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -844,10 +844,10 @@ def test_auto_evaluate_off_blocks_kubejob_dispatch(
     monkeypatch.setattr(vd_mod, "dispatch_verify_job", _no_dispatch)
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _no_inpod)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
 
 
-def test_auto_evaluate_off_blocks_inpod_path(
+async def test_auto_evaluate_off_blocks_inpod_path(
     spec_dir: Path,
     project_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -864,7 +864,7 @@ def test_auto_evaluate_off_blocks_inpod_path(
 
     monkeypatch.setattr(eval_mod, "schedule_evaluator", _no_inpod)
 
-    gen_functional._advance_to_evaluator(spec_dir, project_dir)
+    await gen_functional._advance_to_evaluator(spec_dir, project_dir)
 
 
 # ── Task 10 (#26) — Coverage adapter (null vs zero) ────────────────────

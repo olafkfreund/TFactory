@@ -8,6 +8,7 @@ the sender and that the bounded loop's terminal emits a completion event.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -126,7 +127,7 @@ def test_mark_stuck_emits_needs_human_completion(tmp_path: Path, monkeypatch) ->
         json.dumps({"task_id": "demo:001-login", "status": "evaluating"})
     )
 
-    _mark_stuck(spec, "reached the correction-cycle cap (2)")
+    asyncio.run(_mark_stuck(spec, "reached the correction-cycle cap (2)"))
 
     status = json.loads((spec / "status.json").read_text())
     assert status["status"] == "stuck"  # backward-compat preserved

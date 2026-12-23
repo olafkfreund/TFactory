@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.14.17 - 2026-12-23
+
+Merged to `dev` since 0.14.16.
+
+### Fixed
+
+- A saved final result is always announced. The event stays owed until a receiver accepts it, keeps one id, and is never sent for an attempt that was replaced. (#1846, #1863)
+- Starting a verify Job no longer blocks the server or its health check. A stop that arrives while the Job is being created is refused with 409. (#1856, #1862)
+- A bare task id never reaches another project's task. (#1844, #1860)
+- A failed re-ingest keeps the stopped task's worktree and its uncommitted files. (#1845, #1858)
+
+### Changed
+
+- Base images refreshed. (#1695, #1859)
+
 ## 0.14.16 - 2026-12-23
 
 Merged to `dev` since 0.14.15.
