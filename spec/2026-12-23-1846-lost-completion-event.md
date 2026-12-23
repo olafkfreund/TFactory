@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1846
 intent: intent/2026-12-23-1846-lost-completion-event.md
 ---
