@@ -141,3 +141,7 @@ None yet.
 
 - agy-plan r1: 1 finding
 - agy-plan r1 F1 a backend-only run would skip the task tool tests => fixed (9750872059)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 five other task tools still raise when called directly => rejected: outside the approved scope; the MCP server turns the error into a named error result
+- agy-diff r1 F2 no test has a bad entry beside a good one => fixed (c079cb6136)
+- agy-diff r1 F3 an unused import => fixed (c079cb6136)
