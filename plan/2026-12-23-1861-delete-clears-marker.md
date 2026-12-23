@@ -135,3 +135,5 @@ None yet.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 the restore ignores a worktree lock that cannot be released => fixed (9c3bef0cab)
 - agy-plan r1 F2 the O3 test is a guard and does not fail on the old code => fixed (9c3bef0cab)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 a tampered marker whose done value is text is read as finished => rejected: older behaviour of task_lock; TFactory writes the marker itself, in one atomic step
