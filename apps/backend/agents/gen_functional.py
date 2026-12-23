@@ -469,7 +469,7 @@ def _resolve_framework_descriptor(subtask: object) -> "FrameworkDescriptor | Non
         return None
 
 
-def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
+async def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
     """Advance to the verify (evaluate→triage) after gen_functional's success path.
 
     RFC-0016/0017 (#466) control/execution split: when ``TFACTORY_VERIFY_EXEC=kubejob``
@@ -496,7 +496,7 @@ def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
             "auto-evaluate disabled (TFACTORY_AUTO_EVALUATE=0); not advancing to verify"
         )
         return
-    if _dispatch_verify_as_job_if_enabled(spec_dir, project_dir):
+    if await _dispatch_off_loop(spec_dir, project_dir):
         return
     try:
         from agents.evaluator import schedule_evaluator
@@ -507,6 +507,57 @@ def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
             "could not auto-schedule evaluator: %s",
             exc,
         )
+
+
+# Tasks whose verify Job is being created: a stop is refused, a shutdown waits.
+DISPATCHING: dict[Path, asyncio.Future[bool]] = {}
+_LOCK_WAIT_SECONDS = 60
+
+
+def _attempt(status: dict[str, Any]) -> tuple[Any, Any]:
+    return status.get("status"), status.get("rerun_count")
+
+
+async def _dispatch_locked(
+    spec_dir: Path, project_dir: Path, attempt: tuple[Any, Any]
+) -> bool:
+    """Create the Job under the task lock; the answer is the caller's ``True``."""
+    from agents import task_lock  # noqa: PLC0415 - lazy like the other agents imports
+
+    for _ in range(_LOCK_WAIT_SECONDS + 1):
+        try:
+            with task_lock.writer_lock(spec_dir):
+                if _attempt(_read_status(spec_dir)) != attempt:
+                    return True  # someone took over: neither a Job nor in-pod
+                return await asyncio.to_thread(
+                    _dispatch_verify_as_job_if_enabled, spec_dir, project_dir
+                )
+        except task_lock.TaskBusyError:
+            await asyncio.sleep(1)
+    if spec_dir.is_dir():
+        await asyncio.to_thread(  # waits for the status lock, so off the loop
+            write_status_patch,
+            spec_dir,
+            "gen_functional",
+            condition=lambda status: _attempt(status) == attempt,
+            status="failed",
+            phase="verify_dispatch_failed",
+        )
+    return True
+
+
+async def _dispatch_off_loop(spec_dir: Path, project_dir: Path) -> bool:
+    """Dispatch in a thread (#1856); ``False`` means run the verify in-pod."""
+    if os.environ.get("TFACTORY_VERIFY_EXEC") != "kubejob":
+        return False
+    if spec_dir in DISPATCHING:
+        return True
+    attempt = _attempt(_read_status(spec_dir))  # before anything else can run
+    work = DISPATCHING[spec_dir] = asyncio.ensure_future(
+        _dispatch_locked(spec_dir, project_dir, attempt)
+    )
+    work.add_done_callback(lambda _: DISPATCHING.pop(spec_dir, None))
+    return await asyncio.shield(work)
 
 
 def _verify_job_id(spec_dir: Path) -> str:
@@ -618,18 +669,6 @@ def _run_dispatch_blocking(
         )
         return True
 
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop is not None:
-        # Called from within the async pipeline: run the dispatch on a private
-        # loop in a worker thread so we can return a sync decision without
-        # re-entering the running loop.
-        import concurrent.futures  # noqa: PLC0415 - lazy; only on the kubejob path
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(lambda: asyncio.run(_go())).result()
     return asyncio.run(_go())
 
 
@@ -1529,7 +1568,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
                         else []
                     ),
                 )
-                _advance_to_evaluator(spec_dir, project_dir)
+                await _advance_to_evaluator(spec_dir, project_dir)
                 _advance_to_review(spec_dir, project_dir)
                 return True
             # #1253: this is the LEGITIMATE zero — the plan asked for nothing,
@@ -1639,7 +1678,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
         # Forward-chain to the Evaluator (Task 7, #8 — commit 1 lands the
         # scheduler + stub). Gated by ``TFACTORY_AUTO_EVALUATE`` env;
         # tests pin it off to keep this layer deterministic.
-        _advance_to_evaluator(spec_dir, project_dir)
+        await _advance_to_evaluator(spec_dir, project_dir)
         # Opt-in review lane (additive, parallel, never feeds the verdict path).
         # Gated by ``TFACTORY_REVIEW_LANE`` (default OFF).
         _advance_to_review(spec_dir, project_dir)

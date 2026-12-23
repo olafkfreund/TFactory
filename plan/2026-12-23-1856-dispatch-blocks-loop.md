@@ -137,7 +137,18 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: `pytest tests/test_dispatch_off_loop.py -W error::RuntimeWarning` → 19 passed
+- 1 red: `the health test on origin/dev, its synchronous dispatch called from a coroutine` → failed, loop blocked 3.0 s
+- 1 red: `pytest tests/test_dispatch_off_loop.py on origin/dev` → 18 failed, 1 passed (the guard "stop before the dispatch"); most fail because the call is not async there
+- 1: `pytest test_evaluator test_gen_functional_routing test_gen_functional test_source_suite (188), test_planner (71), test_stop_during_ingest test_bare_task_id test_mcp_stdio_spec_tasks (53), test_verify_dispatch (160), test_liveness* test_web_liveness_sweep test_review_lane* test_process_hardening (85), test_handback_rerun test_handback_webhook test_task_lock (154)` → all passed
+- 2: `pytest tests/test_dispatch_off_loop.py -k review tests/test_review_lane.py` → passed
+- 2 red: `test_an_overlapping_review_write_keeps_evaluating on origin/dev` → failed, the status went back to generated
+- O1: `test_health_answers_while_a_job_is_created` → passed
+- O2: `test_a_stop_before_the_dispatch_makes_no_job, test_a_stop_during_the_dispatch_is_refused` → 3 passed
+- O3: `test_reruns_are_busy_during_the_dispatch, test_a_rerun_*, test_a_second_caller_makes_no_second_job` → 4 passed
+- O4: `test_a_planner_that_ignores_the_cancel_and_dispatches, test_a_dispatch_that_failed_keeps_its_status, test_the_mcp_stop_passes_the_refusal_on` → 3 passed
+- O5: `test_an_overlapping_review_write_keeps_evaluating` → passed
+- O6: `test_a_lock_that_*, test_the_in_pod_answer_is_kept, test_the_server_exit_*, test_verify_dispatch` → passed
 
 ## Review triage
 

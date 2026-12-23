@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
 import json
 import subprocess
 import sys
@@ -126,7 +127,7 @@ async def test_stuck_generation_is_reported_with_a_source_suite(
     stuck = Subtask(id="other", description="Other", status=SubtaskStatus.STUCK)
     spec = _prepare(tmp_path, git, phases=[Phase(1, "Other", subtasks=[stuck])])
     assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
-    monkeypatch.setattr(gen_functional, "_advance_to_evaluator", lambda *_: None)
+    monkeypatch.setattr(gen_functional, "_advance_to_evaluator", AsyncMock())
     monkeypatch.setattr(gen_functional, "_advance_to_review", lambda *_: None)
     assert await gen_functional.run_gen_functional(spec, root)
     status = json.loads((spec / "status.json").read_text())
@@ -274,7 +275,9 @@ async def test_evaluation_and_triage_keep_source_evidence_out_of_writeback(
     blob_before = git("rev-parse", f"HEAD:{REL}")
     dispatched = []
     monkeypatch.setattr(
-        gen_functional, "_advance_to_evaluator", lambda *_: dispatched.append(True)
+        gen_functional,
+        "_advance_to_evaluator",
+        AsyncMock(side_effect=lambda *_: dispatched.append(True)),
     )
     monkeypatch.setattr(gen_functional, "_advance_to_review", lambda *_: None)
     monkeypatch.setattr(evaluator, "_advance_to_triager", lambda *_: None)
