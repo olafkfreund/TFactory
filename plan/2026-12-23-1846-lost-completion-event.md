@@ -211,24 +211,35 @@ attempts.
   argument, because the shared writer stamps the time.
 - Step 4: the packed-verify rule is a small function, `_leave_one_announcer`.
 - Test files not in `files:`: `tests/test_liveness.py` and
-  `tests/test_terminal_completion_wiring.py` (the dropped argument only).
+  `tests/test_terminal_completion_wiring.py` (the dropped argument), and the two
+  named below.
+- After the Codex diff review: a queued event is dropped as soon as its task has
+  moved on to another attempt, not only when the next result is announced
+  (`replaced` in `completion_outbox.py`). A packed receipt is also dropped when
+  the task has another worker ref. `_mark_stuck` is async, so its lock wait and
+  stage event run in a thread.
+- Two older tests expected the event of a replaced attempt and now follow the
+  decision above: `tests/test_verify_workspace.py`
+  (`test_sweep_retries_a_copied_receipt_after_workspace_changes[redispatch]`)
+  and `test_reaper_notifies_failed`, which no longer overwrites the result.
+  `tests/test_handback_283.py` awaits `_mark_stuck`.
 
 ## Evidence
 
 Temporary HOME. On `dev` with #1856 merged in.
 
-- 1: `pytest tests/test_completion_owed.py` → 36 passed
+- 1: `pytest tests/test_completion_owed.py` → 42 passed
 - 1: `pytest tests/test_web_completion_relay.py tests/test_terminal_completion_wiring.py tests/test_completion_outbox.py` → 51 passed
 - 1 red: `pytest tests/test_completion_owed.py` on `origin/dev` → 32 failed, 4 passed (the 4 guard cases)
-- 2: `pytest tests/test_completion_owed.py` → 36 passed
+- 2: `pytest tests/test_completion_owed.py` → 42 passed
 - 2 red: the same run
 - 3: `pytest tests/test_handback_webhook.py tests/test_liveness.py tests/test_liveness_sweep.py tests/test_liveness_job_corroboration.py tests/test_web_liveness_sweep.py` → 125 passed
 - 3 red: the same run
 - 3: `pytest tests/test_spec_ingest_workspace.py` → 62 passed
-- 4: `pytest tests/test_verify_dispatch.py tests/test_verify_workspace.py` → 226 passed
+- 4: `pytest tests/test_verify_dispatch.py tests/test_verify_workspace.py` → 227 passed
 - `pytest tests/test_dispatch_off_loop.py tests/test_planner.py` (#1856) → 95 passed
-
 - 4 red: the packed cases of the same red run
+- after the diff review, the new cases on the reviewed commit → 8 failed
 - `ratchet_lint.py --base origin/dev` (ruff and mypy) → passed
 
 Not run: a real pod kill, a real CFactory, the full suite (CI).
@@ -244,3 +255,13 @@ Not run: a real pod kill, a real CFactory, the full suite (CI).
 - codex-plan r1 F6 two writers are missed => fixed (plan/2026-12-23-1846-lost-completion-event.md) for the archive refusal; the inspection adapter and packed evaluator_failed/stuck are named limits
 - codex-plan r1 F7 replay needs other no-id behaviour => fixed (plan/2026-12-23-1846-lost-completion-event.md)
 - codex-plan r1 F8 needs_human leaks into a later result => fixed (plan/2026-12-23-1846-lost-completion-event.md)
+- codex-diff r1: 9 findings
+- codex-diff r1 F1 [blocker] a dropped event can be written back by a failing delivery => fixed (apps/backend/agents/completion_outbox.py)
+- codex-diff r1 F2 [blocker] a late send of a replaced attempt still goes out => fixed (apps/backend/agents/workspace_status.py)
+- codex-diff r1 F3 [blocker] the packed receipt of a replaced worker is published => fixed (apps/backend/agents/verify_dispatch.py)
+- codex-diff r1 F4 [blocker] a queued event goes out after its attempt was replaced => fixed (apps/backend/agents/completion_outbox.py)
+- codex-diff r1 F5 [blocker] the handback write blocks the event loop => fixed (apps/web-server/server/routes/handback.py)
+- codex-diff r1 F6 one malformed status stops the whole replay => fixed (apps/backend/agents/workspace_status.py)
+- codex-diff r1 F7 an identity refusal of a failed archive owes nothing => fixed (apps/backend/agents/verify_workspace.py)
+- codex-diff r1 F8 the kill test does not prove the send was interrupted => fixed (tests/test_completion_owed.py)
+- codex-diff r1 F9 the failed-ingest test does not check the receiver => fixed (tests/test_completion_owed.py)

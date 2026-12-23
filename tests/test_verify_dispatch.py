@@ -3064,3 +3064,38 @@ async def test_stale_packed_receipt_does_not_follow_a_newer_result(
 
     assert [e.id for e in ob.pending(tmp_path / "outbox")] == ["newer"]
     assert not receipt.exists()
+
+
+@pytest.mark.asyncio
+async def test_packed_receipt_of_a_replaced_worker_is_dropped(
+    tmp_path,
+    store,
+    monkeypatch,
+    fake_s3,
+    _fake_workspace_pack,  # noqa: F811 - fixture
+):
+    """#1846: the newer attempt is packed too, so its status has no mark."""
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    spec = tmp_path / "workspaces" / "project-a" / "specs" / "spec-1"
+    spec.mkdir(parents=True)
+    ref = {
+        "spec_dir": str(spec),
+        "job_id": "j1",
+        "job_name": "n",
+        "namespace": "ns",
+    }
+    (spec / vd.SPEC_WORKER_REF_FILE).write_text(json.dumps({**ref, "job_id": "j2"}))
+    (spec / "status.json").write_text('{"status": "failed"}')
+    receipt = tmp_path / "receipt.json"
+    pending = {
+        "job_id": "j1",
+        "worker_ref": ref,
+        "files": 1,
+        "event": {"id": "older", "status": "triaged"},
+    }
+    receipt.write_text(json.dumps(pending))
+
+    vd._deliver_packed_completion(receipt, spec, pending)
+
+    assert [e.id for e in ob.pending(tmp_path / "outbox")] == []
+    assert not receipt.exists()

@@ -38,13 +38,15 @@ from server.background.completion_relay import run_one_relay  # noqa: E402
 
 @pytest.fixture
 def sink(tmp_path, monkeypatch):
-    state = types.SimpleNamespace(got=[], code=200, delay=0.0)
+    state = types.SimpleNamespace(got=[], code=200, delay=0.0, hold=None)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             state.got.append((state.code, json.loads(body)))
             time.sleep(state.delay)
+            if state.hold:
+                state.hold.wait(20)
             self.send_response(state.code)
             self.end_headers()
 
@@ -143,7 +145,9 @@ def test_new_attempt_gets_a_new_id(sink, spec):
     assert len(set(ids)) == 2 and _doc(spec)["completion_sent"] == ids[1]
 
 
-def test_replaced_attempt_is_not_sent(sink, spec):
+@pytest.mark.parametrize("outbox", ["0", "1"])
+def test_replaced_attempt_is_not_sent(sink, spec, monkeypatch, outbox):
+    monkeypatch.setenv("TFACTORY_COMPLETION_OUTBOX", outbox)
     sink.code = 503
     _put(spec, "triager_failed")
     _put(spec, "pending")
@@ -238,7 +242,9 @@ def _failed_ingest(tmp_path):
 def test_failed_ingest_owes_its_event(sink, tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "notify_terminal", lambda *a: None)
     _failed_ingest(tmp_path)
-    assert _doc(tmp_path / "workspaces" / "proj" / "specs" / "s2")["completion_id"]
+    run_one_relay()
+    owed = _doc(tmp_path / "workspaces" / "proj" / "specs" / "s2")["completion_id"]
+    assert [e["id"] for e in sink.accepted()] == [owed]
 
 
 def test_orphan_sweep_owes_its_event(sink, spec, tmp_path):
@@ -255,7 +261,7 @@ def test_needs_human_handback_is_owed(sink, spec, monkeypatch):
     from server.routes import handback
 
     monkeypatch.setattr(ws, "notify_terminal", lambda *a: None)
-    handback._mark_stuck(spec, "cap")
+    asyncio.run(handback._mark_stuck(spec, "cap"))
     run_one_relay()
     assert [(e["status"], e["phase"]) for e in sink.accepted()] == [
         ("stuck", "needs_human")
@@ -273,19 +279,20 @@ def _killed(child):
 
 
 def test_kill_during_the_send_is_replayed(sink, spec):
-    sink.delay, sink.code = 1.0, 503
+    sink.hold, sink.code = threading.Event(), 503
     pid = os.fork()
     if pid == 0:
         _put(spec, "triaged")
         os._exit(0)
-    for _ in range(200):
+    for _ in range(1000):
         if sink.got:
             break
         time.sleep(0.01)
+    assert sink.got  # the child waits for the answer
     os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
-    time.sleep(1.1)
-    sink.delay, sink.code = 0.0, 200
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
+    sink.hold.set()
+    sink.hold, sink.code = None, 200
     run_one_relay()
     assert [e["id"] for e in sink.accepted()] == [_doc(spec)["completion_id"]]
 
@@ -347,12 +354,13 @@ def test_needs_human_stays_with_the_stuck_result(sink, spec):
     assert phases[0] == ("stuck", "needs_human") and phases[-1][1] != "needs_human"
 
 
-def test_identity_refusal_owes_its_own_event(tmp_path, monkeypatch):
+@pytest.mark.parametrize("archived", ["triaged", "triager_failed"])
+def test_identity_refusal_owes_its_own_event(tmp_path, monkeypatch, archived):
     def refuse(*a, **k):
         raise source_identity.IdentityMismatchError(["source_sha"])
 
     monkeypatch.setattr(source_identity, "check", refuse)
-    old = {"status": "triaged", "completion_id": "old", "completion_sent": "old"}
+    old = {"status": archived, "completion_id": "old", "completion_sent": "old"}
     (tmp_path / "status.json").write_text(json.dumps(old))
     verify_workspace._refuse_archived_identity(tmp_path, tmp_path, None)
     assert _doc(tmp_path)["completion_id"] != "old"
@@ -425,7 +433,7 @@ def test_dropped_entry_is_not_recreated_by_a_failing_delivery(sink):
 def _handback(spec):
     from server.routes import handback
 
-    handback._mark_stuck(spec, "cap")
+    asyncio.run(handback._mark_stuck(spec, "cap"))
 
 
 def _orphan(spec):
@@ -450,3 +458,59 @@ def test_a_failed_write_leaves_the_status_readable(sink, spec, monkeypatch, writ
     except OSError:
         pass
     assert _doc(spec)["spec_id"] == "s1"
+
+
+def test_late_send_of_a_replaced_attempt_is_dropped(sink, spec, monkeypatch):
+    """It waited in the executor while the folder was replaced."""
+    waiting = []
+    with monkeypatch.context() as quiet:
+        quiet.setattr(ws, "notify_terminal", lambda *a: waiting.append(a))
+        _put(spec, "failed")
+    fresh = {"status": "pending", "project_id": "proj", "spec_id": "s1"}
+    (spec / "status.json").write_text(json.dumps(fresh))
+    ws.notify_terminal(*waiting[0])
+    assert sink.got == []
+
+
+def test_dropping_an_event_waits_for_a_retry_write(sink, monkeypatch):
+    old = {"id": "old", "status": "failed", "correlation_key": "k"}
+    completion_outbox.enqueue(old)
+    real, threads = completion_outbox._atomic_write, []
+
+    def slow(*args):
+        drop = threading.Thread(
+            target=completion_outbox.discard_superseded, args=(dict(old, id="new"),)
+        )
+        drop.start()
+        drop.join(0.5)
+        threads.append(drop)
+        real(*args)
+
+    monkeypatch.setattr(completion_outbox, "_atomic_write", slow)
+    completion_outbox.relay_once(deliver=lambda *a: False)
+    threads[0].join()
+    assert completion_outbox.pending() == []
+
+
+def test_a_malformed_status_does_not_stop_the_others(sink, spec, monkeypatch):
+    with monkeypatch.context() as quiet:
+        quiet.setattr(ws, "notify_terminal", lambda *a: None)
+        _put(spec, "failed")
+    for name, text in (("a", "[]"), ("z", "null")):
+        (spec.parent / name).mkdir()
+        (spec.parent / name / "status.json").write_text(text)
+    run_one_relay()
+    assert [e["status"] for e in sink.accepted()] == ["failed"]
+
+
+def test_handback_posts_its_stage_event_off_the_event_loop(sink, spec, monkeypatch):
+    from agents import stage_events
+
+    seen = []
+    monkeypatch.setattr(
+        stage_events,
+        "emit_stage_event",
+        lambda *a, **k: seen.append(threading.get_ident()),
+    )
+    _handback(spec)
+    assert seen and threading.get_ident() not in seen

@@ -43,7 +43,7 @@ import os
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -55,7 +55,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 from urllib.parse import urlsplit
 
-from agents.workspace_status import FINAL_STATUSES, truthy
+from agents.workspace_status import FINAL_STATUSES, read_status, truthy
 
 logger = logging.getLogger(__name__)
 
@@ -269,12 +269,36 @@ def discard_superseded(
 ) -> None:
     """Drop this task's queued older events, so none arrives after ``envelope``."""
     key = ("correlation_key", "project_id", "spec_id")
+    root_dir = outbox_root(root)
     for entry in pending(root):
         old = entry.envelope
         if entry.id != envelope.get("id") and all(
             old.get(k) == envelope.get(k) for k in key
         ):
-            (outbox_root(root) / entry.path_name).unlink(missing_ok=True)
+            with _state_lock(root_dir):  # or a failing delivery writes it back
+                (root_dir / entry.path_name).unlink(missing_ok=True)
+
+
+def replaced(spec_dir: Path, envelope: Mapping[str, Any]) -> bool:
+    """Whether a final event's task has moved on to another attempt or result."""
+    status = read_status(spec_dir)
+    if envelope.get("status") not in FINAL_STATUSES or not status.get("status"):
+        return False  # without a folder the event is all that is left
+    owed = status.get("completion_id")
+    return status["status"] not in FINAL_STATUSES or (
+        owed is not None and owed != envelope.get("id")
+    )
+
+
+def _drop_replaced(root_dir: Path, path: Path, envelope: Mapping[str, Any]) -> bool:
+    project, spec = (str(envelope.get(k)) for k in ("project_id", "spec_id"))
+    if not replaced(
+        root_dir.parent / "workspaces" / project / "specs" / spec, envelope
+    ):
+        return False
+    with _state_lock(root_dir):
+        path.unlink(missing_ok=True)
+    return True
 
 
 def pending(root: Path | str | None = None) -> list[OutboxEntry]:
@@ -336,6 +360,9 @@ def relay_once(
             stats.skipped += 1
             continue
 
+        if _drop_replaced(root_dir, path, entry.envelope):
+            continue
+
         ok = rejected = False
         err: str | None = None
         try:
@@ -353,10 +380,8 @@ def relay_once(
                 continue
 
             if ok:
-                try:
+                with suppress(OSError):
                     path.unlink()
-                except OSError:
-                    pass
                 stats.delivered += 1
                 continue
 

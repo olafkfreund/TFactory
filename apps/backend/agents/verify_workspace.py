@@ -454,7 +454,7 @@ def _refuse_archived_identity(
         }
         old = _read_json(src / "status.json")
         doc = {**old, **failed}
-        owe_completion(doc, old.get("status"))
+        owe_completion(doc, None)  # a new result, whatever the archive said
         write_json_atomic(src / "status.json", doc)
         if status is not None:
             status.update(failed)

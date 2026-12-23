@@ -2061,7 +2061,6 @@ def _deliver_packed_completion(
     path: Path, spec_dir: Path, pending: dict[str, Any]
 ) -> bool:
     from agents import verify_workspace as vw  # noqa: PLC0415 - packed only
-    from agents.workspace_status import read_status  # noqa: PLC0415
 
     job_id = pending["job_id"]
     restored = False
@@ -2070,10 +2069,12 @@ def _deliver_packed_completion(
             if json.loads(path.read_text()) != pending:
                 return False
             ref = _read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)
-            # A newer final result on this task carries a mark: the receipt's is
-            # older. Writers mark under this lock, so none can slip in between.
-            if not read_status(spec_dir).get("completion_id"):
-                if ref == pending.get("worker_ref"):
+            # Writers mark a newer result under this lock, so none can slip in
+            # between. A newer packed result has no mark, but its own worker ref.
+            if ref in (None, pending.get("worker_ref")) and not (
+                completion_outbox.replaced(spec_dir, pending["event"])
+            ):
+                if ref is not None:
                     completion_outbox.discard_superseded(pending["event"])
                 completion_outbox.enqueue(pending["event"], if_absent=True)
             if (

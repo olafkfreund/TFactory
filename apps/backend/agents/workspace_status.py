@@ -95,14 +95,14 @@ def read_status(spec_dir: Path, *, strict_io: bool = False) -> dict[str, Any]:
     """Read ``status.json`` or return an empty dict if missing/corrupt."""
     status_path = spec_dir / "status.json"
     try:
-        parsed: dict[str, Any] = json.loads(status_path.read_text())
+        parsed = json.loads(status_path.read_text())
     except (json.JSONDecodeError, FileNotFoundError):
         return {}
     except OSError:
         if strict_io:
             raise
         return {}
-    return parsed
+    return parsed if isinstance(parsed, dict) else {}
 
 
 _WORKSPACE_LOCK_MODE = 0o600
@@ -212,7 +212,7 @@ def notify_terminal(spec_dir: Path, status: dict[str, Any] | None = None) -> Non
     The send is a blocking POST (and an outbox relay pass), so on a thread with a
     running event loop it goes to the default executor: an unreachable CFactory
     must not freeze the API and its background loops (#1366). Writers pass their committed
-    snapshot so the event survives a subsequent status update.
+    snapshot; once another attempt has replaced it, it is not sent (#1846).
     """
     try:
         if status is None:
@@ -247,7 +247,8 @@ def _send_completion(spec_dir: Path, status: dict[str, Any] | None) -> None:
                 return  # the creation is not committed: recovery may remove it
             owed = current.get("completion_id")
             if not owed:  # written before #1846: only a live notification sends it
-                if status is not None:
+                # A marked snapshot belongs to an attempt this folder replaced.
+                if status is not None and not (current and "completion_id" in status):
                     _notify_completion(spec_dir, status)
                 return
             if current.get("status") not in FINAL_STATUSES:

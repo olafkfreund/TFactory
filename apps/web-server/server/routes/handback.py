@@ -137,7 +137,7 @@ def _resolve_ids(payload: AIFactoryCompletePayload) -> tuple[str, str]:
     return project_id, spec_id
 
 
-def _mark_stuck(spec_dir: Path, reason: str) -> None:
+async def _mark_stuck(spec_dir: Path, reason: str) -> None:
     """Flag the task stuck for human review (cap hit / no progress) and emit a
     terminal completion event (#283).
 
@@ -153,8 +153,14 @@ def _mark_stuck(spec_dir: Path, reason: str) -> None:
         write_status_patch,
     )
 
-    write_status_patch(
-        spec_dir, "handback", status="stuck", stuck_reason=reason, needs_human=True
+    # In a thread: it waits for a lock and posts the stage event.
+    await asyncio.to_thread(
+        write_status_patch,
+        spec_dir,
+        "handback",
+        status="stuck",
+        stuck_reason=reason,
+        needs_human=True,
     )
 
     # Terminal completion event so the cockpit sees the human-handoff: the envelope
@@ -380,7 +386,7 @@ async def _complete_task_locked(
         return {"action": "passed", "reason": decision.reason, "task_id": task_id}
 
     if decision.action == "stuck":
-        _mark_stuck(spec_dir, decision.reason)
+        await _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
 
     baseline = resolve_base_sha(spec_dir)
@@ -407,7 +413,7 @@ async def _complete_task_locked(
             "correction changed tests without a 'Test changed:' line: "
             + ", ".join(undeclared)
         )
-        _mark_stuck(spec_dir, reason)
+        await _mark_stuck(spec_dir, reason)
         return {
             "action": "rejected",
             "reason": reason,

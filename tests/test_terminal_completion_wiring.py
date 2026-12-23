@@ -126,7 +126,6 @@ def test_reaper_notifies_failed(tmp_path: Path, calls: list[str], monkeypatch) -
     def after_commit(spec, status):
         with (spec / ".worker_ref.lock").open("ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            (spec / "status.json").write_text('{"status":"evaluating"}')
         notify(spec, status)
 
     monkeypatch.setattr(workspace_status, "notify_terminal", after_commit)
