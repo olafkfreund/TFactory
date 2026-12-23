@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1846
 author: olafkfreund
 ---
@@ -63,6 +63,8 @@ card stages), factory-gitops (TFactory settings). AIFactory is not affected.
 - Packed-verify completions already survive this; do not send them twice.
 
 ## Open questions
+
+The owner accepted every recommendation below on 2026-12-23.
 
 1. Switch on the durable outbox in production? **Recommend: yes.** Without it
    O1 and O2 cannot hold. It needs a factory-gitops change.
