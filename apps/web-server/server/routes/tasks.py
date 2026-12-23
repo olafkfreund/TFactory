@@ -1601,11 +1601,20 @@ async def update_task(task_id: str, update: TaskUpdate):
 
 
 def _delete_task_dir(spec_dir: Path) -> None:
-    """Remove a workspace task while no one is writing it (#1843)."""
+    """Remove a workspace task while no one is writing it (#1843).
+
+    With the folder absent an ingest was killed (#1861): what it set aside is put
+    back first, so the marker goes only when nothing is left to recover.
+    """
+    from agents.tools_pkg.tools.task_control import restore_interrupted  # noqa: PLC0415
+
     try:
         with task_lock.task_lock(spec_dir):
+            if not spec_dir.exists():
+                restore_interrupted(spec_dir)
             task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
-            shutil.rmtree(spec_dir)
+            if spec_dir.exists():
+                shutil.rmtree(spec_dir)
             task_lock.finish(spec_dir)
     except task_lock.TaskBusyError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
@@ -1632,6 +1641,9 @@ async def delete_task(
         a failed ingested task was unremovable and kept reappearing via the
         reconcile poll. Resolve it by finding the project whose workspace holds
         the spec.
+
+    If an ingest was killed and left no folder, only ``project_id:spec_id`` ends
+    it and frees the id (#1861); 409 while an ingest is running.
     """
     import os as _os
 
@@ -1702,7 +1714,8 @@ async def delete_task(
         / "specs"
         / safe_component(spec_id)
     )
-    if ws_spec_dir.exists():
+    # Only an id that names the project may end an interrupted ingest (#1861).
+    if ws_spec_dir.exists() or (":" in task_id and task_lock.holds(ws_spec_dir)):
         _delete_task_dir(ws_spec_dir)
         return
 
