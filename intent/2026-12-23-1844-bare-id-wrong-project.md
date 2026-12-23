@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1844
 author: olafkfreund
 ---
@@ -55,6 +55,8 @@ AIFactory. Anyone who has two projects with a task of the same name.
 - A caller must not learn about projects they cannot see.
 
 ## Open questions
+
+The owner accepted every recommendation below on 2026-12-23.
 
 1. Should bare ids be refused completely for actions that change a task?
    Recommendation: no. It would break CFactory's Remove, recover and stop.
