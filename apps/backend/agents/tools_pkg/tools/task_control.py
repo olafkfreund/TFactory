@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import importlib
 import json
 import logging
@@ -51,7 +52,7 @@ import stat
 import subprocess
 import tempfile
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -991,9 +992,13 @@ def _recover(
         return
     if marker["done"]:
         task_lock.finish(spec_dir)
+        if leftover := task_lock.leftover(spec_dir):
+            raise task_lock.cleanup_pending(spec_dir.name, leftover)
         return
     if old := task_lock.old_attempt(spec_dir):
-        _worktree_has_content(old / ".worktree")  # refuse before moving anything
+        # Refuse before moving anything: the tree, and where a checkout is staged.
+        for name in (".worktree", ".worktree.next"):
+            _worktree_has_content(old / name)
     if task_lock.undo(spec_dir):
         _check_out_missing_worktree(
             spec_dir, Path(project_root).expanduser().resolve(), git_env
@@ -1448,6 +1453,27 @@ def _setup_error(exc: Exception) -> str:
     return f"handover setup failed: {type(exc).__name__}: {exc}"
 
 
+def _abandon_if_gone(spec_dir: Path) -> None:
+    """Drop the marker only if a rollback, which ignores errors, took the folder."""
+    if not spec_dir.exists():
+        task_lock.abandon(spec_dir)
+
+
+def _refusing_busy(
+    handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
+    """Answer a busy or unfinished task with the reason, as a tool error."""
+
+    @functools.wraps(handler)
+    async def guarded(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await handler(args)
+        except task_lock.TaskBusyError as exc:
+            return _format_error(str(exc))
+
+    return guarded
+
+
 def _rollback_handover(spec_dir: Path, root_path: str, spec_id: str) -> None:
     """Remove a half-made handover workspace (#1789). Best-effort.
 
@@ -1593,6 +1619,7 @@ def create_task_control_tools() -> list:
             "required": ["project_id", "spec_id", "branch", "base_ref"],
         },
     )
+    @_refusing_busy
     async def task_create_and_run(args: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
         project_id = args["project_id"]
         spec_id = args["spec_id"]
@@ -1638,9 +1665,8 @@ def create_task_control_tools() -> list:
                 }
             )
 
-        try:
-            with task_lock.task_lock(spec_dir):
-                _recover(spec_dir, project_entry.get("root_path", "."))
+        with task_lock.task_lock(spec_dir):
+            _recover(spec_dir, project_entry.get("root_path", "."))
             if spec_dir.exists():
                 return _format_error(
                     f"spec_dir already exists: {spec_dir}. Use task_rerun to re-execute a lane "
@@ -1703,8 +1729,7 @@ def create_task_control_tools() -> list:
                 _rollback_handover(
                     spec_dir, project_entry.get("root_path", "."), spec_id
                 )
-                if not spec_dir.exists():  # the rollback ignores removal errors
-                    task_lock.abandon(spec_dir)
+                _abandon_if_gone(spec_dir)
                 return _format_error(setup_err)
 
             # task.md — agent-readable handover payload
@@ -1743,8 +1768,6 @@ def create_task_control_tools() -> list:
             }
             write_json_atomic(_status_file(project_id, task_id), status)
             task_lock.finish(spec_dir)
-        except task_lock.TaskBusyError as exc:
-            return _format_error(str(exc))
 
         # Auto-fire the Planner (Task 5, #6). Skipped when
         # TFACTORY_AUTO_PLAN=0 (used by tests + the manual CLI path).

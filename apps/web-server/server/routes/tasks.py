@@ -7,10 +7,12 @@ Handles CRUD operations for tasks (specs) within projects.
 import asyncio
 import json
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Optional, cast
 
+from agents import task_lock
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
@@ -1599,10 +1601,6 @@ async def update_task(task_id: str, update: TaskUpdate):
 
 def _delete_task_dir(spec_dir: Path) -> None:
     """Remove a workspace task while no one is writing it (#1843)."""
-    import shutil
-
-    from agents import task_lock  # noqa: PLC0415 - backend path
-
     try:
         with task_lock.task_lock(spec_dir):
             shutil.rmtree(spec_dir)
@@ -1634,7 +1632,6 @@ async def delete_task(
         the spec.
     """
     import os as _os
-    import shutil
 
     projects = load_projects()
     if request is not None:

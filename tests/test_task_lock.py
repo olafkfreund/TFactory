@@ -574,6 +574,65 @@ def test_unreadable_worktree_refuses_and_keeps_everything(tmp_path: Path) -> Non
     assert (tmp_path / "origin" / "built.py").exists()
 
 
+def test_symlinked_staging_path_refuses_and_keeps_everything(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    shutil.rmtree(_spec_dir(tmp_path) / ".worktree")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "keep.txt").write_text("mine\n")
+    (_spec_dir(tmp_path) / ".worktree.next").symlink_to(other)
+    _kill_at(tmp_path, _at_moved, lambda: _ingest(tmp_path, **kw))
+    before = (_marker(tmp_path).read_bytes(), _aside(tmp_path))
+    with pytest.raises(FileExistsError, match="cannot be recovered"):
+        _ingest(tmp_path, **kw)
+    assert (_marker(tmp_path).read_bytes(), _aside(tmp_path)) == before
+    assert (other / "keep.txt").read_text() == "mine\n"
+
+
+def test_marker_stays_while_the_sidecar_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    real = Path.unlink
+
+    def keep(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.parent.name == ".replaced":
+            raise PermissionError(path)
+        real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", keep)
+        _ingest(tmp_path, **kw)
+    assert json.loads(_marker(tmp_path).read_text())["done"] is True
+    with pytest.raises(FileExistsError, match="already exists"):
+        _ingest(tmp_path, **kw)
+    assert not _marker(tmp_path).exists()
+    assert not list((_spec_dir(tmp_path).parent.parent / ".replaced").iterdir())
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_new_creation_is_refused_while_cleanup_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deleted: bool
+) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    real = shutil.rmtree
+
+    def keep(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).parent.name != ".replaced":
+            real(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", keep)
+    _ingest(tmp_path, **kw)
+    marker = _marker(tmp_path).read_bytes()
+    if deleted:
+        real(_spec_dir(tmp_path))
+    else:
+        _stop(_spec_dir(tmp_path))
+    with pytest.raises(task_lock.TaskBusyError, match=r"\.replaced/spec1-"):
+        _ingest(tmp_path, **kw)
+    assert _marker(tmp_path).read_bytes() == marker
+
+
 # --- step 4: the writers that are not creators --------------------------------
 
 
@@ -601,10 +660,13 @@ def test_rerun_during_a_replacement_is_refused(tmp_path: Path) -> None:
         _pause_after(patch, spec_sources, "ingest", lambda *_a: True, reached, go)
         _ingest(tmp_path)
 
-    with _paused_child(replace):
+    with _paused_child(replace) as (resume, _child):
         with pytest.raises(task_lock.TaskBusyError, match=_BUSY):
             rerun_pipeline("proj", "spec1", root=tmp_path)
+        assert resume() == "ok"
     assert not (sd / "test_plan.stopped.json").exists()
+    status = _status(sd)
+    assert status["status"] == "pending" and "rerun_count" not in status
 
 
 def test_replacement_during_a_rerun_is_refused(tmp_path: Path) -> None:
@@ -614,14 +676,18 @@ def test_replacement_during_a_rerun_is_refused(tmp_path: Path) -> None:
     def rerun(reached: Any, go: Any) -> None:
         from agents.handback import rerun as module
 
+        os.environ["TFACTORY_AUTO_PLAN"] = "0"  # this process only
         patch = pytest.MonkeyPatch()
         _pause_after(patch, module, "_rerun_sut_dir", lambda *_a: True, reached, go)
         module.rerun_pipeline("proj", "spec1", root=tmp_path)
 
-    with _paused_child(rerun):
+    with _paused_child(rerun) as (resume, _child):
         with pytest.raises(task_lock.TaskBusyError, match=_BUSY):
             _ingest(tmp_path)
         assert (sd / "status.json").read_bytes() == before
+        assert resume() == "ok"
+    status = _status(sd)
+    assert status["status"] == "pending" and status["rerun_count"] == 1
 
 
 def test_rerun_of_an_interrupted_creation_is_refused(tmp_path: Path) -> None:

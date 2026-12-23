@@ -44,8 +44,18 @@ _UNFINISHED = (
 )
 
 
+_CLEANUP = (
+    "task {!r}: a replaced attempt could not be removed; remove {} from the "
+    "project's workspace and try again; nothing was changed"
+)
+
+
 class TaskBusyError(FileExistsError):
     """The task cannot be touched now; nothing was changed."""
+
+
+def cleanup_pending(spec_id: str, leftover: str) -> TaskBusyError:
+    return TaskBusyError(_CLEANUP.format(spec_id, leftover))
 
 
 def unrecoverable(spec_id: str) -> TaskBusyError:
@@ -100,7 +110,10 @@ def _marker_file(spec_dir: Path) -> Path:
 
 def read_marker(spec_dir: Path) -> dict[str, Any] | None:
     try:
-        return json.loads(_marker_file(spec_dir).read_text(encoding="utf-8"))
+        marker: dict[str, Any] = json.loads(
+            _marker_file(spec_dir).read_text(encoding="utf-8")
+        )
+        return marker
     except FileNotFoundError:
         return None
 
@@ -157,10 +170,20 @@ def finish(spec_dir: Path) -> None:
         shutil.rmtree(aside, ignore_errors=True)
         with contextlib.suppress(OSError):
             _sidecar(aside).unlink(missing_ok=True)
-        if aside.exists():
+        if aside.exists() or _sidecar(aside).exists():
             _log.warning("replaced attempt not removed: %s", aside)
             return
     abandon(spec_dir)
+
+
+def leftover(spec_dir: Path) -> str | None:
+    """What a committed creation still has to remove, relative to the project."""
+    marker = read_marker(spec_dir)
+    aside = _aside_of(spec_dir, marker) if marker else None
+    if aside is None:
+        return None
+    path = aside if aside.exists() else _sidecar(aside)
+    return f".replaced/{path.name}" if path.exists() else None
 
 
 def old_attempt(spec_dir: Path) -> Path | None:
@@ -188,7 +211,7 @@ def undo(spec_dir: Path) -> bool:
     if (aside is None or moved) and spec_dir.exists():
         _log.warning("removing the folder of an interrupted creation: %s", spec_dir)
         shutil.rmtree(spec_dir)
-    if moved:
+    if moved and aside:
         aside.rename(spec_dir)
     record = source_identity.record_path(spec_dir)
     if not marker["had_record"]:

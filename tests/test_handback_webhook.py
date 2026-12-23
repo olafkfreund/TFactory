@@ -10,8 +10,10 @@ Skipped automatically in venvs without FastAPI (see tests/conftest.py).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -1016,3 +1018,25 @@ async def test_callback_is_refused_while_the_task_is_locked(tmp_path):
     assert caught.value.status_code == 409
     assert "being created or changed" in str(caught.value.detail)
     assert {p: p.read_bytes() for p in sd.rglob("*.json")} == before
+
+
+def _delete_before_lock(monkeypatch, spec_dir) -> None:
+    """A web delete finishing just before the writer takes the task lock."""
+    real = task_lock.writer_lock
+
+    @contextlib.contextmanager
+    def late(path):
+        shutil.rmtree(spec_dir)
+        with real(path):
+            yield
+
+    monkeypatch.setattr(task_lock, "writer_lock", late)
+
+
+async def test_callback_for_a_task_deleted_meanwhile_is_404(tmp_path, monkeypatch):
+    sd = _seed(tmp_path)
+    _delete_before_lock(monkeypatch, sd)
+    with pytest.raises(HTTPException) as caught:
+        await _call()
+    assert caught.value.status_code == 404
+    assert not sd.exists()

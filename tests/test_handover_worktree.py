@@ -19,10 +19,16 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from agents import source_identity
+from agents import source_identity, task_lock
 
 from tests.sdk_stub import SDK_INSTALLED
-from tests.test_task_lock import _at_recorded, _at_status_unpublished, _kill_at
+from tests.test_task_lock import (
+    _at_recorded,
+    _at_status_unpublished,
+    _kill_at,
+    _pause_after,
+    _paused_child,
+)
 
 _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
 # A new registration needs a UUID id (#1660).
@@ -879,6 +885,31 @@ def test_handover_is_refused_while_the_task_is_locked(
     assert res.get("isError") is True
     assert "being created or changed" in _tool_text(res)
     assert not spec_dir.exists()
+
+
+@_requires_sdk
+def test_ingest_during_a_running_handover_is_refused(
+    tmp_path: Path, handover_env: dict
+) -> None:
+    repo, spec_dir = _prepare_handover(tmp_path, handover_env)
+
+    def handover(reached: Any, go: Any) -> None:
+        patch = pytest.MonkeyPatch()
+        _pause_after(patch, task_lock, "start", lambda *_a: True, reached, go)
+        res = _handover(handover_env)
+        assert not res.get("isError"), _tool_text(res)
+
+    with _paused_child(handover) as (resume, _child):
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            create_spec_ingest_workspace(
+                project_id=DEMO,
+                spec_id="spec-r",
+                spec_text="# S\n\n## Acceptance Criteria\n- it works\n",
+                project_root=str(repo),
+                schedule=False,
+            )
+        assert resume() == "ok"
+    assert (spec_dir / "status.json").is_file() and not _marker(spec_dir).exists()
 
 
 @_requires_sdk

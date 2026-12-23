@@ -8,9 +8,19 @@ resolves a bare spec_id by searching every project's workspace.
 """
 
 import asyncio
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+_BACKEND = Path(__file__).resolve().parents[2] / "backend"
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
+
+from agents import task_lock  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+from server.routes import tasks  # noqa: E402
 
 
 def _make_spec(tmp_path, project_id, spec_id):
@@ -22,8 +32,6 @@ def _make_spec(tmp_path, project_id, spec_id):
 
 
 def test_delete_bare_spec_id_ingest_task(tmp_path):
-    from server.routes import tasks
-
     project_path, spec_dir = _make_spec(tmp_path, "76ddfb71", "bench-go-hello-1")
     with patch.object(
         tasks, "load_projects", return_value={"76ddfb71": {"path": str(project_path)}}
@@ -39,7 +47,6 @@ def test_delete_bare_spec_id_in_workspace_tree(tmp_path):
     # registered project path. The old handler only checked the project-local
     # layout, so a verify task 404'd on delete and kept resurrecting via the
     # reconcile poll ("Remove says done but the card stays").
-    from server.routes import tasks
 
     ws_spec = tmp_path / "workspaces" / "76ddfb71" / "specs" / "049-go-hello"
     ws_spec.mkdir(parents=True)
@@ -53,8 +60,6 @@ def test_delete_bare_spec_id_in_workspace_tree(tmp_path):
 
 
 def test_delete_project_qualified_task(tmp_path):
-    from server.routes import tasks
-
     project_path, spec_dir = _make_spec(tmp_path, "proj-1", "042-feat")
     with patch.object(
         tasks, "load_projects", return_value={"proj-1": {"path": str(project_path)}}
@@ -64,9 +69,6 @@ def test_delete_project_qualified_task(tmp_path):
 
 
 def test_delete_unknown_spec_404(tmp_path):
-    from fastapi import HTTPException
-    from server.routes import tasks
-
     project_path = tmp_path / "proj-1"
     (project_path / ".tfactory" / "specs").mkdir(parents=True)
     with patch.object(
@@ -78,9 +80,6 @@ def test_delete_unknown_spec_404(tmp_path):
 
 
 def test_delete_unknown_project_for_qualified_id_404(tmp_path):
-    from fastapi import HTTPException
-    from server.routes import tasks
-
     with patch.object(tasks, "load_projects", return_value={}):
         with pytest.raises(HTTPException) as ei:
             asyncio.run(tasks.delete_task("ghost:spec"))
@@ -90,16 +89,18 @@ def test_delete_unknown_project_for_qualified_id_404(tmp_path):
 # ── one writer per task folder (#1843) ───────────────────────────────────
 
 
-def _ws_task(tmp_path):
+def _ws_task(tmp_path: Path) -> Path:
     spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "001-x"
     spec_dir.mkdir(parents=True)
     (spec_dir / "status.json").write_text("{}")
     return spec_dir
 
 
-def _delete(tmp_path, task_id="001-x", projects=None):
-    from server.routes import tasks
-
+def _delete(
+    tmp_path: Path,
+    task_id: str = "001-x",
+    projects: dict[str, dict[str, str]] | None = None,
+) -> None:
     with (
         patch.object(tasks, "load_projects", return_value=projects or {}),
         patch.dict("os.environ", {"TFACTORY_WORKSPACE_ROOT": str(tmp_path)}),
@@ -108,22 +109,16 @@ def _delete(tmp_path, task_id="001-x", projects=None):
 
 
 @pytest.mark.parametrize("registered", [False, True])
-def test_delete_of_a_locked_task_is_refused(tmp_path, registered):
-    from agents import task_lock
-    from fastapi import HTTPException
-
+def test_delete_of_a_locked_task_is_refused(tmp_path: Path, registered: bool) -> None:
     spec_dir = _ws_task(tmp_path)
     projects = {"p1": {"path": str(tmp_path / "p1")}} if registered else {}
-    with task_lock.task_lock(spec_dir):
-        with pytest.raises(HTTPException) as ei:
-            _delete(tmp_path, projects=projects)
+    with task_lock.task_lock(spec_dir), pytest.raises(HTTPException) as ei:
+        _delete(tmp_path, projects=projects)
     assert ei.value.status_code == 409
     assert (spec_dir / "status.json").exists()
 
 
-def test_delete_of_an_interrupted_replacement_removes_all_of_it(tmp_path):
-    from agents import task_lock
-
+def test_delete_of_an_interrupted_replacement_removes_all_of_it(tmp_path: Path) -> None:
     spec_dir = _ws_task(tmp_path)
     aside = tmp_path / "workspaces" / "p1" / ".replaced" / "001-x-abc"
     aside.mkdir(parents=True)
@@ -137,10 +132,9 @@ def test_delete_of_an_interrupted_replacement_removes_all_of_it(tmp_path):
     assert task_lock.read_marker(spec_dir) is None
 
 
-def test_delete_of_a_task_moved_aside_is_404_and_changes_nothing(tmp_path):
-    from agents import task_lock
-    from fastapi import HTTPException
-
+def test_delete_of_a_task_moved_aside_is_404_and_changes_nothing(
+    tmp_path: Path,
+) -> None:
     spec_dir = _ws_task(tmp_path)
     aside = tmp_path / "workspaces" / "p1" / ".replaced" / "001-x-abc"
     aside.parent.mkdir()

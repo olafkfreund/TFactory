@@ -1266,6 +1266,8 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
     try:
         with task_lock.writer_lock(spec_dir):
             status_path = spec_dir / "status.json"
+            if not status_path.is_file():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
             doc = _read_json(status_path) or {}
             doc["dismissed"] = True
             doc["dismissed_at"] = datetime.utcnow().isoformat() + "Z"
@@ -1303,10 +1305,12 @@ async def _rerun_route(
     )
 
     # Lock the check and the status reset as one operation across workers.
-    with (spec_dir / "status.json.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            with task_lock.writer_lock(spec_dir):
+    try:
+        with task_lock.writer_lock(spec_dir):
+            if not spec_dir.is_dir():  # deleted while we waited for the lock
+                raise HTTPException(404, f"spec not found: {spec_id}")
+            with (spec_dir / "status.json.lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
                 current = _read_json(spec_dir / "status.json") or {}
                 run_status = current.get("status")
                 active = {
@@ -1353,8 +1357,8 @@ async def _rerun_route(
                     )
                 except NoBaseCloneError as exc:
                     raise HTTPException(409, exc.reason) from exc
-        except task_lock.TaskBusyError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    except task_lock.TaskBusyError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 # ─── Visual regression baselines (#109) ───────────────────────────────────

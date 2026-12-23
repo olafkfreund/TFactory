@@ -293,6 +293,14 @@ async def aifactory_complete(
     return await asyncio.shield(_complete_task(payload, task_id, resolved_id, spec_dir))
 
 
+def _require_task(spec_dir: Path) -> None:
+    """404 when a delete finished while this request waited for the lock."""
+    if not spec_dir.is_dir():
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND, detail="task not found"
+        )
+
+
 async def _complete_task(
     payload: AIFactoryCompletePayload, task_id: str, resolved_id: str, spec_dir: Path
 ) -> dict[str, Any]:
@@ -301,6 +309,7 @@ async def _complete_task(
     async with _TASK_LOCKS.setdefault(spec_dir, asyncio.Lock()):
         try:
             with task_lock.writer_lock(spec_dir):
+                _require_task(spec_dir)
                 return await _complete_task_locked(
                     payload, task_id, resolved_id, spec_dir
                 )

@@ -571,10 +571,13 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     except task_lock.TaskBusyError:
         return None  # the folder is being changed: next tick, no attempt counted
     except Exception as exc:  # noqa: BLE001 - retried; never swallowed
-        with contextlib.suppress(task_lock.TaskBusyError):
-            with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
-                if current():
-                    return _record_restore_failure(spec_dir, job_id, limit, exc)
+        with (
+            contextlib.suppress(task_lock.TaskBusyError),
+            task_lock.writer_lock(spec_dir),
+            worker_ref_lock(spec_dir),
+        ):
+            if current():
+                return _record_restore_failure(spec_dir, job_id, limit, exc)
     return None
 
 

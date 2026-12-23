@@ -26,6 +26,7 @@ for _p in (_WEB_SERVER, _BACKEND):
         sys.path.insert(0, str(_p))
 
 import agents.tools_pkg.tools.task_control as tc  # noqa: E402
+from agents import task_lock  # noqa: E402
 from server.routes import projects as projects_store  # noqa: E402
 from server.routes import specs  # noqa: E402
 
@@ -55,7 +56,7 @@ def known_project(monkeypatch):
     monkeypatch.setattr(specs, "_ensure_project_clone", _passthrough)
 
 
-def _body(**kw):
+def _body(**kw: object) -> dict[str, object]:
     base = {
         "project_id": "proj",
         "spec_id": "s1",
@@ -165,12 +166,11 @@ def test_missing_spec_text_422(client, known_project):
     assert r.status_code == 422
 
 
+@pytest.mark.usefixtures("known_project")
 def test_ingest_of_a_busy_task_is_409_with_the_reason(
-    client, known_project, monkeypatch
-):
-    from agents import task_lock
-
-    def busy(**_kwargs):
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(**_kwargs: object) -> None:
         raise task_lock.TaskBusyError("task 's1' is being created; try again")
 
     monkeypatch.setattr(tc, "create_spec_ingest_workspace", busy)
