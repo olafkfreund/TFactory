@@ -1606,7 +1606,7 @@ def _delete_task_dir(spec_dir: Path) -> None:
     With the folder absent an ingest was killed (#1861): what it set aside is put
     back first, so the marker goes only when nothing is left to recover.
     """
-    from agents.tools_pkg.tools.task_control import restore_interrupted  # noqa: PLC0415 - pulls in the agent SDK
+    from agents.tools_pkg.tools.task_control import restore_interrupted  # noqa: PLC0415
 
     try:
         with task_lock.task_lock(spec_dir):
