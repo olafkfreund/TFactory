@@ -1057,3 +1057,24 @@ async def test_callback_after_a_partial_delete_is_404(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as caught:
         await _call()
     assert caught.value.status_code == 404
+
+
+@pytest.mark.parametrize("fix", [{}, {"head_sha": "b" * 40, "source_branch": "fix"}])
+async def test_no_source_revision_is_refused_before_anything_changes(
+    tmp_path: Path, fix: dict[str, str]
+) -> None:
+    # Without a record the planner would be paid for and then refused (#1849).
+    sd = _seed(tmp_path)
+    (sd / "context" / "aifactory_spec.md").write_text(
+        "## Acceptance Criteria\n\n- `pytest tests/test_x.py` passes.\n"
+    )
+    source_identity.record_path(sd).unlink()
+    files = [sd / "status.json", sd / "context" / "source.json"]
+    before = [f.read_bytes() for f in files]
+
+    with pytest.raises(HTTPException) as exc:
+        await _call(**fix)
+
+    assert exc.value.status_code == 409
+    assert "create a new task from the same spec" in exc.value.detail["reason"]
+    assert [f.read_bytes() for f in files] == before

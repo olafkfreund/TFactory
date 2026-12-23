@@ -54,7 +54,12 @@ from agents.source_suite import (
     required_suites,
     validate_suite_plan,
 )
-from agents.workspace_status import now_iso, read_status, write_status_patch
+from agents.workspace_status import (
+    TERMINAL_STATUSES,
+    now_iso,
+    read_status,
+    write_status_patch,
+)
 
 if TYPE_CHECKING:
     from agents.criterion_authority import AuthorityResult
@@ -525,12 +530,13 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
 
     Returns ``True`` when the verify was dispatched as a Job (caller must NOT also
     run the in-pod path), or ``False`` when the in-pod path should run (mode is
-    in-pod, or the kubejob dispatch fell back — fail-safe). Best-effort: any
-    unexpected error falls back to in-pod rather than dropping the verify.
+    in-pod, or no runner image is set). An unexpected error in kubejob mode fails
+    the task: a verify in the server container can get it restarted (#1850).
 
     The Job writes its terminal row under the same ID the control plane uses
     for dispatch, whether supplied by AgentService or derived from the workspace.
     """
+    rerun_count = _read_status(spec_dir).get("rerun_count")
     try:
         from agents.verify_dispatch import (  # noqa: PLC0415 - lazy by design
             verify_exec_mode,
@@ -544,10 +550,24 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
         correlation_key = status.get("correlation_key") or status.get("issue_number")
         return _run_dispatch_blocking(job_id, spec_dir, project_dir, correlation_key)
     except Exception as exc:  # noqa: BLE001 — never drop the verify on a wiring error
-        _gen_log.warning(
-            "verify kubejob dispatch errored (%s); falling back to in-pod", exc
+        # Read here, because the import above may be what failed.
+        if os.environ.get("TFACTORY_VERIFY_EXEC") != "kubejob":
+            _gen_log.warning("verify mode check errored (%s); running in-pod", exc)
+            return False
+        _gen_log.exception("verify kubejob dispatch errored")
+        write_status_patch(
+            spec_dir,
+            "verify_dispatch",
+            # An evaluating task has a registered attempt, which the reconciler
+            # ends; another rerun_count means that a rerun has started since.
+            condition=lambda status: (
+                status.get("status") not in TERMINAL_STATUSES | {"evaluating"}
+                and status.get("rerun_count") == rerun_count
+            ),
+            status="failed",
+            phase="verify_dispatch_failed",
         )
-        return False
+        return True
 
 
 @functools.cache
@@ -567,6 +587,7 @@ def _run_dispatch_blocking(
     running as a Job); ``False`` on fall-back (in-pod should run).
     """
     from agents.verify_dispatch import (  # noqa: PLC0415 - lazy by design
+        VerifyNotRegisteredError,
         VerifyWorkspacePackError,
         dispatch_verify_job,
     )
@@ -582,6 +603,8 @@ def _run_dispatch_blocking(
                 project_dir=project_dir,
                 correlation_key=correlation_key,  # type: ignore[arg-type]
             )
+        except VerifyNotRegisteredError:
+            raise  # nothing recorded it, so the caller fails the task
         except VerifyWorkspacePackError as exc:
             _gen_log.warning("verify kubejob dispatch failed: %s", exc)
             return True
