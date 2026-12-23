@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1837
 tiers:
   1: "standard — local error handling in two lookups, with regression tests; auth and loop logic unchanged"
@@ -11,6 +11,7 @@ files:
   - apps/backend/agents/tools_pkg/tools/task_control.py
   - tests/test_handback_registry_refusal.py
   - tests/test_task_tools_registry_refusal.py
+  - tests/test_mcp_stdio_authz.py
   - guides/aifactory-handback.md
   - CHANGELOG.md
   - plan/2026-12-23-1837-registry-refusal.md
@@ -95,6 +96,9 @@ first read, so no change for that here.
      wrap `_find_tasks` in `try/except ProjectsFileError`.
    - `tests/test_task_tools_registry_refusal.py` (new): the MCP tools, without
      web-server imports, so a backend-only test run keeps them.
+   - `tests/test_mcp_stdio_authz.py`,
+     `test_handback_rejects_unregistered_disk_status`: expects 409, as the issue
+     asks for an unlisted project, and an unchanged status file.
    - `tests/test_handback_registry_refusal.py` (new): the real registry readers,
      nothing about the registry patched.
    - `guides/aifactory-handback.md`, section D: one paragraph on the 409 and 404.
