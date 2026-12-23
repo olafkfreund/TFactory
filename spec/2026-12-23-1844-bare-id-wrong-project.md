@@ -1,10 +1,16 @@
 ---
-status: approved
+status: draft
 issue: 1844
 intent: intent/2026-12-23-1844-bare-id-wrong-project.md
 ---
 
 # Spec: a bare task id must not reach another project's task
+
+Revised after the plan review (Codex, 7 findings). Changed from the version
+approved on 2026-12-23: `holds` reads everything twice; bare status looks only at
+projects the caller may see; stop checks the role on the project it acts on; the
+local MCP refuses an id that is not one path component; all four browser tools
+that take a `spec_id` also take a `project_id`.
 
 ## Design
 
@@ -17,7 +23,9 @@ refusal path is needed.
 
 1. Folder exists: true.
 2. Marker exists and is not done: true. A marker that cannot be read: true.
-3. Look at the folder again and return that.
+3. Do 1 and 2 once more, then look at the folder a last time. One retried ingest
+   can recover the old attempt, drop the marker and start again between two
+   reads.
 
 It only reads. It takes no lock, so it never makes a writer report "busy".
 
@@ -28,17 +36,23 @@ It only reads. It takes no lock, so it never makes a writer report "busy".
   text becomes "Specify project_id for this task (project_id:spec_id or
   ?project_id=)".
 - `routes/execution.py:148` `_ingest_path`: collect holders with `holds`; return
-  `status.json` only when there is one holder and the file exists.
+  `status.json` only when there is one holder and the file exists. For a bare id
+  `_status_access` passes the projects the caller may see; today it looks at all
+  of them, so a hidden project's task changes the answer.
+- `routes/execution.py:736` `_stop_ingest_planner` resolves a bare id a second
+  time, with viewer visibility. It now also requires the member role on the
+  project it found.
 - `routes/tasks.py:1664` `delete_task`, the branch used only by direct calls.
-- `tools_pkg/tools/task_control.py:269` `_find_tasks` (local MCP).
+- `tools_pkg/tools/task_control.py:269` `_find_tasks` (local MCP). An id that is
+  not one path component finds nothing.
 - Cluster mode: `mcp_stdio/router.py:370` `proxy_list_spec_tasks` takes an
   optional `task_id` and then also returns `holders`: the visible projects for
   which `holds` is true. `task_control.py:338` `_remote_locate` sends it and
   joins `holders` with the row hits. An older server ignores it, so the client
   behaves as today. Task rows and lists do not change.
-- `frontend-web/src/lib/webmcp.ts` `tfactory_dismiss_run`: optional
-  `project_id`, passed on. Without it, that caller is told to name the project
-  and has no way to.
+- `frontend-web/src/lib/webmcp.ts`: the get, triage report, merge and dismiss
+  tools take an optional `project_id`, passed on. Without it, that caller is
+  told to name the project and has no way to.
 
 ### Callers checked
 
@@ -60,7 +74,7 @@ It only reads. It takes no lock, so it never makes a writer report "busy".
 A and B both have `spec1`. "Bare" means a bare-id call.
 
 - **A is being replaced.** `start()` writes the marker before the folder moves
-  (`task_control.py:1246`). Bare sees two holders and is refused.
+  (`task_control.py:1220`). Bare sees two holders and is refused.
 - **Killed at any step.** The marker stays not done. Same refusal, until the
   next ingest of A recovers it.
 - **Stopped, then replaced.** Same as above; stop itself writes no marker.
@@ -81,8 +95,9 @@ A and B both have `spec1`. "Bare" means a bare-id call.
 `holds` runs only over projects the caller may see (`resolve_task_project`,
 `_find_tasks`, `holders`). The HTTP 409 names no project. The MCP error names
 only visible ones, as today. A hidden project's marker changes nothing.
-`_ingest_path` looks at all registered projects, as today, and returns no data
-when there are two holders.
+In multi-tenant mode (off in production) `holders` follows project visibility,
+like the HTTP resolver, not the tenant of a task: a marker carries no tenant. A
+key can then learn that a project it may see holds that id, and nothing else.
 
 ## A marker nobody clears
 
@@ -105,8 +120,8 @@ again; the intent already asks for CFactory and AIFactory to send the project.
   B's folder present) are refused. This is the point, but callers will see it.
 - Bare status then answers "not running" with no data, as it already does for an
   id in two projects. A caller polling bare may read that as finished.
-- Between the two folder reads, one whole replacement would have to finish and
-  another start to be missed. Not guarded.
+- To be missed, two whole changes of a task would have to fall between the reads.
+  Not guarded.
 - Rollback: revert the commit. No data or file format changes.
 
 ## Size and trial
