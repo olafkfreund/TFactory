@@ -65,14 +65,30 @@ class NoBaseCloneError(RerunRefusedError):
 class NoSourceRevisionError(RerunRefusedError):
     """The criteria name a test file, but no source revision is recorded."""
 
-    def __init__(self) -> None:
-        super().__init__(_NO_SOURCE_REVISION)
 
+def _revision_refusal(spec_dir: Path, *, fix: bool = False) -> str | None:
+    """Why the planner would refuse this task's source suite, or ``None``.
 
-_NO_SOURCE_REVISION = (
-    "this task has no recorded source revision, which its acceptance criteria "
-    "need; create a new task from the same spec"
-)
+    The planner makes the same check, but only after a paid model call (#1849).
+    With ``fix`` an existing record is enough: the fix supplies its revision.
+    """
+    from agents import source_suite  # noqa: PLC0415
+
+    try:
+        needed = bool(source_suite.required_suites(spec_dir))
+    except (OSError, ValueError):
+        return "this task's acceptance criteria cannot be read; create a new task"
+    if not needed:
+        return None
+    try:
+        if not (fix and not source_identity.load(spec_dir).get("identity_missing")):
+            source_suite.pinned_revision(spec_dir)
+    except ValueError:
+        return (
+            "this task has no recorded source revision, which its acceptance "
+            "criteria need; create a new task from the same spec"
+        )
+    return None
 
 
 def _no_base_clone(project_id: str) -> str:
@@ -119,15 +135,8 @@ def _rerun_sut_dir(spec_dir: Path, project_id: str, root: Path | None = None) ->
     Falls back to the shared clone when the worktree is absent (target-mode
     ingest, or a worktree GC'd / lost to a pod roll) — no worse than before #742.
     """
-    from agents import source_suite  # noqa: PLC0415
-
-    # The planner makes the same check, but only after a paid model call (#1849).
-    if source_suite.required_suites(spec_dir):
-        try:
-            source_suite.pinned_revision(spec_dir)
-        except ValueError as exc:
-            raise NoSourceRevisionError from exc
-
+    if reason := _revision_refusal(spec_dir):
+        raise NoSourceRevisionError(reason)
     worktree = spec_dir / ".worktree"
     if worktree.is_dir():
         return worktree
@@ -190,13 +199,15 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     """
     from agents.handback.send import _tested_sha  # noqa: PLC0415
 
+    if reason := _revision_refusal(spec_dir, fix=True):
+        return reason
+
     worktree = spec_dir / ".worktree"
     old = (_git_head(worktree) if worktree.is_dir() else "") or _tested_sha(spec_dir)
     base_clone = _project_root(project_id, root)
     if base_clone is None:
         return _no_base_clone(project_id)
 
-    from agents import source_suite  # noqa: PLC0415
     from agents.tools_pkg.tools.task_control import (  # noqa: PLC0415
         _add_spec_worktree,
     )
@@ -206,11 +217,6 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
         source_identity.read_for_update(spec_dir)
     except source_identity.IdentityMismatchError as exc:
         return exc.detail
-    # No record: update() cannot store the fix's revision, so the rerun is lost.
-    if source_identity.load(spec_dir).get(
-        "identity_missing"
-    ) and source_suite.required_suites(spec_dir):
-        return _NO_SOURCE_REVISION
 
     warning, _ = _add_spec_worktree(
         base_clone,

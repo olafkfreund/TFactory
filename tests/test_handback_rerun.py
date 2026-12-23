@@ -147,7 +147,10 @@ def test_rerun_without_a_source_revision_is_refused_before_the_planner(
     refused: bool,
 ) -> None:
     # The planner found this out only after a paid model call (#1849).
-    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    planned: list[object] = []
+    monkeypatch.setattr(
+        "agents.planner.schedule_planner", lambda **kw: planned.append(kw)
+    )
     _register(tmp_path)
     sd = _seed(tmp_path)
     (sd / "context").mkdir()
@@ -160,8 +163,10 @@ def test_rerun_without_a_source_revision_is_refused_before_the_planner(
         with pytest.raises(NoSourceRevisionError, match="create a new task"):
             rerun_pipeline("proj", "001-x", root=tmp_path)
         assert (sd / "status.json").read_bytes() == before
+        assert planned == []
     else:
         assert rerun_pipeline("proj", "001-x", root=tmp_path)["rerun_count"] == 1
+        assert len(planned) == 1
 
 
 def _git_env() -> dict[str, str]:
@@ -306,6 +311,23 @@ def test_advance_to_fix_without_a_record_changes_nothing(tmp_path: Path) -> None
     assert "create a new task" in reason
     assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
     assert [f.read_bytes() for f in files] == before
+
+
+def test_unreadable_criteria_are_refused_before_anything_changes(
+    tmp_path: Path,
+) -> None:
+    sd, _, sha_a, sha_b = _seed_fix_repo(tmp_path)
+    (sd / "context" / "aifactory_spec.md").write_bytes(b"\xff\xfe")
+    before = (sd / "status.json").read_bytes()
+
+    reason = advance_to_fix(sd, "proj", sha_b, "aifactory/1767", root=tmp_path)
+    with pytest.raises(NoSourceRevisionError, match="cannot be read"):
+        rerun_pipeline("proj", "001-x", root=tmp_path)
+
+    assert reason is not None
+    assert "cannot be read" in reason
+    assert _git(sd / ".worktree", "rev-parse", "HEAD").stdout.strip() == sha_a
+    assert (sd / "status.json").read_bytes() == before
 
 
 def test_advance_to_fix_supplies_a_missing_revision(

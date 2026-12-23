@@ -98,6 +98,8 @@ Revert the commit. There is no stored data and no migration.
 - Step 1: the MCP and portal tests are in `tests/test_tfactory_mcp_tools.py` and
   `apps/web-server/tests/test_tfactory_tasks_scope.py`, next to the existing rerun
   tests, instead of `tests/test_mcp_task_control.py`. Both files are not in `files:`.
+- Step 1: criteria that cannot be read are refused too, with their own reason
+  (codex-diff r1 F1).
 
 ## Evidence
 
@@ -112,3 +114,7 @@ Revert the commit. There is no stored data and no migration.
 - codex r1 F1 the webhook moves the checkout and writes the status before the refusal => fixed (plan/2026-12-23-1849-rerun-source-revision.md)
 - codex r1 F2 a well-formed revision on the wrong checkout still pays for the planner => fixed (plan/2026-12-23-1849-rerun-source-revision.md)
 - codex r1 F3 only the portal's error answer was tested => fixed (plan/2026-12-23-1849-rerun-source-revision.md)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 unreadable criteria gave a 500 after a fix had moved the checkout => fixed (apps/backend/agents/handback/rerun.py)
+- codex-diff r1 F2 a git command ran before the refusal => fixed (apps/backend/agents/handback/rerun.py)
+- codex-diff r1 F3 no test proved that the planner is not scheduled => fixed (tests/test_handback_rerun.py)
