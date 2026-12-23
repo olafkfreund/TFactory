@@ -295,7 +295,7 @@ async def aifactory_complete(
 
 def _require_task(spec_dir: Path) -> None:
     """404 when a delete finished while this request waited for the lock."""
-    if not spec_dir.is_dir():
+    if not (spec_dir / "status.json").is_file():
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND, detail="task not found"
         )

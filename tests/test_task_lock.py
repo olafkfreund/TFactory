@@ -633,6 +633,72 @@ def test_new_creation_is_refused_while_cleanup_is_pending(
     assert _marker(tmp_path).read_bytes() == marker
 
 
+# The old attempt's Git state: registration, HEAD and index.
+
+
+def _at_pruned(patch: pytest.MonkeyPatch, root: Path) -> None:
+    _die_after(subprocess, "run", lambda args, *_: "prune" in args)(patch, root)
+
+
+def _at_added(patch: pytest.MonkeyPatch, root: Path) -> None:
+    _die_after(subprocess, "run", lambda args, *_: "add" in args)(patch, root)
+
+
+def _git_state(spec_dir: Path) -> tuple[str, str, str]:
+    tree = spec_dir / ".worktree"
+    return (
+        _git(tree, "rev-parse", "HEAD"),
+        _git(tree, "diff", "--cached", "--name-only"),
+        _git(tree, "diff", "--name-only"),
+    )
+
+
+def _staged_and_unstaged(root: Path) -> tuple[str, str, str]:
+    tree = _spec_dir(root) / ".worktree"
+    (tree / "new.txt").write_text("staged\n")
+    _git(tree, "add", "new.txt")
+    (tree / "built.py").write_text("unstaged\n")
+    return _git_state(_spec_dir(root))
+
+
+@pytest.mark.parametrize(
+    "point", [_at_moved, _at_pruned, _at_added, _at_recorded, _at_status_published]
+)
+@pytest.mark.parametrize("second", [None, _at_aside_back])
+def test_git_state_survives_a_kill(
+    tmp_path: Path, point: Hook, second: Hook | None
+) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    state = _staged_and_unstaged(tmp_path)
+    assert state[1:] == ("new.txt", "built.py")
+    base = Path(kw["project_root"])
+    _kill_at(tmp_path, point, lambda: _ingest(tmp_path, **kw))
+    _git(base, "worktree", "prune")  # another task's ingest, same base clone
+    if second:
+        _kill_at(tmp_path, second, lambda: _ingest(tmp_path, **kw))
+        _git(base, "worktree", "prune")
+
+    _refused_retry(tmp_path, kw)
+
+    assert _git_state(_spec_dir(tmp_path)) == state
+    # The registration does not block the next attempt's checkout.
+    _ingest(tmp_path, **kw)
+    assert _git(_spec_dir(tmp_path) / ".worktree", "status", "--porcelain") == ""
+    _git(base, "worktree", "prune")
+    assert _git(base, "worktree", "list").count("specs/spec1/.worktree") == 1
+
+
+def test_a_stray_staging_path_does_not_block_an_intact_tree(tmp_path: Path) -> None:
+    kw, _ = _stopped_git(tmp_path)
+    old_work = _work(_spec_dir(tmp_path))
+    (_spec_dir(tmp_path) / ".worktree.next").symlink_to(tmp_path / "origin")
+    _kill_at(tmp_path, _at_moved, lambda: _ingest(tmp_path, **kw))
+    _refused_retry(tmp_path, kw)
+    assert _work(_spec_dir(tmp_path)) == old_work
+    assert not _marker(tmp_path).exists()
+    assert (tmp_path / "origin" / "built.py").exists()
+
+
 # --- step 4: the writers that are not creators --------------------------------
 
 

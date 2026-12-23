@@ -197,7 +197,7 @@ def old_attempt(spec_dir: Path) -> Path | None:
     return spec_dir if spec_dir.exists() else None
 
 
-def undo(spec_dir: Path) -> bool:
+def undo(spec_dir: Path, before_restore: Callable[[Path], None] | None = None) -> bool:
     """Put folder and identity record back as before an unfinished creation.
 
     True when an old attempt is in place. A removal that fails raises; the
@@ -212,6 +212,8 @@ def undo(spec_dir: Path) -> bool:
         _log.warning("removing the folder of an interrupted creation: %s", spec_dir)
         shutil.rmtree(spec_dir)
     if moved and aside:
+        if before_restore:
+            before_restore(aside)
         aside.rename(spec_dir)
     record = source_identity.record_path(spec_dir)
     if not marker["had_record"]:

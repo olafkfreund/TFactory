@@ -1040,3 +1040,20 @@ async def test_callback_for_a_task_deleted_meanwhile_is_404(tmp_path, monkeypatc
         await _call()
     assert caught.value.status_code == 404
     assert not sd.exists()
+
+
+async def test_callback_after_a_partial_delete_is_404(tmp_path, monkeypatch):
+    sd = _seed(tmp_path)
+    real = task_lock.writer_lock
+
+    @contextlib.contextmanager
+    def late(path):
+        (sd / "status.json").unlink()
+        shutil.rmtree(sd / "findings")
+        with real(path):
+            yield
+
+    monkeypatch.setattr(task_lock, "writer_lock", late)
+    with pytest.raises(HTTPException) as caught:
+        await _call()
+    assert caught.value.status_code == 404

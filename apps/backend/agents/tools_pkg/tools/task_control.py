@@ -53,6 +53,7 @@ import subprocess
 import tempfile
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -930,6 +931,50 @@ def _restore_spec_worktree(
             )
 
 
+def _worktree_git(base_clone: Path, verb: str, tree: Path | None = None) -> None:
+    """``git worktree <verb> [tree]``, best effort: not every task has one."""
+    path = [str(tree.absolute())] if tree else []
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(  # noqa: S603 - fixed argv; the path is the spec's own
+            ["git", "-C", str(base_clone), "worktree", verb, *path],  # noqa: S607
+            check=False,
+            capture_output=True,
+            timeout=60,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        )
+
+
+def _keep_registration(base_clone: Path, spec_dir: Path) -> None:
+    """Point the registration of ``spec_dir``'s worktree at where it now is."""
+    _worktree_git(base_clone, "repair", spec_dir / ".worktree")
+    _worktree_git(base_clone, "unlock", spec_dir / ".worktree")
+
+
+def _move_attempt(base_clone: Path, source: Path, target: Path) -> None:
+    """Rename an attempt's folder without losing its worktree's HEAD and index.
+
+    A prune drops the registration of a tree that is not where it says (#1843).
+    The lock keeps a prune out until the registration has followed the folder;
+    a kill in between leaves it locked, and recovery unlocks it."""
+    _worktree_git(base_clone, "lock", source / ".worktree")
+    try:
+        source.rename(target)
+    except OSError:
+        _worktree_git(base_clone, "unlock", source / ".worktree")
+        raise
+    _keep_registration(base_clone, target)
+
+
+def _before_restore(base_clone: Path, spec_dir: Path, aside: Path) -> None:
+    """With the failed attempt's folder gone, drop its registration, so that
+    only the old one claims ``spec_dir`` when the old folder moves back."""
+    _worktree_git(base_clone, "repair", aside / ".worktree")
+    # Locked if the kill was inside ``git worktree add``.
+    _worktree_git(base_clone, "unlock", spec_dir / ".worktree")
+    _worktree_git(base_clone, "prune")
+    _worktree_git(base_clone, "lock", aside / ".worktree")
+
+
 def _worktree_has_content(tree: Path) -> bool:
     """Whether ``tree`` holds anything. Raises ``TaskBusyError`` if unjudgeable."""
     try:
@@ -995,14 +1040,16 @@ def _recover(
         if leftover := task_lock.leftover(spec_dir):
             raise task_lock.cleanup_pending(spec_dir.name, leftover)
         return
-    if old := task_lock.old_attempt(spec_dir):
-        # Refuse before moving anything: the tree, and where a checkout is staged.
-        for name in (".worktree", ".worktree.next"):
-            _worktree_has_content(old / name)
-    if task_lock.undo(spec_dir):
-        _check_out_missing_worktree(
-            spec_dir, Path(project_root).expanduser().resolve(), git_env
-        )
+    base_clone = Path(project_root).expanduser().resolve()
+    # Refuse before moving anything. Where a checkout is staged only matters
+    # when the old attempt has no tree and one will be made.
+    if (old := task_lock.old_attempt(spec_dir)) and not _worktree_has_content(
+        old / ".worktree"
+    ):
+        _worktree_has_content(old / ".worktree.next")
+    if task_lock.undo(spec_dir, partial(_before_restore, base_clone, spec_dir)):
+        _keep_registration(base_clone, spec_dir)
+        _check_out_missing_worktree(spec_dir, base_clone, git_env)
     task_lock.abandon(spec_dir)
 
 
@@ -1161,15 +1208,16 @@ def create_spec_ingest_workspace(
         old_record = aside.with_name(f"{aside.name}.identity.json")
         record_moved = False
         aside.parent.mkdir(exist_ok=True)
+    base_clone = Path(project_root).expanduser().resolve()
     task_lock.start(spec_dir, aside if replace_stopped else None)
     if replace_stopped:
         try:
-            spec_dir.rename(aside)
+            _move_attempt(base_clone, spec_dir, aside)
         except OSError as exc:
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
         if not _is_stopped(aside):
-            aside.rename(spec_dir)
+            _move_attempt(base_clone, aside, spec_dir)
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}")
 
@@ -1391,13 +1439,16 @@ def create_spec_ingest_workspace(
                         "stopped attempt %r not given back; it is in %s", spec_id, aside
                     )
                     raise
-            aside.rename(spec_dir)
+            _before_restore(base_clone, spec_dir, aside)
+            _move_attempt(base_clone, aside, spec_dir)
             _restore_spec_worktree(
                 spec_dir, Path(project_root).expanduser(), spec_id, git_env
             )
             task_lock.abandon(spec_dir)
         raise
     task_lock.finish(spec_dir)
+    if replace_stopped:
+        _worktree_git(base_clone, "prune")  # the discarded attempt's registration
 
     if checkout_failed_reason:
         from agents.workspace_status import notify_terminal  # noqa: PLC0415
