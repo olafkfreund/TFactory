@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -10,7 +11,6 @@ import sys
 import threading
 import time
 import types
-from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -453,10 +453,8 @@ def test_a_failed_write_leaves_the_status_readable(sink, spec, monkeypatch, writ
         raise OSError("disk full")
 
     monkeypatch.setattr(Path, "write_text", torn)
-    try:
+    with contextlib.suppress(OSError):  # some writers report it, some do not
         writer(spec)
-    except OSError:
-        pass
     assert _doc(spec)["spec_id"] == "s1"
 
 
