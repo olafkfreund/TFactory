@@ -48,10 +48,11 @@ early if only those three were moved.
 3. **A taken name means "already created" (O2).** With unique names, a 409 can only
    be our own Job, for example after a repeated request. Other creation errors
    keep the fallback inside the container.
-4. **The fallback runs beside the web server, not in it (O3).** It uses the runner
-   that the Jobs use (`agents/verify_pipeline.py`), which runs the evaluator and
-   the triager to their end on an event loop of its own, in a worker thread. This
-   covers every test run, and keeps the order of the stages as it is in a Job.
+4. **The fallback runs beside the web server, not in it (O3).** It starts the
+   command that the Jobs run (`python -m agents.verify_pipeline`) as a child
+   process in the same container. That covers every test run and keeps the order of
+   the stages as it is in a Job. If the child ends without a final status, the task
+   is marked as failed.
 
 Jobs started before the upgrade: their stored name and archive key are used, and
 a result without a `dispatch_id` is accepted as today.
@@ -61,6 +62,9 @@ a result without a `dispatch_id` is accepted as today.
 - Refuse a rerun while the previous Job may be alive: see above.
 - Move single calls to a thread: misses the regeneration and red-proof runs, and
   lets the triager read an unfinished verdict.
+- Run the Jobs' runner in a thread: it sets `TFACTORY_AUTO_EVALUATE` and
+  `TFACTORY_AUTO_TRIAGE` to 0 for the whole process, so every other task in the
+  server would stop between two stages.
 - Delete the finished Job before a rerun: one more cluster call that can fail, and
   the logs are gone.
 - Shorten the five minutes, or raise the liveness limit: hides the problem.
@@ -71,8 +75,11 @@ a result without a `dispatch_id` is accepted as today.
 - An old Job that still runs after a stop keeps costing until it ends, as today.
 - Evidence files uploaded next to the archive still have one key per task. A stale
   Job skips the upload when the row is not its own; a very small race remains.
-- Database connections belong to one event loop. The runner opens its own in a
-  Job; the plan must prove the same inside the container.
+- A container restart still ends a child process, as it ends the in-process run
+  today. The existing recovery at startup must recognise such a task; the plan
+  must test that.
+- The child needs the same credentials and settings as the server, and its own
+  memory. The container limit is 8 GiB.
 - Each attempt leaves its own archive in the object store. The plan must check
   that the existing clean-up covers the new keys.
 - A verification inside the container cannot be stopped from the portal. That is
