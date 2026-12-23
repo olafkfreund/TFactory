@@ -298,3 +298,12 @@ if __name__ == "__main__":
             f()
             print("ok:", n)
     print("ac_fidelity tests: passed")
+
+
+def test_red_proof_reaches_ledger_entry_only_when_stamped():
+    rp = {"label": "fails_before", "base": "failed", "candidate": "passed"}
+    verdicts = [dict(_VERDICTS[0], red_proof=rp), _VERDICTS[1]]
+    ledger = build_ac_ledger(_PLAN, verdicts)
+    by_ac = {a["ac_id"]: a for a in ledger["acceptance"]}
+    assert by_ac["AC#1"]["tests"][0]["red_proof"] == rp
+    assert "red_proof" not in by_ac["AC#2"]["tests"][0]

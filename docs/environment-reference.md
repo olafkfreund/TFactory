@@ -366,6 +366,7 @@ is a fallback (and is never forwarded to verify Jobs, to avoid silent billing).
 | `DEBUG_LOG_FILE` | unset | No | — | Path to write the debug log file. | `core/debug.py` |
 | `QUICK_MODE` | off | No | Default OFF | Use shorter/faster prompts (`true` to enable). | `prompts_pkg/prompts.py` |
 | `USE_CLAUDE_MD` | off | No | Default OFF | Load repo `CLAUDE.md` into the agent context (`true` to enable). | `core/client.py` |
+| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. No effect in a process that cannot import `factory_common` (a backend run without `apps/web-server` on its import path). | `core/client.py` |
 | `ENABLE_FANCY_UI` | `true` | No | Default ON | Enable the rich terminal UI. | `ui/capabilities.py` |
 | `NO_COLOR` | unset | No | — | Standard: disable colored output when set. | `ui/capabilities.py`, `cli/mcp_commands.py` |
 | `FORCE_COLOR` | unset | No | — | Standard: force colored output when set. | `ui/capabilities.py` |
@@ -476,6 +477,7 @@ provider config.
 | `APP_PROJECTS_BACKEND` | `json` | No | — | Project persistence backend: `json` (legacy) or `db` (org-scoped rows). | `server/config.py` |
 | `APP_BACKEND_PATH` | derived | No | — | Path to `apps/backend` (auto-detected as a sibling if unset). | `server/config.py` |
 | `PROJECT_WORKSPACE_ROOT` | derived | No | — | Root for per-project workspaces the portal manages. | `server/services/project_workspace_service.py` |
+| `APP_PROJECT_ROOTS` | unset | No | — | Comma-separated absolute directories. When set, multi-user project registration (REST and MCP) only accepts local paths that resolve under one of them; clone registrations and local mode are unaffected. Unset: any path. | `server/routes/_specpath.py` |
 | `APP_DEFAULT_SHELL` | `/bin/bash` | No | — | Shell for portal terminals. | `server/config.py` |
 | `APP_MAX_TERMINALS` | `20` | No | — | Max concurrent portal terminals. | `server/config.py` |
 | `APP_MAX_CONCURRENT_TASKS` | `5` | No | — | Max concurrent task executions. | `server/config.py` |

@@ -153,6 +153,59 @@ def test_a_different_value_is_not_the_same_value() -> None:
     assert check_criterion_literals("returns 10.00", source).ok is False
 
 
+# ── Exact at any length (#1780) ─────────────────────────────────────────
+
+_LONG = "101.00000000000000000000000001"  # 29 significant digits
+_LONG19 = "0.1234567890123456789"  # more digits than a float holds
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x = 101",
+        "x = 101.0",
+        "x = 100 + 1",  # the issue's repro; guards the #1619 folding once merged
+        f"x = {_LONG}",  # a float literal: Python reads 101.0
+    ],
+)
+def test_a_long_value_is_not_credited_by_a_nearby_one(source: str) -> None:
+    result = check_criterion_literals(f"total is {_LONG}", source)
+    assert result.missing == [_LONG]
+
+
+def test_a_long_value_is_exact_outside_python() -> None:
+    criterion = f"total is {_LONG}"
+    near = check_criterion_literals(criterion, "const x = 101;", language="go")
+    assert near.missing == [_LONG]
+    same = check_criterion_literals(criterion, f"const x = {_LONG};", language="go")
+    assert same.ok is True
+
+
+@pytest.mark.parametrize("source", [f'x = "{_LONG}"', f'x = Decimal("{_LONG}")'])
+def test_a_long_value_stated_as_a_string_or_decimal_passes(source: str) -> None:
+    assert check_criterion_literals(f"total is {_LONG}", source).ok is True
+
+
+@pytest.mark.parametrize("source", [f"x = {_LONG19}", "x = 0.12345678901234568"])
+def test_a_float_literal_counts_only_as_the_value_python_reads(source: str) -> None:
+    """The test runs on the float, so it cannot check the longer value."""
+    assert check_criterion_literals(f"v {_LONG19}", source).missing == [_LONG19]
+
+
+@pytest.mark.parametrize(
+    ("criterion", "source"),
+    [
+        ("total is 101", f"x = {_LONG}"),
+        ("returns 0.1", "x = 0.10000000000000000001"),
+        ("is 1000.5", "x = 1_000.5"),
+    ],
+)
+def test_a_literal_python_reads_as_the_value_passes(
+    criterion: str, source: str
+) -> None:
+    assert check_criterion_literals(criterion, source).ok is True
+
+
 # ── Values reached through strings still count ──────────────────────────
 
 

@@ -20,12 +20,14 @@ import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 from agents import completion_outbox as ob
+from agents import source_identity, task_lock
 from agents import verify_dispatch as vd
 from agents import verify_workspace as vw
+from agents.tools_pkg.tools.task_control import create_spec_ingest_workspace
 from tools.runners.artifact_store import ArtifactStore, StoreConfig
 
 _ENDPOINT = "http://minio.invalid:9000"
@@ -500,6 +502,7 @@ def _job_runs(
     job_id: str = "job-1",
     marker_job_id: str | None = None,
     status: str | None = '{"status": "triaged"}\n',
+    source: dict[str, Any] | None = None,
 ) -> None:
     """Simulate the verify Job: unpack, produce evidence, mark, push back."""
     workdir = tmp_path / "job-emptydir"
@@ -510,6 +513,8 @@ def _job_runs(
     else:
         _write(spec / "status.json", status)
     _write(spec / "findings" / "verdicts.json", '[{"ac": 1, "pass": true}]')
+    if source is not None:
+        _write(spec / "context" / "source.json", json.dumps(source))
     # The Job also touches the worktree and the base clone — neither may come back.
     _write(spec / ".worktree" / "test_thing.py", "JOB-EDITED\n")
     _write(spec / ".worktree" / ".git", "gitdir: /job/private/path\n")
@@ -695,6 +700,44 @@ class _Rows:
         return self.rows.get(job_id)
 
 
+@pytest.mark.parametrize("job_dispatch_id", [None, "new", "old"])
+def test_a_push_back_is_restored_only_for_the_current_attempt(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    job_dispatch_id: str | None,
+) -> None:
+    # Unset is a Job on an older image: accepted.
+    if job_dispatch_id is None:
+        monkeypatch.delenv("TFACTORY_DISPATCH_ID", raising=False)
+    else:
+        monkeypatch.setenv("TFACTORY_DISPATCH_ID", job_dispatch_id)
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    ref = dict(_worker_ref(data_root, uri), dispatch_id="new")
+    vd._record_spec_worker_ref(spec, ref)
+    _job_runs(tmp_path, uri)
+
+    restored = vw.restore_spec_from_workspace(
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        job_id="job-1",
+        uri=uri,
+        data_root=str(data_root),
+        expected_ref=ref,
+    )
+
+    refused = job_dispatch_id == "old"
+    assert restored is not refused
+    expected = "planned" if refused else "triaged"
+    assert (spec / "status.json").read_text() == f'{{"status": "{expected}"}}\n'
+    sentinel = _sentinel(data_root)
+    assert sentinel["restored"] is not refused
+    if refused:
+        assert sentinel["reason"]
+
+
 def _worker_ref(
     data_root: Path, uri: str | None, job_id: str = "job-1"
 ) -> dict[str, Any]:
@@ -803,6 +846,33 @@ _TERMINAL = {
 }
 
 
+def test_a_pending_completion_keeps_the_id_it_was_saved_with(
+    fake_s3, data_root, tmp_path, packed_completion
+):
+    spec = data_root / _SPEC_REL
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL))
+    ref = dict(_worker_ref(data_root, uri), dispatch_id="new")
+    vd._record_spec_worker_ref(spec, ref)
+    old_id = str(uuid5(NAMESPACE_URL, "/tfactory/verify-jobs/job-1"))
+    _write(
+        data_root / vd._PACKED_COMPLETIONS / _SPEC_REL / f"{old_id}.json",
+        json.dumps(
+            {
+                "job_id": "job-1",
+                "worker_ref": ref,
+                "files": 1,
+                "event": {"id": old_id},
+            }
+        ),
+    )
+
+    _sweep(data_root, _packed_rows(ref), publish=True)
+
+    assert [e.id for e in ob.pending(packed_completion)] == [old_id]
+    assert _sentinel(data_root)["restored"] is True
+
+
 def test_sweep_relays_the_archived_receipt_with_web_auth(
     fake_s3, data_root, tmp_path, packed_completion, monkeypatch
 ):
@@ -824,6 +894,8 @@ def test_sweep_relays_the_archived_receipt_with_web_auth(
     monkeypatch.setattr(vw, "_copy_spec_tree", copy_then_change_pvc)
     assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
     (entry,) = ob.pending(packed_completion)
+    # A ref without dispatch_id keeps the id it had before #1823.
+    assert entry.id == str(uuid5(NAMESPACE_URL, "/tfactory/verify-jobs/job-1"))
     assert entry.envelope["task_id"] == "spec-task-7"
     assert entry.envelope["time"] == _EVENT_TIME
     assert entry.envelope["correlation_key"] == "owner/repo#3939"
@@ -1144,3 +1216,177 @@ def test_restore_rechecks_after_fetch(
     assert (spec / "status.json").read_bytes() == original
     assert _sentinel(data_root) is None
     assert ob.pending(packed_completion) == []
+
+
+# ── #1825: the restored archive is checked against the ingest record ──────
+
+_IDENTITY = {
+    "repo_slug": "acme/widgets",
+    "branch": "feat/a",
+    "correlation_key": "acme/widgets#7",
+}
+_FORGED = {**_IDENTITY, "repo_slug": "other/repo"}
+
+
+def _ingested(data_root: Path) -> Path:
+    spec = data_root / _SPEC_REL
+    _write(spec / "context" / "source.json", json.dumps(_IDENTITY))
+    source_identity.record(spec, _IDENTITY)
+    return spec
+
+
+def _restored_status(spec: Path) -> dict[str, Any]:
+    return json.loads((spec / "status.json").read_text())
+
+
+@pytest.mark.parametrize("publish", [True, False])
+@pytest.mark.parametrize("sentinel_fails", [False, True])
+def test_a_disagreeing_archive_is_restored_as_failed(
+    fake_s3,
+    data_root,
+    tmp_path,
+    packed_completion,
+    monkeypatch,
+    publish,
+    sentinel_fails,
+):
+    spec = _ingested(data_root)
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL), source=_FORGED)
+    ref = _worker_ref(data_root, uri)
+    if sentinel_fails:
+
+        def refuse(*_a, **_k):
+            raise OSError("no sentinel")
+
+        monkeypatch.setattr(vw, "_write_sentinel", refuse)
+
+    _sweep(data_root, _packed_rows(ref), publish=publish)
+
+    status = _restored_status(spec)
+    assert status["status"] == "triager_failed"
+    assert status["phase"] == "identity_mismatch"
+    assert status["identity_error"] == "repo_slug"
+    assert status["updated_at"] == _EVENT_TIME
+    events = ob.pending(packed_completion)
+    assert all(e.envelope["outcome"] == "failure" for e in events)
+    assert len(events) == (1 if publish else 0)
+    if publish:
+        assert events[0].envelope["repo"] == "acme/widgets"
+
+
+def test_a_nonterminal_disagreeing_archive_is_still_rejected(
+    fake_s3, data_root, tmp_path, packed_completion
+):
+    spec = _ingested(data_root)
+    _write(spec / "findings" / "live.json", "live")
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status='{"status": "evaluating"}', source=_FORGED)
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 0
+
+    assert _sentinel(data_root)["restored"] is False
+    assert _restored_status(spec) == {"status": "planned"}
+    assert (spec / "findings" / "live.json").read_text() == "live"
+    assert ob.pending(packed_completion) == []
+
+
+def test_a_restore_that_lost_ownership_changes_no_status(fake_s3, data_root, tmp_path):
+    spec = _ingested(data_root)
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL), source=_FORGED)
+    ref = _worker_ref(data_root, uri)
+    vd._record_spec_worker_ref(spec, {**ref, "job_id": "a-newer-job"})
+
+    assert (
+        vw.restore_spec_from_workspace(
+            expected_ref=ref,
+            spec_dir=spec,
+            project_dir=spec / ".worktree",
+            job_id="job-1",
+            uri=uri,
+            data_root=str(data_root),
+        )
+        is None
+    )
+    assert _restored_status(spec) == {"status": "planned"}
+
+
+@pytest.mark.parametrize(
+    ("superseded", "outcome"), [(True, "success"), (False, "failure")]
+)
+def test_a_packed_completion_takes_identity_from_the_canonical_record(
+    fake_s3, data_root, tmp_path, packed_completion, superseded, outcome
+):
+    spec = _ingested(data_root)
+    uri = _pack(data_root)
+    # The archive holds the branch from before an advance, or a forged one.
+    if superseded:
+        source_identity.update(spec, {"branch": "feat/b"})
+    archived = _IDENTITY if superseded else {**_IDENTITY, "branch": "forged"}
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL), source=archived)
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
+
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == outcome
+    assert entry.envelope["repo"] == "acme/widgets"
+    assert entry.envelope["branch"] == ("feat/b" if superseded else "feat/a")
+
+
+# ── #1843: a restore and a replacing ingest never share the folder ───────
+
+
+def test_no_ingest_can_replace_the_task_during_a_restore(
+    fake_s3, data_root, tmp_path, monkeypatch
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri)
+    spec = data_root / _SPEC_REL
+    real = vw._refuse_archived_identity
+    refused = []
+
+    def reingest_then_check(*args: Any) -> None:
+        # Runs right after current() said the folder is still this attempt's.
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            create_spec_ingest_workspace(
+                project_id=spec.parent.parent.name,
+                spec_id=spec.name,
+                spec_text="# S\n\n## Acceptance Criteria\n- it works\n",
+                project_root=str(tmp_path),
+                root=data_root,
+                schedule=False,
+            )
+        refused.append(True)
+        real(*args)
+
+    monkeypatch.setattr(vw, "_refuse_archived_identity", reingest_then_check)
+
+    assert _restore(data_root, uri) is True
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("fetch_fails", [False, True])
+def test_a_locked_task_leaves_the_restore_for_the_next_tick(
+    fake_s3, data_root, tmp_path, monkeypatch, fetch_fails
+):
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri)
+    spec = data_root / _SPEC_REL
+    _worker_ref(data_root, uri)
+    before = (spec / "status.json").read_bytes()
+    if fetch_fails:
+
+        def boom(**_kw: Any) -> None:
+            raise OSError("no archive")
+
+        monkeypatch.setattr(fake_s3, "get_object", boom)
+
+    with task_lock.task_lock(spec):
+        assert _restore(data_root, uri) is None
+
+    assert _sentinel(data_root) is None
+    assert not (spec / vw._RESTORE_ATTEMPTS).exists()
+    assert (spec / "status.json").read_bytes() == before

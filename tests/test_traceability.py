@@ -199,3 +199,24 @@ async def test_traceability_persists_onto_durable_result(session):
     by = {r["ac_id"]: r for r in persisted}
     assert by["AC#1"]["status"] == "passed"
     assert by["AC#4"]["status"] == "not_run" and by["AC#4"]["tests"] == []
+
+
+def test_red_proof_lands_on_the_row_only_when_stamped():
+    rp = {
+        "label": "passes_on_nothing",
+        "base": "passed",
+        "candidate": "passed",
+        "reason": None,
+    }
+    verdicts = [dict(_VERDICTS[0], red_proof=rp), *_VERDICTS[1:]]
+    rows = {
+        r["ac_id"]: r
+        for r in build_traceability(build_ac_ledger(_PLAN, verdicts), _BLOCK)
+    }
+    proofs = rows["AC#1"]["red_proof"]
+    assert (
+        proofs[0]["label"] == "passes_on_nothing"
+        and proofs[0]["test"] in rows["AC#1"]["tests"]
+    )
+    assert "reason" not in proofs[0]
+    assert all("red_proof" not in r for k, r in rows.items() if k != "AC#1")

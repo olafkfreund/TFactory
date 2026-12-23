@@ -70,7 +70,8 @@ or your user-level one.
 ## What the skill does (one-line summary)
 
 1. Resolves the current AIFactory project on disk and looks it up (or
-   creates it) via `mcp__tfactory__project_create`.
+   creates it) via `mcp__tfactory__project_create`. A new project's `id` must
+   be the AIFactory project id (a UUID); put a readable label in `name`.
 2. Calls `mcp__tfactory__task_create_and_run` with the project_id,
    branch, base_ref, and root_path. The backend's
    `task_control.task_create_and_run` then:

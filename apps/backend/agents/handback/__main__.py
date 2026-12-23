@@ -18,6 +18,8 @@ import json
 import sys
 from pathlib import Path
 
+from agents import source_identity
+
 from .request import build_correction_request
 from .send import send_correction
 from .trigger import _load_json
@@ -39,6 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     findings = spec / "findings"
     verdicts = _load_json(findings / "verdicts.json")
     source = _load_json(spec / "context" / "source.json")
+    if source:
+        source = source_identity.load(spec)
     if not verdicts or not source:
         print(
             f"error: missing verdicts.json or source.json under {spec}", file=sys.stderr

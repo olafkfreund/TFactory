@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from agents import source_identity
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -125,7 +126,7 @@ def env(tmp_path, monkeypatch):
 
     calls: list[str] = []
 
-    async def _stop_task(task_id: str):
+    async def _stop_task(task_id: str, request: object = None):
         calls.append(task_id)
         return {"stopped": task_id}
 
@@ -411,7 +412,44 @@ def test_registration_requires_member_on_rest_and_stdio(env, tmp_path):
     assert not (tmp_path / "new").exists()
 
 
+def test_stdio_registration_enforces_allowed_project_roots(env, tmp_path):
+    env.set_key("member-a", scopes={"project:write"})
+    (tmp_path / "roots").mkdir()
+    env.monkeypatch.setenv("APP_PROJECT_ROOTS", str(tmp_path / "roots"))
+    env.monkeypatch.setattr("server.routes.projects.save_projects", lambda data: None)
+
+    def post(path):
+        return env.client.post(
+            "/api/mcp-stdio/projects",
+            json={"path": str(path)},
+            headers={"Authorization": "Bearer acw_member"},
+        )
+
+    assert post(tmp_path / "outside").status_code == 403
+    assert not (tmp_path / "outside").exists()
+    # The canonical path is registered: ``ghost`` must not be created by mkdir.
+    assert post(tmp_path / "ghost" / ".." / "roots" / "ok").status_code == 201
+    assert (tmp_path / "roots" / "ok").is_dir()
+    assert not (tmp_path / "ghost").exists()
+
+
 def test_registration_hides_foreign_checkout_and_nested_path(env, tmp_path):
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    env.registered["pB"]["path"] = str(foreign)
+    env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
+    for target in (foreign, foreign / "nested"):
+        response = env.client.post("/api/projects", json={"path": str(target)})
+        assert (response.status_code, response.json()["detail"]) == (
+            404,
+            "Project not found",
+        )
+    assert not (foreign / "nested").exists()
+
+
+def test_registration_hides_foreign_checkout_inside_allowed_roots(env, tmp_path):
+    # A passing APP_PROJECT_ROOTS check must not replace the 404 hiding (#1652).
+    env.monkeypatch.setenv("APP_PROJECT_ROOTS", str(tmp_path))
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     env.registered["pB"]["path"] = str(foreign)
@@ -730,6 +768,7 @@ def test_pr_attachment_checks_stored_repository_without_slug(
     source = tmp_path / "workspaces" / "p1" / "specs" / "s1" / "context" / "source.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"repo_slug":"b/hidden"}')
+    source_identity.record(source.parent.parent, {"repo_slug": "b/hidden"})
     env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
     response = env.client.post("/api/specs/p1/s1/pr", json={"pr_number": 1})
     assert (response.status_code, response.json()) == (

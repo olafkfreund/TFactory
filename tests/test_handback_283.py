@@ -11,8 +11,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from agents.handback import build_correction_request
 from agents.handback.send import send_correction
+
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
 
 SOURCE = {
     "aifactory": {

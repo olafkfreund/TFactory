@@ -31,6 +31,9 @@ from tools.git_writer import GitWriteResult
 _ACCEPTED = 5
 
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
+
 @pytest.fixture(autouse=True)
 def _no_chains(monkeypatch: pytest.MonkeyPatch) -> None:
     for env in ("PLAN", "GENERATE", "EVALUATE", "TRIAGE"):

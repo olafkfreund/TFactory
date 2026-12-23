@@ -16,6 +16,8 @@ from agents.triager import (
 from tools import git_writer
 from tools.git_writer import GitWriteRequest, GitWriteResult
 
+pytestmark = pytest.mark.usefixtures("trust_identity_file")
+
 
 def _verdict(index: int, label: str = "accept") -> dict:
     return {

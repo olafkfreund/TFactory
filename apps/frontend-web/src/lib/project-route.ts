@@ -23,20 +23,36 @@ export function slugify(name: string, fallback: string): string {
 const RESERVATIONS = 'tfactory-project-slug-reservations';
 type Reservations = Record<string, string | null>;
 
+// No prototype: a slug such as "constructor" must not look reserved.
 function reservations(): Reservations {
-  try { return JSON.parse(localStorage.getItem(RESERVATIONS) || '{}') as Reservations; }
-  catch { return {}; }
+  const empty = Object.create(null) as Reservations;
+  try { return Object.assign(empty, JSON.parse(localStorage.getItem(RESERVATIONS) || '{}')) as Reservations; }
+  catch { return empty; }
 }
 
 const baseSlug = (project: Project) => (project.slug || slugify(project.name, project.id)).toLowerCase();
 
+// A reference shaped like a project id only ever names that id (#1660).
+const ID_SHAPED = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// An old name of the project, kept by a rename.
+const hasAlias = (project: Project, slug: string) =>
+  (project.aliases ?? []).some((alias) => slugify(alias, '') === slug);
+
 export function projectsForBareSlug(projects: Project[], ref: string): Project[] {
-  return projects.filter((project) => baseSlug(project) === ref.toLowerCase());
+  const slug = ref.toLowerCase();
+  return projects.filter((project) => baseSlug(project) === slug || hasAlias(project, slug));
 }
 
 export function isBareSlugChooser(projects: Project[], ref: string): boolean {
-  const group = projectsForBareSlug(projects, ref);
-  return group.length > 1 || (group.length > 0 && reservations()[ref.toLowerCase()] === null);
+  const slug = ref.toLowerCase();
+  if (ID_SHAPED.test(slug)) return false;
+  if (projects.filter((project) => baseSlug(project) === slug).length > 1) return true;
+  const owner = reservations()[slug];
+  // An issued link stays with its project; an old name never overrides it.
+  if (typeof owner === 'string') return false;
+  const count = projectsForBareSlug(projects, slug).length;
+  return count > 1 || (count > 0 && owner === null);
 }
 
 export function projectSlugs(projects: Project[]): Map<string, string> {
@@ -48,16 +64,20 @@ export function projectSlugs(projects: Project[]): Map<string, string> {
     groups.set(base, [...(groups.get(base) || []), project]);
   }
   const used = new Set(projects.map((project) => project.id.toLowerCase()));
+  const oldNameOfAnother = (slug: string, id: string) =>
+    projects.some((other) => other.id !== id && hasAlias(other, slug));
   for (const [base, group] of groups) {
     if (group.length > 1) history[base] = null;
-    else if (!(base in history)) history[base] = group[0].id;
+    // A contested slug is not reserved just because the list was loaded.
+    else if (!(base in history)) history[base] = oldNameOfAnother(base, group[0].id) ? null : group[0].id;
   }
   for (const project of [...projects].sort((a, b) => a.id.localeCompare(b.id))) {
     const base = baseSlug(project);
     const withId = `${base}-${project.id.toLowerCase()}`;
     let slug = groups.get(base)?.length === 1 && history[base] === project.id && !used.has(base)
-      ? base : withId;
-    for (let n = 2; used.has(slug) || (slug in history && history[slug] !== project.id); n++) slug = `${withId}-${n}`;
+      && !ID_SHAPED.test(base) ? base : withId;
+    for (let n = 2; used.has(slug) || oldNameOfAnother(slug, project.id)
+      || (slug in history && history[slug] !== project.id); n++) slug = `${withId}-${n}`;
     used.add(slug);
     slugs.set(project.id, slug);
     if (!(slug in history)) history[slug] = project.id;
@@ -73,10 +93,15 @@ export function findProjectByRef(projects: Project[], ref: string): Project | un
   const normalized = ref.toLowerCase();
   const byId = projects.find((project) => project.id.toLowerCase() === normalized);
   if (byId) return byId;
-  if (isBareSlugChooser(projects, normalized)) return undefined;
+  if (ID_SHAPED.test(normalized)) return undefined;
   const slugs = projectSlugs(projects);
-  return projects.find((project) => slugs.get(project.id)?.toLowerCase() === normalized)
-    ?? projects.find((project) => reservations()[normalized] === project.id);
+  if (isBareSlugChooser(projects, normalized)) return undefined;
+  const current = projects.find((project) => slugs.get(project.id)?.toLowerCase() === normalized);
+  if (current) return current;
+  const owner = reservations()[normalized];
+  if (owner) return projects.find((project) => project.id === owner);
+  const renamed = projects.filter((project) => hasAlias(project, normalized));
+  return renamed.length === 1 ? renamed[0] : undefined;
 }
 
 export function parseRoute(pathname: string): AppRoute {

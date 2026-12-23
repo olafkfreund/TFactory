@@ -47,6 +47,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from agents import source_identity
 from agents.liveness_sweep import default_workspace_root
 from agents.source_suite import (
     generated_path_conflicts,
@@ -1411,7 +1412,7 @@ def _maybe_scaffold_auth(spec_dir: Path, pending: list) -> None:
         pass
 
 
-async def run_gen_functional(
+async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -1445,6 +1446,9 @@ async def run_gen_functional(
     from agents.services_gate import (  # noqa: PLC0415 - lazy by design
         halt_if_services_declared,
     )
+
+    if source_identity.halt(spec_dir, "gen_functional"):
+        return False
 
     if halt_if_services_declared(spec_dir, project_dir):
         return True

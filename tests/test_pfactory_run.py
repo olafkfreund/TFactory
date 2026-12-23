@@ -8,9 +8,12 @@ the injectable schedule seam — all without an LLM/Docker (schedule is mocked).
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
+from agents import source_identity, task_lock
 from integrations.pfactory import (
     Citation,
     PFactoryOracle,
@@ -19,6 +22,9 @@ from integrations.pfactory import (
     run_target,
     spec_markdown_from_oracle,
 )
+from integrations.pfactory.run import prepare_workspace
+
+from tests.test_task_lock import _kill_at
 
 
 def _oracle(plan_id="001-orders", priority="p1") -> PFactoryOracle:
@@ -86,6 +92,8 @@ def test_run_target_seeds_workspace_tied_to_plan_id(tmp_path: Path) -> None:
     assert source["issue_number"] == 412  # spine correlation key for report-back
     assert source["pfactory"] is True
     assert source["horizon"] == "next" and source["repo"] == "acme/orders"
+    recorded = source_identity.load(handle.spec_dir)  # #1825
+    assert recorded["repo"] == "acme/orders" and recorded["branch"] == "feat/auth"
 
     status = json.loads((handle.spec_dir / "status.json").read_text())
     assert status["status"] == "pending" and status["spec_id"] == "001-orders"
@@ -193,3 +201,66 @@ def test_pickup_and_run_non_target_returns_none(tmp_path: Path) -> None:
     )
     assert handle is None
     assert calls == []  # nothing scheduled
+
+
+# ─── one writer per task folder (#1843) ─────────────────────────────────
+
+
+def _seed(tmp_path: Path, project_dir: Path | None = None) -> Path:
+    return prepare_workspace(
+        {"issue_number": 412},
+        _oracle(),
+        project_id="acme",
+        workspace_root=tmp_path / "ws",
+        project_dir=project_dir,
+    )
+
+
+def _contents(spec_dir: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(spec_dir)): p.read_bytes()
+        for p in spec_dir.rglob("*")
+        if p.is_file()
+    }
+
+
+def test_pickup_is_refused_while_the_task_is_locked(tmp_path: Path) -> None:
+    spec_dir = _seed(tmp_path)
+    before = _contents(spec_dir)
+    with task_lock.task_lock(spec_dir):
+        with pytest.raises(task_lock.TaskBusyError, match="being created or changed"):
+            _seed(tmp_path)
+    assert _contents(spec_dir) == before
+
+
+def test_pickup_is_refused_over_an_interrupted_ingest(tmp_path: Path) -> None:
+    spec_dir = _seed(tmp_path)
+    before = _contents(spec_dir)
+    task_lock.start(spec_dir)
+    with pytest.raises(task_lock.TaskBusyError, match="was interrupted"):
+        _seed(tmp_path)
+    assert _contents(spec_dir) == before
+
+
+def _repo(path: Path, origin: str) -> Path:
+    path.mkdir()
+    for args in (("init", "-q"), ("remote", "add", "origin", origin)):
+        subprocess.run(["git", "-C", str(path), *args], check=True)  # noqa: S603, S607
+    return path
+
+
+def test_killed_repickup_is_completed_by_running_it_again(tmp_path: Path) -> None:
+    spec_dir = _seed(tmp_path, _repo(tmp_path / "a", "https://github.com/acme/a"))
+    other = _repo(tmp_path / "b", "https://github.com/acme/b")
+
+    def die_before_record(patch: pytest.MonkeyPatch, _root: Path) -> None:
+        patch.setattr(source_identity, "record", lambda *_a: os._exit(9))
+
+    _kill_at(tmp_path, die_before_record, lambda: _seed(tmp_path, other))
+
+    _seed(tmp_path, other)
+
+    source_identity.check(spec_dir)
+    record = json.loads(source_identity.record_path(spec_dir).read_text())
+    assert record["values"]["origin"] == "github.com/acme/b"
+    assert json.loads((spec_dir / "status.json").read_text())["status"] == "pending"

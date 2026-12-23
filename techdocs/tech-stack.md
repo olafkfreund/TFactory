@@ -11,7 +11,7 @@
 
 ## Backend dependencies (`apps/backend/requirements.txt`)
 
-- **Agent SDK:** `claude-agent-sdk>=0.1.16` — primary LLM interface.
+- **Agent SDK:** `claude-agent-sdk>=0.2.144` — primary LLM interface.
 - **Providers:** `anthropic>=0.84.0`, `google-generativeai>=0.8.0`, plus
   OpenAI-compatible + Ollama (see [LLM providers](providers.md)).
 - **Memory:** `real_ladybug>=0.13.0` (embedded graph DB, no Docker) + `graphiti-core>=0.5.0`.

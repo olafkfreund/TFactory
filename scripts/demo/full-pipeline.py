@@ -27,6 +27,7 @@ for var in (
 ):
     os.environ[var] = "1"
 
+from agents import source_identity  # type: ignore[import-not-found]  # noqa: E402
 from agents.planner import schedule_planner
 from agents.tools_pkg.tools import task_control as TC
 from agents.triager import _completion_evidence, _status_verdict  # noqa: E402
@@ -55,9 +56,12 @@ def log(*a: object) -> None:
     print(f"[{LABEL} {time.strftime('%H:%M:%S')}]", *a, flush=True)
 
 
-async def main() -> int:
+async def main() -> int:  # noqa: PLR0912, PLR0915 - a linear demo script
     log("model:", MODEL, "| FULL pipeline")
     spec_dir = TC._spec_dir(PROJECT_ID, SPEC_ID)
+    # A demo writes no identity record, so it must not inherit one (#1825).
+    if source_identity.record_path(spec_dir).exists():
+        sys.exit(f"an identity record exists for {PROJECT_ID}/{SPEC_ID}; not running")
     if spec_dir.exists():
         shutil.rmtree(spec_dir)
     spec_dir.mkdir(parents=True, exist_ok=True)

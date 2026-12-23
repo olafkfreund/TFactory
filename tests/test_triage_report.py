@@ -686,3 +686,49 @@ def test_evidence_walks_only_candidates_in_report(tmp_path: Path) -> None:
     assert "real" not in report.evidence_urls_by_test_id  # no evidence dir
     md = render_markdown(report)
     assert "ghost" not in md
+
+
+# ── red proof + test changes (#1647) ───────────────────────────────────
+
+
+def _rp_report(label="passes_on_nothing", *, test_changes=(), reason=None):
+    c = _cand(test_id="t1")
+    rp = {"label": label, "base": "passed", "candidate": "passed"}
+    if reason:
+        rp["reason"] = reason
+    c.verdict["red_proof"] = rp
+    return build_report(
+        mode="initial",
+        generated_at="2026-05-28T00:00:00+00:00",
+        committed=[c],
+        flagged=[],
+        rejected=[],
+        collisions=[],
+        dedup_input_count=1,
+        test_changes=test_changes,
+    )
+
+
+def test_signals_line_carries_red_proof_label():
+    md = render_markdown(_rp_report())
+    assert (
+        "red_proof=passes_on_nothing (base passed, candidate passed) PROVES NOTHING"
+        in md
+    )
+    md = render_markdown(_rp_report("could_not_compare", reason="skipped"))
+    assert "red_proof=could_not_compare" in md and ": skipped" in md
+    assert "PROVES NOTHING" not in md
+
+
+def test_test_changes_section_only_when_present_and_sanitised():
+    assert "Tests changed by the correction" not in render_markdown(_rp_report())
+    assert "test_changes" not in json.loads(render_json(_rp_report()))
+    changes = [{"file": "tests/a.py", "why": "x`y\nz" + "w" * 300}]
+    report = _rp_report(test_changes=changes)
+    md = render_markdown(report)
+    section = md.split("## Tests changed by the correction")[1].split("##")[0]
+    assert "`tests/a.py` — x y z" in section and "`" not in section.replace(
+        "`tests/a.py`", ""
+    )
+    assert max(len(line) for line in section.splitlines()) < 260
+    assert json.loads(render_json(report))["test_changes"] == changes

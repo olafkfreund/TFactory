@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.14.15 - 2026-12-23
+
+Merged to `dev` since 0.14.14.
+
+### Added
+
+- Generated tests need a red proof, and a correction that weakens a test is refused. (#1784, #1647)
+- A legacy project can be renamed and keeps its old name as an alias; ambiguous project references are refused instead of guessed. (#1831, #1660)
+- A first slice of the CI-native verify lane, off by default. (#1824, #1649)
+- An organisation context pack in the agent prompt, off unless `TFACTORY_ORG_CONTEXT` is set, and an optional `APP_PROJECT_ROOTS` allowlist for project paths. (#1791, #1787, #1781, #1652)
+
+### Changed
+
+- The runtime moves to Python 3.15, and a changed base image is built in the required job. (#1801, Factory#4000)
+- The generator is asked for computed values as literals, and criterion literals are compared exactly at any length. (#1827, #1619, #1786, #1780)
+- Baked agent CLI pins: claude-code 2.1.353, gemini-cli 0.74.1, codex 0.179.0. (#1812)
+
+### Fixed
+
+- A rerun restores its own results and sends its own completion. (#1829, #1823)
+- One writer per task folder: a re-ingest during a run answers 409, and an interrupted one can be retried without losing the old attempt. (#1847, #1843, #1800, #1785)
+- A handback fetches the fix commit with the right credentials, rebuilds a missing worktree and keeps the old one when it fails. (#1806, #1797, #1803, #1798, #1799, #1795, #1792, #1788)
+- Worktree clean-up no longer blocks on files, links or partly deleted trees. (#1796, #1793, #1805, #1802, #1807, #1804, #1809, #1808)
+- Private GitHub repositories are cloned with the pod's token, which is sent only to github.com. (#1779, #1777, #1782, #1778)
+- Raw HTML in Markdown no longer crashes the page. (#1833, #1832)
+
+### Security
+
+- Only the repository identity recorded at ingest is trusted, and stored Git credentials are used only for https clone URLs. (#1836, #1825, #1815, #1810)
+- The credential policy for verify Jobs also covers the agent environment. (#1830, #1826)
+- Redaction and repository targeting re-vendored from the hub; dependency alerts cleared. (#1834, #1840, #1821, #1838)
+
 ## 0.14.14 - 2026-12-11
 
 ### Added
@@ -81,6 +113,18 @@ Merged to `dev` since 0.14.8.
 - Verify Job names end in a 12-hex hash of the full job id, and the verify reaper leaves a row alone when the Job under its name belongs to another job id. (Factory#3922, #1699)
 
 ## Unreleased
+
+### Security
+
+- A task's repository identity (provider, repository, branch, commit, callback address) is now recorded at ingest, outside the workspace, and only that record is trusted. A `context/source.json` that holds a value never recorded fails the stage (`identity_mismatch`). Until ingested again, tasks created before this release and tasks in flight at deploy still run and report, but TFactory no longer pushes their tests, posts their PR comment (it is written to `findings/pr_comment_body.md`) or commit status, sends a handback or regression revert request, or runs the CI-native lane; a merge needs an explicit `target_branch`, and the completion event and task detail carry no repository, branch or commit. A push is also refused when the checkout's `origin` differs from the recorded clone URL. (#1825)
+
+### Added
+
+- Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates the sandbox (Jobs lane) credentials by policy; the same policy limits broker credentials in agent environments, which get none while the lane is on and no policy grant is known; with the flag off the triage report ignores earlier CI records (Part of #1649, #1826)
+
+### Fixed
+
+- A task is now reserved while it is created, replaced, changed or deleted: a second request for the same task is refused (409) instead of colliding with the first, and an ingest that was interrupted recovers on the next try. A task folder already left stuck by an older version still has to be removed by hand. (#1843)
 
 ## 0.14.8 — top-bar project dropdown fix (2026-11-25)
 

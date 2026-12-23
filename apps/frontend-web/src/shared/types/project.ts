@@ -6,6 +6,8 @@ export interface Project {
   id: string;
   slug?: string;
   repoLabel?: string | null;
+  /** Old names kept by a rename */
+  aliases?: string[];
   name: string;
   path: string;
   autoBuildPath: string;

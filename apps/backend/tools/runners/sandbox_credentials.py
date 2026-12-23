@@ -12,10 +12,15 @@ This keeps the default path (unit lane, egress off) completely credential-free.
 
 from __future__ import annotations
 
+import functools
 import logging
-from collections.abc import Iterable
+import os
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +29,79 @@ _CONTAINER_KUBECONFIG = "/root/.kube/config"
 
 #: Cloud providers the broker may resolve env credentials for.
 _CLOUD_PROVIDERS = ("gcp", "aws", "azure", "kubernetes")
+
+#: Per-spec-dir allowlist of credential refs set by the CI-native lane (#1649).
+#: Process memory only, never read from the workspace. No entry = unrestricted for
+#: the sandbox resolvers, not for agent environments with the lane on.
+_JOBS_LANE_POLICY: dict[str, frozenset[str]] = {}
+#: Running evaluations per spec dir; its entry outlives all of them.
+_EVALUATIONS: Counter[str] = Counter()
+#: The grants the current evaluation was itself given, emptied when it ends (#1826).
+_OWN_GRANT: ContextVar[dict[str, frozenset[str]] | None] = ContextVar(
+    "jobs_lane_own_grant", default=None
+)
+
+
+def set_jobs_lane_policy(spec_dir: Path | str, refs: Iterable[str] | None) -> None:
+    """Set (or with ``None`` remove) the allowed credential refs for a spec dir."""
+    # abspath, not resolve(): a build step can retarget spec_dir to a symlink.
+    key = os.path.abspath(spec_dir)  # noqa: PTH100
+    # Overlapping evaluations of one spec may narrow the restriction, never lift it.
+    overlap = _EVALUATIONS[key] > 1
+    new = None if refs is None else frozenset(refs)
+    own = _OWN_GRANT.get()
+    if own is not None:
+        own.pop(key, None)
+        if new is not None:
+            own[key] = new
+    if new is not None:
+        _JOBS_LANE_POLICY[key] = (
+            new & _JOBS_LANE_POLICY.get(key, new) if overlap else new
+        )
+    elif not overlap:
+        _JOBS_LANE_POLICY.pop(key, None)
+
+
+def jobs_lane_evaluation(
+    run: Callable[..., Awaitable[bool]],
+) -> Callable[..., Awaitable[bool]]:
+    """Count an evaluation; drop its spec's entry when the last one ends."""
+
+    @functools.wraps(run)
+    async def wrapper(spec_dir: Path, *args: Any, **kwargs: Any) -> bool:
+        key = os.path.abspath(spec_dir)  # noqa: PTH100, ASYNC240 - no I/O
+        _EVALUATIONS[key] += 1
+        own: dict[str, frozenset[str]] = {}
+        token = _OWN_GRANT.set(own)
+        try:
+            return await run(spec_dir, *args, **kwargs)
+        finally:
+            own.clear()  # revokes the copies held by tasks created meanwhile
+            _OWN_GRANT.reset(token)
+            _EVALUATIONS[key] -= 1
+            if not _EVALUATIONS[key]:
+                del _EVALUATIONS[key]
+                _JOBS_LANE_POLICY.pop(key, None)
+
+    return wrapper
+
+
+def _allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
+    if spec_dir is None:
+        return None
+    return _JOBS_LANE_POLICY.get(os.path.abspath(spec_dir))  # noqa: PTH100
+
+
+def agent_allowed_refs(spec_dir: Path | str | None) -> frozenset[str] | None:
+    """The Jobs allowlist for agent environments; ``None`` = unrestricted."""
+    shared = _allowed_refs(spec_dir)
+    if os.environ.get("TFACTORY_CI_NATIVE_LANE") != "1":
+        return shared
+    # Lane on: only what this evaluation was itself granted (#1826).
+    holder = _OWN_GRANT.get()
+    if holder is None or spec_dir is None or shared is None:
+        return frozenset()
+    return holder.get(os.path.abspath(spec_dir), frozenset()) & shared  # noqa: PTH100
 
 
 @dataclass
@@ -70,6 +148,11 @@ def resolve_sandbox_credentials(
     if network in (None, "", "none"):
         return SandboxCredentials()
 
+    allowed = _allowed_refs(spec_dir)
+    if allowed is not None and not any(r.startswith("cloud:") for r in allowed):
+        logger.info("jobs lane not allowed by policy; no sandbox credentials")
+        return SandboxCredentials()
+
     try:
         from tfactory_secrets.egress import egress_enabled
 
@@ -86,6 +169,8 @@ def resolve_sandbox_credentials(
     files: dict[str, str] = {}
     try:
         for provider in _CLOUD_PROVIDERS:
+            if allowed is not None and f"cloud:{provider}" not in allowed:
+                continue
             status = broker.resolve_cloud(provider)
             if status and getattr(status, "available", False):
                 env.update(getattr(status, "env_vars", {}) or {})
@@ -152,6 +237,17 @@ def resolve_test_target_credentials(
     ``wipe()`` materialised files after the run.
     """
     specs = list(specs or [])
+    allowed = _allowed_refs(spec_dir)
+    if allowed is not None:
+        kept = [
+            sp
+            for sp in specs
+            if {sp.ref, sp.username_ref, sp.totp_ref} - {None, ""} <= allowed
+        ]
+        for sp in specs:
+            if sp not in kept:
+                logger.info("test credential %r dropped by jobs lane policy", sp.name)
+        specs = kept
     if network in (None, "", "none") or not specs:
         return SandboxCredentials()
 
@@ -236,7 +332,10 @@ def config_to_credential_specs(
 __all__ = [
     "SandboxCredentials",
     "TargetCredentialSpec",
+    "agent_allowed_refs",
     "config_to_credential_specs",
+    "jobs_lane_evaluation",
     "resolve_sandbox_credentials",
     "resolve_test_target_credentials",
+    "set_jobs_lane_policy",
 ]

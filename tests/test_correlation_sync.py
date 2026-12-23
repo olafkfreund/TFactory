@@ -81,10 +81,11 @@ def test_correlation_without_repo_is_synthetic(spec):
     assert key == f"tf-demo:{spec.name}"
 
 
-def test_handback_key_is_scoped_to_the_repo(spec):
+def test_handback_key_is_scoped_to_the_repo(spec, seal_identity):
     (spec / "context" / "source.json").write_text(
         json.dumps({"issue_number": 55, "repo_slug": "o/r", "provider": "gitlab"})
     )
+    seal_identity(spec)
     assert _correlation_key_for(spec) == "gitlab:o/r#55"
 
 
@@ -113,7 +114,9 @@ def test_handback_key_none_when_absent(spec):
 # ─── handback payload carries correlation_key end-to-end ─────────────────
 
 
-def test_handback_send_includes_correlation_key(spec):
+def test_handback_send_includes_correlation_key(spec, seal_identity):
+    (spec / "context" / "source.json").write_text(json.dumps(_SOURCE))
+    seal_identity(spec)
     _write_contract(spec, "PF-9")
     captured = {}
     res = send_correction(
@@ -232,15 +235,17 @@ def test_correlation_key_carries_a_tracker_key(spec):
     assert _correlation_key(spec, {}, source) == "o/r#PROJ-123"
 
 
-def test_handback_key_parity_int_and_decimal_string(spec):
+def test_handback_key_parity_int_and_decimal_string(spec, seal_identity):
     for issue in (55, "55"):
         (spec / "context" / "source.json").write_text(
             json.dumps({"issue_number": issue, "repo_slug": "o/r"})
         )
+        seal_identity(spec)
         assert _correlation_key_for(spec) == "o/r#55"
 
 
-def test_handback_and_completion_keys_agree_on_padded_ids(spec):
+def test_handback_and_completion_keys_agree_on_padded_ids(spec, seal_identity):
     source = {"issue_number": "007", "repo_slug": "o/r"}
     (spec / "context" / "source.json").write_text(json.dumps(source))
+    seal_identity(spec)
     assert _correlation_key_for(spec) == _correlation_key(spec, {}, source) == "o/r#7"

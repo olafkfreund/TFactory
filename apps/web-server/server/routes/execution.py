@@ -11,6 +11,7 @@ from pathlib import Path
 
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +24,8 @@ from ._specpath import safe_component
 from .project_authz import (
     require_project_role,
     require_task_access,
+    resolve_project_id,
+    resolve_task_project,
     visible_project_ids,
 )
 from .projects import load_projects
@@ -109,11 +112,24 @@ async def get_running_tasks(
 
 
 def _project_key(ref: str) -> str:
-    """The registered project id for an id-or-name reference (else ``ref``)."""
-    projects = load_projects()
-    if ref in projects:
-        return ref
-    return next((k for k, v in projects.items() if v.get("name") == ref), ref)
+    """The registered project id for an id, name or alias (else ``ref``)."""
+    return resolve_project_id(ref, load_projects()) or ref
+
+
+def _workspaces_root() -> Path:
+    root = os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory"
+    return Path(root).expanduser() / "workspaces"
+
+
+def _status_file(project_id: str, spec_id: str) -> Path:
+    """``status.json`` of a spec under an already-resolved project id."""
+    return (
+        _workspaces_root()
+        / safe_component(project_id)
+        / "specs"
+        / safe_component(spec_id)
+        / "status.json"
+    )
 
 
 def _ingest_path(task_id: str) -> Path | None:
@@ -125,12 +141,7 @@ def _ingest_path(task_id: str) -> Path | None:
     matches (an ambiguous id is never guessed). ``project:spec`` resolves the
     project by id or name.
     """
-    root = (
-        Path(
-            os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory"
-        ).expanduser()
-        / "workspaces"
-    )
+    root = _workspaces_root()
     project_id, sep, spec_id = task_id.partition(":")
     if not sep:
         spec = safe_component(task_id)
@@ -142,13 +153,7 @@ def _ingest_path(task_id: str) -> Path | None:
             if d.name in known and (p := d / "specs" / spec / "status.json").is_file()
         ]
         return hits[0] if len(hits) == 1 else None
-    path = (
-        root
-        / safe_component(_project_key(project_id))
-        / "specs"
-        / safe_component(spec_id)
-        / "status.json"
-    )
+    path = _status_file(_project_key(project_id), spec_id)
     return path if path.is_file() else None
 
 
@@ -164,7 +169,14 @@ async def _status_access(
     """
     if ":" in task_id:
         project_id, _, spec_id = task_id.partition(":")
-        task_id = f"{_project_key(project_id)}:{spec_id}"
+        # One resolution: what is authorized here is what the handler reads.
+        # "a:b:c" can be split two ways unless "a" is itself a project id.
+        if ":" in spec_id and project_id not in load_projects():
+            raise HTTPException(404, "Task not found")
+        key = _project_key(project_id)
+        task_id = f"{key}:{spec_id}"
+        request.state.ingest_task_id = task_id
+        request.state.ingest_path = _status_file(key, spec_id)
     else:
         path = _ingest_path(task_id)
         if path is None:
@@ -231,7 +243,8 @@ async def get_task_status(
         return TaskExecutionStatus(task_id=task_id, is_running=False)
     path = getattr(getattr(request, "state", None), "ingest_path", None)
     persisted = _ingest_status(task_id, path)
-    is_running = get_agent_service().is_running(task_id) or (
+    run_id = getattr(getattr(request, "state", None), "ingest_task_id", task_id)
+    is_running = get_agent_service().is_running(run_id) or (
         persisted.get("status") in ACTIVE_STATUSES
     )
     return TaskExecutionStatus(
@@ -694,12 +707,51 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     }
 
 
+def _ingest_spec_dir(project_id: str, spec_id: str) -> Path:
+    """The workspace of an ingested spec, rooted as resolve_task_project roots it."""
+    root = Path(
+        os.environ.get("TFACTORY_WORKSPACE_ROOT") or Path.home() / ".tfactory"
+    ).expanduser()
+    return (
+        root
+        / "workspaces"
+        / safe_component(project_id)
+        / "specs"
+        / safe_component(spec_id)
+    )
+
+
+async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
+    """Cancel the inline planner of the spec ``task_id`` names; see stop_planner."""
+    try:
+        from agents.planner import stop_planner  # noqa: PLC0415 - backend is lazy here
+    except ImportError:  # no planner here, as at ingest: nothing to stop
+        return None
+
+    if ":" in task_id:
+        # Safe to split by hand: require_task_access authorised this project.
+        project_id, spec_id = task_id.split(":", 1)
+    else:
+        allowed = await visible_project_ids(getattr(request.state, "user", None))
+        project_id, spec_id = resolve_task_project(task_id, allowed)
+    return await stop_planner(_ingest_spec_dir(project_id, spec_id))
+
+
 @router.post("/{task_id}/stop", dependencies=[Depends(require_task_access("member"))])
-async def stop_task(task_id: str):
-    """Stop a running task."""
+async def stop_task(task_id: str, request: Request):
+    """Stop a running task, or an ingested spec's background planner (#1785)."""
     agent_service = get_agent_service()
 
     if not agent_service.is_running(task_id):
+        stopped = await _stop_ingest_planner(task_id, request)
+        if stopped == "stopping":
+            # The planner has not unwound yet: accepted, not confirmed.
+            return JSONResponse(
+                {"success": True, "task_id": task_id, "status": "stopping"},
+                status_code=status.HTTP_202_ACCEPTED,
+            )
+        if stopped == "stopped":
+            return {"success": True, "task_id": task_id, "message": "Planner stopped"}
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task is not running",
