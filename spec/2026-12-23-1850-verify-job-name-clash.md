@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 1850
 intent: intent/2026-12-23-1850-verify-job-name-clash.md
 ---
@@ -19,64 +19,76 @@ intent: intent/2026-12-23-1850-verify-job-name-clash.md
   for the task. `_maybe_run_build` and `_maybe_run_equivalence_lane` are called
   the same way.
 - **A hidden protection.** The shared name also stops two Jobs of one task from
-  existing at once. That matters: both use the same workspace archive
-  (`.../<job id>/workspace/workspace.tar.gz`), so an old Job that is still
-  running could overwrite the new one's archive.
+  existing at once. That matters, because a Job writes by task and not by attempt:
+  the workspace archive has one key per job id (`verify_workspace.py:101`), and
+  `record_terminal` updates the row of the job id (`job_state_store.py:611`). An
+  old Job that still runs could overwrite both.
+
+## Changed after the first approval
+
+The first version refused a rerun while the previous Job was active or unclear.
+Codex showed, and the code confirms, that this is not enough: two dispatches can
+both pass the check and then write the same archive, and the refusal could mark
+the still running Job as failed. It also showed that more code than the three
+named calls runs tests on the event loop, and that the triager would start too
+early if only those three were moved.
 
 ## Design
 
-1. **One name per attempt (O1).** `dispatch_verify_job` builds the name from the
-   job id and the `dispatch_id`. `build_verify_job_manifest` uses the same name.
-   The labels and the full job id annotation stay as they are.
-   `tools/runners/job_dispatch.py`, shared with the hub, does not change.
-2. **No second live Job (O1).** Before it packs the workspace, dispatch probes the
-   Job of the previous attempt, by its stored name. If that Job is still active,
-   or the cluster gives no clear answer, the rerun ends as failed with the reason
-   "the previous verify Job is still running". It does not run inside the
-   container.
-3. **A taken name means "already created" (O2).** With unique names, a 409 from
-   the cluster can only be our own Job, for example after a repeated request. It
-   counts as created. The reconciler still compares the attempt annotation.
-   Other creation errors keep the fallback inside the container.
-4. **Verification off the event loop (O3).** `run_evaluator` runs the three calls
-   above in a worker thread. When the task is stopped meanwhile, it waits for the
-   thread to end before it reports the stop, so that old work never writes into a
-   newer attempt.
+1. **One name and one archive per attempt (O1).** The Job name and the key of the
+   workspace archive are built from the job id and the `dispatch_id`. The Job gets
+   its `dispatch_id` in the environment already, so it writes back to the archive
+   it came from. The labels, the full job id annotation and the hub-shared
+   `tools/runners/job_dispatch.py` do not change.
+2. **Only the current attempt writes the result (O1).** A Job passes its
+   `dispatch_id` when it records its result. When the row belongs to another
+   attempt, nothing is written and a warning is logged. The restore into the
+   workspace already makes this check. So a rerun is never refused, and an old
+   Job that is still running cannot harm it.
+3. **A taken name means "already created" (O2).** With unique names, a 409 can only
+   be our own Job, for example after a repeated request. Other creation errors
+   keep the fallback inside the container.
+4. **The fallback runs beside the web server, not in it (O3).** It uses the runner
+   that the Jobs use (`agents/verify_pipeline.py`), which runs the evaluator and
+   the triager to their end on an event loop of its own, in a worker thread. This
+   covers every test run, and keeps the order of the stages as it is in a Job.
 
-Jobs started before the upgrade keep working, because their stored name is used.
+Jobs started before the upgrade: their stored name and archive key are used, and
+a result without a `dispatch_id` is accepted as today.
 
 ## Alternatives rejected
 
-- Delete the finished Job before a rerun: needs one more cluster call that can
-  fail, and removes the logs people look at after a failure.
-- Shorten the five minutes: makes the clash rarer, does not remove it.
-- Never verify inside the container: a cluster problem would then fail every run.
-  That is a product decision of its own.
-- Raise the liveness limit: excluded by the intent.
+- Refuse a rerun while the previous Job may be alive: see above.
+- Move single calls to a thread: misses the regeneration and red-proof runs, and
+  lets the triager read an unfinished verdict.
+- Delete the finished Job before a rerun: one more cluster call that can fail, and
+  the logs are gone.
+- Shorten the five minutes, or raise the liveness limit: hides the problem.
+- Never verify inside the container: a product decision of its own.
 
 ## Risks
 
-- An unclear answer from the cluster now fails a rerun, where it used to run
-  inside the container. That is the safe side, and the rerun can be repeated.
-- Code in the worker thread that needs the event loop would break. The existing
-  evaluator tests and a new test through `run_evaluator` cover this.
-- During an in-container run the other requests now really run at the same time.
-  The task lock and the "already active" check guard the same task.
-
-All steps are in the `heavy` tier where they touch dispatch (1 to 3) and the
-stop behaviour (4).
+- An old Job that still runs after a stop keeps costing until it ends, as today.
+- Evidence files uploaded next to the archive still have one key per task. A stale
+  Job skips the upload when the row is not its own; a very small race remains.
+- Database connections belong to one event loop. The runner opens its own in a
+  Job; the plan must prove the same inside the container.
+- Each attempt leaves its own archive in the object store. The plan must check
+  that the existing clean-up covers the new keys.
+- A verification inside the container cannot be stopped from the portal. That is
+  so today, and it stays out of this task.
 
 ## Verification
 
-- O1: two dispatches of one task get different names, and the second Job is
-  created while the first finished one still exists; a still active or unclear
-  previous Job refuses the rerun; a stored old-style name is still followed.
-  After the release: one new task and a rerun within five minutes, which also
-  proves #1823 (about $0.25).
+- O1: two attempts of one task get different names and archive keys; the second Job
+  is created while the first still exists; an old Job that ends late changes
+  neither the row nor the archive of the new attempt; old-style names, keys and
+  results still work. After the release: one new task and a rerun within five
+  minutes, which also proves #1823 (about $0.25).
 - O2: a 409 on create counts as dispatched, and the in-container path is not called.
-- O3: while a slow fake verification runs through `run_evaluator`, the event loop
-  keeps answering; a stop during it waits for the thread. Both tests must fail on
-  the old code.
+- O3: with a slow fake verification inside the container, the server's event loop
+  keeps answering, also during regeneration, and the triager starts only after the
+  evaluator has ended. The tests must fail on the old code.
 
 ## Open questions
 
