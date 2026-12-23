@@ -386,7 +386,8 @@ def test_deleting_the_named_task_frees_the_id(
     assert answer.status_code == 204, answer.text
     assert _left_of(replaced) == []
     assert _snapshot(_dir(replaced, "other")) == before
-    assert client.delete("/api/tasks/spec1").status_code == 204  # other's, now
+    answer = client.delete("/api/tasks/spec1")  # other's, now
+    assert answer.status_code == 204
     assert not _dir(replaced, "other").exists()
 
 
@@ -398,7 +399,8 @@ def test_deleting_clears_the_marker_of_a_first_ingest(
     answer = client.delete("/api/tasks/proj:spec1")
     assert answer.status_code == 204, answer.text
     assert task_lock.read_marker(_dir(root, "proj")) is None
-    assert client.delete("/api/tasks/proj:spec1").status_code == 404
+    answer = client.delete("/api/tasks/proj:spec1")
+    assert answer.status_code == 404
 
 
 def test_deleting_is_refused_while_the_ingest_is_alive(
@@ -416,7 +418,8 @@ async def test_a_bare_delete_never_clears_the_marker(
 ) -> None:
     shutil.rmtree(_dir(replaced, "other"))  # proj is now the only holder
     before = _left_of(replaced)
-    assert client.delete("/api/tasks/spec1").status_code == 404
+    answer = client.delete("/api/tasks/spec1")
+    assert answer.status_code == 404
     with pytest.raises(HTTPException) as exc:
         await tasks.delete_task("spec1")
     assert exc.value.status_code == 404
