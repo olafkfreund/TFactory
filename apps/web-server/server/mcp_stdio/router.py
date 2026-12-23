@@ -368,7 +368,7 @@ async def proxy_ingest_spec(
 
 
 @router.get("/spec-tasks")
-async def proxy_list_spec_tasks(
+async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
     key: _ReadKey,
     db: _Db,
     project_id: str | None = Query(default=None),

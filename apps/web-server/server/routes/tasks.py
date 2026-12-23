@@ -22,6 +22,7 @@ from server.database.engine import get_db
 
 from ._specpath import safe_component, safe_spec_dir
 from .project_authz import (
+    authorized_task_ref,
     require_project_role,
     require_task_access,
     resolve_task_project,
@@ -1639,7 +1640,9 @@ async def delete_task(
         principal = getattr(request.state, "user", None)
         db_session = db if isinstance(db, AsyncSession) else None
         visible = await visible_project_ids(principal, db_session)
-        project_id, spec_id = resolve_task_project(task_id, visible)
+        project_id, spec_id = resolve_task_project(
+            authorized_task_ref(task_id, request), visible
+        )
         await require_project_role(principal, project_id, "member", db_session)
     elif ":" in task_id:
         project_id, spec_id = task_id.split(":", 1)

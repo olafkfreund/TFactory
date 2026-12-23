@@ -264,3 +264,15 @@ async def test_locate_counts_holders_without_a_row(monkeypatch, holders, expecte
     assert hit == expected
     assert (error is None) == (expected is not None)
     assert sent == [{"task_id": "same"}]
+
+
+@pytest.mark.asyncio
+async def test_a_holder_without_any_row_is_no_match(monkeypatch):
+    """#1844: the row may be hidden from this tenant, so its data is not read."""
+
+    async def api(_method, path, **_kwargs):
+        return [{"id": "p1"}] if path == "/api/projects" else {"holders": ["p1"]}
+
+    monkeypatch.setattr(task_control, "_api", api)
+    hit, error = await task_control._remote_locate({"task_id": "same"})
+    assert hit is None and "unknown task_id" in error

@@ -259,7 +259,7 @@ def _find_tasks(
         return []
     found = []
     allowed = {project["id"] for project in _visible_local_projects(root)}
-    if Path(task_id).name != task_id:  # one path component, or no task
+    if task_id in ("", "..") or Path(task_id).name != task_id:  # one component
         return []
     for project_dir in sorted(workspaces_root.iterdir()):
         if (
@@ -352,10 +352,11 @@ async def _remote_locate(
         for r in res.get("tasks", [])
         if task_id in (r.get("spec_id"), r.get("task_id"))
     }
-    # A project whose folder is being replaced has no row (#1844).
-    hits |= set(res.get("holders") or [])
     if not hits:
         return None, f"unknown task_id: {task_id!r}"
+    # A project whose folder is being replaced has no row (#1844). It makes the id
+    # ambiguous; alone it is no match, as the row may be hidden from this tenant.
+    hits |= set(res.get("holders") or [])
     if len(hits) > 1:
         ids = ", ".join(sorted(hits))
         return None, (

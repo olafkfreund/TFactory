@@ -392,6 +392,14 @@ def resolve_task_project(
     return matches[0], spec_id
 
 
+def authorized_task_ref(task_id: str, request: Request) -> str:
+    """``task_id`` with the project the access check authorized (#1844).
+
+    A second lookup of a bare id could find another project.
+    """
+    return getattr(request.state, "task_ref", None) or task_id
+
+
 async def _audit_authz_denial(
     action: str,
     user: dict[str, Any] | None,
@@ -481,6 +489,7 @@ class TaskAccessChecker:
             principal = getattr(request.state, "user", None)
             allowed = await visible_project_ids(principal, db)
             project_id = resolve_task_project(task_id, allowed)[0]
+            request.state.task_ref = f"{project_id}:{task_id}"
         return await ProjectAccessChecker(self.minimum_role)._authorize(
             project_id, request, db
         )

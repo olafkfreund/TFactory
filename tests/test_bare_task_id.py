@@ -121,6 +121,21 @@ def client() -> Iterator[TestClient]:
         yield test_client
 
 
+@pytest.fixture
+def nothing_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Names of the background work and git merges that were started."""
+    started: list[str] = []
+    for target in (
+        "agents.planner.schedule_planner",
+        "agents.planner.stop_planner",
+        "agents.handback.rerun.rerun_pipeline",
+        "server.routes.tfactory_tasks.merge_accepted_tests",
+        "subprocess.run",
+    ):
+        monkeypatch.setattr(target, lambda *_a, _t=target, **_k: started.append(_t))
+    return started
+
+
 def _snapshot(folder: Path) -> dict[str, bytes]:
     return {
         str(p.relative_to(folder)): p.read_bytes()
@@ -145,53 +160,69 @@ def _snapshot(folder: Path) -> dict[str, bytes]:
     ],
 )
 def test_a_bare_action_is_refused(
-    replaced: Path, client: TestClient, method: str, path: str
+    replaced: Path,
+    client: TestClient,
+    nothing_runs: list[str],
+    method: str,
+    path: str,
 ) -> None:
     before = _snapshot(_dir(replaced, "other"))
     answer = client.request(method, path, json={} if method == "POST" else None)
     assert answer.status_code == 409, answer.text
     assert "Specify project_id" in answer.json()["detail"]
+    assert nothing_runs == []
     assert _snapshot(_dir(replaced, "other")) == before
 
 
-def test_the_local_mcp_asks_for_the_project(replaced: Path) -> None:
-    hit, error = task_control._locate_local({"task_id": "spec1"})
-    assert hit is None
-    assert "pass project_id" in (error or "")
+async def test_the_local_mcp_rerun_asks_for_the_project(
+    replaced: Path, nothing_runs: list[str]
+) -> None:
+    before = _snapshot(_dir(replaced, "other"))
+    tools = {t.name: t.handler for t in task_control.create_task_control_tools()}
+    answer = await tools["task_rerun"]({"task_id": "spec1"})
+    assert "pass project_id" in str(answer)
+    assert nothing_runs == []
+    assert _snapshot(_dir(replaced, "other")) == before
 
 
 async def test_a_direct_delete_is_refused(replaced: Path) -> None:
-    request: Any = SimpleNamespace(state=SimpleNamespace(user=None))
     with pytest.raises(HTTPException) as exc:
-        await tasks.delete_task("spec1", request, None)
+        await tasks.delete_task("spec1")  # no request: its own lookup
     assert exc.value.status_code == 409
     assert _dir(replaced, "other").is_dir()
 
 
-async def test_stop_checks_the_role_on_the_project_it_acts_on(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("method", "path"), [("DELETE", ""), ("POST", "/stop")], ids=["delete", "stop"]
+)
+def test_one_request_acts_on_the_project_that_was_authorized(
+    root: Path,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
 ) -> None:
-    """The holder changed after the access check, to a project one may only view."""
-    asked, stopped = [], []
+    """proj is the only holder when access is checked; then only other is."""
+    kept = _dir(root, "other").rename(root / "kept")
+    stopped = []
+    authorize = project_authz.ProjectAccessChecker._authorize
 
-    async def role(_user: object, project: str, minimum: str) -> None:
-        asked.append((project, minimum))
-        raise HTTPException(403, "no")
+    async def authorize_then_change(self: Any, *args: Any) -> Any:
+        access = await authorize(self, *args)
+        _dir(root, "proj").rename(root / "gone")
+        kept.rename(_dir(root, "other"))
+        return access
 
-    async def stop(spec_dir: Path) -> str:
+    async def stop(spec_dir: Path) -> None:
         stopped.append(spec_dir)
-        return "stopped"
 
-    async def visible(*_a: object) -> set[str]:
-        return {"proj"}
-
-    monkeypatch.setattr(execution, "visible_project_ids", visible)
-    monkeypatch.setattr(execution, "require_project_role", role)
+    monkeypatch.setattr(
+        project_authz.ProjectAccessChecker, "_authorize", authorize_then_change
+    )
     monkeypatch.setattr("agents.planner.stop_planner", stop)
-    request: Any = SimpleNamespace(state=SimpleNamespace(user={"id": "u"}))
-    with pytest.raises(HTTPException) as exc:
-        await execution.stop_task("spec1", request)
-    assert (exc.value.status_code, asked, stopped) == (403, [("proj", "member")], [])
+    assert client.request(method, f"/api/tasks/spec1{path}").status_code == 404
+    assert _dir(root, "other").is_dir()
+    assert _dir(root, "other") not in stopped
 
 
 # ── O2: reads ────────────────────────────────────────────────────────────────
@@ -272,8 +303,9 @@ def test_holds_folder_and_marker_states(absent: Path) -> None:
     marker = json.loads(task_lock._marker_file(absent).read_text())
     task_lock._marker_file(absent).write_text(json.dumps({**marker, "done": True}))
     assert not task_lock.holds(absent)  # what a delete can leave behind
-    task_lock._marker_file(absent).write_text("{")
-    assert task_lock.holds(absent)
+    for unreadable in ("{", "[]", json.dumps({**marker, "done": "false"})):
+        task_lock._marker_file(absent).write_text(unreadable)
+        assert task_lock.holds(absent)
     task_lock.abandon(absent)
     absent.mkdir()
     assert task_lock.holds(absent)
@@ -314,10 +346,11 @@ def test_holds_during_a_change_between_two_reads(
     assert task_lock.holds(absent)
 
 
+@pytest.mark.parametrize("task_id", ["../specs/spec1", "..", ".", ""])
 def test_the_local_mcp_looks_up_one_path_component_only(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, task_id: str
 ) -> None:
     looked = []
     monkeypatch.setattr(task_lock, "holds", looked.append)
-    assert task_control._find_tasks("../specs/spec1", root) == []
+    assert task_control._find_tasks(task_id, root) == []
     assert looked == []

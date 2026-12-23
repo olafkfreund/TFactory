@@ -145,20 +145,30 @@ refused until A is ingested again, because they send bare ids
 
 ## Deviations
 
-None yet.
+After the Codex diff review:
+
+- Step 1: stop and delete no longer look a bare id up a second time and check the
+  role again. The access check records the project it authorized in
+  `request.state.task_ref` (`project_authz.py`, `mcp_stdio/auth.py`), and both act
+  on that one. This keeps the approved rule, that a stop acts only on a project it
+  checked, and also holds for a caller who may act on both projects.
+  `apps/web-server/server/mcp_stdio/auth.py` was not in `files:`.
+- Step 1: in the cluster lookup a holder makes an id ambiguous, but alone it is no
+  match. The detail route does not check the tenant.
 
 ## Evidence
 
-- 1: `pytest tests/test_bare_task_id.py tests/test_mcp_cluster_mode.py` → 22 and 8 passed
+- 1: `pytest tests/test_bare_task_id.py tests/test_mcp_cluster_mode.py` → 26 and 9 passed
 - 1: `pytest tests/test_mcp_stdio_spec_tasks.py -k holders` → 1 passed
-- 1 red: `the same two files on the code before the change` → 20 failed and 2 passed (the O3 and O4 guards); 3 failed
+- 1 red: `the first version of the two files on the code before the change` → 20 failed and 2 passed (the O3 and O4 guards); 3 failed
+- 1 red: `pytest tests/test_bare_task_id.py -k one_request with authorized_task_ref returning the bare id` → 2 failed
 - 2: `vitest run src/lib/webmcp.test.ts` → 5 passed; type check clean
 - 2 red: `the same file with the webmcp.ts before the change` → 1 failed, 4 passed
 - O1: `pytest tests/test_bare_task_id.py -k "action or local_mcp or delete or stop"` → passed
 - O2: `pytest tests/test_bare_task_id.py -k "read or log or status"` → passed
 - O3: `pytest tests/test_bare_task_id.py -k names_the_project` → passed
 - O4: `pytest tests/test_bare_task_id.py -k one_holder` → passed
-- O5: `pytest tests/test_bare_task_id.py` → 22 passed
+- O5: `pytest tests/test_bare_task_id.py` → 26 passed
 
 ## Review triage
 
@@ -170,3 +180,11 @@ None yet.
 - codex-plan r1 F5 the local MCP joins the raw id to a path => fixed (plan/2026-12-23-1844-bare-id-wrong-project.md)
 - codex-plan r1 F6 tests need assertions at each entry point => fixed (plan/2026-12-23-1844-bare-id-wrong-project.md)
 - codex-plan r1 F7 the advice in the 409 does not fit every caller => fixed (plan/2026-12-23-1844-bare-id-wrong-project.md)
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 a holder without a visible row is taken as the match => fixed (apps/backend/agents/tools_pkg/tools/task_control.py)
+- codex-diff r1 F2 stop and delete can switch projects within one request => fixed (apps/web-server/server/routes/project_authz.py)
+- codex-diff r1 F3 the direct delete without any registered project takes the first folder, and its test used the HTTP branch => rejected: that fallback stays as the approved spec says, no HTTP call reaches it; the test now makes the direct call (tests/test_bare_task_id.py)
+- codex-diff r1 F4 two whole replacements between reads can still be missed => rejected: a limit the approved spec states; closing it needs the lock, which would make writers fail as busy
+- codex-diff r1 F5 a marker with an odd done value counts as finished => fixed (apps/backend/agents/task_lock.py); a JSON null stays "no marker", nothing writes one
+- codex-diff r1 F6 the local MCP accepts an empty id and .. => fixed (apps/backend/agents/tools_pkg/tools/task_control.py)
+- codex-diff r1 F7 the tests do not show that nothing was started => fixed (tests/test_bare_task_id.py)

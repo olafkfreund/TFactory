@@ -176,7 +176,7 @@ def holds(spec_dir: Path) -> bool:
             return True
         try:
             marker = read_marker(spec_dir)
-            if marker is not None and not marker["done"]:
+            if marker is not None and marker["done"] is not True:
                 return True
         except (OSError, ValueError, KeyError, TypeError):
             return True  # an unreadable marker: refuse rather than guess

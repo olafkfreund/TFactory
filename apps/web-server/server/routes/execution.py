@@ -22,6 +22,7 @@ from ..services.agent_service import get_agent_service
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
 from .project_authz import (
+    authorized_task_ref,
     require_project_role,
     require_task_access,
     resolve_project_id,
@@ -732,16 +733,13 @@ async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
     except ImportError:  # no planner here, as at ingest: nothing to stop
         return None
 
+    task_id = authorized_task_ref(task_id, request)
     if ":" in task_id:
         # Safe to split by hand: require_task_access authorised this project.
         project_id, spec_id = task_id.split(":", 1)
     else:
         allowed = await visible_project_ids(getattr(request.state, "user", None))
         project_id, spec_id = resolve_task_project(task_id, allowed)
-        # A second lookup: authorise what this one found, not the first.
-        await require_project_role(
-            getattr(request.state, "user", None), project_id, "member"
-        )
     return await stop_planner(_ingest_spec_dir(project_id, spec_id))
 
 
