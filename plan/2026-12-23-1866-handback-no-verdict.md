@@ -61,14 +61,17 @@ be read as accepted. No AIFactory change is needed.
 **When.**
 
 1. `verdicts.json` has no verdict: missing, unreadable, root not an object,
-   `verdicts` not a list, or no row with a `verdict` value. Refuse, whatever the
+   `verdicts` not a list, or no row with a `test_id` and a `verdict` of `accept`, `reject`
+   or `flag`. Refuse, whatever the
    run status. An empty list (`evaluated_empty`) judged nothing either.
 2. The decision is `passed` and the run did not reach the Triager: the status is
    not `triaged`, `triaged_empty` or `triager_failed`, or the phase is
-   `identity_mismatch`. This is an allow-list. `generated_empty`,
+   `identity_mismatch` or `triager_no_candidates` (the Triager found no usable
+   row; `triaged_empty` after judging candidates stays allowed). This is an allow-list. `generated_empty`,
    `planned_empty`, `stalled`, `stuck`, `*_failed` and the between-stage states
    can all sit on an earlier run's `verdicts.json`.
-3. `run_evaluator` removes `findings/verdicts.json` as its first step. The
+3. `run_evaluator` removes `findings/verdicts.json` right after its identity
+   gate. A task the gate refuses is left untouched; rule 2 covers it. The
    Triager runs even after a failed Evaluator, so a leftover file would
    otherwise end as `triaged` or `triager_failed`. A rerun has already copied
    the file to `previous_run/` (#1852). The Triager then reports
@@ -105,8 +108,8 @@ Not covered:
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 no verdict is refused and writes nothing | `test_no_readable_verdict_is_not_passed` (8 cases) | pre-merge |
-| O2 an unjudged run is not `passed` | `test_unjudged_run_is_not_passed_by_a_leftover_file` (8 statuses), `test_identity_mismatch_is_not_passed`, `test_evaluator_removes_an_earlier_runs_verdicts`, `test_triager_failed_keeps_this_runs_verdict`, `test_failed_run_with_rejects_still_retests` | pre-merge |
+| O1 no verdict is refused and writes nothing | `test_no_readable_verdict_is_not_passed` (11 cases) | pre-merge |
+| O2 an unjudged run is not `passed` | `test_unjudged_run_is_not_passed_by_a_leftover_file` (8 statuses), `test_a_triager_that_judged_nothing_is_not_passed` (2 phases), `test_evaluator_removes_an_earlier_runs_verdicts`, `test_triager_failed_keeps_this_runs_verdict`, `test_failed_run_with_rejects_still_retests` | pre-merge |
 
 ## Steps
 
@@ -125,7 +128,7 @@ overlap it. In the guide and the changelog the lines are adjacent: keep both.
      `verdicts.json` without `or {}` and raise it when `has_verdicts` is false.
      In the `passed` branch raise it when `judged_this_run(status)` is false.
    - `apps/backend/agents/evaluator.py`, `run_evaluator`: unlink
-     `findings/verdicts.json` before the identity gate.
+     `findings/verdicts.json` after the identity gate and before the services gate.
 
    Verify: the test command below.
    Deps: none
