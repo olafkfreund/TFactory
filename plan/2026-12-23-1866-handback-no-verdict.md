@@ -190,3 +190,6 @@ None yet.
 - agy-plan r1 F1 the old verdict file is removed before the identity gate => fixed (2512496926)
 - agy-plan r1 F2 unknown verdict values and a run without candidates can still answer passed => fixed (2512496926)
 - agy-plan r1 F3 a handback between two stages is refused and never sent again => rejected: named under Not covered; answering already_running would keep a dead run running for ever
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 a test id of 0 would be refused => fixed (6453791577)
+- agy-diff r1 F2 the tests do not assert that no cycle is counted => fixed (6453791577)
