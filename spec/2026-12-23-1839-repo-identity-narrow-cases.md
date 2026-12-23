@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1839
 intent: intent/2026-12-23-1839-repo-identity-narrow-cases.md
 ---
