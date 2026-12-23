@@ -1327,16 +1327,42 @@ async def test_create_that_landed_before_the_conflict_counts(
     assert completions == []
 
 
-async def test_no_second_create_after_the_time_limit(
+async def test_a_job_that_never_goes_away_ends_the_rerun(
     store, tmp_path, monkeypatch, completions
 ):
+    # A finalizer can keep a deleted Job. No second create may follow.
     cluster = _JobCluster(_held_job("rerun", "Complete"))
     cluster.reads_until_gone = -1  # never
-    monkeypatch.setattr(vd, "_CREATE_REQUEST_SECONDS", 0.05)
+    monkeypatch.setattr(vd, "_CREATE_REQUEST_SECONDS", 0.5)
+    monkeypatch.setattr(vd, "_REPLACE_MARGIN_SECONDS", 0.4)
     spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    await asyncio.sleep(0.05)
     assert (cluster.creates, len(cluster.deletes)) == (1, 1)
-    assert json.loads((spec / "status.json").read_text())["status"] == "evaluating"
-    assert completions == []
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert completions == ["failed"]
+
+
+async def test_a_taken_name_is_ended_after_a_store_failure(
+    store, tmp_path, monkeypatch, completions
+):
+    cluster = _JobCluster(_held_job("other-task", "Failed"))
+
+    async def unavailable(*_args, **_kwargs):
+        raise OSError("database unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(store, "mark_stuck", unavailable)
+        spec, _ = await _rerun_against(cluster, store, tmp_path, monkeypatch)
+    status = json.loads((spec / "status.json").read_text())
+    assert (status["status"], completions) == ("evaluating", [])
+    monkeypatch.setattr(vd, "_k8s_batch", cluster.batch)
+    for _ in range(2):
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+    await asyncio.sleep(0.05)
+    assert json.loads((spec / "status.json").read_text())["status"] == "failed"
+    assert (await store.get("rerun"))["lifecycle_state"] == "stuck"
+    assert completions == ["failed"]
+    assert not list((tmp_path / vd._ORPHAN_RETRIES).glob("*.json"))
 
 
 # ─── reconcile_verify_job + is_terminal_record ────────────────────────────────

@@ -117,9 +117,23 @@ Revert the commit. There is no migration and no stored data changes.
 
 ## Deviations
 
-None yet.
+- Step 2: the 409 case stages the existing retry receipt and finishes it, instead of
+  calling `reap_if_orphaned`, so that the reconciler can end the task after a store
+  failure (codex diff r1).
+- Step 1: the clean-up has its own limit, five seconds before the create limit, so a
+  Job that never goes away fails the task instead of counting as an unknown create.
+- Step 2: a new `VerifyNotRegisteredError` marks the failures that nothing has
+  recorded yet, and the caller then fails the task.
 
 ## Evidence
+
+- 1: `pytest tests/test_verify_dispatch.py` → passed; finished Job replaced by uid, running and foreign Jobs kept
+- 1 red: `pytest tests/test_verify_dispatch.py tests/test_gen_functional_routing.py` → 20 failed on the old code, all because it falls back to the container
+- 2: `pytest tests/test_verify_dispatch.py tests/test_gen_functional_routing.py` → passed; one completion event in every failure case
+- 2 red: `pytest tests/test_gen_functional_routing.py` → old code: status generated and the in-container evaluator started
+- 3: docs/environment-reference.md
+- O2: `pytest tests/test_verify_dispatch.py -k "rerun or name or clean_up"` → passed
+- O3: `pytest tests/test_gen_functional_routing.py -k unexpected_dispatch_error` → passed; no in-container verification in kubejob mode
 
 ## Review triage
 
@@ -145,3 +159,7 @@ None yet.
 - codex r3 F3 the shared finished rule could delete a Job too early => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
 - codex r3 F4 a failing import still verifies in-container => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
 - codex r3 F5 two more tests assert the old behaviour => fixed (plan/2026-12-23-1850-verify-job-name-clash.md)
+- codex r4: 3 findings
+- codex r4 F1 [blocker] a Job that never goes away leaves the rerun evaluating => fixed (apps/backend/agents/verify_dispatch.py)
+- codex r4 F2 [blocker] a store failure before registration leaves the task generated => fixed (apps/backend/agents/gen_functional.py)
+- codex r4 F3 [blocker] a store failure while ending a taken name is never retried => fixed (apps/backend/agents/verify_dispatch.py)

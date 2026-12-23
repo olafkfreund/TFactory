@@ -34,7 +34,7 @@ def _write_contract(spec_dir: Path, contract: dict) -> None:
     (spec_dir / "context" / "task_contract.json").write_text(json.dumps(contract))
 
 
-@pytest.mark.parametrize("fault", ["import", "dispatch"])
+@pytest.mark.parametrize("fault", ["import", "dispatch", "store"])
 @pytest.mark.parametrize("mode", ["kubejob", "inpod"])
 def test_unexpected_dispatch_error_never_verifies_in_container(
     tmp_path, monkeypatch, fault, mode
@@ -47,6 +47,9 @@ def test_unexpected_dispatch_error_never_verifies_in_container(
     monkeypatch.setenv("TFACTORY_VERIFY_EXEC", mode)
     if fault == "import":
         monkeypatch.setitem(sys.modules, "agents.verify_dispatch", None)
+    elif fault == "store":  # the real dispatch, before it registers anything
+        monkeypatch.setenv("TFACTORY_NIX_RUNNER_IMAGE", "runner:test")
+        monkeypatch.setattr("agents.verify_dispatch._store_for", lambda _: 1 / 0)
     else:
         monkeypatch.setattr(gf, "_run_dispatch_blocking", lambda *_: 1 / 0)
     in_container, sends = [], []

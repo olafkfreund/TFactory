@@ -108,6 +108,7 @@ _ATTEMPT_ANNOTATION = "factory.io/verify-attempt"
 _CREATE_REQUEST_SECONDS = 30
 _CREATE_GRACE_SECONDS = 60
 _REPLACE_POLL_SECONDS = 1.0
+_REPLACE_MARGIN_SECONDS = 5  # of the create limit, kept for the second create
 
 # Verify orchestration entrypoint the Job runs (see agents/verify_pipeline.py).
 _VERIFY_MODULE = "agents.verify_pipeline"
@@ -949,6 +950,10 @@ class VerifyWorkspacePackError(RuntimeError):
     """The verify workspace could not be staged; no Job was applied."""
 
 
+class VerifyNotRegisteredError(VerifyWorkspacePackError):
+    """Dispatch stopped before anything recorded the failure; the caller must."""
+
+
 async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one launch sequence
     *,
     job_id: str,
@@ -1004,7 +1009,7 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
             previous = await s.get(job_id)
         baseline = await asyncio.to_thread(_pack_baseline, spec_dir)
     except Exception as exc:
-        raise VerifyWorkspacePackError(
+        raise VerifyNotRegisteredError(
             "verify ownership unreadable (failure_kind=environment)"
         ) from exc
     workspace_uri = await asyncio.to_thread(
@@ -1023,7 +1028,7 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
             )
         except Exception as exc:
             # An uncertain ownership check cannot authorize an in-pod fallback.
-            raise VerifyWorkspacePackError(reason) from exc
+            raise VerifyNotRegisteredError(reason) from exc
         raise VerifyWorkspacePackError(reason)
 
     namespace = getattr(sandbox, "namespace", "factory")
@@ -1063,7 +1068,7 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
     try:
         identity_env = await asyncio.to_thread(source_identity.job_env, spec_dir)
     except (OSError, ValueError) as exc:
-        raise VerifyWorkspacePackError("verify identity record unreadable") from exc
+        raise VerifyNotRegisteredError("verify identity record unreadable") from exc
     cfg = VerifyJobConfig(
         job_id=job_id,
         image=verify_image,
@@ -1122,15 +1127,17 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
         )
         if getattr(exc, "status", None) == _HTTP_CONFLICT:
             # This attempt has no Job, and the probe reads the Job that holds the
-            # name as ours and running, so only this can end the attempt.
-            await reap_if_orphaned(
+            # name as ours and running, so only this can end the attempt. The
+            # receipt lets the reconciler finish it after a store failure.
+            pending = await _stage_publication(
                 job_id,
-                expected_worker_ref=worker_ref,
-                job_exists=False,
-                job_active=False,
-                store=store,
+                worker_ref,
+                "verify Job name is taken by another Job",
                 data_root=str(getattr(sandbox, "data_root", _DEFAULT_DATA_ROOT)),
+                create_rejected=True,
             )
+            async with _store_for(store) as (s, _owned):
+                await _finish_orphan_retry(s, pending)
     return VerifyDispatch(
         job_id=job_id, job_name=name, namespace=namespace, worker_ref=worker_ref
     )
@@ -1152,6 +1159,8 @@ async def _apply_verify_job(
     if apply_fn is not None:
         await apply_fn(namespace, manifest)
         return
+    clock = asyncio.get_running_loop().time
+    clear_until = clock() + _CREATE_REQUEST_SECONDS - _REPLACE_MARGIN_SECONDS
     api, batch = await _k8s_batch()
     try:
         try:
@@ -1160,7 +1169,10 @@ async def _apply_verify_job(
             if getattr(exc, "status", None) != _HTTP_CONFLICT:
                 raise
             try:
-                state = await _clear_job_name(batch, manifest, namespace)
+                # Ends before the caller's limit: a timeout there means "the create
+                # may have landed", and here it certainly did not.
+                async with asyncio.timeout_at(clear_until):
+                    state = await _clear_job_name(batch, manifest, namespace)
             except Exception:  # noqa: BLE001 - report the conflict, not the clean-up
                 _log.warning("[verify-dispatch] Job clean-up failed", exc_info=True)
                 raise exc from None
@@ -1196,7 +1208,7 @@ async def _clear_job_name(batch: Any, manifest: dict[str, Any], namespace: str) 
             namespace,
             body={"propagationPolicy": "Background", "preconditions": {"uid": uid}},
         )
-        # Bounded by the caller's create timeout.
+        # Bounded by the caller's timeout.
         while job.metadata.uid == uid:
             await asyncio.sleep(_REPLACE_POLL_SECONDS)
             job = await batch.read_namespaced_job(name, namespace)
@@ -1646,11 +1658,9 @@ async def _stage_publication(
     reason: str,
     *,
     data_root: str | None = None,
-    registration_failure: bool = False,
+    **flags: bool,  # registration_failure | create_rejected
 ) -> Path:
-    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason}
-    if registration_failure:
-        receipt["registration_failure"] = True
+    receipt = {"job_id": job_id, "worker_ref": ref, "reason": reason, **flags}
     key = uuid5(NAMESPACE_URL, json.dumps(receipt, sort_keys=True))
     path = (
         Path(data_root or _control_plane_data_root()) / _ORPHAN_RETRIES / f"{key}.json"
@@ -1678,7 +1688,7 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
             state = rec["lifecycle_state"]
             registration = pending.get("registration_failure") is True
             if state not in TERMINAL_STATES:
-                if not registration:
+                if not registration and pending.get("create_rejected") is not True:
                     return  # The staging replica may still be awaiting its SQL CAS.
                 rec = await store.mark_stuck(
                     pending["job_id"],

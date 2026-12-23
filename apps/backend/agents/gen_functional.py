@@ -557,7 +557,10 @@ def _dispatch_verify_as_job_if_enabled(spec_dir: Path, project_dir: Path) -> boo
         write_status_patch(
             spec_dir,
             "verify_dispatch",
-            condition=lambda status: status.get("status") not in TERMINAL_STATUSES,
+            # An evaluating task has a registered attempt, which the reconciler ends.
+            condition=lambda status: (
+                status.get("status") not in TERMINAL_STATUSES | {"evaluating"}
+            ),
             status="failed",
             phase="verify_dispatch_failed",
         )
@@ -581,6 +584,7 @@ def _run_dispatch_blocking(
     running as a Job); ``False`` on fall-back (in-pod should run).
     """
     from agents.verify_dispatch import (  # noqa: PLC0415 - lazy by design
+        VerifyNotRegisteredError,
         VerifyWorkspacePackError,
         dispatch_verify_job,
     )
@@ -596,6 +600,8 @@ def _run_dispatch_blocking(
                 project_dir=project_dir,
                 correlation_key=correlation_key,  # type: ignore[arg-type]
             )
+        except VerifyNotRegisteredError:
+            raise  # nothing recorded it, so the caller fails the task
         except VerifyWorkspacePackError as exc:
             _gen_log.warning("verify kubejob dispatch failed: %s", exc)
             return True
