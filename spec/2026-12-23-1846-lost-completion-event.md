@@ -1,160 +1,166 @@
 ---
-status: approved
+status: draft
 issue: 1846
 intent: intent/2026-12-23-1846-lost-completion-event.md
 ---
 
 # Spec: A committed terminal result is always announced
 
+## Revised after the plan review
+
+Changes from the approved version (545a99b1). Everything else stands.
+
+1. Outbox entries with a final status are never dead-lettered; 400 and 422 go
+   straight to `dead/` with a warning; the backoff exponent is capped. The
+   approved version left packed events to die after 20 attempts.
+2. A packed receipt is skipped when the task has a newer result. Older entries
+   are dropped only when the receipt's job is still the task's current one, and
+   before the enqueue, not after it.
+3. The watchdog, both sweeps and the handback write through
+   `write_status_patch`, not plain `write_text`.
+4. An unfinished task creation is not sent. A failed ingest is announced after
+   the task lock is released.
+5. The identity-mismatch refusal owes its own event.
+6. A replay sends only a document that carries a mark.
+7. `phase: needs_human` applies only to a `stuck` result.
+8. A warning says how many events are still waiting.
+9. Size: from about +115/-15 to +259/-115 source lines (net +144). Most of it
+   is item 3 (+108/-89, mostly the same code re-indented as arguments).
+10. A third existing test file changes (`test_completion_outbox.py`).
+
 ## Design
 
 `status.json` is the queue. The write that saves a final result also writes a
-new `completion_id`. After a receiver accepts the event, `completion_sent` is
-set to the same value. While the two differ, the event is owed, and the
-existing relay loop sends it again. No new setting, table, service or
-dependency.
+new `completion_id`. After a receiver accepts the event, `completion_sent` gets
+the same value. While they differ, the event is owed and the existing relay
+loop sends it again. No new setting, table, service or dependency.
 
-Final results: `TERMINAL_STATUSES` plus `evaluator_failed` and `stuck`.
+Final results (`FINAL_STATUSES`): `TERMINAL_STATUSES`, `evaluator_failed`,
+`stuck`. The id is random, so it needs no derivation. An attempt ends when the
+status leaves the final value (rerun) or the folder is replaced (re-ingest).
 
-### Changes (under `apps/`; line numbers at d0cb0444)
+### Changes (under `apps/`, by function)
 
-`backend/agents/workspace_status.py`
-
-- New `owe_completion(status, previous)`: a final status that differs from the
-  previous one gets `completion_id = uuid4()`.
-- `write_status_patch` (128) calls it inside `worker_ref_lock`.
-- `_send_completion` (183): take `flock` on
-  `<project>/.completion-locks/<spec_id>`, re-read `status.json`, then skip if
-  not final or already sent. Otherwise send the current document and, if
-  accepted, set `completion_sent` under `task_lock.writer_lock` and
-  `worker_ref_lock`, only if `completion_id` is unchanged. With no
-  `completion_id`, send as today.
-- New `replay_completions(root)`: for each
-  `workspaces/*/specs/*/status.json` that owes an event, `_send_completion`.
-
-The other writers of a final result call `owe_completion` before writing:
-
-- `backend/agents/liveness.py` `mark_stalled` (230).
-- `backend/agents/liveness_sweep.py` (228 and 426).
-- `backend/agents/verify_dispatch.py` `_mark_spec_reaped` (1810).
-- `backend/agents/tools_pkg/tools/task_control.py` ingest (1463).
-- `web-server/server/routes/handback.py` (153). It also switches from a direct,
-  blocking `_notify_completion` to `notify_terminal`.
-
-`backend/agents/triager.py`
-
-- `_notify_completion` (1147): use `completion_id` as the event `id`, drop
-  queued older events of the task, return whether it was accepted.
-- `_deliver_completion` (1167): return true for a 2xx or a durable enqueue,
-  and for "no correlation key" (it can never be sent). False without a webhook.
-  A 400 or 422 counts as final (open question 2).
-- `_build_completion_envelope` (859): `phase` is `needs_human` when
-  `status.needs_human` is set, as the handback route sends today.
-
-`backend/agents/completion_outbox.py`: new `discard_superseded(envelope)`
-removes pending entries with the same `correlation_key`, `project_id` and
-`spec_id` but another `id`. `verify_dispatch.py` (2060) calls it after its
-enqueue.
-
-`backend/agents/verify_workspace.py` (before 554): when a packed receipt will
-publish the result, remove `completion_id` from the archived `status.json`
-before copying it in.
-
-`web-server/server/background/completion_relay.py` `run_one_relay` (57): call
-`replay_completions` after `relay_once`, so a slow receiver does not delay the
-outbox.
-
-Callers checked: all of `notify_terminal` (liveness 247, liveness_sweep 231
-and 429, verify_dispatch 1812, workspace_status 159 and 236, evaluator 4848,
-task_control 1495); `_notify_completion` (the notifier, handback.py);
-`_deliver_completion` (also `emit_usage_snapshot`, which ignores the result).
-
-### Id and attempt
-
-The id is random and stored with the result, so it needs no derivation. An
-attempt ends when the status leaves the final value (rerun) or the folder is
-replaced (re-ingest of a stopped task). `rerun_count` and `created_at` are not
-used: a re-ingest resets the first, and neither covers all writers.
+- `backend/agents/workspace_status.py`: `owe_completion(status, previous)` sets
+  the id on a change into a final status; `write_status_patch` calls it under
+  `worker_ref_lock`. `_send_completion` takes a per-task send lock in
+  `<project>/.completion-locks/`, re-reads, and skips an unfinished creation,
+  a non-final or an already sent result. It marks `completion_sent` under the
+  task and worker-ref locks if the id is unchanged. Only a live notification
+  may send a document without an id. New `replay_completions(root)`.
+- `backend/agents/triager.py`: the event `id` is `completion_id`; older queued
+  events are dropped; `_deliver_completion` returns whether it was accepted
+  (2xx, durable enqueue, no correlation key, or 400/422 with a warning);
+  `needs_human` phase only for `stuck`.
+- `backend/agents/completion_outbox.py`: `discard_superseded(envelope)` (same
+  `correlation_key`, `project_id`, `spec_id`, another `id`); the retry rules of
+  item 1. Entries without a final status still die after 20 attempts.
+- `liveness.py` `mark_stalled`, `liveness_sweep.py` `drain_own_inline_stages`
+  and `reconcile_inline_orphans`, `routes/handback.py` `_mark_stuck`: write
+  through `write_status_patch` with a condition checked under the lock.
+- `verify_dispatch.py`: `_mark_spec_reaped` owes; `_deliver_packed_completion`
+  follows item 2.
+- `verify_workspace.py`: `_refuse_archived_identity` owes;
+  `restore_spec_from_workspace` removes the job's id when the receipt publishes.
+- `tools_pkg/tools/task_control.py`: ingest owes, and announces a failure from
+  outside the task lock.
+- `web-server/server/background/completion_relay.py`: `run_one_relay` replays
+  after the outbox pass.
 
 ### Orders of events
 
 | Event | What happens | Enforced by |
 |---|---|---|
-| Kill after the save, before or during the send | Still owed; next relay pass sends | mark in the same atomic write |
-| Kill after the receiver accepted, before the mark | Resent, same id, dropped | CFactory dedup on `id` |
-| Receiver down or 5xx | Owed until accepted | no `completion_sent` |
-| Rerun before the send | Status is not final: nothing sent | final-status check |
-| Rerun finishes while the old send is running | New send waits, arrives second | per-task send lock |
-| Re-ingest over a stopped task | Old folder moves out of `specs/`, never scanned; lock file stays | lock outside the task folder |
-| Old event still queued when a newer one is ready | Old entry removed | `discard_superseded` |
-| Two replicas replay at once | Second waits, then sees it sent | send lock, re-read |
-| Rerun or dismiss writes while marking | Mark waits or is skipped; resend, same id | task lock |
-| Upgrade | Old files have no `completion_id`: never replayed | mark only set by new writes |
-| Old and new replica during a rolling update | Old writes owe nothing and behave as today | same |
-| Packed verify | Receipt sends it once; the job's mark is removed | verify_workspace change |
+| Kill after the save, or during the send | Still owed; next pass sends | mark in the same atomic write |
+| Kill after acceptance, before the mark | Resent, same id, dropped | CFactory dedup on `id` |
+| Receiver down, 401, 404, 5xx | Owed until accepted | no `completion_sent`; no dead-letter |
+| 400 or 422 | Not resent, warning | the two send paths |
+| Rerun before the send | Not final: nothing sent | final-status check |
+| Rerun finishes during the old send | New send waits, arrives second | send lock |
+| Re-ingest over a stopped task | Old folder is never scanned; new id | lock outside the folder |
+| Creation not finished | Not sent | task marker |
+| Old event queued when a newer is ready | Removed | `discard_superseded` |
+| Old packed receipt retried late | Skipped | the task carries a newer mark |
+| Two sweepers or two replicas | One transition, one id | condition under the lock, send lock |
+| Upgrade | Unmarked files are never replayed | only new writes set a mark |
+| Packed verify | The receipt alone sends it | the job's id is removed |
 
-### Production storage
+### Production and go-live
 
-The volume `tfactory-data` (ReadWriteOnce, local-path) is mounted at
-`/home/nonroot/.tfactory`, and `TFACTORY_WORKSPACE_ROOT` is unset, so status
-files and the outbox survive restarts. Verify job pods do not mount it (the
-workspace is packed to object storage) and get no webhook setting, so only the
-web server sends (read from manifests and code). Replicas on one node share the
-volume, and `worker_ref_lock` already relies on `flock` there.
+The `tfactory-data` volume is mounted at `/home/nonroot/.tfactory`, so status
+files and the outbox survive restarts. Job pods do not mount it and get no
+webhook setting (read from manifests and code). Code only: replay runs where
+`APP_COMPLETION_RELAY_ENABLED` is true, as in production.
+`TFACTORY_COMPLETION_OUTBOX` stays unset; no gitops change.
 
-### Order of go-live
+### An outage that does not end
 
-Code only. Replay runs where `APP_COMPLETION_RELAY_ENABLED` is true, which
-production already sets. `TFACTORY_COMPLETION_OUTBOX` may stay unset; if set
-later (before or never before the code), the same rules hold.
+Nothing is given up, so events pile up: about one per task.
+
+- Outbox entries (packed results): wait 5 s, doubling to at most 3600 s
+  (`TFACTORY_COMPLETION_OUTBOX_BACKOFF_CAP`), taken by the next 30 s pass.
+- Owed status marks: tried every pass (30 s), without backoff. A hanging
+  receiver costs 5 s per owed event, so passes get long.
+- To see them: the warning `N completion events are still waiting to be sent`
+  each pass; `outbox/*.json` with `attempts` and `last_error`; `status.json`
+  files whose `completion_id` and `completion_sent` differ.
 
 ## Alternatives rejected
 
-- Depend on the durable outbox: the enqueue still happens after the save, it
-  needs the gitops change, and its entries are delivered in id order, not age.
-- Id derived from status and `updated_at`: later writes to a finished task
-  change `updated_at`, so one result would get two ids.
+- Option B: keep the four writers and only add `worker_ref_lock`, a re-read and
+  an atomic write. Smaller (estimate about +175/-40 in total, not built), but it
+  keeps four copies of the lock, mark, stage-event and notify steps, and the
+  next writer can miss one.
+- Depend on the durable outbox for every event: the enqueue still follows the
+  save, and it needs the gitops change.
+- A re-check just before the outbox POST: the read and the POST already follow
+  each other directly, so it closes nothing.
+- Id derived from status and `updated_at`: later writes change `updated_at`.
 - A receipt file plus an install-time cut-off: new state to keep for O6.
-- Replay only at start-up: misses O2.
-- Change CFactory to order by time: another repo, another wire rule.
+- Replay only at start-up: misses O2. Ordering by time in CFactory: other repo.
+
+## Limits
+
+- A send in progress cannot be recalled, and one that timed out here may be
+  applied late. Either can arrive after a newer result (O5).
+- Packed `evaluator_failed` and `stuck` results are not restored, as today.
+  Proposed follow-up, not part of this change.
+- Entries already in `dead/` stay there and are not resent. An operator can
+  move one back into `outbox/`.
+- A handback holds the task lock while notifying, so its mark can be skipped:
+  one more send with the same id.
+- The portal inspection adapter writes `triaged` without a mark and is left
+  out: it announces nothing today, so covering it would add a new event.
+- With the relay off (the code default) nothing is replayed, as today.
+
+## Dependency
+
+TF#1856 changes `review_lane._write_status_patch`. Until it merges, a stale
+review write can erase a final result and its mark. TF#1856 merges first; this
+change does not touch `review_lane.py`.
 
 ## Risks
 
-- With the relay off (the code default) nothing is replayed: as today.
-- A send that times out here but is applied late by CFactory can still arrive
-  after a newer one.
-- A queued event already being delivered by the relay cannot be withdrawn.
-- A receiver outage with many owed events makes a relay pass slow (5 s each).
-- 401, 403 and 404 are retried every pass until the settings are fixed.
 - `evaluator_failed` written outside a job pod is not announced today; it is now.
-- Existing tests change: `test_verify_dispatch.py` expects both attempts'
-  packed events queued (now only the newer, per intent question 3), and
-  `test_handback_webhook.py` must wait for the background send.
-- Rollback: revert the commit. The two extra keys in `status.json` are ignored.
+- A handback now emits a stage event and sends off the event loop.
+- Three existing test files change; the plan says how and why.
+- Rollback: revert. The old code ignores the two keys, and dead-letters pending
+  outbox entries after its usual 20 attempts.
 
 ## Verification
 
-A prototype in a throwaway copy passed one test per outcome (real TFactory
-code, a local HTTP receiver, real CFactory store), outbox off unless stated.
+In a scratch clone, with `tests/test_completion_owed.py` (new, a local HTTP
+receiver): 36 pass. On today's code 32 fail and the 4 guards pass. The affected files pass
+(1280 on `dev` with #1860). No real CFactory is used.
 
-- O1: kill at the notify call, then two relay passes: one event.
-- O2: receiver answers 503, then 200: one event.
-- O3: repeated write, repeated notify, lost mark: one id.
-- O4: final, rerun, same final again: two ids.
-- O5: queued older events are dropped, outbox on and off; a replaced attempt
-  is not sent.
-- O6: an old finished task is not replayed; a later new result is.
-- Two or more drainers: covered by a forked-processes test.
-
-On today's code all of these fail except "a replaced attempt is not sent" with
-the outbox off. O4's and the drainer test fail there only because the mark does
-not exist: today every send already has a new id. O6 fails there on its second
-half.
+- O1: killed after the save, during the send, after acceptance; every writer.
+- O2: 401, 404, 503 then 200; relay off then on; past the outbox attempt limit.
+- O3: every accepted POST of one result has one id.
+- O4: rerun and replacement ingest get new ids.
+- O5: queued older events and old packed receipts are dropped, within the limit
+  above.
+- O6: an unmarked finished task is never replayed.
 
 ## Open questions
 
-1. The intent accepted switching the durable outbox on in production. This
-   design meets O1 and O2 without it, and with it on an event is given up after
-   20 attempts (about 10 hours). **Recommend: leave it off; no gitops change.**
-2. Stop retrying when CFactory rejects the body (400 or 422)? It can never
-   succeed unchanged. **Recommend: yes, with a warning in the log.**
+None.

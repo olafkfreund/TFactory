@@ -4,8 +4,9 @@ issue: 1846
 spec: spec/2026-12-23-1846-lost-completion-event.md
 tiers:
   1: "heavy — concurrency: what is sent, in what order, and what survives a kill"
-  2: "heavy — every other writer of a final result, one of which decides task failure on restart"
-  3: "heavy — concurrency between the packed receipt and the replay; a mistake sends twice or never"
+  2: "heavy — decides when a completion event is given up"
+  3: "heavy — every other writer of a final result, two of which decide task failure"
+  4: "heavy — concurrency between the packed receipt and the replay; a mistake sends twice or never"
 reviewers:
   - codex (plan)  # one read-only review of the draft; all steps are heavy
   - codex (diff)  # another provider than the implementer
@@ -21,151 +22,187 @@ files:
   - apps/backend/agents/verify_dispatch.py
   - apps/backend/agents/verify_workspace.py
   - tests/test_completion_owed.py  # new
-  - tests/test_handback_webhook.py  # waits for the background send
-  - tests/test_verify_dispatch.py  # one expectation changes, one case added
+  - tests/test_completion_outbox.py
+  - tests/test_handback_webhook.py
+  - tests/test_verify_dispatch.py
   - plan/2026-12-23-1846-lost-completion-event.md
 dependencies: []
 ---
 
 # Plan: a saved final result is always announced (#1846)
 
-A result is saved in `status.json` first and announced afterwards. A kill in
-between, or a failed send, loses the event. Each repeat gets a new id.
+A result is saved in `status.json` and announced afterwards. A kill in between,
+or a failed send, loses the event. Each repeat gets a new id. CFactory drops a
+repeat only by the event `id`.
 
-Approved decisions:
+Rules:
 
-- `status.json` is the queue. The write that saves a final result sets
-  `completion_id` (random uuid). `completion_sent` gets the same value once the
-  receiver accepts. While they differ the event is owed. No new setting, table,
-  service or dependency.
+- `status.json` is the queue: the write that saves a final result sets
+  `completion_id` (uuid4); `completion_sent` gets it once a receiver accepts.
 - Final: `TERMINAL_STATUSES`, `evaluator_failed`, `stuck`. A new id only when
-  the status changes into a final one.
-- The id is the event `id`. CFactory drops a repeat only by that `id`.
-- A replaced attempt that was never sent is not sent. Old results without
-  `completion_id` are never replayed.
-- A 400 or 422 answer stops the resend, with a log warning. Other failures stay
-  owed.
-- Replay runs in the relay loop (`APP_COMPLETION_RELAY_ENABLED`, on in
-  production). `TFACTORY_COMPLETION_OUTBOX` stays unset; no gitops change.
-- AIFactory is not affected; CFactory is not changed.
+  the status changes into one of them.
+- A replaced attempt never sent is not sent. Unmarked old results are never
+  replayed.
+- 400 and 422 end the resend with a warning. Other failures never end it for a
+  final result.
+- `TFACTORY_COMPLETION_OUTBOX` stays unset; no setting, table or dependency.
 
-Known limits (accepted with the spec): with the relay off nothing is replayed; a
-send that timed out but was applied late, or a queued event already being
-delivered, can still arrive after a newer one; 401, 403 and 404 retry each pass.
-
-Found while planning, not in the approved spec, needs the owner's answer: packed
-verify events already go through the outbox in production. They are given up
-after 20 attempts (about 10 hours without CFactory), and a 400 or 422 on them is
-retried until then. The replay does not cover them, so O2 does not hold for them
-in a longer outage. Also rare: a packed receipt whose enqueue failed can be
-published after a newer direct result.
-
-Lines are at a2a1d275. PR #1860 (#1844), still open, changes `task_control.py`
-only at lines 259-366 (net +9, so 1436 and 1455 below become 1445 and 1464) and
-adds 15 lines before `writer_lock` in `task_lock.py`, which this plan only
-calls. No hunk overlaps. Re-check after it merges.
+**Merge TF#1856 first** (it gives `review_lane` a locked write; without it a
+stale review write can erase a result). Do not touch `review_lane.py`. Branch
+from `dev` with #1860 (c1b73efd); find code by function name, not line.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 CFactory receives a saved result after a kill, once TFactory runs again | `test_kill_before_the_send_is_replayed`, and one case per other writer (step 2) | pre-merge |
-| O2 The same when CFactory is unreachable at the time of the send | `test_refused_send_stays_owed`, `test_relay_off_saves_the_result_and_keeps_it_owed` | pre-merge |
-| O3 Every send of one result of one attempt has the same id | `test_same_result_keeps_one_id`, `test_concurrent_passes_send_once` | pre-merge |
-| O4 A new attempt with the same status gets a new id and is recorded | `test_new_attempt_gets_a_new_id` | pre-merge |
-| O5 A late send of an older attempt never replaces a newer result | `test_queued_older_event_is_dropped`, `test_replaced_attempt_is_not_sent` | pre-merge |
+| O1 CFactory receives a saved result after a kill | the three `test_kill_*` cases and one case per other writer | pre-merge |
+| O2 The same when CFactory is unreachable | `test_refused_send_stays_owed`, `test_relay_off_*`, `test_final_event_outlasts_the_outbox_attempt_limit` | pre-merge |
+| O3 Every send of one result has the same id | `test_same_result_keeps_one_id`, `test_kill_after_acceptance_*`, `test_concurrent_passes_send_once` | pre-merge |
+| O4 A new attempt gets a new id | `test_new_attempt_gets_a_new_id`, `test_replacement_ingest_gets_a_new_id` | pre-merge |
+| O5 No older result that is still waiting is sent after a newer one; a send already in progress or applied late can still arrive after | `test_queued_older_event_is_dropped`, `test_replaced_attempt_is_not_sent`, `test_stale_packed_receipt_does_not_follow_a_newer_result`, `test_dropped_entry_is_not_recreated_by_a_failing_delivery` | pre-merge |
 | O6 Upgrading does not re-announce finished results | `test_old_result_stays_quiet_and_a_new_one_is_replayed` | pre-merge |
-
-On today's code all of these fail except `test_replaced_attempt_is_not_sent`
-and `test_needs_human_handback_is_owed` (guards). The O3, O4 and concurrency
-tests fail there only because the mark is missing; O6 fails on its second half.
 
 ## Steps
 
-1. Record, send and replay → verify by
-   `pytest tests/test_completion_owed.py -k "not writer and not ingest and not orphan and not handback" tests/test_web_completion_relay.py tests/test_terminal_completion_wiring.py`.
-   - `workspace_status.py`: add `FINAL_STATUSES` and
-     `owe_completion(status, previous)`; `write_status_patch` (128) calls it
-     around `status.update` (148), inside `worker_ref_lock`.
-   - Same file, `_send_completion` (183): `flock` on
-     `<spec_dir>/../../.completion-locks/<spec_id>`; re-read; no
-     `completion_id`: send as today. Skip if not final or already sent. Send the
-     current document. If accepted, under `task_lock.writer_lock` and
-     `worker_ref_lock`, set `completion_sent` if `completion_id` is unchanged.
-   - New `replay_completions(root)`: `workspaces/*/specs/*/status.json` with
-     `completion_id != completion_sent` go to `_send_completion`.
-   - `triager.py`: `_notify_completion` (1147) sets `payload["id"]` from
-     `completion_id`, calls `discard_superseded` and returns acceptance (1164).
-     `_deliver_completion` (1167) returns a bool: true for enqueue (1189), 2xx
-     (1212), no correlation key, or HTTP 400/422 (log a warning with the id);
-     false for no webhook and any other failure. `emit_usage_snapshot` (1237)
-     ignores it. `_build_completion_envelope` (909): `phase` is `needs_human`
-     when `status.needs_human`.
-   - `completion_outbox.py`, before `pending` (266): `discard_superseded(envelope)`
-     unlinks entries with another `id` and the same `correlation_key`,
-     `project_id` and `spec_id`.
-   - `completion_relay.py` `run_one_relay` (57): call
-     `replay_completions(outbox_root().parent)` after `relay_once`.
-   - New `tests/test_completion_owed.py`: a local HTTP receiver, no CFactory
-     import. Set `TFACTORY_COMPLETION_OUTBOX_BACKOFF_BASE=0`. Covers
-     503/401/404 (stays owed), 400/422 (one send, marked, warning) and relay
-     off (result saved, nothing resent, a later pass sends).
+`T` is `tests/test_completion_owed.py`: a local HTTP receiver that records what
+it got, a temporary workspace root, `TFACTORY_COMPLETION_OUTBOX_BACKOFF_BASE=0`,
+kills by `os.fork` and `os._exit` or SIGKILL. Assert receiver traffic and ids,
+not only files. No CFactory import. Every case named below fails on today's
+code unless marked "guard".
 
-   Deps: none. Traps: ruff. `workspace_status.py` already imports `uuid` (line
-   26): add no second import, and keep its import block sorted; keep
-   `completion_relay.py` imports sorted. The send lock stays outside the task
-   folder, so a re-ingest keeps it. Skills: none.
-2. The other writers of a final result → verify by
-   `pytest tests/test_completion_owed.py tests/test_handback_webhook.py tests/test_liveness.py tests/test_liveness_sweep.py`.
-   Call `owe_completion` before the write:
-   - `liveness.py` `mark_stalled` (228).
-   - `liveness_sweep.py` (228 and 426); add it to the import list at 38.
-   - `verify_dispatch.py` `_mark_spec_reaped` (1810), with the old status.
-   - `task_control.py` ingest (1436).
-   - `routes/handback.py` `_mark_stuck` (140-166): owe, then `notify_terminal`
-     instead of the direct `_notify_completion` (164).
-   - `tests/test_handback_webhook.py`
-     `test_failing_verdict_drives_bounded_loop_to_needs_human`: it fails because
-     the send now runs off the event loop (#1366). Wait up to 5 s for
-     `findings/COMPLETED.json`.
-   - Add to the new tests one case each for stall, reaper, ingest, orphan sweep
-     and handback.
+1. Mark, send, replay → verify by `pytest tests/test_completion_owed.py -k "not
+   (outbox_attempt or rejected_outbox or backoff or dropped_entry or
+   final_writer or ingest or orphan or handback_is_owed or identity or shutdown
+   or two_sweeps or failed_write)" tests/test_web_completion_relay.py
+   tests/test_terminal_completion_wiring.py`.
+   - `workspace_status.py`: `FINAL_STATUSES`; `owe_completion(status,
+     previous)`; `write_status_patch` calls it around `status.update`, in the lock.
+   - `_send_completion(spec_dir, status | None)`: `flock` on
+     `<spec_dir>/../../.completion-locks/<spec_id>`; re-read. Return if
+     `task_lock.read_marker` exists and is not `done`. No `completion_id`: send
+     `status` as today, or nothing when it is `None`. Skip if not final or
+     sent. Send the current document; if accepted, under
+     `task_lock.writer_lock` then `worker_ref_lock`, set `completion_sent` if
+     the id is unchanged. A busy lock only means a later resend.
+   - `replay_completions(root)`: every `workspaces/*/specs/*/status.json` with
+     id != sent goes to `_send_completion(folder, None)`; warn
+     `N completion events are still waiting to be sent` for those still final
+     and unsent.
+   - `triager.py`: `_notify_completion` sets `payload["id"]`, calls
+     `discard_superseded`, returns acceptance. `_deliver_completion` returns
+     true for enqueue, 2xx, no correlation key, or HTTP 400/422 (warn
+     `rejected with HTTP <code>` and the id); else false. In
+     `_build_completion_envelope`, `phase` is `needs_human` only when
+     `needs_human` and the status is `stuck`.
+   - `completion_outbox.py`: `discard_superseded(envelope)` unlinks pending
+     entries with another `id` and the same `correlation_key`, `project_id`,
+     `spec_id`.
+   - `completion_relay.py` `run_one_relay`: `replay_completions(
+     outbox_root().parent)` after `relay_once`.
+   - Cases: `test_kill_before_the_send_is_replayed`, `..._during_the_send_...`,
+     `test_kill_after_acceptance_resends_the_same_id`,
+     `test_refused_send_stays_owed[401,404,503]` (and the waiting warning),
+     `test_rejected_body_is_not_resent[400,422]`,
+     `test_relay_off_saves_the_result_and_keeps_it_owed`,
+     `test_same_result_keeps_one_id`, `test_new_attempt_gets_a_new_id`,
+     `test_replaced_attempt_is_not_sent` (guard),
+     `test_queued_older_event_is_dropped[outbox 0,1]`,
+     `test_old_result_stays_quiet_and_a_new_one_is_replayed`,
+     `test_concurrent_passes_send_once`, `test_uncommitted_creation_is_not_replayed`,
+     `test_replay_never_sends_a_document_without_a_mark` (guard; owed at the
+     scan, unmarked under the lock), `test_needs_human_stays_with_the_stuck_result`.
 
-   Deps: 1. Traps: keep the `liveness_sweep.py` import block sorted (ruff).
-   Skills: none.
-3. One announcer for packed verify → verify by
-   `pytest tests/test_verify_dispatch.py tests/test_verify_workspace.py`.
-   - `verify_workspace.py` `restore_spec_from_workspace`, before the copy (554):
-     if `stage_completion` is set, remove `completion_id` from the archived
+   Deps: none. Traps: `workspace_status.py` already imports `uuid`; keep import
+   blocks sorted (ruff). Network and send-lock waits stay outside the task and
+   worker-ref locks. Skills: none.
+2. Outbox retry rules → verify by `pytest tests/test_completion_owed.py -k
+   "outbox_attempt or rejected_outbox or backoff or dropped_entry"
+   tests/test_completion_outbox.py`.
+   - `completion_outbox.py` `relay_once`: dead-letter when the error code is
+     400 or 422, or when attempts reach the limit and the envelope `status` is
+     not in `FINAL_STATUSES`. `backoff_seconds`: exponent `min(attempts - 1, 30)`.
+     Leave `dead/` alone.
+   - `test_completion_outbox.py`,
+     `test_enqueue_if_absent_preserves_concurrent_retry_and_dead_letter` and
+     `test_entry_dead_lettered_after_max_attempts`: they use `status: triaged`,
+     which now never dies of attempts. Use `running`; they test the mechanism.
+   - Cases: `test_final_event_outlasts_the_outbox_attempt_limit`,
+     `test_rejected_outbox_entry_stops_with_a_warning[400,422]`,
+     `test_backoff_does_not_overflow`,
+     `test_dropped_entry_is_not_recreated_by_a_failing_delivery`.
+
+   Deps: 1. Traps: none. Skills: none.
+3. The other writers of a final result → verify by `pytest
+   tests/test_completion_owed.py tests/test_handback_webhook.py
+   tests/test_liveness.py tests/test_liveness_sweep.py
+   tests/test_liveness_job_corroboration.py tests/test_web_liveness_sweep.py
+   tests/test_spec_ingest_workspace.py`.
+   - `liveness.py` `mark_stalled`, `liveness_sweep.py`
+     `drain_own_inline_stages` and `reconcile_inline_orphans`: replace the
+     `write_text`, stage-event and notify code with one `write_status_patch`
+     call whose `condition` re-checks the prior status (and owner) and records
+     that it applied; return or append only then; catch `OSError`.
+   - `routes/handback.py` `_mark_stuck`: `write_status_patch(spec_dir,
+     "handback", status="stuck", stuck_reason=..., needs_human=True)`, then
+     `notify_terminal`.
+   - `verify_dispatch.py` `_mark_spec_reaped`: `owe_completion(data, previous)`.
+   - `verify_workspace.py` `_refuse_archived_identity`: owe on the failed doc.
+   - `task_control.py`: `owe_completion(status, None)` before the ingest status
+     write. Move its `notify_terminal` into a decorator `_announces_failure`
+     placed above `holds_task_lock` on `create_spec_ingest_workspace`.
+   - `test_handback_webhook.py`
+     `test_failing_verdict_drives_bounded_loop_to_needs_human`: it read the
+     sentinel at once, but the send now runs off the event loop (#1366). Wait
+     up to 5 s for `findings/COMPLETED.json`.
+   - Cases: `test_every_final_writer_owes_its_event[stall,reap]`,
+     `test_failed_ingest_owes_its_event`,
+     `test_replacement_ingest_gets_a_new_id` (the sender marks its own),
+     `test_orphan_sweep_owes_its_event`, `test_shutdown_drain_owes_its_event`,
+     `test_needs_human_handback_is_owed` (guard),
+     `test_identity_refusal_owes_its_own_event`,
+     `test_two_sweeps_make_one_event` (guard),
+     `test_a_failed_write_leaves_the_status_readable[stall,orphan,handback]`
+     (`Path.write_text` truncates then raises).
+
+   Deps: 1. Traps: bind loop variables into the `condition` closures as
+   defaults (ruff B023). Skills: none.
+4. Packed verify → verify by `pytest tests/test_verify_dispatch.py
+   tests/test_verify_workspace.py`.
+   - `verify_workspace.py` `restore_spec_from_workspace`, before the copy: if
+     `stage_completion` is set, remove `completion_id` from the archived
      `status.json`.
-   - `verify_dispatch.py` `_deliver_packed_completion`, after the enqueue
-     (2060): `discard_superseded(pending["event"])`.
-   - `tests/test_verify_dispatch.py`
-     `test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion`: it
-     fails because the unsent older entry is now dropped (approved: a replaced
-     attempt is not sent). Its last outbox assert (2439) becomes the second
-     event only.
-   - Add `test_packed_restore_leaves_one_announcer[True, False]`: published, the
-     restored status has no `completion_id`; relay off, it keeps it.
+   - `verify_dispatch.py` `_deliver_packed_completion`: move the enqueue inside
+     `worker_ref_lock`, after the receipt check. Only if the task's
+     `status.json` has no `completion_id`: when the worker ref equals the
+     receipt's, `discard_superseded`; then enqueue. Otherwise just remove the
+     receipt. A missing spec folder still enqueues, as today.
+   - `test_verify_dispatch.py`
+     `test_a_rerun_restores_the_newest_attempt_and_sends_its_own_completion`:
+     it expected both attempts queued; a replaced attempt is no longer sent.
+     After the sweep with `enqueue` refused the outbox is empty; at the end it
+     holds only the second event.
+   - Add `test_packed_restore_leaves_one_announcer[True, False]` (published: no
+     id in the restored status; relay off: kept) and
+     `test_stale_packed_receipt_does_not_follow_a_newer_result`.
 
-   Deps: 1. Traps: discard after the enqueue, so a failed enqueue loses nothing.
-   Skills: none.
+   Deps: 1. Traps: discard before the enqueue, never after. Skills: none.
 
 ## Post-merge
 
-1. Owner deploys the image; no settings change. On one task finished afterwards,
-   `completion_sent` equals `completion_id` and CFactory shows the result.
+1. Owner deploys the image; no settings change. A task finished afterwards has
+   `completion_sent` equal to `completion_id`, and CFactory shows the result.
 
 ## Tests
 
 The step commands, then `ruff check` and `ruff format --check` on the changed
-files, and `python scripts/ratchet_lint.py --base origin/dev --package
-apps/backend --package apps/web-server` after committing. All pass.
+files, and after committing `python scripts/ratchet_lint.py --base origin/dev
+--package apps/backend --package apps/web-server`. All pass.
 
 ## Rollback
 
-Revert the merge commit and redeploy. The two extra keys in `status.json` and
-the `.completion-locks` folders are ignored by the old code.
+Revert the merge commit and redeploy. The old code ignores the two keys and the
+`.completion-locks` folders, and dead-letters what is still pending after 20
+attempts.
 
 ## Deviations
 
@@ -177,4 +214,12 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex-plan r1: 8 findings
+- codex-plan r1 F1 [blocker] packed events die after 20 attempts => fixed (plan/2026-12-23-1846-lost-completion-event.md)
+- codex-plan r1 F2 [blocker] an older packed receipt can delete the newer event => fixed (plan/2026-12-23-1846-lost-completion-event.md)
+- codex-plan r1 F3 [blocker] a delivery in progress cannot be recalled => rejected: a re-check before the POST closes nothing; the limit is stated in the spec and in row O5
+- codex-plan r1 F4 [blocker] plain writes can lose the result or its id => fixed (plan/2026-12-23-1846-lost-completion-event.md); review_lane is left to TF#1856
+- codex-plan r1 F5 the send lock does not show that ingest committed => fixed (plan/2026-12-23-1846-lost-completion-event.md)
+- codex-plan r1 F6 two writers are missed => fixed (plan/2026-12-23-1846-lost-completion-event.md) for the archive refusal; the inspection adapter and packed evaluator_failed/stuck are named limits
+- codex-plan r1 F7 replay needs other no-id behaviour => fixed (plan/2026-12-23-1846-lost-completion-event.md)
+- codex-plan r1 F8 needs_human leaks into a later result => fixed (plan/2026-12-23-1846-lost-completion-event.md)
