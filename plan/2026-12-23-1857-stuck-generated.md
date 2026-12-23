@@ -122,6 +122,15 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_stuck_generated.py` on the old code → 6 failed, 4 passed
+- 1 red: `pytest tests/test_stuck_generated.py -k "sent_once or rerun_drops"` on the version before the agy review → 2 failed
+- 1: `pytest tests/test_stuck_generated.py` with the liveness and dispatch tests → 172 passed
+- 1: `pytest` over the completion, handback, verify, planner and task lock tests → 723 passed
+- 2: `grep -n "#1857" CHANGELOG.md` → one entry
+- O1: `pytest tests/test_stuck_generated.py -k test_task_killed_while_dispatching_is_failed` → passed
+- O2: `pytest tests/test_stuck_generated.py -k "resting or live_owner or unregistered or running_dispatch"` → passed
+- O3: `pytest tests/test_stuck_generated.py` → 10 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

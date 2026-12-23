@@ -32,11 +32,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from agents import task_lock
 from agents.liveness import StallVerdict, check_and_mark
 from agents.workspace_status import (
     INLINE_STATUSES,
     INSTANCE_ID,
     mark_instance_registered,
+    notify_terminal,
     patch_status_if,
 )
 
@@ -173,8 +175,20 @@ def purge_old_instances(
     return removed
 
 
+def _in_process(status: dict[str, Any]) -> bool:
+    """True while a process, not a Job, is all that will move this task on."""
+    current = status.get("status")
+    if current == "generated":  # resting, unless a verify is being started (#1857)
+        return status.get("verify_pending") is True
+    return current in INLINE_STATUSES
+
+
 def _still_owned(prior: str, owner: str | None, status: dict[str, Any]) -> bool:
-    return status.get("status") == prior and status.get("owner_instance") == owner
+    return (
+        _in_process(status)
+        and status.get("status") == prior
+        and status.get("owner_instance") == owner
+    )
 
 
 def drain_own_inline_stages(  # noqa: PLR0913 - sleep/monotonic are test seams
@@ -372,9 +386,9 @@ def reconcile_inline_orphans(
             continue
         if not isinstance(status, dict):
             continue
-        prior = status.get("status")
-        if prior not in INLINE_STATUSES:
+        if not _in_process(status):
             continue
+        prior = status.get("status")
         owner = status.get("owner_instance")
         if owner == instance_id:
             continue
@@ -394,18 +408,31 @@ def reconcile_inline_orphans(
                 # unreadable updated_at: fall through and treat the stage as stale
                 pass
         # A stage may have changed owner while the heartbeat was checked.
-        if patch_status_if(
-            spec_dir,
-            "liveness",
-            partial(_still_owned, prior, owner),
-            status="failed",
-            orphaned_from=prior,
-            phase="control_plane_restart",
-            failed_reason=(
-                f"control plane restarted mid-{prior}; the in-process stage had "
-                "no Job to reconcile (#774)"
-            ),
-        ):
+        # #1857: a dispatch holds the task lock until its Job exists, so a verify
+        # that is still being dispatched is never failed, whatever its heartbeat.
+        guard = (
+            task_lock.writer_lock(spec_dir)
+            if prior == "generated"
+            else contextlib.nullcontext()
+        )
+        failed = False
+        with contextlib.suppress(OSError, ValueError, KeyError), guard:
+            failed = patch_status_if(
+                spec_dir,
+                "liveness",
+                partial(_still_owned, prior, owner),
+                notify=False,
+                status="failed",
+                orphaned_from=prior,
+                phase="control_plane_restart",
+                failed_reason=(
+                    f"control plane restarted mid-{prior}; the in-process stage had "
+                    "no Job to reconcile (#774)"
+                ),
+            )
+        if failed:
+            # Sending takes the task lock itself, so only after it is released.
+            notify_terminal(spec_dir)
             reconciled.append((spec_dir, str(prior)))
     return reconciled
 

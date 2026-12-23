@@ -130,6 +130,7 @@ def write_status_patch(
     stage: str,
     *,
     condition: Callable[[dict[str, Any]], bool] | None = None,
+    notify: bool = True,
     **fields: object,
 ) -> None:
     """Atomically merge ``fields`` if the locked snapshot satisfies ``condition``.
@@ -137,7 +138,7 @@ def write_status_patch(
     ``stage`` is the discriminator forwarded to the best-effort push-based
     progress event (#95); the event is a no-op unless opted in via env var.
     """
-    if fields.get("status") in INLINE_STATUSES:
+    if fields.get("status") in INLINE_STATUSES or fields.get("verify_pending"):
         # Unregistered process: clear any inherited owner (a rerun of a spec a dead
         # web pod owned) so the stage falls under the legacy rule, not that owner.
         fields = {**fields, "owner_instance": INSTANCE_ID if _registered else None}
@@ -146,6 +147,8 @@ def write_status_patch(
         if condition is not None and not condition(status):
             return
         previous = status.get("status")
+        if "status" in fields:  # the marker belongs to one hand-off (#1857)
+            status.pop("verify_pending", None)
         status.update(fields)
         owe_completion(status, previous)
         status["updated_at"] = now_iso()
@@ -157,7 +160,7 @@ def write_status_patch(
     )
 
     emit_stage_event(spec_dir, status, stage=stage)
-    if fields.get("status") in TERMINAL_STATUSES:
+    if notify and fields.get("status") in TERMINAL_STATUSES:
         notify_terminal(spec_dir, status)
 
 
