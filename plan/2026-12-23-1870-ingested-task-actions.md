@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1870
 spec: spec/2026-12-23-1870-ingested-task-actions.md
 tiers:
@@ -183,11 +183,8 @@ None yet.
 
 ## Review triage
 
-Draft review findings, all confirmed in the code and folded in:
-
-- Bare-id recover would have reached planner tasks: narrowed to ingested tasks.
-- No test for planner precedence or the reject route's member role: added.
-- The recover message claimed a rerun with no planner started: fixed.
-- The reject advice did not fit a planner task: shortened.
-- Only some active statuses are swept to `stalled`: spec corrected.
-- Two existing route test files were missing from the test command: added.
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 no test proves that the reject route needs the member role => fixed (990b7a303b)
+- agy-plan r1 F2 the approve check already passes without the change => fixed (990b7a303b)
+- agy-plan r1 F3 step 1 does not say which task reference the stop helper uses => fixed (990b7a303b)
+- agy-plan r1 F4 the recover message and the unknown-task 404 are not proven => fixed (tests/test_ingested_task_actions.py)
