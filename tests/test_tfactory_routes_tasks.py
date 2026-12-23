@@ -602,7 +602,7 @@ def test_previous_run_routes_serve_the_kept_copy(
         kept.mkdir(exist_ok=True)
         (kept / name).write_text("kept")
         assert asyncio.run(route("042-x", None)).body == b"kept"
-    assert set(roles) == {"viewer"}
+    assert roles == ["viewer"] * 4  # each route, both times
 
 
 def test_get_triage_report_json_returns_file(

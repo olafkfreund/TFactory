@@ -178,3 +178,5 @@ Revert the commit. Leftover `findings/previous_run/` folders and
 
 - agy-plan r1: 1 finding
 - agy-plan r1 F1 a failed copy comes after the stopped plan was moved aside => fixed (f725e242)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the route test would miss a guard dropped on one of the two routes => fixed (tests/test_tfactory_routes_tasks.py)
