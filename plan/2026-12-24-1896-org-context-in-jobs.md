@@ -70,4 +70,9 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_verify_dispatch.py -k org_context` with the code of dev → 1 failed
+- 1: c1e9a013
+- 1: `pytest tests/test_verify_dispatch.py` → 165 passed
+- O1: `pytest tests/test_verify_dispatch.py -k org_context` → 1 passed
+
 ## Review triage
