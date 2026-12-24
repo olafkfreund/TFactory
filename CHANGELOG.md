@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- The image build stops when the rmux download, its checksum or its unpacking fails, and it tries the download again after a temporary refusal. Before, a wrong checksum printed an error and the archive was installed anyway (#1885).
 - The stdio MCP proxy (`/api/mcp-stdio/*`) can read a task's logs and diff, approve a plan, create a pull request and merge again: all five answered 500 because they imported functions that had moved. The portal's own task log view failed for the same reason and works again. The audit row for create-pr and merge now records `success`, and the logs route no longer declares a `tail` parameter, which the log reader does not take. approve-plan, create-pr and merge answer 422 to a body that is not a valid JSON object, instead of running with default options. (#1879)
 - The stdio MCP proxy calls that add a project, create and run a task, start a task and recover a task answer 422 to a body that is not a valid JSON object with valid fields, and nothing runs; before, broken JSON ran them with default options. Adding a project without a `path` or `gitUrl` answers 422 instead of 500. Recover through the proxy now resolves a bare id of an ingested task, as the direct route does. (#1880)
 - The handover skills now say the project id must be a UUID, and the KMS tests no longer leave reloaded modules behind that failed a later terminal test (#1835)
