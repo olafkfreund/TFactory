@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1903
 intent: intent/2026-12-24-1903-handback-retry.md
 ---
