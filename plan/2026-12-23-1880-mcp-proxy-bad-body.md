@@ -123,5 +123,13 @@ Revert the commit. No data or state is migrated.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_mcp_stdio_routes.py tests/test_mcp_stdio_authz.py` on dev without this change → 19 failed, 89 passed
+- 1: the six test files under Tests → 171 passed
+- 1: `scripts/ratchet_lint.py` → PASSED
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_mcp_stdio_routes.py -k "bad_proxy_body or without_a_source"` → all passed
+- O2: `pytest tests/test_mcp_stdio_routes.py -k proxy_body_reaches` → all passed
+- O3: `pytest tests/test_mcp_stdio_authz.py -k bare_id_of_an_ingested` → passed
+
 ## Review triage
 - agy-plan r1: 0 findings
