@@ -596,8 +596,7 @@ async def proxy_approve_plan(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_WRITE_SCOPE)),
 ):
-    from ..routes.tasks import ApprovePlanRequest
-    from ..routes.tasks_plan import approve_plan
+    from ..routes.tasks_plan import ApprovePlanRequest, approve_plan
 
     options = await _read_options(request, ApprovePlanRequest)
     result = await approve_plan(task_id, options or ApprovePlanRequest())
