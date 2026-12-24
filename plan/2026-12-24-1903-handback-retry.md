@@ -157,6 +157,22 @@ Revert the commits. Waiting entries in `outbox/handback/` are then ignored;
 
 ## Evidence
 
+- 1 red: `pytest tests/test_handback_retry.py` with the code of dev → 21 failed, 7 passed
+- 1: da169426
+- 1: `pytest -n 4` over the files that use the hand-back, the completion outbox and relay, the workspace status and server.main → 1694 passed, 26 skipped
+- 1: `python scripts/ratchet_lint.py --base origin/dev` → PASSED
+- 2 red: `npx vitest run src/components/tfactory/__tests__/TFactoryTaskDetail.test.tsx` with the code of dev → 2 failed, 45 passed
+- 2: `npx vitest run` → 560 passed
+- 2: `npx tsc --noEmit -p .` → no errors
+- 3: guides/aifactory-handback.md
+- 3: docs/environment-reference.md
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_handback_retry.py` → 28 passed
+- O2: `pytest tests/test_handback_retry.py` → 28 passed
+- O3: `pytest tests/test_handback_retry.py` → 28 passed
+- O4: `pytest tests/test_handback_retry.py` → 28 passed
+- O5: `npx vitest run src/components/tfactory/__tests__/TFactoryTaskDetail.test.tsx` → 47 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings
