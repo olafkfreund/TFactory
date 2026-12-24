@@ -87,3 +87,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 medium plan/2026-12-24-1890-gitlab-exact-member-copy.md:53,68: O2's verification step ("the tests that name GitLab or the providers") is not a concrete command or file li => fixed (14535800cf)
+- agy-plan r1 F2 medium plan/2026-12-24-1890-gitlab-exact-member-copy.md:14,60-63: Step 2 edits CHANGELOG.md ("one line under the unreleased fixes"), which conflicts with issue #1890's ex => fixed (14535800cf)
+- agy-plan r1 F3 low plan/2026-12-24-1890-gitlab-exact-member-copy.md:52,57-59: O1 / Step 1 cites `check_factory_github_drift.py` without specifying the runnable command (or noting that ` => fixed (14535800cf)
