@@ -286,12 +286,13 @@ async def test_a_failed_enrichment_keeps_no_accept(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_removed_row_is_not_counted(tmp_path, monkeypatch):
+@pytest.mark.parametrize("votes", [1, 3])
+async def test_a_removed_row_is_not_counted(tmp_path, monkeypatch, votes):
     answer = _claimed()
     answer["verdicts"] += _claimed("invented")["verdicts"]
     _fake_judge(monkeypatch, tmp_path, answer, valid=True)
     (tmp_path / "status.json").write_text("{}")
-    monkeypatch.setenv("TFACTORY_VERDICT_VOTES", "1")
+    monkeypatch.setenv("TFACTORY_VERDICT_VOTES", str(votes))
     monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
     monkeypatch.setattr(
         "prompts_pkg.prompts.get_tfactory_evaluator_prompt", lambda *_a: "p"
@@ -301,6 +302,9 @@ async def test_a_removed_row_is_not_counted(tmp_path, monkeypatch):
 
     status = json.loads((tmp_path / "status.json").read_text())
     assert status["verdicts_count"] == 1
+    if votes > 1:
+        assert status["verdict_vote"]["tests"] == 1
+        assert status["verdict_vote"]["splits"] == {"3-0": 1}
 
 
 def _asked_fields(spec_dir: Path) -> set[str]:

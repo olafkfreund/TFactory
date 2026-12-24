@@ -128,7 +128,7 @@ def _never_executed(v: Any) -> bool:
         return True
     # No recorded run proves no pass (Factory#3985). A reject still fails.
     return (
-        summary.get("stability") in ("not_run", "error")
+        str(summary.get("stability") or "").strip().lower() in ("not_run", "error")
         and str(v.get("verdict") or "").lower() in _PASS_VERDICTS
     )
 

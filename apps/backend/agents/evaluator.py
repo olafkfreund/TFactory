@@ -3438,8 +3438,8 @@ def _vote_count() -> int:
 
 
 # What the judge is asked to decide (prompts/evaluator.md and the replacement
-# instruction), and nothing else. Every other key is dropped: code adds it from a record, or nobody does
-# (Factory#3985).
+# instruction), and nothing else. Every other key is dropped: code adds it from a
+# record, or nobody does (Factory#3985).
 _JUDGE_DOC_KEYS = ("evaluator_version", "mode", "generated_at")
 _JUDGE_ROW_KEYS = ("test_id", "test_file", "verdict", "semantic_notes")
 
@@ -3697,29 +3697,44 @@ def _recorded_signals(spec_dir: Path, bundle: EvaluatorSignals) -> dict[str, Any
     return signals
 
 
-def _stamp_measured_signals(
+def _keep_generated_tests(
     spec_dir: Path, doc: dict[str, Any], bundles: list[EvaluatorSignals]
 ) -> None:
-    """Add to each judge row what was recorded about its test (Factory#3985).
+    """Give each judge row its generated test's id; remove a row that has none.
 
-    A row that names no generated test is removed: it must not be counted. An
-    accept with no recorded stable run becomes a flag.
+    Before the vote and before the stamp, so an invented test is counted in
+    neither, and a paraphrased id is not voted on as a second test (Factory#3985).
     """
-    by_id = {b.test_id: b for b in bundles}
+    ids = {b.test_id for b in bundles}
     plan = _read_plan(spec_dir) or {}
     rows: list[dict[str, Any]] = []
     for v in doc.get("verdicts") or []:
         if not isinstance(v, dict):
             continue
-        subtask = _resolve_subtask(plan, v) or {}
         test_id = v.get("test_id")
-        bundle = by_id.get(test_id) if isinstance(test_id, str) else None
-        if bundle is None:  # a paraphrased id still finds its subtask (#1258)
-            bundle = by_id.get(str(subtask.get("id")))
-        if bundle is None:
+        if not isinstance(test_id, str) or test_id not in ids:
+            # A paraphrased id still finds its subtask (#1258).
+            v["test_id"] = str((_resolve_subtask(plan, v) or {}).get("id"))
+        if v["test_id"] not in ids:
             _eval_log.warning("verdict %r names no generated test; removed", test_id)
             continue
-        v["test_id"] = bundle.test_id
+        rows.append(v)
+    doc["verdicts"] = rows
+
+
+def _stamp_measured_signals(
+    spec_dir: Path, doc: dict[str, Any], bundles: list[EvaluatorSignals]
+) -> None:
+    """Add to each judge row what was recorded about its test (Factory#3985).
+
+    An accept with no recorded stable run becomes a flag.
+    """
+    _keep_generated_tests(spec_dir, doc, bundles)
+    by_id = {b.test_id: b for b in bundles}
+    plan = _read_plan(spec_dir) or {}
+    for v in doc["verdicts"]:
+        subtask = _resolve_subtask(plan, v) or {}
+        bundle = by_id[v["test_id"]]
         path = Path(bundle.test_file)
         if path.is_relative_to(spec_dir):
             path = path.relative_to(spec_dir)
@@ -3735,8 +3750,6 @@ def _stamp_measured_signals(
                 f"no stable run recorded (stability={signals['stability']}): "
                 "accept lowered to flag",
             )
-        rows.append(v)
-    doc["verdicts"] = rows
 
 
 def _enrich_evaluator_verdicts(
@@ -4045,6 +4058,8 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
         return None, docs
     doc: dict[str, Any] | None
     if n > 1:
+        for answer in filter(None, docs):
+            _keep_generated_tests(spec_dir, answer, bundles)
         doc, _summary = await _merge_voted_verdicts(
             docs, {b.test_id: str(b.test_file) for b in bundles}
         )
@@ -4495,6 +4510,8 @@ async def _run_evaluator_session(
     if n > 1:
         # The bundles ARE the catalog of generated tests: seed the vote from
         # them so a test every judge omitted still votes reject (fail-closed).
+        for answer in filter(None, docs):
+            _keep_generated_tests(spec_dir, answer, bundles)
         merged, vote_summary = await _merge_voted_verdicts(
             docs, {b.test_id: str(b.test_file) for b in bundles}
         )

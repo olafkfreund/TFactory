@@ -132,17 +132,21 @@ Revert the commit. No data or setting changes. Stored verdicts are not rewritten
 
 ## Deviations
 
+- From the code review: a judge row gets its generated test's id, or is removed,
+  before the votes are merged and not only when the records are added
+  (`_keep_generated_tests`). Otherwise an invented test stayed in the vote counts.
+
 ## Evidence
 
-- 1 red: `pytest tests/test_verdict_from_evidence.py` with the code of dev → 22 failed, 4 passed
+- 1 red: `pytest tests/test_verdict_from_evidence.py` with the code of dev → 23 failed, 4 passed
 - 1: bcde3a5a
-- 1: `pytest` on the test files that name the evaluator, triage, verdicts, regeneration, VAL block or lane progress → 3954 passed, 5 skipped
+- 1: `pytest` on the test files that name the evaluator, triage, verdicts, regeneration, VAL block or lane progress → 3955 passed, 5 skipped
 - 2: guides/testing-model.md
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_verdict_from_evidence.py` → 26 passed
-- O2: `pytest tests/test_verdict_from_evidence.py` → 26 passed
-- O3: `pytest tests/test_verdict_from_evidence.py` → 26 passed
-- O4: `pytest tests/test_verdict_from_evidence.py` → 26 passed
+- O1: `pytest tests/test_verdict_from_evidence.py` → 27 passed
+- O2: `pytest tests/test_verdict_from_evidence.py` → 27 passed
+- O3: `pytest tests/test_verdict_from_evidence.py` → 27 passed
+- O4: `pytest tests/test_verdict_from_evidence.py` → 27 passed
 
 ## Review triage
 
