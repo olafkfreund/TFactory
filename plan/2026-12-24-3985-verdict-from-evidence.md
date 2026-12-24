@@ -130,11 +130,22 @@ Run from the repo root with a temporary HOME.
 
 Revert the commit. No data or setting changes. Stored verdicts are not rewritten.
 
+## Deviations
+
 ## Evidence
+
+- 1 red: `pytest tests/test_verdict_from_evidence.py` with the code of dev → 22 failed, 4 passed
+- 1: bcde3a5a
+- 1: `pytest` on the test files that name the evaluator, triage, verdicts, regeneration, VAL block or lane progress → 3954 passed, 5 skipped
+- 2: guides/testing-model.md
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_verdict_from_evidence.py` → 26 passed
+- O2: `pytest tests/test_verdict_from_evidence.py` → 26 passed
+- O3: `pytest tests/test_verdict_from_evidence.py` → 26 passed
+- O4: `pytest tests/test_verdict_from_evidence.py` → 26 passed
 
 ## Review triage
 
-## Deviations
 - agy-plan r1: 5 findings
 - agy-plan r1 F1 [blocker] high plan/2026-12-24-3985-verdict-from-evidence.md:62-65 (apps/backend/agents/triager.py:1244-1276, 1945; apps/backend/agents/triage_report.py:555-565, 603-611): `_drop_c => fixed (0bcc038441)
 - agy-plan r1 F2 [blocker] high plan/2026-12-24-3985-verdict-from-evidence.md:66-69 (apps/backend/agents/val_block.py:45, 130-134, 165-168, 185-230; apps/backend/agents/triager.py:1532; apps/backen => fixed (0bcc038441)

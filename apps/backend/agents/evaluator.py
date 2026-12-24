@@ -3715,7 +3715,7 @@ def _stamp_measured_signals(
         test_id = v.get("test_id")
         bundle = by_id.get(test_id) if isinstance(test_id, str) else None
         if bundle is None:  # a paraphrased id still finds its subtask (#1258)
-            bundle = by_id.get(subtask.get("id"))
+            bundle = by_id.get(str(subtask.get("id")))
         if bundle is None:
             _eval_log.warning("verdict %r names no generated test; removed", test_id)
             continue
