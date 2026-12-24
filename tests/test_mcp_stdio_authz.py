@@ -25,7 +25,6 @@ PROJECTS = {"p1": {"org_id": "A"}, "pB": {"org_id": "B"}}
 def env(tmp_path, monkeypatch):
     """mcp_stdio router on SQLite: org A has viewer-a and member-a."""
     import server.mcp_stdio.router  # noqa: F401
-    import server.routes.tasks as tasks_mod
     from server.config import get_settings
     from server.database.models import Base, Organization, OrgMember, User
     from server.mcp_remote.auth import AuthenticatedKey
