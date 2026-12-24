@@ -2990,10 +2990,11 @@ async def test_packed_restore_leaves_one_announcer(
     _fake_workspace_pack,  # noqa: F811 - fixture
     publish,
 ):
-    """#1846: the receipt announces a published result; else the mark stays owed."""
+    """#1846, #1897: the receipt announces the result, so no owed send does."""
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
     monkeypatch.delenv("JOB_ID", raising=False)
+    monkeypatch.setattr(ob, "_default_deliver", lambda *_: False)  # no network
     monkeypatch.setattr(vd, "_pack_workspace_for", _fake_workspace_pack)
     spec_rel = Path("workspaces/project-a/specs/spec-1")
     spec = tmp_path / spec_rel
@@ -3038,8 +3039,8 @@ async def test_packed_restore_leaves_one_announcer(
     )
 
     restored = json.loads((spec / "status.json").read_text())
-    assert ("completion_id" in restored) is (not publish)
-    assert len(ob.pending(tmp_path / "outbox")) == int(publish)
+    assert "completion_id" not in restored
+    assert len(ob.pending(tmp_path / "outbox")) == 1
 
 
 @pytest.mark.asyncio

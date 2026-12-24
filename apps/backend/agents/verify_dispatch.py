@@ -1758,8 +1758,8 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
             if state == "stuck" and rec["error"] == pending["reason"]:
                 ref = pending["worker_ref"]
                 # A packed Job may have pushed back a result before it was reaped:
-                # the restore decides first. A restored result makes the mark below
-                # a no-op, so only that result is announced (#1718).
+                # the restore decides first. A restored final result is not marked,
+                # so only that result is announced (#1718, #1897).
                 if (
                     ref.get("workspace_uri")
                     and not registration
@@ -1773,18 +1773,38 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
                     is None
                 ):
                     return  # the receipt waits for a later tick
-                await asyncio.to_thread(
-                    _mark_spec_reaped,
-                    rec,
-                    pending["reason"],
-                    allow_absent=registration,
-                    rerun_count=pending.get("rerun_count"),
-                )
+                if not await asyncio.to_thread(_holds_restored_result, ref):
+                    await asyncio.to_thread(
+                        _mark_spec_reaped,
+                        rec,
+                        pending["reason"],
+                        allow_absent=registration,
+                        rerun_count=pending.get("rerun_count"),
+                    )
         await asyncio.to_thread(path.unlink, missing_ok=True)
     except Exception:  # noqa: BLE001 - retain the receipt on store failures
         _log.warning(
             "[verify-dispatch] orphan publication pending at %s", path, exc_info=True
         )
+
+
+def _holds_restored_result(ref: dict[str, Any]) -> bool:
+    """Whether the spec holds a final result that the restore brought back.
+
+    Both halves count: ``evaluator_failed`` with no restore still gets the mark,
+    and so does a restore that brought back no final status.
+    """
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+    from agents.workspace_status import (  # noqa: PLC0415 - event seam
+        FINAL_STATUSES,
+        read_status,
+    )
+
+    spec_dir = Path(ref["spec_dir"])
+    return (
+        vw.restore_outcome(spec_dir, ref["job_id"]) is True
+        and read_status(spec_dir).get("status") in FINAL_STATUSES
+    )
 
 
 def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
@@ -1970,15 +1990,13 @@ async def restore_packed_workspaces_once(
     bad spec never stops the rest.
     """
     webhook = bool((os.environ.get("TFACTORY_COMPLETION_WEBHOOK") or "").strip())
-    publish = publish_completion and webhook
-    # With the relay off a reaped row's result still takes this durable path: the
-    # reaper is held back, so nothing else would send it (#1718).
+    # Every restored result takes this durable path, relay on or off: the Job has
+    # no webhook, so nothing else would send it (#1718, #1897).
     restored = (
         await asyncio.to_thread(_retry_packed_completions, Path(data_root))
         if webhook
         else 0
     )
-    queued = restored  # what this pass may have put in the outbox
     # The walk is filesystem I/O; keep it off the event loop, like the restore.
     for spec_dir, ref in await asyncio.to_thread(_undecided_packed_specs, data_root):
         job_id = ref["job_id"]
@@ -2009,19 +2027,21 @@ async def restore_packed_workspaces_once(
                 spec_dir,
                 ref,
                 data_root,
-                publish=publish or (reaped and webhook),
+                publish=webhook,
+                keep_unfinished=not (publish_completion or reaped),
                 job_succeeded=record["lifecycle_state"] == "done" or reaped,
             )
             restored += bool(ok)
-            queued += bool(ok) and reaped
         except Exception:  # noqa: BLE001 - a bad spec must not stop the sweep
             _log.warning(
                 "[verify-dispatch] workspace restore skipped for %s",
                 spec_dir,
                 exc_info=True,
             )
-    if queued and webhook and not publish_completion:
-        # No relay loop runs: send what was just queued, once, now.
+    if webhook and not publish_completion:
+        # No relay loop runs: each pass sends what is due, so a refused send is retried.
+        # shortcut: a serial drain inside the tick; while the webhook is down each due
+        # entry can hold it for the send timeout. Run it apart if reaping lags.
         await asyncio.to_thread(completion_outbox.relay_once)
     return restored
 
@@ -2033,6 +2053,7 @@ def _restore_current_packed_spec(
     *,
     publish: bool,
     job_succeeded: bool,
+    keep_unfinished: bool = False,
 ) -> bool | None:
     from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
@@ -2067,6 +2088,7 @@ def _restore_current_packed_spec(
         )
         if publish
         else None,
+        keep_unfinished=keep_unfinished,
     )
 
 
