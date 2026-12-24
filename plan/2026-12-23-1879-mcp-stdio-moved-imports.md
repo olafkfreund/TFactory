@@ -172,6 +172,18 @@ Revert the commit. No data or state is migrated.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_mcp_stdio_routes.py tests/test_mcp_stdio_authz.py` on the old code → 16 failed, 67 passed
+- 1: `pytest tests/test_mcp_stdio_routes.py tests/test_mcp_stdio_authz.py` → 83 passed
+- 1: the test files that touch the stdio proxy, the task routes and the project routes → 688 passed, 26 skipped
+- 1: `scripts/ratchet_lint.py` → PASSED
+- 2: CHANGELOG.md
+- 2: techdocs/specs/tfactory-web-api.openapi.json
+- O1: `pytest tests/test_mcp_stdio_routes.py` → passed
+- O2: `pytest tests/test_mcp_stdio_routes.py` → passed, red on the old router
+- O3: `pytest tests/test_mcp_stdio_authz.py` and `-k records_the_outcome` → passed
+- O4: `pytest tests/test_mcp_stdio_routes.py -k bad_body` → passed
+- O5: `pytest tests/test_mcp_stdio_routes.py -k run_for_real` → passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
