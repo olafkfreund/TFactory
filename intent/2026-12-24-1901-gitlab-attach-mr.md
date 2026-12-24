@@ -31,7 +31,8 @@ route and in the Triager. For GitLab the report stays on disk.
   refused, and nothing is written.
 - **O3.** The caller is told that no comment was posted, and why. `gh` is not
   run.
-- **O4.** `azure_devops:` and `bitbucket:` get a clear 422.
+- **O4.** `azure_devops:`, `bitbucket:`, `gitea:` and any other prefix get a
+  clear 422.
 - **O5.** GitHub behaviour is unchanged.
 
 ## Affected users and systems

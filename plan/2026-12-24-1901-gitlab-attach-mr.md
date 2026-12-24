@@ -25,10 +25,21 @@ dependencies: []
 
 Decided by the manager on the owner's pre-approval of 2026-12-23.
 
-- Only `gitlab:` is added. `azure_devops:`, `bitbucket:`, `gitea:` answer 422.
+- Only `gitlab:` is added. Every other prefix answers 422, nothing written:
+  `azure_devops:`, `bitbucket:`, `gitea:`, unknown ones, and `gitlab:` with no
+  path.
+- How: `ref = parse_repo_ref(slug)`. The GitHub path is taken when `ref` is
+  `None`, or `ref` is `("github", value)` with no `:` in `value`. Otherwise a
+  provider that is not `gitlab` is 422. A GitHub `owner/name` holds no colon.
+  `parse_repo_ref` returns `("github", "bitbucket:a/b")` for a prefix it does
+  not know, so the leftover colon is the sign. `repo_ref.py` is not edited.
+- A URL sent as `repo_slug` holds a colon, so it now gets 422 (before: 404 or
+  409). `github:owner/name` is read as before.
 - No comment is posted for GitLab; the response says so. `gh` is not run.
-- Accept only if: registered `clonedFrom` is `host/<path>` (host not empty, not
-  `github.com`), else 404; and the ingest record has provider `gitlab`,
+- Accept only if: registered `clonedFrom` is `host/<path>`, else 404. The host,
+  without its port, must match `[a-z0-9_-]+(\.[a-z0-9_-]+)*` and must be
+  neither `github.com` nor under it (`ssh.`, `www.`). This refuses an empty
+  host, `%` escapes, look-alike letters and a trailing dot; and the ingest record has provider `gitlab`,
   `repo_slug` `<path>`, `origin` equal to that `host/path`, else 409.
 - Paths are compared exactly (case included).
 - Reuse `repo_ref.parse_repo_ref` and
@@ -44,19 +55,21 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 | O1 A GitLab project records its merge request | `test_own_merge_request_is_recorded` | pre-merge |
 | O2 Everything else is refused, nothing written | `test_anything_else_is_refused`, `test_a_task_with_no_record_is_refused` | pre-merge |
 | O3 The caller is told nothing was posted; no `gh` | `test_own_merge_request_is_recorded` | pre-merge |
-| O4 Other providers get 422 | `test_anything_else_is_refused` | pre-merge |
+| O4 Every other prefix gets 422 | `test_anything_else_is_refused` | pre-merge |
+| O2 also: no spelling of github.com is GitLab | `test_no_spelling_of_github_is_gitlab` | pre-merge |
 | O5 GitHub unchanged | `tests/test_specs_attach_pr.py` | pre-merge |
 
 ## Steps
 
-1. Write `tests/test_specs_attach_pr_gitlab.py` and see it fail (14 failures on
-   the unchanged code). Then in `apps/web-server/server/routes/specs.py`:
+1. Write `tests/test_specs_attach_pr_gitlab.py` (30 cases). Its calls pass a
+   real `starlette` `Request`, so the access check runs. See it fail. Then in `apps/web-server/server/routes/specs.py`:
    - `PrAttachRequest.repo_slug` (about line 230): description names both forms
      and that comments are GitHub only.
-   - New `_gitlab_identity(resolved_id, slug)` before `_writing` (about line
-     678): 422 for the other providers; `None` for a GitHub slug; else
-     `normalize_remote(entry.get("clonedFrom"))`, 404 when the host is empty or
-     `github.com` or the path differs, and return `("gitlab", path, origin)`.
+   - New `_PLAIN_HOST_RE` and `_gitlab_identity(resolved_id, slug)` before
+     `_writing` (about line 678): `None` for a GitHub slug and 422 for another
+     prefix, as in Decisions; else
+     `normalize_remote(entry.get("clonedFrom"))`, 404 when the host or the path
+     fails the rule in Decisions, and return `("gitlab", path, origin)`.
    - New `_require_ingested_as(gitlab, source)`: when `gitlab` is set, 409
      unless `(provider, repo_slug, origin)` of the record equals it.
    - `attach_pr`, after the role check (line 717): `gitlab =
@@ -70,12 +83,18 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
    - For GitLab set `posted` to `{"ok": False, "reason": ...}` with a
      conditional expression. The existing
      `is_github` condition already keeps the comment from being sent.
+   red: `pytest tests/test_specs_attach_pr_gitlab.py` on the unchanged code:
+   17 failed, 13 passed.
+   red: remove `and not gitlab` from the `_bound_repo` line: 10 failed (the
+   `gh` stub raises).
    Check: `pytest tests/test_specs_attach_pr_gitlab.py tests/test_specs_attach_pr.py tests/test_source_identity.py tests/test_mcp_stdio_authz.py apps/web-server/tests/test_specs_route.py`
    and `ruff check` plus `ruff format --check` on both Python files. Also
    `ruff check --config standards/ruff.toml` on `specs.py`, per-rule counts no
    higher than on the base.
-   The tests also cover: a local-path clone and a github.com clone whose record
-   agrees (only the host guard refuses them), a checkout whose `origin` is right
+   The tests also cover: a local-path clone and github.com clones (port,
+   `ssh.`, `www.`, trailing dot, `%67`, a full-width letter) whose record
+   agrees (only the host rule refuses them), a self-hosted host with a port,
+   `forgejo:`, an empty `gitlab:`, a checkout whose `origin` is right
    but has no `clonedFrom`, `gitea:`, and no password in the logs.
    Deps: none
    Traps: run tests with a temporary `HOME`; no `gh` or network in tests; do not
@@ -83,7 +102,8 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
    Skills: none
 2. `CHANGELOG.md`: one line under `## Unreleased` / `### Fixed`.
    `guides/pr-gate.md`, "GitHub permissions": one paragraph on the attach route,
-   both slug forms, 404/409/422 and that GitLab comments are posted by hand.
+   both slug forms, 404/409, 422 for any other prefix and that GitLab comments
+   are posted by hand.
    Deps: 1
    Traps: none
    Skills: none
@@ -94,8 +114,9 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 ## Tests
 
-The command in step 1: 209 passed in the trial. No committed OpenAPI file
-changes.
+The command in step 1: 219 passed in the trial. Removing any one guard made at
+least one new test fail. `techdocs/specs/tfactory-web-api.openapi.json` does not
+list this route, so it does not change.
 
 ## Rollback
 
