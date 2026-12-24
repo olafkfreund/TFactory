@@ -129,3 +129,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] high plan/2026-12-24-1901-gitlab-attach-mr.md:25,33-34,53-55: Plan requires `bitbucket:` and `gitea:` to answer 422 while reusing `repo_ref.parse_repo_ref` with "No secon => fixed (55842813)
+- agy-plan r1 F2 medium plan/2026-12-24-1901-gitlab-attach-mr.md:45,59-61: O3's verification ("`gh` is not run") needs `test_own_merge_request_is_recorded` (or a dedicated test) to pass a => fixed (55842813)
+- agy-plan r1 F3 low plan/2026-12-24-1901-gitlab-attach-mr.md:27-28,55: Host guard checks "host is empty or `github.com`", but `apps/backend/agents/source_identity.py:118-121` appends non => fixed (55842813)
+- agy-plan r2: 0 findings
