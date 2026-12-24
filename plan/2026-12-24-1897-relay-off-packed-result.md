@@ -137,6 +137,14 @@ Revert the commit. No data or schema change. Events already queued stay in the o
 
 ## Evidence
 
+- 1 red: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` with the code of dev → 26 failed, 285 passed
+- 1: ba17f1c8
+- 1: `pytest` on the related test files → 1498 passed
+- O1: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → 311 passed
+- O2: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → 311 passed
+- O3: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → 311 passed
+- O4: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → 311 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
