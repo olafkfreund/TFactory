@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1718
 spec: spec/2026-12-24-1718-reaped-job-result.md
 tiers:
