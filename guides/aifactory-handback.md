@@ -134,6 +134,13 @@ The endpoint answers **409** with `detail.action` = `verify_job_running` while t
 verify Job of the earlier run has not ended, or its state cannot be read. Nothing
 is changed and no cycle is counted; send the same request again later.
 
+The endpoint answers **409** with `detail.action` = `no_verdict` when the latest
+run left no verdict: `findings/verdicts.json` is missing, unreadable or holds no
+judged test. The same answer replaces `passed` unless the Triager judged this
+run's tests, because the file may otherwise be an earlier run's. Nothing is
+changed and no cycle is counted. AIFactory records the refusal on its task;
+check the TFactory run's logs and rerun it.
+
 The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.

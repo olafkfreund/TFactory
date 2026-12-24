@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A handback for a run that left no verdict (`verdicts.json` missing, unreadable or empty) is refused (409 `no_verdict`) instead of being answered `passed`, and only a run that reached the Triager can be answered `passed`. The Evaluator now removes an earlier run's `verdicts.json` when it starts. (#1866)
 - Deleting `project:spec` after an ingest was killed now ends that task and frees the id for bare calls; it was answered 404 until the task was ingested again. A bare id never does this, and a running ingest is refused (409) (#1861).
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
