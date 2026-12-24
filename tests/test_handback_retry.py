@@ -153,6 +153,7 @@ def test_the_time_to_retry_is_bounded(spec, monkeypatch):
 def test_a_newer_run_stops_the_retry(spec, monkeypatch):
     aif = Aif((409, QUEUED))
     _send(spec, monkeypatch, aif)
+    assert _waiting(spec)
     write_status_patch(spec, "planner", notify=False, status="planning")
     run_one_relay()
     assert len(aif.payloads) == 1
@@ -163,6 +164,7 @@ def test_a_newer_run_stops_the_retry(spec, monkeypatch):
 def test_a_newer_verdict_stops_the_retry(spec, monkeypatch):
     aif = Aif((409, QUEUED))
     _send(spec, monkeypatch, aif)
+    assert _waiting(spec)
     # A rerun that ended again, in the same status, under a new completion id.
     write_status_patch(spec, "planner", notify=False, status="planning")
     write_status_patch(spec, "triager", notify=False, status="triaged")
@@ -172,6 +174,7 @@ def test_a_newer_verdict_stops_the_retry(spec, monkeypatch):
 
 def test_a_new_send_replaces_the_waiting_one(spec, monkeypatch):
     _send(spec, monkeypatch, Aif((409, QUEUED)))
+    assert _waiting(spec)
     newer = Aif({"success": True})
     _send(spec, monkeypatch, newer)
     run_one_relay()
@@ -295,6 +298,7 @@ def test_an_unreadable_status_at_send_time_queues_nothing(spec, monkeypatch):
 def test_a_removed_task_drops_the_retry(spec, monkeypatch):
     aif = Aif((409, QUEUED))
     _send(spec, monkeypatch, aif)
+    assert _waiting(spec)
     shutil.rmtree(spec)
     run_one_relay()
     assert len(aif.payloads) == 1
