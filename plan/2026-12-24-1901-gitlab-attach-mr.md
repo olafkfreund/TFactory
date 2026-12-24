@@ -128,6 +128,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_specs_attach_pr_gitlab.py` with the code of dev → 17 failed, 13 passed
+- 1: ac2e6ddc
+- 1: `pytest tests/test_specs_attach_pr_gitlab.py` and the tests that use attach_pr, routes.specs, source_identity or repo_ref → 1189 passed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_specs_attach_pr_gitlab.py` → 30 passed
+- O2: `pytest tests/test_specs_attach_pr_gitlab.py` → 30 passed
+- O3: `pytest tests/test_specs_attach_pr_gitlab.py` → 30 passed
+- O4: `pytest tests/test_specs_attach_pr_gitlab.py` → 30 passed
+- O5: `pytest tests/test_specs_attach_pr.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
