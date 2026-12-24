@@ -90,6 +90,15 @@ def test_provider_built_without_the_factory_gets_no_pack(repo):
     assert _sent(CodexAgenticProvider(working_dir=repo)) == TASK
 
 
+def test_codex_gets_the_pack_once_per_session(repo):
+    provider = _make("codex", repo)
+    assert PACK_MARK in _sent(provider)
+    provider._thread_id = "thread-1"  # what the first answer sets
+    assert _sent(provider) == TASK
+    provider._thread_id = None  # a new session starts empty
+    assert PACK_MARK in _sent(provider)
+
+
 def test_claude_gets_the_pack_in_the_system_prompt_only(repo):
     from providers.claude import ClaudeProvider
 

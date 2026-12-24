@@ -167,17 +167,19 @@ Revert the commit, or set `TFACTORY_ORG_CONTEXT` off.
 
 - The Job's setting (`agents/verify_dispatch.py`) was merged on its own as
   #1896, so this change does not touch that file. Its test here stays.
+- Codex keeps one session open over several prompts. The pack goes only in the
+  first one (found in the code review).
 
 ## Evidence
 
 - 1 red: `pytest tests/test_org_context_providers.py` with the code of dev → 17 failed, 9 passed
 - 1: a8a70261
 - 1: `python scripts/ratchet_lint.py --base origin/dev` → passed
-- O1: `pytest tests/test_org_context_providers.py` → 26 passed
-- O2: `pytest tests/test_org_context_providers.py` → 26 passed
-- O3: `pytest tests/test_org_context_providers.py` → 26 passed
-- O4: `pytest tests/test_org_context_providers.py` → 26 passed
-- O5: `pytest tests/test_org_context_providers.py` → 26 passed
+- O1: `pytest tests/test_org_context_providers.py` → 27 passed
+- O2: `pytest tests/test_org_context_providers.py` → 27 passed
+- O3: `pytest tests/test_org_context_providers.py` → 27 passed
+- O4: `pytest tests/test_org_context_providers.py` → 27 passed
+- O5: `pytest tests/test_org_context_providers.py` → 27 passed
 - 1: `pytest` on the 40 related files → 1208 passed, 3 skipped
 
 ## Review triage

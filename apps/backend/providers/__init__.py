@@ -104,6 +104,8 @@ class BaseLLMProvider(ABC):
     _org_context_in_system_prompt = False
     # Cap on the pack's file bytes; None keeps the pack's own limit.
     _org_context_max_bytes: int | None = None
+    # Set while an open session still holds the earlier prompts (Codex).
+    _thread_id: str | None = None
     # True where the CLI takes the prompt as one command-line argument.
     _prompt_in_argv = False
 
@@ -129,6 +131,8 @@ class BaseLLMProvider(ABC):
         """
         if self._org_context_dir is None or self._org_context_in_system_prompt:
             return prompt
+        if self._thread_id:
+            return prompt  # the first prompt of this session carried the pack
         from core.client import (  # noqa: PLC0415
             _org_context_text,
             should_use_org_context,
