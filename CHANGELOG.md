@@ -13,6 +13,8 @@ Merged to `dev` since 0.14.8.
 ### Fixed
 
 - An unreadable project registry, or a project it does not list, no longer makes the AIFactory handback webhook answer 500 or 404 for an existing task: it is refused with 409 and the reason, and nothing is written. The MCP tools `task_rerun`, `task_status` and `report_get` answer an unreadable registry with an error result instead of raising. (#1837)
+- A handback for a run that left no verdict (`verdicts.json` missing, unreadable or empty) is refused (409 `no_verdict`) instead of being answered `passed`, and only a run that reached the Triager can be answered `passed`. The Evaluator now removes an earlier run's `verdicts.json` when it starts. (#1866)
+- Deleting `project:spec` after an ingest was killed now ends that task and frees the id for bare calls; it was answered 404 until the task was ingested again. A bare id never does this, and a running ingest is refused (409) (#1861).
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
   stuck before this release are not changed (#1857)
@@ -20,8 +22,15 @@ Merged to `dev` since 0.14.8.
 ### Security
 
 - A task's repository identity (provider, repository, branch, commit, callback address) is now recorded at ingest, outside the workspace, and only that record is trusted. A `context/source.json` that holds a value never recorded fails the stage (`identity_mismatch`). Until ingested again, tasks created before this release and tasks in flight at deploy still run and report, but TFactory no longer pushes their tests, posts their PR comment (it is written to `findings/pr_comment_body.md`) or commit status, sends a handback or regression revert request, or runs the CI-native lane; a merge needs an explicit `target_branch`, and the completion event and task detail carry no repository, branch or commit. A push is also refused when the checkout's `origin` differs from the recorded clone URL. (#1825)
+- Four narrow cases of that check: an IPv6 origin keeps its brackets, so a port cannot read as part of the address; an origin with a transport other than `http`, `https`, `ssh`, `git`, `git+ssh`, `ssh+git` or `file` (lower case), a network URL with no host, or one with a `name::address` remote helper, is refused, as is an scp form with a bracketed host that is not an IPv6 address (use `ssh://host:port/path`); a branch name holding a Kubernetes variable reference reaches the verify Job unchanged; and the merge route reports an identity mismatch (409) before any verdict error. A task whose recorded origin is an IPv6 address is not pushed to until ingested again; one with a refused form needs its clone URL changed first. (#1839)
 
 ### Added
+
+- `GET /api/tfactory/tasks` rows carry `repo`, the same value as the task's
+  completion event: the GitHub `owner/name` of the origin TFactory recorded from
+  the checkout. It is `null` in every other case (no origin, local path, other
+  host). The event no longer repeats the `repo` the ingest caller named, and a
+  `git_url` that was never cloned is no longer recorded as the origin (#1828).
 
 - Opt-in CI-native verify lane: with `TFACTORY_CI_NATIVE_LANE=1` and a `.factory.yml` listing `ci`, TFactory dispatches the repository's trusted GitHub workflow, reads the JUnit result and gates the sandbox (Jobs lane) credentials by policy; the same policy limits broker credentials in agent environments, which get none while the lane is on and no policy grant is known; with the flag off the triage report ignores earlier CI records (Part of #1649, #1826)
 

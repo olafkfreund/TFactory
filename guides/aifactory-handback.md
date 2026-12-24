@@ -138,6 +138,13 @@ If `projects.json` cannot be read, or does not list the task's project, the
 webhook answers 409 (`action: checkout_failed`, with the reason) and writes
 nothing. A task that does not exist is still 404.
 
+The endpoint answers **409** with `detail.action` = `no_verdict` when the latest
+run left no verdict: `findings/verdicts.json` is missing, unreadable or holds no
+judged test. The same answer replaces `passed` unless the Triager judged this
+run's tests, because the file may otherwise be an earlier run's. Nothing is
+changed and no cycle is counted. AIFactory records the refusal on its task;
+check the TFactory run's logs and rerun it.
+
 The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.

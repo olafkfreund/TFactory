@@ -234,6 +234,8 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
         except OSError:
             updated_at = ""
 
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
     # RFC-0001 correlation: surface the upstream GitHub issue (captured into
     # source.json at ingest) so the cockpit threads this test task with its
     # PFactory plan + AIFactory build.
@@ -257,6 +259,8 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
         "task_id": status_doc.get("task_id") or spec_id,
         "project_id": project_id,
         "spec_id": spec_id,
+        # As the completion event names it; null when unknown (#1828).
+        "repo": source_identity.event_repo(source_doc),
         # Surface the spec title so the cockpit/Pipeline cards aren't blank.
         "title": status_doc.get("title"),
         "status": status_doc.get("status"),
@@ -344,12 +348,15 @@ def list_tasks(
     Response shape:
         {
           "tasks": [
-            {"task_id", "project_id", "spec_id", "status", "phase", "tenant",
-             "updated_at"},
+            {"task_id", "project_id", "spec_id", "repo", "status", "phase",
+             "tenant", "updated_at"},
             ...
           ],
           "count": N
         }
+
+    ``repo`` is the completion event's ``repo`` (from the ingest record), or
+    null when unknown.
 
     Sorted by ``updated_at`` descending (most recent first). Empty list
     if the workspace root doesn't exist yet.
@@ -1177,6 +1184,13 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     if spec_dir is None:
         raise HTTPException(status_code=404, detail=f"spec not found: {spec_id}")
 
+    from agents import source_identity  # noqa: PLC0415 - backend path
+
+    try:
+        source_identity.check(spec_dir)
+    except source_identity.IdentityMismatchError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+
     verdicts_doc = _read_json(spec_dir / "findings" / "verdicts.json")
     if not verdicts_doc:
         raise HTTPException(
@@ -1189,12 +1203,6 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     if not selected:
         raise HTTPException(status_code=400, detail="no accepted tests to merge")
 
-    from agents import source_identity  # noqa: PLC0415 - backend path
-
-    try:
-        source_identity.check(spec_dir)
-    except source_identity.IdentityMismatchError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail) from exc
     source = source_identity.load(spec_dir)
     branch = (body.target_branch or source.get("branch") or "").strip()
     if not branch:

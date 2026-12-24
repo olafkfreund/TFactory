@@ -1074,6 +1074,18 @@ def _recover(
     task_lock.abandon(spec_dir)
 
 
+def restore_interrupted(spec_dir: Path) -> None:
+    """Put back what a killed creation set aside, so that a delete can remove it
+    (#1861). Called under the task lock."""
+    # The registration follows the folder back, or a delete that dies after
+    # this leaves the old attempt for a prune to drop.
+    if task_lock.undo(spec_dir, partial(_before_restore, spec_dir)) and not (
+        _keep_registration(spec_dir)
+        and task_lock.release_worktree(spec_dir / ".worktree")
+    ):
+        raise task_lock.unlockable(spec_dir.name)
+
+
 def _announces_failure(
     create: Callable[..., dict[str, Any]],
 ) -> Callable[..., dict[str, Any]]:
@@ -1110,6 +1122,7 @@ def create_spec_ingest_workspace(
     ref: str | None = None,
     signed_contract: dict[str, Any] | None = None,
     clone_url: str | None = None,
+    clone_url_cloned: bool = True,
     originator: str | None = None,
     agent_identity: str | None = None,
     pr_number: int | None = None,
@@ -1416,7 +1429,11 @@ def create_spec_ingest_workspace(
                 with contextlib.suppress(FileNotFoundError):
                     record_file.rename(old_record)
             source_identity.record(
-                spec_dir, source, clone_url or source_identity.origin_url(base_clone)
+                spec_dir,
+                source,
+                # The origin is the checkout's: a URL nobody cloned is not (#1828).
+                (clone_url if clone_url_cloned else None)
+                or source_identity.origin_url(base_clone),
             )
         except (OSError, ValueError):
             if not replace_stopped:

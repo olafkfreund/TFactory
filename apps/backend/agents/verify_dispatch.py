@@ -800,7 +800,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         {"name": "JOB_ID", "value": cfg.job_id},
         {"name": "FACTORY_SERVICE", "value": SERVICE},
         # Always set: the Job reads no record file of its own (#1825).
-        {"name": source_identity.ENV, "value": cfg.source_identity},
+        # Kubernetes expands "$(NAME)" in a value; "$$" is a literal "$".
+        {"name": source_identity.ENV, "value": cfg.source_identity.replace("$", "$$")},
     ]
     # PYTHONPATH so ``python -m agents.verify_pipeline`` imports the TFactory
     # backend (``agents``) AND the web-server (``server.*``, for the terminal store
