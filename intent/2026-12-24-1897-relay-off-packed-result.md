@@ -28,6 +28,7 @@ archive is refused; with the relay off nothing is sent.
   off, `TFACTORY_COMPLETION_OUTBOX` set or unset.
 - **O2.** It is sent once: repeated ticks, a relay pass and a replay after a restart
   add no second send. A refused send is retried.
+  A reap after a good restore never overwrites the result or sends a second event.
 - **O3.** A result restored before this change is not sent by the sweep.
 - **O4.** With no webhook nothing is queued. The Job gets no webhook and no token.
 
@@ -47,3 +48,4 @@ None. Decided by the manager on the owner's pre-approval of 2026-12-23:
 - Results restored before this change are not backfilled.
 - Delivery stays at least once. CFactory deduplicates on the event `id`.
 - With the relay off, an archive with no final status is still restored, as today.
+- A result that was restored is never overwritten or sent again by the reaper.
