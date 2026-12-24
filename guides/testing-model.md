@@ -75,6 +75,17 @@ The Evaluator computes **5 signals** per test → categorical verdict
 flake-lint · LLM semantic relevance. Cross-run **flaky-history** (flip-rate) is
 authoritative (#239): a FLAKY test is demoted `accept → flag`.
 
+**Measured, not claimed (Factory#3985).** From the judge model only its own
+decision is read: test id and file, verdict, semantic relevance and notes,
+reasons (printed as the model's), the quoted contradiction and, on an accepted
+replacement, the criterion it asserts. Every other field
+it writes is dropped. `signals_summary` is then written from the recorded runs.
+A check with no record reads `not_run` (`ci_parity` and `lint_promotion` are
+left out). An `accept` with no recorded stable run is lowered to `flag`, a pass
+with no recorded run (`not_run` or `error`) grades no VAL level (nor does its
+lane read `executed`), and a verdict
+that names no generated test is removed.
+
 **CI parity (#302) — green that doesn't lie.** Borrowed from the Hermes agent's
 operating contract, a sixth signal guards against tests that pass locally but
 fail in CI. Two facets, surfaced as `signals_summary.ci_parity`:
