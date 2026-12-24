@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1880
 tiers:
   1: "standard — four proxy calls in one router switch to an existing body helper, access rules unchanged, with regression tests"
@@ -124,3 +124,4 @@ Revert the commit. No data or state is migrated.
 ## Evidence
 
 ## Review triage
+- agy-plan r1: 0 findings
