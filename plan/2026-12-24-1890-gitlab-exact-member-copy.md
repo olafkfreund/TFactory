@@ -86,6 +86,12 @@ None yet.
 
 ## Evidence
 
+- 1: 873d05963f
+- 1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical factor
+- 2: CHANGELOG.md
+- O1: `python3 check_factory_github_drift.py --canonical <hub tree> --service apps/backend/runners/github` → OK: apps/backend/runners/github matches the canonical factor
+- O2: `pytest tests/test_git_provider_base_url_guard.py tests/test_ratchet_vendored_skip.py` → 17 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
