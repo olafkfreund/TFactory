@@ -4653,6 +4653,9 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
     if source_identity.halt(spec_dir, "evaluator"):
         return False
 
+    # An earlier run's verdicts must never be triaged as this run's (#1866).
+    (spec_dir / "findings" / "verdicts.json").unlink(missing_ok=True)
+
     if halt_if_services_declared(spec_dir, project_dir):
         return True
 
