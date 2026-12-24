@@ -165,6 +165,9 @@ Revert the commit, or set `TFACTORY_ORG_CONTEXT` off.
 
 ## Deviations
 
+- The Job's setting (`agents/verify_dispatch.py`) was merged on its own as
+  #1896, so this change does not touch that file. Its test here stays.
+
 ## Evidence
 
 ## Review triage

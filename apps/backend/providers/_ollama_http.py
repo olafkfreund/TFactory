@@ -14,6 +14,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from providers.types import SMALL_CONTEXT_PACK_BYTES
+
 _PATH_TAGS: str = "/api/tags"
 
 DEFAULT_OLLAMA_BASE_URL: str = "http://localhost:11434"
@@ -68,6 +70,8 @@ class OllamaHTTPMixin:
 
     _base_url: str
     _timeout: int
+    # The default context here is small (num_ctx 32768).
+    _org_context_max_bytes = SMALL_CONTEXT_PACK_BYTES
 
     def _http_post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Synchronous HTTP POST to the Ollama API.

@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- With `TFACTORY_ORG_CONTEXT` on, every provider gets the org context pack, not only Claude (#1893).
 - A completion sent again from another process, for example after a web-server restart, still names a token-ceiling stop instead of reporting `success` (#1889)
 - GitLab: a person's access is read from the exact user name and that user's own membership. Before, it came from the first hit of a search, which could be somebody else. Inactive, expired and unclear memberships count as no access (#1890).
 - A verify Job stopped by the token ceiling says so: its completion event carries `halt_reason: token_ceiling: ...`. Before, the event sent after the restore said `verify_job_failed: Job ended without a valid verdict` (#1718).
