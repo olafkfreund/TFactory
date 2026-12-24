@@ -106,6 +106,7 @@ class UserMessage:
 # ---------------------------------------------------------------------------
 
 __all__ = [
+    "SMALL_CONTEXT_PACK_BYTES",
     "AssistantMessage",
     "TextBlock",
     "ToolResultBlock",
