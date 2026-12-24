@@ -116,6 +116,8 @@ mcp__tfactory__project_create(
 )
 ```
 
+The id must be a UUID. Put a readable label in the name.
+
 ### 3. Preview, then commit
 
 First `task_create_and_run` with `confirm=false` for the preview. Show

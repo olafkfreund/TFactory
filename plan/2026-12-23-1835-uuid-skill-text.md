@@ -104,7 +104,13 @@ Revert the commit. Only test support and text change.
 
 ## Evidence
 
-## Deviations
+- 1: `pytest tests/secrets/test_reimport_isolation.py tests/test_skills.py <terminal test>` → 52 passed
+- 1: `pytest tests/obs/test_p6_main_wiring.py tests/secrets/test_p2_rotation.py <terminal test>` → 8 passed (1 failed, 7 passed before the change)
+- 1: `pytest <terminal test>` → 1 passed
+- 1: `pytest tests/secrets` → 18 passed, 6 skipped
+- 2: `pytest tests/test_skills.py` → passed
+- O1: `grep -c "must be a UUID"` on both skills → 1 each
+- O2: `pytest tests/obs/test_p6_main_wiring.py tests/secrets/test_p2_rotation.py <terminal test>` → 8 passed
 
 ## Review triage
 

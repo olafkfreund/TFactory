@@ -14,6 +14,8 @@ import secrets
 
 import pytest
 
+from tests.secrets.helpers import restored_modules
+
 
 @pytest.fixture
 def fernet_key() -> str:
@@ -21,6 +23,13 @@ def fernet_key() -> str:
     import base64
 
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+
+
+@pytest.fixture(autouse=True)
+def restore_reimported_modules():
+    """Undo reimport_crypto() after each test (#1835)."""
+    with restored_modules():
+        yield
 
 
 @pytest.fixture(autouse=True)
