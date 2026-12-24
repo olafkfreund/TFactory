@@ -149,6 +149,18 @@ The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.
 
+## When AIFactory cannot take it yet
+
+A 409 because the task waits in AIFactory's build queue, or a 503, is not final.
+The web server sends the same hand-back again (same identity, so AIFactory's
+receipt applies it at most once), with the completion outbox's backoff
+(`TFACTORY_COMPLETION_OUTBOX_BACKOFF_*`, `TFACTORY_COMPLETION_OUTBOX_MAX_ATTEMPTS`)
+and for at most 24 hours. It waits in `<workspace root>/outbox/handback/`, so it
+survives a restart. A newer run, verdict or send replaces it. Every other refusal
+is final. The task's detail view shows a waiting or undelivered correction
+(`handback_delivery` in `status.json`). The CLI `--send` only queues the retry;
+a running web server sends it.
+
 ## Environment flags
 
 | Flag | Default | Effect |
