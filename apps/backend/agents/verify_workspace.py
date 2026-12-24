@@ -477,7 +477,8 @@ def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | 
     when = status.get("updated_at") or pushed_at
     if (
         not isinstance(value, str)
-        or value not in TERMINAL_STATUSES
+        # The Job is over, so no triager follows a failed evaluator (#1897).
+        or value not in TERMINAL_STATUSES | {"evaluator_failed"}
         or not isinstance(when, str)
     ):
         return None
@@ -554,6 +555,9 @@ def _superseded(spec_dir: Path, src: Path) -> str | None:
     return "superseded by a rerun" if newer else None
 
 
+_UNFINISHED = "missing or invalid terminal archive status"
+
+
 def _check_archive(
     src: Path, job_id: str, expected_ref: dict[str, Any], *, announced: bool
 ) -> tuple[str | None, dict[str, Any]]:
@@ -564,7 +568,7 @@ def _check_archive(
         return reason, {}
     status = _archived_terminal_status(src, marker.get("pushed_at"))
     if status is None:
-        return "missing or invalid terminal archive status", {}
+        return _UNFINISHED, {}
     return None, status
 
 
@@ -581,6 +585,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
         [Path, dict[str, Any]], Callable[[int], Callable[[], bool]] | None
     ]
     | None = None,
+    keep_unfinished: bool = False,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
 
@@ -593,6 +598,9 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     Only the spec dir comes back, minus the project worktree inside it: the
     archive also carries the worktree and the shared base clone, and one Job's
     copy of either would corrupt them for every other spec.
+
+    An archive with no final status cannot be announced. It is refused, unless
+    ``keep_unfinished``: then it is restored and nothing is announced.
     """
     spec_dir = Path(spec_dir)
 
@@ -630,6 +638,8 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
             reason, status = _check_archive(
                 src, job_id, expected_ref, announced=stage_completion is not None
             )
+            if keep_unfinished and reason == _UNFINISHED:
+                reason, stage_completion = None, None
             with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
