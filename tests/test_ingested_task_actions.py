@@ -52,7 +52,11 @@ def cockpit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app = FastAPI()
     app.include_router(execution.router, prefix="/api/tasks")
     app.include_router(tasks_worktree.router, prefix="/api/tasks")
-    app.dependency_overrides[get_db] = AsyncMock
+
+    def fake_db():  # the class itself would show its parameters to FastAPI
+        return AsyncMock()
+
+    app.dependency_overrides[get_db] = fake_db
     return TestClient(app), spec
 
 
