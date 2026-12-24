@@ -125,6 +125,8 @@ _ALLOWED = {
     ("confidence.py", "set_system_reasons"),
     ("triager.py", "_run_pr_status_side_effect"),
     ("handback/request.py", "to_dict"),
+    # Copies the judge's own lines, which stay labelled as the model's.
+    ("evaluator.py", "_keep_judge_opinion"),
 }
 
 
