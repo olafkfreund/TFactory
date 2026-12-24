@@ -138,6 +138,12 @@ Revert the commit. No data or state is migrated.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_ci_native_lane.py` with the code of origin/dev → 7 failed, 108 passed
+- 1: `pytest tests/test_ci_native_lane.py tests/test_sandbox_credentials.py tests/test_verify_pipeline.py tests/test_verify_dispatch.py` → 300 passed
+- 2: guides/credentials.md
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_ci_native_lane.py` → 115 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
