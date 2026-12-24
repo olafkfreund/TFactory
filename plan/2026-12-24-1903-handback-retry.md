@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1903
 spec: spec/2026-12-24-1903-handback-retry.md
 tiers:
@@ -158,3 +158,12 @@ Revert the commits. Waiting entries in `outbox/handback/` are then ignored;
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] rerun_pipeline leaves the old delivery note => fixed (323a0dbf)
+- agy-plan r1 F2 an unusable outbox at the first 409 or 503 is not described => fixed (323a0dbf)
+- agy-plan r1 F3 a top-level status would switch off the attempt bound; the tried code has none, now written down and tested => fixed (323a0dbf)
+- agy-plan r1 F4 a relay pass creates the folder with nothing queued, and the startup log changed => fixed (323a0dbf)
+- agy-plan r1 F5 numbers and names differ between plan and spec => fixed (323a0dbf)
+- agy-plan r2: 1 finding
+- agy-plan r2 F1 on_dead must not need the pending file, and lock order must not invert => rejected: the tried code already takes the outbox lock before the status lock everywhere, and accepts a missing pending file
