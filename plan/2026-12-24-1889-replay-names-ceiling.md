@@ -235,6 +235,15 @@ Revert the commit. A stored `completion_ceiling` field is then ignored.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_replay_ceiling.py tests/test_verify_workspace.py` with the code of dev → 18 failed, 77 passed
+- 1: 9bc1dedb61
+- 1: `pytest tests/test_replay_ceiling.py tests/test_verify_workspace.py` → 95 passed
+- 1: `pytest` on the 56 test files that name the changed modules → 1594 passed
+- 2: docs/completion-event-envelope.md
+- O1: `pytest tests/test_replay_ceiling.py -k new_process` → 2 passed
+- O2: `pytest tests/test_verify_workspace.py -k without_a_webhook` → 2 passed
+- O3: `pytest tests/test_replay_ceiling.py -k "own_result or bad_stored or final_status or later_status"` → 14 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
