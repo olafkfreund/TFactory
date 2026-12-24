@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A completion sent again from another process, for example after a web-server restart, still names a token-ceiling stop instead of reporting `success` (#1889)
 - GitLab: a person's access is read from the exact user name and that user's own membership. Before, it came from the first hit of a search, which could be somebody else. Inactive, expired and unclear memberships count as no access (#1890).
 - A verify Job stopped by the token ceiling says so: its completion event carries `halt_reason: token_ceiling: ...`. Before, the event sent after the restore said `verify_job_failed: Job ended without a valid verdict` (#1718).
 - The image build stops when the rmux download, its checksum or its unpacking fails, and it tries the download again after a temporary refusal. Before, a wrong checksum printed an error and the archive was installed anyway (#1885).

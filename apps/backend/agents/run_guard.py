@@ -228,12 +228,15 @@ def guard_halt(client: Any) -> str | None:
 _BASE: dict[str, int] = {}
 
 
-def ceiling_exceeded(spec_dir: Path | str) -> str | None:
+def ceiling_exceeded(
+    spec_dir: Path | str, status: dict[str, object] | None = None
+) -> str | None:
     """``token_ceiling: ...`` when this run's usage is over the ceiling.
 
     Usage comes from the persisted ``status.json`` total, which sums every session
     of the task (planning, generation, evaluation, handback retries) and every
     earlier run; the run's spend is that total minus the first one this process saw.
+    Pass ``status`` to judge a status that is about to be written.
     """
     ceiling = token_ceiling()
     if not ceiling:
@@ -241,7 +244,7 @@ def ceiling_exceeded(spec_dir: Path | str) -> str | None:
     try:
         from usage import usage_block_from_status  # noqa: PLC0415
 
-        total = int(usage_block_from_status(spec_dir).get("total_tokens") or 0)
+        total = int(usage_block_from_status(spec_dir, status).get("total_tokens") or 0)
     except Exception:  # noqa: BLE001 - bookkeeping must never break a run
         return None
     used = total - _BASE.setdefault(str(spec_dir), total)
