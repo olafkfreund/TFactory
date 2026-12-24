@@ -1458,3 +1458,52 @@ def test_a_marker_reason_that_is_not_a_token_ceiling_is_ignored(
     # The archive comes from the sandbox: only the ceiling's own text is taken.
     _write(tmp_path / vw.PUSHED_BACK_MARKER, json.dumps({"ceiling_reason": reason}))
     assert vw.pushed_back_ceiling(tmp_path) is None
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_ceiling_stop_restored_without_a_webhook_is_named_on_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    late: bool,
+) -> None:
+    # ``late``: over only after the final write, so status.json has no stored
+    # reason (as from a Job on an older image). Only the marker has it.
+    from agents import run_guard, triager  # noqa: PLC0415
+    from agents import workspace_status as ws  # noqa: PLC0415
+
+    monkeypatch.setattr(run_guard, "_BASE", {})
+    monkeypatch.setenv("TFACTORY_RUN_TOKEN_CEILING", "100")
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    sent: list = []
+    monkeypatch.setattr(triager, "_deliver_completion", sent.append)
+    uri = _pack(data_root)
+
+    def _spend(spec_dir: Path) -> None:
+        run_guard.ceiling_exceeded(spec_dir)  # the Job's first check: the baseline
+        usage = {"input_tokens": 5 if late else 500, "output_tokens": 0}
+        _write(spec_dir / "status.json", json.dumps({"usage": usage}))
+        ws.write_status_patch(
+            spec_dir,
+            "triager",
+            notify=False,
+            status="triaged",
+            correlation_key=42,
+            verdicts_count=1,
+            accepted_count=1,
+        )
+        if late:
+            usage["input_tokens"] = 500
+            status = ws.read_status(spec_dir) | {"usage": usage}
+            _write(spec_dir / "status.json", json.dumps(status))
+
+    _run_pipeline_main(monkeypatch, uri=uri, workdir=tmp_path / "w", on_run=_spend)
+    run_guard._BASE.clear()  # the control plane never saw the baseline
+    assert _sweep(data_root, _packed_rows(_worker_ref(data_root, uri), "stuck")) == 1
+
+    ws.replay_completions(data_root)
+
+    (event,) = sent
+    assert event["outcome"] == "failure"
+    assert event["halt_reason"] == "token_ceiling: run used 500 tokens, ceiling 100"
