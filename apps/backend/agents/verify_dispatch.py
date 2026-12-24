@@ -262,6 +262,8 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     # #1649 — CI-native lane opt-in and poll timeout; not secrets.
     "TFACTORY_CI_NATIVE_LANE",
     "TFACTORY_CI_NATIVE_TIMEOUT_S",
+    # #1896: sessions in the Job build the org context pack themselves.
+    "TFACTORY_ORG_CONTEXT",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
