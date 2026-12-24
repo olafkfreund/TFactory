@@ -153,3 +153,4 @@ None yet.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 [blocker] high plan/2026-12-23-1718-ceiling-in-completion.md:45-47,76-80: `pushed_back_ceiling(src)` accepts any string starting with `token_ceiling:` with no format or length vali => fixed (c77e0a619e)
 - agy-plan r1 F2 low plan/2026-12-23-1718-ceiling-in-completion.md:54-58: The Scope note describes `workspace_status.replay_completions` missing the ceiling only for an in-process run, bu => fixed (c77e0a619e)
+- agy-diff r1: 0 findings
