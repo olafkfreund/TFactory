@@ -1,0 +1,103 @@
+---
+status: draft
+issue: 1897
+spec: spec/2026-12-24-1897-relay-off-packed-result.md
+tiers:
+  1: "heavy - concurrency: delivery of one result from several senders"
+reviewers:
+  - agy (plan)  # independent check of the once-only argument
+  - agy (diff)  # a provider other than the implementer
+files:
+  - intent/2026-12-24-1897-relay-off-packed-result.md
+  - spec/2026-12-24-1897-relay-off-packed-result.md
+  - plan/2026-12-24-1897-relay-off-packed-result.md
+  - apps/backend/agents/verify_dispatch.py
+  - apps/backend/agents/verify_workspace.py
+  - tests/test_verify_workspace.py
+  - tests/test_verify_dispatch.py
+  - docs/completion-event-envelope.md
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: with the relay off, a packed verify Job that ends normally sends its result (#1897)
+
+A packed verify Job has no webhook; the web-server restores its result. With
+`APP_COMPLETION_RELAY_ENABLED` off and `TFACTORY_COMPLETION_WEBHOOK` set, it sends the
+result only for a reaped row (#1894). A row the Job wrote itself sends nothing.
+
+Decided by the manager on the owner's pre-approval of 2026-12-23:
+
+- Every restore publishes when a webhook is set. No direct send.
+- `evaluator_failed` counts as a final archive status, relay on and off. `stuck`
+  does not: the web pod writes and sends it.
+- The serial drain in the tick is a known limit, marked with a `shortcut:` comment.
+- With the relay off, each sweep drains the outbox.
+- With the relay off, a job-written row with an unfinished archive is still restored
+  and announces nothing. Relay-on and reaped rows keep refusing it.
+- No backfill of results restored before this change.
+- No new setting, column, file or dependency. No webhook or token in the Job.
+- Delivery is at least once; CFactory deduplicates on `id`.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 A restored result is sent, relay and outbox on or off | `test_a_row_the_job_wrote_sends_its_result_exactly_once` | pre-merge |
+| O2 It is sent once, and a refused send is retried | the same test and `test_a_refused_result_is_sent_on_a_later_tick_with_the_relay_off` | pre-merge |
+| O3 A result restored before the change is not sent by the sweep | `test_a_result_restored_before_the_upgrade_is_not_sent_by_the_sweep` | pre-merge |
+| O4 No webhook, nothing queued; no webhook or token in the Job | `test_with_no_webhook_and_the_relay_off_nothing_is_queued` and the manifest test in `tests/test_verify_dispatch.py` | pre-merge |
+
+## Steps
+
+1. One commit. The tried diff does exactly this.
+   - `apps/backend/agents/verify_dispatch.py`:
+     - `restore_packed_workspaces_once` (about line 1957): drop `publish` and
+       `queued`. Pass `publish=webhook` and
+       `keep_unfinished=not (publish_completion or reaped)`. At the end call
+       `completion_outbox.relay_once` in a thread whenever
+       `webhook and not publish_completion`. Update the comments and add the
+       `shortcut:` comment at that call.
+     - `_restore_current_packed_spec`: add `keep_unfinished: bool = False` and pass
+       it to `restore_spec_from_workspace`.
+   - `apps/backend/agents/verify_workspace.py`:
+     - `_archived_terminal_status`: accept
+       `TERMINAL_STATUSES | {"evaluator_failed"}`.
+     - Above `_check_archive`: constant `_UNFINISHED` holding the present text
+       `missing or invalid terminal archive status`; `_check_archive` returns it.
+     - `restore_spec_from_workspace`: add `keep_unfinished: bool = False`. After
+       `_check_archive`, when it is set and the reason is `_UNFINISHED`, set
+       `reason, stage_completion = None, None`. Docstring says so.
+   - `tests/test_verify_workspace.py`:
+     - Replace `test_with_the_relay_off_a_row_the_job_wrote_still_sends_nothing` with
+       the three new tests of the Done when table and
+       `test_with_the_relay_off_an_unfinished_archive_is_still_restored`.
+     - `exactly_once` runs for the archived statuses `triaged` and
+       `evaluator_failed`.
+     - `packed_completion` fixture: make `urllib.request.urlopen` raise, so no test
+       uses the network.
+     - Drop the `(False, True, False)` case of
+       `test_sweep_finishes_without_publication_when_gated_or_keyless`.
+     - `test_a_disagreeing_archive_is_restored_as_failed`: one event for both values.
+   - `tests/test_verify_dispatch.py`, `test_packed_restore_leaves_one_announcer`:
+     stub `ob._default_deliver`; both values expect no `completion_id` and one entry.
+   - `docs/completion-event-envelope.md` (the reaped-Job paragraph) and
+     `CHANGELOG.md` (Unreleased, Fixed): describe the new behaviour.
+   - Traps: `worker_ref_lock` and the sentinel carry the once-only rule; do not move
+     them. Do not run `tests/docker`, `tests/helm` or `tests/rmux`. Tests need a
+     temporary HOME. Do not run `ratchet_lint.py`.
+   - Check, expected all pass:
+     `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py tests/test_completion_outbox.py tests/test_completion_owed.py tests/test_replay_ceiling.py tests/test_web_completion_relay.py tests/test_stuck_generated.py tests/test_probe_job_active.py tests/test_completion_schema_version.py tests/test_agent_service_phase_to_status.py -q -n 4`
+     and `ruff check` on the changed Python files.
+   - Red first: with the new tests and the old code, the relay-off cases of
+     `exactly_once` and `later_tick` fail, and every `evaluator_failed` case.
+
+## Rollback
+
+Revert the commit. No data or schema change. Events already queued stay in the outbox.
+
+## Deviations
+
+## Evidence
+
+## Review triage
