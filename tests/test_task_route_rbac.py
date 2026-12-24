@@ -176,6 +176,16 @@ def test_viewer_cannot_write(env):
     assert r.status_code == 403
 
 
+def test_only_a_member_may_reject(env, tmp_path):
+    """apply-correction, the cockpit's reject, needs the member role (#1870)."""
+    env.monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+
+    assert env.call("viewer-a", path="apply-correction").status_code == 403
+    member = env.call("member-a", path="apply-correction")
+
+    assert member.json() == {"detail": "Task/spec not found"}  # past the guard
+
+
 def test_enforced_member_passes(env):
     assert env.call("member-a").json()["detail"] == "Task is not running"
 
