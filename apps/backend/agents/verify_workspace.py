@@ -40,6 +40,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -68,6 +69,9 @@ _SERVICE = "tfactory"
 
 # #1160 — control-plane restore of a pushed-back workspace.
 PUSHED_BACK_MARKER = ".pushed_back.json"
+_CEILING_REASON = re.compile(
+    r"token_ceiling: run used [0-9]{1,12} tokens, ceiling [0-9]{1,12}"
+)
 RESTORED_SENTINEL = ".workspace_restored"
 _RESTORE_ATTEMPTS = ".workspace_restore_attempts"
 ENV_RESTORE_MAX_ATTEMPTS = "TFACTORY_WORKSPACE_RESTORE_MAX_ATTEMPTS"
@@ -337,7 +341,9 @@ def push_back_workspace(
     return uri
 
 
-def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
+def mark_pushed_back(
+    spec_dir: Path, job_id: str, ceiling_reason: str | None = None
+) -> None:
     """In-Job, just before ``push_back_workspace``: vouch for the archive (#1160).
 
     Dispatch and push-back share one object key, so a Job that died before
@@ -345,10 +351,15 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     the archive and naming the job, is what tells the control plane the object
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
+
+    ``ceiling_reason`` travels in the marker, not in ``status.json``: the marker
+    is never restored, so a rerun cannot inherit it (#1718).
     """
     marker = {"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}
     if dispatch_id := os.environ.get("TFACTORY_DISPATCH_ID"):
         marker["dispatch_id"] = dispatch_id
+    if ceiling_reason:
+        marker["ceiling_reason"] = ceiling_reason
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
         json.dumps(marker), encoding="utf-8"
     )
@@ -360,6 +371,16 @@ def _read_json(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def pushed_back_ceiling(src: Path) -> str | None:
+    """The token-ceiling reason the Job recorded in this archive, if any."""
+    reason = _read_json(Path(src) / PUSHED_BACK_MARKER).get("ceiling_reason")
+    # The archive comes from the sandbox and this text goes to the webhook, so
+    # only the exact sentence of ``run_guard.ceiling_exceeded`` is taken.
+    if isinstance(reason, str) and _CEILING_REASON.fullmatch(reason):
+        return reason
+    return None
 
 
 def restore_outcome(spec_dir: Path, job_id: str) -> bool | None:

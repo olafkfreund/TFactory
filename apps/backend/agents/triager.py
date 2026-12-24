@@ -888,7 +888,13 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
     evidence = _completion_evidence(status)
     outcome, halt_reason = _status_verdict(status_value, evidence, status)
     # Token ceiling (#1510): stopped for cost, whatever verdicts it wrote.
-    ceiling = None if archived else ceiling_exceeded(spec_dir)
+    # An archived run's usage baseline died with its Job, so read what it recorded.
+    if archived:
+        from agents.verify_workspace import pushed_back_ceiling  # noqa: PLC0415
+
+        ceiling = pushed_back_ceiling(spec_dir)
+    else:
+        ceiling = ceiling_exceeded(spec_dir)
     if ceiling:
         outcome, halt_reason = "failure", ceiling
     # #1825: a rewritten workspace never reports success.
