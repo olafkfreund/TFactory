@@ -52,7 +52,7 @@ def cockpit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app = FastAPI()
     app.include_router(execution.router, prefix="/api/tasks")
     app.include_router(tasks_worktree.router, prefix="/api/tasks")
-    app.dependency_overrides[get_db] = lambda: AsyncMock()
+    app.dependency_overrides[get_db] = AsyncMock
     return TestClient(app), spec
 
 
