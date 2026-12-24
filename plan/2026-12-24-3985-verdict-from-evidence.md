@@ -141,3 +141,8 @@ Revert the commit. No data or setting changes. Stored verdicts are not rewritten
 - agy-plan r1 F3 medium plan/2026-12-24-3985-verdict-from-evidence.md:51-54 (apps/backend/agents/evaluator.py:4295-4300): `_enrich_evaluator_verdicts` is called inside a swallowing `try . => fixed (0bcc038441)
 - agy-plan r1 F4 medium plan/2026-12-24-3985-verdict-from-evidence.md:62-65 (apps/backend/agents/evaluator.py:4385; apps/backend/agents/triage_report.py:390): `_drop_claimed_records` says => fixed (0bcc038441)
 - agy-plan r1 F5 low plan/2026-12-24-3985-verdict-from-evidence.md:59-61 (apps/backend/agents/evaluator.py:3625-3669, 4295-4302; apps/backend/agents/confidence.py:482-492): `_stamp_measur => fixed (0bcc038441)
+- agy-plan r2: 4 findings
+- agy-plan r2 F1 [blocker] high spec/2026-12-24-3985-verdict-from-evidence.md:19-30, plan/2026-12-24-3985-verdict-from-evidence.md:35-40 (apps/backend/agents/evaluator.py:3892-3897, 4050-4058; apps => fixed (4b4af624b2)
+- agy-plan r2 F2 medium spec/2026-12-24-3985-verdict-from-evidence.md:42, plan/2026-12-24-3985-verdict-from-evidence.md:42 (apps/backend/agents/evaluator.py:1671, 2090, 2111, 2235, 2795,  => fixed (4b4af624b2)
+- agy-plan r2 F3 low spec/2026-12-24-3985-verdict-from-evidence.md:51-54 (apps/backend/agents/lane_progress.py:124-129): `lane_progress.derive_lane_progress` marks a lane `"executed"` whe => fixed (4b4af624b2)
+- agy-plan r2 F4 low spec/2026-12-24-3985-verdict-from-evidence.md:60 (apps/backend/agents/evaluator.py:1018-1037): Spec states `run_evaluator` records `evaluator_failed` "as it does for  => fixed (4b4af624b2)
