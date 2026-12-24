@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -833,7 +834,7 @@ async def stop_task(task_id: str, request: Request):
 async def recover_task(
     task_id: str,
     request: RecoverTaskRequest = RecoverTaskRequest(),
-    raw_request: Request = None,
+    raw_request: Request = None,  # type: ignore[assignment]
 ):
     """Recover a stuck task by resetting its status.
 
@@ -843,13 +844,41 @@ async def recover_task(
     An ingested task is re-run (#1870): it has no board status to reset, so
     ``targetStatus`` and ``autoRestart`` do not apply.
     """
-    if raw_request is not None:
-        # Only an ingested task takes the resolved id: a bare id still gets 400
-        # for a planner task, which this route would reset to backlog.
-        ref = authorized_task_ref(task_id, raw_request)
-        if ingest_only_dir(ref) is not None:
-            task_id = ref
+    ref = authorized_task_ref(task_id, raw_request) if raw_request else task_id
+    if ref.partition(":")[0] in load_projects():
+        ingest_dir = ingest_only_dir(ref)
+        if ingest_dir is not None:
+            return await _recover_ingested_task(ingest_dir)
+    # The id as it was sent: a bare id still gets 400 for a planner task, which
+    # this would reset to backlog.
+    return await _recover_planner_task(task_id, request)
 
+
+async def _recover_ingested_task(ingest_dir: Path) -> dict[str, Any]:
+    from .tfactory_tasks import rerun_spec  # noqa: PLC0415 - import cycle
+
+    rerun = await rerun_spec(ingest_dir)
+    message = "Task recovered and re-run"
+    if not rerun["planner_scheduled"]:
+        message = (
+            f"Task reset to pending; planner not started: {rerun['planner_reason']}"
+        )
+    return {
+        "success": True,
+        "data": {
+            "task_id": rerun["task_id"],
+            "message": message,
+            "newStatus": rerun["status"],
+            "autoRestarted": rerun["planner_scheduled"],
+            "autoRestartError": rerun["planner_reason"],
+            "recovered": True,
+        },
+    }
+
+
+async def _recover_planner_task(
+    task_id: str, request: RecoverTaskRequest
+) -> dict[str, Any]:
     # Parse task ID
     if ":" not in task_id:
         raise HTTPException(
@@ -866,26 +895,6 @@ async def recover_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found",
         )
-
-    ingest_dir = ingest_only_dir(f"{project_id}:{spec_id}")
-    if ingest_dir is not None:
-        from .tfactory_tasks import rerun_spec  # noqa: PLC0415
-
-        rerun = await rerun_spec(ingest_dir)
-        return {
-            "success": True,
-            "data": {
-                "task_id": rerun["task_id"],
-                "message": "Task recovered and re-run"
-                if rerun["planner_scheduled"]
-                else "Task reset to pending; planner not started: "
-                f"{rerun['planner_reason']}",
-                "newStatus": rerun["status"],
-                "autoRestarted": rerun["planner_scheduled"],
-                "autoRestartError": rerun["planner_reason"],
-                "recovered": True,
-            },
-        }
 
     project_path = Path(projects[project_id]["path"])
     spec_dir = project_path / ".tfactory" / "specs" / spec_id
@@ -988,7 +997,7 @@ async def recover_task(
     "/{task_id}/apply-correction",
     dependencies=[Depends(require_task_access("member"))],
 )
-async def apply_correction(task_id: str, request: Request):
+async def apply_correction(task_id: str, request: Request) -> None:
     """Refuse a reject from the cockpit with a reason (#1870).
 
     TFactory has no fixer to send a task back to.

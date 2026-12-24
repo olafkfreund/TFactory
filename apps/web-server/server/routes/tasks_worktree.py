@@ -1441,7 +1441,9 @@ async def abort_worktree_merge(task_id: str):
     dependencies=[Depends(require_task_access("admin"))],
 )
 async def create_pr_from_task(
-    task_id: str, options: CreatePRFromTaskOptions = None, request: Request = None
+    task_id: str,
+    options: CreatePRFromTaskOptions = None,
+    request: Request = None,  # type: ignore[assignment]
 ):
     """
     Push the worktree branch and create a GitHub Pull Request.
@@ -1779,7 +1781,9 @@ async def create_pr_from_task(
     "/{task_id}/worktree/merge", dependencies=[Depends(require_task_access("admin"))]
 )
 async def merge_worktree(
-    task_id: str, options: WorktreeMergeOptions = None, request: Request = None
+    task_id: str,
+    options: WorktreeMergeOptions = None,
+    request: Request = None,  # type: ignore[assignment]
 ):
     """
     Merge the worktree branch into the base branch.

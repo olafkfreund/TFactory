@@ -1344,7 +1344,8 @@ async def rerun_spec(spec_dir: Path) -> dict[str, Any]:
     # Lock the check and the status reset as one operation across workers.
     try:
         with task_lock.writer_lock(spec_dir):
-            if not spec_dir.is_dir():  # deleted while we waited for the lock
+            # deleted while we waited for the lock
+            if not spec_dir.is_dir():  # noqa: ASYNC240
                 raise HTTPException(404, f"spec not found: {spec_id}")
             # Before the flock: this waits on the cluster.
             try:
