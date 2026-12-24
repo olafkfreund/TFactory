@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from fastapi import Request
+from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).parent))  # for the sibling fixture
 
@@ -195,6 +196,63 @@ _WRONG_TYPES = b'{"auto_restart": {}, "draft": {}, "noCommit": {}}'
 @pytest.mark.parametrize(("suffix", "target", "_body"), _ACTIONS)
 def test_bad_body_runs_nothing(env, monkeypatch, suffix, target, _body, content):  # noqa: F811
     response, fake = _post_action(env, monkeypatch, suffix, target, content=content)
+    assert response.status_code == 422, response.text
+    assert not fake.called and not env.audits
+
+
+_PROXIES = [
+    ("/projects", "routes.projects.create_project", {}),
+    (
+        "/tasks/create-and-run",
+        "routes.execution.create_and_run_task",
+        {"project_id": "p1", "title": "t", "description": "d"},
+    ),
+    ("/tasks/p1:s1/start", "routes.execution.start_task", {}),
+    ("/tasks/p1:s1/recover", "routes.execution.recover_task", {}),
+]
+
+
+def _post_proxy(env, monkeypatch, path, target, params, content):  # noqa: F811
+    fake = create_autospec(_REAL[target], return_value={"success": True})
+    monkeypatch.setattr(*_lookup(target), fake)
+    env.set_key(user_id="owner", scopes=_ALL_SCOPES)
+    response = env.client.post(
+        f"/api/mcp-stdio{path}", headers=_AUTH, params=params, content=content
+    )
+    return response, fake
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"gitUrl": ',
+        b"[]",
+        b"null",
+        # A wrong field type for each of the three models.
+        b'{"path": 1, "workers": "x", "autoRestart": "x"}',
+    ],
+)
+@pytest.mark.parametrize(("path", "target", "params"), _PROXIES)
+def test_bad_proxy_body_runs_nothing(env, monkeypatch, path, target, params, content):  # noqa: F811
+    response, fake = _post_proxy(env, monkeypatch, path, target, params, content)
+    assert response.status_code == 422, response.text
+    assert not fake.called and not env.audits
+
+
+@pytest.mark.parametrize("sent", [None, {"auto_continue": False, "autoRestart": True}])
+@pytest.mark.parametrize(("path", "target", "params"), _PROXIES[1:])
+def test_proxy_body_reaches_the_call(env, monkeypatch, path, target, params, sent):  # noqa: F811
+    content = b"" if sent is None else json.dumps(sent).encode()
+    response, fake = _post_proxy(env, monkeypatch, path, target, params, content)
+    assert response.status_code == 200, response.text
+    # An empty body passes the defaults; a sent one passes the caller's values.
+    options = next(a for a in fake.call_args.args if isinstance(a, BaseModel))
+    assert options == type(options)(**(sent or {}))
+
+
+@pytest.mark.parametrize("content", [b"", b"{}"])
+def test_a_project_without_a_source_is_refused(env, monkeypatch, content):  # noqa: F811
+    response, fake = _post_proxy(env, monkeypatch, *_PROXIES[0], content)
     assert response.status_code == 422, response.text
     assert not fake.called and not env.audits
 
