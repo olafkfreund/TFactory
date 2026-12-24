@@ -25,7 +25,6 @@ UI-driven actions in the audit log.
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -82,17 +81,6 @@ from .auth import (
 
 router = APIRouter(prefix="/api/mcp-stdio", tags=["MCP (stdio)"])
 logger = logging.getLogger(__name__)
-
-
-async def _read_json_body(request: FastAPIRequest) -> dict:
-    """Read request body, return {} if empty."""
-    raw = await request.body()
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
 
 
 async def _read_options(request: FastAPIRequest, model: type[BaseModel]):
@@ -279,9 +267,10 @@ async def proxy_add_project(
 
     from ..routes.projects import ProjectCreate, create_project
 
-    body = await _read_json_body(request)
+    project = await _read_options(request, ProjectCreate)
+    if project is None:
+        raise HTTPException(422, "A project body is required")
     principal = acw_principal(key)
-    project = ProjectCreate(**body)
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
         if not project.gitUrl:
@@ -326,9 +315,9 @@ async def proxy_create_and_run_task(
 ):
     from ..routes.execution import StartTaskRequest, create_and_run_task
 
-    body = await _read_json_body(request)
+    options = await _read_options(request, StartTaskRequest)
     result = await create_and_run_task(
-        project_id, title, description, StartTaskRequest(**body)
+        project_id, title, description, options or StartTaskRequest()
     )
     task_id = result.get("task_id") if isinstance(result, dict) else None
     await _audit_mcp_write(
@@ -538,8 +527,8 @@ async def proxy_start_task(
 ):
     from ..routes.execution import StartTaskRequest, start_task
 
-    body = await _read_json_body(request)
-    result = await start_task(task_id, StartTaskRequest(**body), request)
+    options = await _read_options(request, StartTaskRequest)
+    result = await start_task(task_id, options or StartTaskRequest(), request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_START,
@@ -578,8 +567,9 @@ async def proxy_recover_task(
 ):
     from ..routes.execution import RecoverTaskRequest, recover_task
 
-    body = await _read_json_body(request)
-    result = await recover_task(task_id, RecoverTaskRequest(**body))
+    options = await _read_options(request, RecoverTaskRequest)
+    # ``request`` carries the project a bare id was authorized for.
+    result = await recover_task(task_id, options or RecoverTaskRequest(), request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_RECOVER,

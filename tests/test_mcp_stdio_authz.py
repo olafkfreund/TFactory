@@ -1388,3 +1388,22 @@ def test_mcp_stdio_ingest_rejects_invalid_correlation_key_with_422(env, bad_key)
         },
     )
     assert response.status_code == 422
+
+
+def test_recover_resolves_a_bare_id_of_an_ingested_task(env, tmp_path, monkeypatch):
+    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "ing1"
+    (spec_dir / ".worktree").mkdir(parents=True)
+    (spec_dir / "status.json").write_text('{"status": "stalled"}')
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    monkeypatch.setattr("server.routes.execution.load_projects", lambda: env.registered)
+    env.set_key(user_id="member-a")
+
+    response = env.client.post(
+        "/api/mcp-stdio/tasks/ing1/recover",
+        headers={"Authorization": "Bearer acw_fake"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["task_id"] == "p1:ing1"
+    assert '"pending"' in (spec_dir / "status.json").read_text()
