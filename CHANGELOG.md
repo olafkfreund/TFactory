@@ -6,13 +6,13 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
-- Actions on an ingested test task now get an answer (#1870). Recover re-runs it, under the same conditions as a rerun. Stop answers 409 while its verify Job has not ended, because it cannot end the Job. A reject (`POST /api/tasks/{task_id}/apply-correction`) is refused with 409 and a reason. Approve (create-pr, merge) is refused: no ingested task is pushed or merged by these routes; use `POST /api/tfactory/tasks/{spec_id}/merge`. A bare id works when one visible project holds it.
 - Verify Job names end in a 12-hex hash of the full job id, and the verify reaper leaves a row alone when the Job under its name belongs to another job id. (Factory#3922, #1699)
 
 ## Unreleased
 
 ### Fixed
 
+- Actions on an ingested test task now get an answer (#1870). Recover re-runs it, under the same conditions as a rerun. Stop answers 409 while its verify Job has not ended, because it cannot end the Job. A reject (`POST /api/tasks/{task_id}/apply-correction`) is refused with 409 and a reason. Approve (create-pr, merge) is refused: no ingested task is pushed or merged by these routes; use `POST /api/tfactory/tasks/{spec_id}/merge`. A bare id works when one visible project holds it.
 - Deleting `project:spec` after an ingest was killed now ends that task and frees the id for bare calls; it was answered 404 until the task was ingested again. A bare id never does this, and a running ingest is refused (409) (#1861).
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
