@@ -28,6 +28,8 @@ from server.routes.tasks import TaskList
 
 # isort: on
 
+__all__ = ["env"]  # the fixture is used by pytest, by name
+
 _ALL_SCOPES = {MCP_READ_SCOPE, TASK_WRITE_SCOPE, TASK_MERGE_SCOPE, PROJECT_WRITE_SCOPE}
 _AUTH = {"Authorization": "Bearer acw_fake"}
 _OK = {"success": True}
