@@ -170,6 +170,16 @@ Revert the commit, or set `TFACTORY_ORG_CONTEXT` off.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_org_context_providers.py` with the code of dev → 17 failed, 9 passed
+- 1: a8a70261
+- 1: `python scripts/ratchet_lint.py --base origin/dev` → passed
+- O1: `pytest tests/test_org_context_providers.py` → 26 passed
+- O2: `pytest tests/test_org_context_providers.py` → 26 passed
+- O3: `pytest tests/test_org_context_providers.py` → 26 passed
+- O4: `pytest tests/test_org_context_providers.py` → 26 passed
+- O5: `pytest tests/test_org_context_providers.py` → 26 passed
+- 1: `pytest` on the 40 related files → 1208 passed, 3 skipped
+
 ## Review triage
 
 - agy-plan r1: 4 findings
