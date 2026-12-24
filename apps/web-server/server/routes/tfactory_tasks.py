@@ -1327,6 +1327,12 @@ async def _rerun_route(
 ) -> dict[str, Any]:
     visible = await _authorize_spec_request(request, spec_id, "member", project_id)
     spec_dir = _spec_dir_or_404(spec_id, visible)
+    return await rerun_spec(spec_dir)
+
+
+async def rerun_spec(spec_dir: Path) -> dict[str, Any]:
+    """Re-run an ingested task; the caller has authorized ``spec_dir`` (#1870)."""
+    spec_id = spec_dir.name
     from agents import task_lock  # noqa: PLC0415
     from agents.handback.rerun import (  # noqa: PLC0415
         RerunRefusedError,

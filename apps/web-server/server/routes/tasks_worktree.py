@@ -22,12 +22,13 @@ from pathlib import Path
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from ..paths import get_data_dir, get_data_file
 from ._specpath import safe_component, safe_spec_dir
-from .project_authz import require_task_access
+from .execution import ingest_only_dir
+from .project_authz import authorized_task_ref, require_task_access
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -36,6 +37,20 @@ logger = logging.getLogger(__name__)
 # ============================================
 # Worktree Merge Routes
 # ============================================
+
+
+_INGESTED_NO_WORKTREE = (
+    "An ingested test task has no worktree to merge; nothing was changed. Commit "
+    "its accepted tests with POST /api/tfactory/tasks/{spec_id}/merge."
+)
+
+
+def _ingested_refusal(task_id: str, request: Request | None) -> dict[str, Any] | None:
+    """The answer to approve on an ingested task: no status of one is merged here."""
+    ref = authorized_task_ref(task_id, request) if request else task_id
+    if ingest_only_dir(ref) is None:
+        return None
+    return {"success": False, "error": _INGESTED_NO_WORKTREE}
 
 
 class CreatePRFromTaskOptions(BaseModel):
@@ -1425,13 +1440,17 @@ async def abort_worktree_merge(task_id: str):
     "/{task_id}/worktree/create-pr",
     dependencies=[Depends(require_task_access("admin"))],
 )
-async def create_pr_from_task(task_id: str, options: CreatePRFromTaskOptions = None):
+async def create_pr_from_task(
+    task_id: str, options: CreatePRFromTaskOptions = None, request: Request = None
+):
     """
     Push the worktree branch and create a GitHub Pull Request.
     Does NOT delete the worktree or branch after PR creation.
     """
     import subprocess
 
+    if refusal := _ingested_refusal(task_id, request):
+        return refusal
     if options is None:
         options = CreatePRFromTaskOptions()
 
@@ -1759,12 +1778,16 @@ async def create_pr_from_task(task_id: str, options: CreatePRFromTaskOptions = N
 @router.post(
     "/{task_id}/worktree/merge", dependencies=[Depends(require_task_access("admin"))]
 )
-async def merge_worktree(task_id: str, options: WorktreeMergeOptions = None):
+async def merge_worktree(
+    task_id: str, options: WorktreeMergeOptions = None, request: Request = None
+):
     """
     Merge the worktree branch into the base branch.
     """
     import subprocess
 
+    if refusal := _ingested_refusal(task_id, request):
+        return refusal
     if options is None:
         options = WorktreeMergeOptions()
 

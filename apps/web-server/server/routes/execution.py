@@ -726,6 +726,26 @@ def _ingest_spec_dir(project_id: str, spec_id: str) -> Path:
     )
 
 
+def ingest_only_dir(ref: str) -> Path | None:
+    """The workspace of ``project:spec`` when it is an ingested task only (#1870).
+
+    None when the project's ``.tfactory/specs`` also has the spec: the planner
+    task's routes then keep it. ``ref`` must already be authorized.
+    """
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    project_id, sep, spec_id = ref.partition(":")
+    if not sep:
+        return None
+    spec_dir = _ingest_spec_dir(project_id, spec_id)
+    if not task_lock.holds(spec_dir):
+        return None
+    path = load_projects().get(project_id, {}).get("path")
+    if path and (Path(path) / ".tfactory" / "specs" / spec_dir.name).is_dir():
+        return None
+    return spec_dir
+
+
 async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
     """Cancel the inline planner of the spec ``task_id`` names; see stop_planner."""
     try:
@@ -741,6 +761,26 @@ async def _stop_ingest_planner(task_id: str, request: Request) -> str | None:
         allowed = await visible_project_ids(getattr(request.state, "user", None))
         project_id, spec_id = resolve_task_project(task_id, allowed)
     return await stop_planner(_ingest_spec_dir(project_id, spec_id))
+
+
+async def _refuse_stop_of_verify_job(ref: str) -> None:
+    """409 while an ingested task's verify Job runs: stop cannot end it (#1870)."""
+    spec_dir = ingest_only_dir(ref)
+    if spec_dir is None:
+        return
+    from agents.handback.rerun import (  # noqa: PLC0415 - backend path
+        VerifyJobUnfinishedError,
+        refuse_while_verify_job_runs,
+    )
+
+    try:
+        await refuse_while_verify_job_runs(spec_dir)
+    except VerifyJobUnfinishedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The verify Job has not ended, or its state cannot be read; "
+            "it cannot be stopped",
+        ) from exc
 
 
 @router.post("/{task_id}/stop", dependencies=[Depends(require_task_access("member"))])
@@ -763,6 +803,7 @@ async def stop_task(task_id: str, request: Request):
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The verify Job is being started; it cannot be stopped",
             )
+        await _refuse_stop_of_verify_job(authorized_task_ref(task_id, request))
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task is not running",
@@ -790,13 +831,24 @@ async def stop_task(task_id: str, request: Request):
     "/{task_id}/recover", dependencies=[Depends(require_task_access("member"))]
 )
 async def recover_task(
-    task_id: str, request: RecoverTaskRequest = RecoverTaskRequest()
+    task_id: str,
+    request: RecoverTaskRequest = RecoverTaskRequest(),
+    raw_request: Request = None,
 ):
     """Recover a stuck task by resetting its status.
 
     Use this when a task shows as running but the process has died.
     Optionally auto-restart the task after recovery.
+
+    An ingested task is re-run (#1870): it has no board status to reset, so
+    ``targetStatus`` and ``autoRestart`` do not apply.
     """
+    if raw_request is not None:
+        # Only an ingested task takes the resolved id: a bare id still gets 400
+        # for a planner task, which this route would reset to backlog.
+        ref = authorized_task_ref(task_id, raw_request)
+        if ingest_only_dir(ref) is not None:
+            task_id = ref
 
     # Parse task ID
     if ":" not in task_id:
@@ -814,6 +866,26 @@ async def recover_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found",
         )
+
+    ingest_dir = ingest_only_dir(f"{project_id}:{spec_id}")
+    if ingest_dir is not None:
+        from .tfactory_tasks import rerun_spec  # noqa: PLC0415
+
+        rerun = await rerun_spec(ingest_dir)
+        return {
+            "success": True,
+            "data": {
+                "task_id": rerun["task_id"],
+                "message": "Task recovered and re-run"
+                if rerun["planner_scheduled"]
+                else "Task reset to pending; planner not started: "
+                f"{rerun['planner_reason']}",
+                "newStatus": rerun["status"],
+                "autoRestarted": rerun["planner_scheduled"],
+                "autoRestartError": rerun["planner_reason"],
+                "recovered": True,
+            },
+        }
 
     project_path = Path(projects[project_id]["path"])
     spec_dir = project_path / ".tfactory" / "specs" / spec_id
@@ -910,6 +982,31 @@ async def recover_task(
             "recovered": True,
         },
     }
+
+
+@router.post(
+    "/{task_id}/apply-correction",
+    dependencies=[Depends(require_task_access("member"))],
+)
+async def apply_correction(task_id: str, request: Request):
+    """Refuse a reject from the cockpit with a reason (#1870).
+
+    TFactory has no fixer to send a task back to.
+    """
+    project_id, _, spec_id = authorized_task_ref(task_id, request).partition(":")
+    if ingest_only_dir(f"{project_id}:{spec_id}") is None:
+        path = load_projects().get(project_id, {}).get("path")
+        spec = safe_component(spec_id)
+        if not path or not (Path(path) / ".tfactory" / "specs" / spec).is_dir():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task/spec not found",
+            )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="TFactory cannot send a task back to a fixer; nothing was changed. "
+        "Reject the AIFactory task instead.",
+    )
 
 
 @router.post("/create-and-run")
