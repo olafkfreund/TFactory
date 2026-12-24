@@ -844,7 +844,9 @@ async def recover_task(
     An ingested task is re-run (#1870): it has no board status to reset, so
     ``targetStatus`` and ``autoRestart`` do not apply.
     """
-    ref = authorized_task_ref(task_id, raw_request) if raw_request else task_id
+    ref = task_id
+    if raw_request is not None:
+        ref = authorized_task_ref(task_id, raw_request)
     if ref.partition(":")[0] in load_projects():
         ingest_dir = ingest_only_dir(ref)
         if ingest_dir is not None:

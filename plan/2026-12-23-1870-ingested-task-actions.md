@@ -177,9 +177,22 @@ Revert the merge commit. No data or schema changes.
 
 ## Deviations
 
-None yet.
+- The recover route is split in two helpers, one for ingested and one for planner tasks, to stay within the branch limit. The answers are the same.
 
 ## Evidence
+
+- 1 red: `pytest tests/test_ingested_task_actions.py tests/test_task_route_rbac.py` on the old code → 13 failed, 25 passed
+- 1: `pytest tests/test_ingested_task_actions.py tests/test_task_route_rbac.py` → 38 passed
+- 1: 78 test files that touch these routes → 2269 passed, 32 skipped
+- 2 red: the reject and approve tests in those two files on the old code → failed
+- 2: `scripts/ratchet_lint.py` → PASSED
+- 3: CHANGELOG.md
+- 3: techdocs/apis/rest-api.md
+- O1: `pytest -k "test_recover_reruns_an_ingested_task or test_recover_refuses_an_active_ingested_task"` → passed
+- O2: `test_stop_says_it_cannot_end_a_verify_job` → passed
+- O3: `pytest -k "test_reject_is_refused_with_a_reason or test_only_a_member_may_reject"` → passed
+- O4: `test_approve_is_refused_with_a_reason` → passed
+- O5: `test_a_bare_id_never_picks_another_project` → passed
 
 ## Review triage
 
