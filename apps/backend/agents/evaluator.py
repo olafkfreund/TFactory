@@ -3437,6 +3437,39 @@ def _vote_count() -> int:
     return max(1, n)
 
 
+# What the judge is asked to decide (prompts/evaluator.md and the replacement
+# instruction), and nothing else. Every other key is dropped: code adds it from a
+# record, or nobody does (Factory#3985).
+_JUDGE_DOC_KEYS = ("evaluator_version", "mode", "generated_at")
+_JUDGE_ROW_KEYS = ("test_id", "test_file", "verdict", "semantic_notes")
+
+
+def _keep_judge_opinion(doc: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild one judge answer from the allow-list."""
+    rows: list[dict[str, Any]] = []
+    for v in doc.get("verdicts") or []:
+        if not isinstance(v, dict):
+            continue
+        row = {k: v[k] for k in _JUDGE_ROW_KEYS if k in v}
+        # Printed beside measured values, so only the three words it may be.
+        if v.get("semantic_relevance") in ("high", "medium", "low"):
+            row["semantic_relevance"] = v["semantic_relevance"]
+        reasons = v.get("reasons")
+        if isinstance(reasons, list):
+            # One line each: a newline could forge a section of the report.
+            row["reasons"] = [" ".join(str(r).split()) for r in reasons]
+        quote = v.get("spec_contradiction")
+        if isinstance(quote, dict):
+            row["spec_contradiction"] = {"criterion": quote.get("criterion")}
+        # A split-evidence replacement is asked for this on accept (#3985).
+        criterion = v.get("acceptance_criterion")
+        if v.get("verdict") == "accept" and isinstance(criterion, str):
+            row["acceptance_criterion"] = " ".join(criterion.split())
+        rows.append(row)
+    kept = {k: doc[k] for k in _JUDGE_DOC_KEYS if k in doc}
+    return {**kept, "verdicts": rows}
+
+
 async def _judge_once(
     spec_dir: Path, project_dir: Path, prompt: str, verbose: bool
 ) -> tuple[dict[str, Any] | None, str, str]:
@@ -3471,6 +3504,9 @@ async def _judge_once(
         return None, "evaluator_invalid_verdicts", f"verdicts.json unreadable: {exc}"
     if not isinstance(doc, dict):
         return None, "evaluator_invalid_verdicts", "verdicts.json root is not an object"
+    doc = _keep_judge_opinion(doc)
+    # The one-vote path reads the file again, so the file is cleaned too.
+    verdicts_path.write_text(json.dumps(doc, indent=2))
     return doc, "", ""
 
 
@@ -3486,6 +3522,8 @@ async def _collect_judge_docs(
         )
         docs.append(doc)
         if doc is None:
+            # A refused answer is not read by a later step either.
+            (spec_dir / "findings" / "verdicts.json").unlink(missing_ok=True)
             first_failure = first_failure or (fail_phase, fail_err)
         elif n > 1:
             # Per-call audit trail (verdicts.json itself is cleared per call).
@@ -3639,6 +3677,81 @@ async def _merge_voted_verdicts(
     return doc, summary
 
 
+def _recorded_signals(spec_dir: Path, bundle: EvaluatorSignals) -> dict[str, Any]:
+    """The run signals recorded for one test; "not_run" or None with no record."""
+    signals: dict[str, Any] = {}
+    for name in ("stability", "mutation"):
+        result = getattr(bundle, name, None)
+        signals[name] = result.verdict.value if result else "not_run"
+    covered, delta_pct = _measured_coverage(
+        spec_dir, bundle.test_id, Path(bundle.test_file).stem
+    )
+    signals["coverage_new_lines"] = covered
+    signals["coverage_delta_pct"] = delta_pct
+    lint = getattr(bundle, "lint_promotion", None)
+    if lint is not None:
+        signals["lint_promotion"] = lint.summary()
+    parity = getattr(bundle, "ci_parity", None)
+    if parity is not None:
+        signals["ci_parity"] = parity.status
+    return signals
+
+
+def _keep_generated_tests(
+    spec_dir: Path, doc: dict[str, Any], bundles: list[EvaluatorSignals]
+) -> None:
+    """Give each judge row its generated test's id; remove a row that has none.
+
+    Before the vote and before the stamp, so an invented test is counted in
+    neither, and a paraphrased id is not voted on as a second test (Factory#3985).
+    """
+    ids = {b.test_id for b in bundles}
+    plan = _read_plan(spec_dir) or {}
+    rows: list[dict[str, Any]] = []
+    for v in doc.get("verdicts") or []:
+        if not isinstance(v, dict):
+            continue
+        test_id = v.get("test_id")
+        if not isinstance(test_id, str) or test_id not in ids:
+            # A paraphrased id still finds its subtask (#1258).
+            v["test_id"] = str((_resolve_subtask(plan, v) or {}).get("id"))
+        if v["test_id"] not in ids:
+            _eval_log.warning("verdict %r names no generated test; removed", test_id)
+            continue
+        rows.append(v)
+    doc["verdicts"] = rows
+
+
+def _stamp_measured_signals(
+    spec_dir: Path, doc: dict[str, Any], bundles: list[EvaluatorSignals]
+) -> None:
+    """Add to each judge row what was recorded about its test (Factory#3985).
+
+    An accept with no recorded stable run becomes a flag.
+    """
+    _keep_generated_tests(spec_dir, doc, bundles)
+    by_id = {b.test_id: b for b in bundles}
+    plan = _read_plan(spec_dir) or {}
+    for v in doc["verdicts"]:
+        subtask = _resolve_subtask(plan, v) or {}
+        bundle = by_id[v["test_id"]]
+        path = Path(bundle.test_file)
+        if path.is_relative_to(spec_dir):
+            path = path.relative_to(spec_dir)
+        v["test_file"] = path.as_posix()
+        for key in ("rationale", "framework", "language"):
+            if subtask.get(key):
+                v[key] = subtask[key]
+        signals = v["signals_summary"] = _recorded_signals(spec_dir, bundle)
+        if v.get("verdict") == "accept" and signals["stability"] != "stable":
+            v["verdict"] = "flag"
+            add_system_reason(
+                v,
+                f"no stable run recorded (stability={signals['stability']}): "
+                "accept lowered to flag",
+            )
+
+
 def _enrich_evaluator_verdicts(
     spec_dir: Path,
     doc: dict[str, Any],
@@ -3682,6 +3795,7 @@ def _enrich_evaluator_verdicts(
                     getattr(stability, "runs", [None])[0], "returncode", None
                 ),
             }
+    _stamp_measured_signals(spec_dir, doc, bundles)
     enrich_verdicts(doc, flaky_by_test_id, failure_kind_by_test_id)
     # Quote the failing run beside the rationale (#1610). After
     # enrich_verdicts: the #629 classifier replaces a row's reasons.
@@ -3944,6 +4058,8 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
         return None, docs
     doc: dict[str, Any] | None
     if n > 1:
+        for answer in filter(None, docs):
+            _keep_generated_tests(spec_dir, answer, bundles)
         doc, _summary = await _merge_voted_verdicts(
             docs, {b.test_id: str(b.test_file) for b in bundles}
         )
@@ -4394,6 +4510,8 @@ async def _run_evaluator_session(
     if n > 1:
         # The bundles ARE the catalog of generated tests: seed the vote from
         # them so a test every judge omitted still votes reject (fail-closed).
+        for answer in filter(None, docs):
+            _keep_generated_tests(spec_dir, answer, bundles)
         merged, vote_summary = await _merge_voted_verdicts(
             docs, {b.test_id: str(b.test_file) for b in bundles}
         )
@@ -4402,13 +4520,15 @@ async def _run_evaluator_session(
     else:
         count = len((docs[0] or {}).get("verdicts") or [])
 
-    # The first vote already passed validation, so enrichment is best effort.
+    # Like lane attribution below, a failure here fails the run (Factory#3985).
     try:
         doc = json.loads(verdicts_path.read_text())
         _enrich_evaluator_verdicts(spec_dir, doc, bundles)
         verdicts_path.write_text(json.dumps(doc, indent=2))
-    except Exception as exc:  # noqa: BLE001 — confidence is additive metadata
-        _eval_log.warning("confidence/flaky enrichment skipped: %s", exc)
+        count = len(doc.get("verdicts") or [])
+    except Exception:
+        verdicts_path.unlink(missing_ok=True)  # its accepts were never checked
+        raise
 
     _apply_lane_attribution(spec_dir, verdicts_path)
 

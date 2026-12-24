@@ -271,7 +271,10 @@ def scenario(tmp_path, monkeypatch):
                 _bundle(
                     st["id"],
                     path,
-                    state.stability,
+                    # an accepted test is one whose runs passed (Factory#3985)
+                    StabilityVerdict.STABLE
+                    if st["id"] in state.accepted
+                    else state.stability,
                     MutationVerdict.KILLED,
                     failure_kind="assertion" if state.assertion_failure else None,
                 )
