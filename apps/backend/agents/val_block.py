@@ -122,7 +122,15 @@ def _never_executed(v: Any) -> bool:
     if not isinstance(v, dict):
         return False
     summary = v.get("signals_summary")
-    return isinstance(summary, dict) and summary.get("failure_kind") == "import"
+    if not isinstance(summary, dict):
+        return False
+    if summary.get("failure_kind") == "import":
+        return True
+    # No recorded run proves no pass (Factory#3985). A reject still fails.
+    return (
+        summary.get("stability") in ("not_run", "error")
+        and str(v.get("verdict") or "").lower() in _PASS_VERDICTS
+    )
 
 
 def _level_status(verdicts: list[str]) -> str:
@@ -158,8 +166,8 @@ def build_verification_block(
     levels[], claim, _gate}`` — ``achieved_level`` is recomputed from what truly
     ran, so it can never overclaim.
     """
-    # A test that failed at collection (stamped `failure_kind: import`) never
-    # executed, so its verdict -- even a `flag` -- proves nothing (#1583).
+    # A test that failed at collection (stamped `failure_kind: import`, #1583) or
+    # has no recorded run never executed: even a `flag` proves nothing.
     verdicts = [
         {**v, "verdict": "not_run"} if _never_executed(v) else v
         for v in (verdicts or [])
