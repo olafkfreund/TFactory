@@ -14,6 +14,7 @@ files:
   - plan/2026-12-24-3985-verdict-from-evidence.md
   - apps/backend/agents/evaluator.py
   - apps/backend/agents/val_block.py
+  - apps/backend/agents/lane_progress.py
   - tests/test_verdict_from_evidence.py
   - tests/test_evaluator_regeneration.py
   - tests/test_reason_provenance.py
@@ -39,14 +40,22 @@ All are Decided by the manager on the owner's pre-approval of 2026-12-23.
   passes. Kept at top level: `evaluator_version`, `mode`, `generated_at`,
   `verdicts`. Kept per verdict: `test_id`, `test_file`, `verdict`,
   `semantic_relevance` (only `high`, `medium`, `low`), `semantic_notes`,
-  `reasons` (one line each, shown as the model's), `spec_contradiction.criterion`.
+  `reasons` (one line each, shown as the model's), `spec_contradiction.criterion`,
+  `acceptance_criterion` (on `accept` only, a string, one line).
+- `acceptance_criterion` stays because the replacement prompt asks for it.
+  `split_replacement_quote` rejects every split-evidence replacement without it.
+- `signals_summary` is asked for, dropped, and written by code.
+- A test reads the asked keys from both judge prompts. A new asked key that is
+  not kept fails it.
 - A refused judge answer is deleted.
-- The code writes `test_id`, `test_file`, `signals_summary`, and `rationale`,
+- The code writes `test_id`, `test_file` (relative to the spec folder, as the git
+  writer needs), `signals_summary`, and `rationale`,
   `framework`, `language` from the plan subtask.
 - A row that names no generated test is removed.
 - An `accept` without a recorded `stable` run becomes `flag`.
 - `val_block` grades no pass for stability `not_run` or `error`. A reject still
   fails.
+- `lane_progress` does not count `not_run` as executed.
 - If enrichment raises, delete `verdicts.json` and let the error fail the run.
 - Every judged lane records a stability run: unit (Python, Jest, Go, Kotlin,
   Java, shell, Rust) and api run 3 times; browser uses the Nix Job junit (one
@@ -70,6 +79,7 @@ All are Decided by the manager on the owner's pre-approval of 2026-12-23.
 1. Code and tests.
    - `apps/backend/agents/evaluator.py`: add `_keep_judge_opinion` above
      `_judge_once`; call it there and write the file back.
+     The kept keys are the list under Decisions.
      In `_collect_judge_docs`, delete `verdicts.json` when a call returns no doc.
    - Same file: add `_recorded_signals` and `_stamp_measured_signals` above
      `_enrich_evaluator_verdicts`; call the second before `enrich_verdicts`.
@@ -77,15 +87,20 @@ All are Decided by the manager on the owner's pre-approval of 2026-12-23.
      and re-raise. Take the verdict count after enrichment.
    - `apps/backend/agents/val_block.py`, `_never_executed`: also true for an
      accept or flag with stability `not_run` or `error`.
-   - Add `tests/test_verdict_from_evidence.py` (18 cases).
+   - `apps/backend/agents/lane_progress.py`, `derive_lane_progress`: a verdict
+     with stability `not_run` does not mark its lane executed. Say so in the
+     module docstring.
+   - Add `tests/test_verdict_from_evidence.py` (26 cases). It covers both prompts'
+     asked keys, and a stamped row through the Triager, its report and the git
+     writer (dry run).
    - `tests/test_evaluator_regeneration.py`: the fixture gives
      `StabilityVerdict.STABLE` to the ids in `state.accepted`.
    - `tests/test_reason_provenance.py`: allow `_keep_judge_opinion`, which only
      copies the model's own lines.
    - `tests/test_run_output_persistence.py`: the unusable row is now removed.
 
-   red: `pytest tests/test_verdict_from_evidence.py` on the old code: 15 fail, 3
-   pass. The 3 guard behaviour that must stay.
+   red: `pytest tests/test_verdict_from_evidence.py` on the old code: 22 fail, 4
+   pass. The 4 guard behaviour that must stay.
 
    Check: the Tests commands below.
    Deps: none. Traps: tests need a temporary HOME.
@@ -98,16 +113,17 @@ All are Decided by the manager on the owner's pre-approval of 2026-12-23.
 
 Run from the repo root with a temporary HOME.
 
-- `pytest tests/test_verdict_from_evidence.py`: 18 pass.
-- `pytest tests/test_evaluator*.py tests/test_verdict*.py`: 327 pass, the new
+- `pytest tests/test_verdict_from_evidence.py`: 26 pass.
+- `pytest tests/test_evaluator*.py tests/test_verdict*.py`: 335 pass, the new
   file included.
 - `pytest tests/test_triage*.py tests/test_triager*.py tests/test_handback*.py
   tests/test_backstage_integration.py tests/test_mcp_catalog.py
   tests/test_tests_catalog.py tests/test_browser_verdict_signal.py`: 538 pass.
+- `pytest tests/test_git_writer*.py tests/test_regenerate*.py`: 46 pass.
 - `pytest` on the confidence, quality gate, val block, lane progress, run, source,
-  services gate, completion, pipeline, provenance, red proof, regeneration
-  select, equivalence, ci-native, empty verdict and disposable target files:
-  681 pass.
+  services gate, completion, pipeline, provenance, reason provenance, red proof,
+  regeneration select, equivalence, ci-native, empty verdict and disposable
+  target files: 710 pass.
 - `ruff check` and `ruff format --check` on the changed Python files.
 
 ## Rollback
