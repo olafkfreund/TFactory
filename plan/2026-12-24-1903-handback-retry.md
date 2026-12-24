@@ -157,7 +157,7 @@ Revert the commits. Waiting entries in `outbox/handback/` are then ignored;
 
 ## Evidence
 
-- 1 red: `pytest tests/test_handback_retry.py` with the code of dev → 21 failed, 7 passed
+- 1 red: `pytest tests/test_handback_retry.py` with the code of dev → 25 failed, 3 passed
 - 1: da169426
 - 1: `pytest -n 4` over the files that use the hand-back, the completion outbox and relay, the workspace status and server.main → 1694 passed, 26 skipped
 - 1: `python scripts/ratchet_lint.py --base origin/dev` → PASSED
@@ -183,3 +183,6 @@ Revert the commits. Waiting entries in `outbox/handback/` are then ignored;
 - agy-plan r1 F5 numbers and names differ between plan and spec => fixed (323a0dbf)
 - agy-plan r2: 1 finding
 - agy-plan r2 F1 on_dead must not need the pending file, and lock order must not invert => rejected: the tried code already takes the outbox lock before the status lock everywhere, and accepts a missing pending file
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 some tests pass without the change; the four drop tests do not assert that a retry was waiting => fixed (3f5690e2)
+- agy-diff r1 F2 with completion events off the relay task exists and logs its start => rejected: intended, the retries need the loop
