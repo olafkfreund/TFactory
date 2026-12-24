@@ -413,6 +413,7 @@ def rerun_pipeline(
             )  # a rerun attempt is not a stopped one (#1785)
             status.pop("stop_state", None)
             status.pop("verify_pending", None)  # it belongs to one hand-off (#1857)
+            status.pop("handback_delivery", None)  # so does this (#1903)
             status["updated_at"] = _now_iso()
             write_json_atomic(status_file, status)
 

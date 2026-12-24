@@ -291,16 +291,18 @@ async def lifespan(app: FastAPI):
             settings.LIVENESS_SWEEP_DEADLINE_SECONDS,
         )
 
-    # Completion-event outbox relay driver (#281): drain the durable outbox so
-    # RFC-0001 completion events reach CFactory at-least-once. OFF by default;
-    # opt in with APP_COMPLETION_RELAY_ENABLED.
-    app.state.completion_relay_task = None
-    if settings.COMPLETION_RELAY_ENABLED:
-        from .background.completion_relay import completion_relay_loop
+    # Outbox relay driver (#281): completion events at-least-once to CFactory,
+    # opt in with APP_COMPLETION_RELAY_ENABLED. It always runs for the
+    # hand-backs AIFactory could not take yet (#1903).
+    from .background.completion_relay import completion_relay_loop
 
-        app.state.completion_relay_task = asyncio.create_task(
-            completion_relay_loop(settings.COMPLETION_RELAY_INTERVAL_SECONDS)
+    app.state.completion_relay_task = asyncio.create_task(
+        completion_relay_loop(
+            settings.COMPLETION_RELAY_INTERVAL_SECONDS,
+            settings.COMPLETION_RELAY_ENABLED,
         )
+    )
+    if settings.COMPLETION_RELAY_ENABLED:
         logger.info(
             "Completion relay enabled (every %ss)",
             settings.COMPLETION_RELAY_INTERVAL_SECONDS,

@@ -39,6 +39,7 @@ from agents import source_identity
 from tools.runners.net_guard import assert_safe_target_url
 from workspaces.snapshotter import _default_api_url
 
+from . import retry
 from .render import render_fix_request_md
 from .request import CorrectionRequest
 
@@ -338,6 +339,24 @@ def default_sender(payload: dict) -> dict:
     return json.loads(raw)
 
 
+def post(
+    spec: Path,
+    payload: dict,
+    request: CorrectionRequest,
+    sender_fn: Sender | None = None,
+) -> tuple[dict | None, str, bool]:
+    """POST once: ``(response, why not taken or "", worth another try)``."""
+    handback_sha = _capture_handback_sha(spec, request)
+    try:
+        response = (sender_fn or default_sender)(payload)
+    except Exception as exc:  # best-effort — never raise into the pipeline
+        return None, *retry.failure(exc)
+    _record_handback_sha(spec, handback_sha)
+    if isinstance(response, dict) and response.get("success") is False:
+        return response, response.get("message") or "AIFactory refused it", False
+    return response, "", False
+
+
 def send_correction(
     request: CorrectionRequest,
     spec_dir: Path | str,
@@ -442,13 +461,21 @@ def send_correction(
         "manifest_hash": manifest_hash,
         "tested_sha": tested_sha,
     }
-    handback_sha = _capture_handback_sha(spec, request)
-    try:
-        result.response = (sender_fn or default_sender)(payload)
-        result.sent = True
-    except Exception as exc:  # best-effort — never raise into the pipeline
+    retry.discard(spec)  # this send replaces one still waiting
+    owned_by = retry.owner(spec)  # before the POST, see retry.queue
+    result.response, reason, temporary = post(spec, payload, request, sender_fn)
+    if result.response is None and reason:  # nothing came back
         result.ok = False
-        result.error = f"{type(exc).__name__}: {exc}"
-    if result.sent:
-        _record_handback_sha(spec, handback_sha)
+        result.error = reason
+    else:
+        result.sent = True
+    if temporary:
+        try:
+            retry.queue(spec, payload, request.aifactory, reason, owned_by)
+        except OSError as exc:
+            note = f"{reason}; no retry: {exc}"
+            retry.record(spec, "failed", note, owned_by=owned_by)
+    else:
+        state = "failed" if reason else "sent"
+        retry.record(spec, state, reason, owned_by=owned_by)
     return result

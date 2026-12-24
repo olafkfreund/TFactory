@@ -149,6 +149,8 @@ def write_status_patch(
         previous = status.get("status")
         if "status" in fields:  # the marker belongs to one hand-off (#1857)
             status.pop("verify_pending", None)
+            if fields["status"] != previous:  # so does the hand-back note (#1903)
+                status.pop("handback_delivery", None)
         status.update(fields)
         owed = status.get("completion_id")
         owe_completion(status, previous)

@@ -108,7 +108,7 @@ correction bundle back to AIFactory, then re-verify, up to a cycle cap.
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
 | `TFACTORY_HANDBACK_PREPARE` | on | No | Default ON | Prepare the handback bundle on a failing verdict. Disable with a falsy value. | `agents/handback/trigger.py` |
-| `TFACTORY_HANDBACK_SEND` | off | No | Default OFF `[write]` | Actually send the handback to AIFactory (triggers a re-build). Opt in with `1`. | `agents/handback/trigger.py` |
+| `TFACTORY_HANDBACK_SEND` | off | No | Default OFF `[write]` | Actually send the handback to AIFactory (triggers a re-build). Opt in with `1`. A send AIFactory cannot take yet is retried by the web server (see `guides/aifactory-handback.md`). | `agents/handback/trigger.py` |
 | `TFACTORY_HANDBACK_MAX_CYCLES` | `2` | No | — | Correction-cycle cap for the handback loop. Values `<= 0` fall back to the default. | `agents/handback/loop.py` |
 | `TFACTORY_ACT_GUARDRAIL` | on | No | — | Anti-loop guardrail on agent tool calls (`agents/run_guard.py`). On by default; `off`, `0`, `false` or `no` disables. Thresholds: `TFACTORY_GUARDRAIL_REPEAT_FAIL` (5), `TFACTORY_GUARDRAIL_TOOL_FAIL_HALT` (8), `TFACTORY_GUARDRAIL_NOPROGRESS` (5). | `agents/run_guard.py` |
 | `TFACTORY_RUN_TOKEN_CEILING` | `10000000` | No | — | Per-task token ceiling (input + output, the spec's persisted usage). Over it, no further session starts and the completion event is `failure` with `halt_reason: token_ceiling: ...`. `0` disables. | `agents/run_guard.py`, `agents/session.py` |
@@ -486,7 +486,7 @@ provider config.
 | `APP_LIVENESS_SWEEP_DEADLINE_SECONDS` | `600` | No | — | Idle budget before the sweep marks a stage stalled. | `server/config.py` |
 | `APP_INLINE_ORPHAN_RECONCILE_ENABLED` | on | No | Default ON | One-shot boot reconcile: fail specs stranded at `planning`/`generating` by a control-plane roll (#774). Set `0` under `--reload` dev servers. | `server/config.py` |
 | `APP_WORKTREE_GC_ENABLED` | on | No | Default ON | One-shot boot GC of per-spec git worktrees for terminal specs, reclaiming PVC disk (#742/#781). | `server/config.py` |
-| `APP_COMPLETION_RELAY_ENABLED` | off | No | Default OFF `[write]` | Drain the durable completion-event outbox to CFactory (#281). Enqueue also needs `TFACTORY_COMPLETION_OUTBOX`. | `server/config.py` |
+| `APP_COMPLETION_RELAY_ENABLED` | off | No | Default OFF `[write]` | Drain the durable completion-event outbox to CFactory (#281). Enqueue also needs `TFACTORY_COMPLETION_OUTBOX`. The loop itself always runs, for hand-back retries. | `server/config.py` |
 | `APP_COMPLETION_RELAY_INTERVAL_SECONDS` | `30` | No | — | How often the completion relay drains the outbox. | `server/config.py` |
 | `APP_INBOUND_HANDBACK_ENABLED` | off | No | Default OFF | Accept AIFactory's inbound completion webhook to close the fail→handback→re-test loop (#182). | `server/config.py` |
 | `APP_INBOUND_HANDBACK_SECRET` | unset | When inbound handback on | `[secret]` | Shared secret validated against the `X-TFactory-Handback-Token` header. | `server/config.py` |

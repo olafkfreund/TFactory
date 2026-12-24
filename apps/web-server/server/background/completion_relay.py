@@ -7,8 +7,9 @@ delivery of RFC-0001 completion events: an event durably enqueued by the
 Triager is replayed here until CFactory's webhook returns 2xx, surviving
 crashes and transient sink outages.
 
-Started from the app lifespan and gated by ``APP_COMPLETION_RELAY_ENABLED``
-(default OFF). The periodic body is factored into ``run_one_relay`` so it can
+Always started from the app lifespan, because it also sends waiting hand-backs
+again (#1903); ``APP_COMPLETION_RELAY_ENABLED`` (default OFF) gates completion
+events only. The periodic body is factored into ``run_one_relay`` so it can
 be unit-tested without spawning the loop; the sync relay runs in a thread so it
 never blocks the event loop.
 """
@@ -35,6 +36,7 @@ from agents.completion_outbox import outbox_root, relay_once  # noqa: E402
 from agents.completion_schema import (  # noqa: E402  (after sys.path insert)
     COMPLETION_SCHEMA_VERSION,
 )
+from agents.handback.retry import relay as relay_handbacks  # noqa: E402
 from agents.workspace_status import replay_completions  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -50,17 +52,22 @@ def completion_schema_version() -> str:
     return COMPLETION_SCHEMA_VERSION
 
 
-def run_one_relay() -> dict:
+def run_one_relay(completions: bool = True) -> dict:
     """Run a single relay pass and log the outcome. Testable, sync.
 
     Returns the relay stats dict (delivered / failed / dead_lettered / skipped).
     """
+    relay_handbacks()
+    if not completions:
+        return {}
     stats = relay_once()
     replay_completions(outbox_root().parent)
     return stats.as_dict()
 
 
-async def completion_relay_loop(interval_seconds: float) -> None:
+async def completion_relay_loop(
+    interval_seconds: float, completions: bool = True
+) -> None:
     """Run :func:`run_one_relay` every ``interval_seconds`` until cancelled.
 
     The sync relay runs in a worker thread so network/filesystem I/O never
@@ -72,7 +79,7 @@ async def completion_relay_loop(interval_seconds: float) -> None:
     try:
         while True:
             try:
-                await asyncio.to_thread(run_one_relay)
+                await asyncio.to_thread(run_one_relay, completions)
             except Exception:  # noqa: BLE001 - a bad iteration must not kill the loop
                 logger.exception("completion relay iteration failed")
             await asyncio.sleep(interval_seconds)

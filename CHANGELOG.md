@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A hand-back that AIFactory cannot take yet (409 while the task waits in its build queue, or 503) is sent again, unchanged, with the completion outbox's backoff and attempt bound and for at most 24 hours; a newer run or verdict stops it. The task's detail view says when a correction is waiting or was not delivered (`handback_delivery` in `status.json`). The web server's outbox relay now always runs for this; `APP_COMPLETION_RELAY_ENABLED` still decides only the completion events. (#1903)
 - A GitLab project can attach its merge request (`repo_slug: gitlab:group/project`) instead of getting `404 Project not found`. The path must be the one the project was cloned from and the one, with its host, recorded at ingest. TFactory still posts comments on GitHub only: the response says so. A github.com clone under any spelling is never taken as GitLab. Any other prefix, such as `bitbucket:`, `gitea:` or `azure_devops:`, is answered with 422 (#1901).
 - With the completion relay off (the default) and a webhook set, the result of a packed verify Job that ends normally is now sent. Before, it was restored and nobody was told. A send that fails is retried by the verify reconcile loop. A result of `evaluator_failed` that the Job ended with was refused or left unsent with the relay on or off; it is now sent too. Results restored before this release are not sent by it (#1897).
 - With `TFACTORY_ORG_CONTEXT` on, every provider gets the org context pack, not only Claude (#1893).
