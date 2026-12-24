@@ -126,7 +126,18 @@ old code on its next tick.
 
 ## Deviations
 
+- The tried diff was merged by hand onto #1889, which had changed
+  `_leave_one_announcer` in the meantime; both behaviours and all tests stay.
+- The archive check moved into `_check_archive`, because the strict lint found
+  `restore_spec_from_workspace` too long.
+
 ## Evidence
+
+- 1 red: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` with the code of dev → 21 failed, 255 passed
+- 1: e7baad8d
+- 1: `pytest` on the 25 test files that name the changed modules → 754 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev` → no new violations
+- O3: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → all passed
 
 ## Review triage
 
