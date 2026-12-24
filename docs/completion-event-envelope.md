@@ -170,6 +170,13 @@ counts the gate was decided on:
 When (and only when) the gate fires, the envelope also carries
 `"halt_reason": "no_evidence: verify produced no verdicts"`.
 
+### Token ceiling (#1510)
+
+A run stopped by `TFACTORY_RUN_TOKEN_CEILING` reports `outcome="failure"` with
+`halt_reason="token_ceiling: run used <n> tokens, ceiling <m>"`, whatever
+verdicts it wrote. A verify Job records the reason in its push-back marker, so
+the event sent after the restore carries it too (#1718).
+
 ## Channels
 
 Both are **opt-in** and **best-effort** — a missing/failing target never

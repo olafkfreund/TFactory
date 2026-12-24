@@ -1392,3 +1392,69 @@ def test_a_locked_task_leaves_the_restore_for_the_next_tick(
     assert _sentinel(data_root) is None
     assert not (spec / vw._RESTORE_ATTEMPTS).exists()
     assert (spec / "status.json").read_bytes() == before
+
+
+# ── A token-ceiling stop is named by the completion (#1718) ──────────────────
+
+
+@pytest.mark.parametrize("over", [True, False])
+def test_a_token_ceiling_stop_is_named_in_the_restored_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    packed_completion: Path,
+    over: bool,
+) -> None:
+    from agents import run_guard  # noqa: PLC0415 - the Job's in-process baseline
+
+    monkeypatch.setattr(run_guard, "_BASE", {})
+    monkeypatch.setenv("TFACTORY_RUN_TOKEN_CEILING", "100")
+    uri = _pack(data_root)
+
+    def _spend(spec_dir: Path) -> None:
+        run_guard.ceiling_exceeded(spec_dir)  # the Job's first check: the baseline
+        usage = {"input_tokens": 500 if over else 5, "output_tokens": 0}
+        _write(spec_dir / "status.json", json.dumps({**_TERMINAL, "usage": usage}))
+
+    workdir = tmp_path / "emptydir"
+    _run_pipeline_main(monkeypatch, uri=uri, workdir=workdir, on_run=_spend)
+    # The control plane is another process: it never saw this run's baseline.
+    run_guard._BASE.clear()
+    lifecycle = "stuck" if over else "done"
+    assert (
+        _sweep(
+            data_root,
+            _packed_rows(_worker_ref(data_root, uri), lifecycle),
+            publish=True,
+        )
+        == 1
+    )
+
+    (entry,) = ob.pending(packed_completion)
+    if over:
+        assert entry.envelope["outcome"] == "failure"
+        assert entry.envelope["halt_reason"].startswith("token_ceiling: run used 500")
+    else:
+        assert entry.envelope["outcome"] == "success"
+        assert "halt_reason" not in entry.envelope
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "anything else",
+        "token_ceiling: some other text",
+        "token_ceiling: run used 5 tokens, ceiling 1 and more",
+        "token_ceiling: run used 5 tokens, ceiling 1\n",
+        "token_ceiling: run used 1234567890123 tokens, ceiling 1",
+        7,
+        None,
+    ],
+)
+def test_a_marker_reason_that_is_not_a_token_ceiling_is_ignored(
+    tmp_path: Path, reason: object
+) -> None:
+    # The archive comes from the sandbox: only the ceiling's own text is taken.
+    _write(tmp_path / vw.PUSHED_BACK_MARKER, json.dumps({"ceiling_reason": reason}))
+    assert vw.pushed_back_ceiling(tmp_path) is None
