@@ -341,10 +341,10 @@ def default_sender(payload: dict) -> dict:
 
 def post(
     spec: Path,
-    payload: dict,
+    payload: dict[str, Any],
     request: CorrectionRequest,
     sender_fn: Sender | None = None,
-) -> tuple[dict | None, str, bool]:
+) -> tuple[dict[str, Any] | None, str, bool]:
     """POST once: ``(response, why not taken or "", worth another try)``."""
     handback_sha = _capture_handback_sha(spec, request)
     try:

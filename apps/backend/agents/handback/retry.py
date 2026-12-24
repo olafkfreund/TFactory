@@ -12,12 +12,13 @@ import hashlib
 import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.error import HTTPError
 
-from agents import completion_outbox as outbox
-from agents import source_identity
+from agents import completion_outbox as outbox, source_identity
 from agents.workspace_status import read_status, write_status_patch
 
 __all__ = ["discard", "failure", "owner", "queue", "record", "relay"]
@@ -35,19 +36,22 @@ def failure(exc: Exception) -> tuple[str, bool]:
     detail = ""
     with suppress(Exception):
         detail = exc.read().decode(errors="replace")[:300]
-    temporary = exc.code == 503 or (exc.code == 409 and _QUEUED in detail)
+    temporary = exc.code == HTTPStatus.SERVICE_UNAVAILABLE or (
+        exc.code == HTTPStatus.CONFLICT and _QUEUED in detail
+    )
     return f"HTTP {exc.code}: {detail or exc.reason}", temporary
 
 
 def _root() -> Path:
-    return outbox.outbox_root(outbox.outbox_root() / "handback")
+    root: Path = outbox.outbox_root(outbox.outbox_root() / "handback")
+    return root
 
 
 def _entry_id(spec: Path) -> str:
     return hashlib.sha256(str(spec.resolve()).encode()).hexdigest()
 
 
-def owner(spec: Path) -> list | None:
+def owner(spec: Path) -> list[Any] | None:
     """What a newer run or result changes (``completion_id``, #1846).
 
     ``None`` when the status cannot be read.
@@ -64,7 +68,7 @@ def _waiting_since(spec: Path) -> str | None:
         text = (_root() / f"{_entry_id(spec)}.json").read_text()
     except FileNotFoundError:
         return None
-    return json.loads(text)["envelope"]["queued_at"]
+    return str(json.loads(text)["envelope"]["queued_at"])
 
 
 def record(
@@ -72,8 +76,8 @@ def record(
     state: str,
     reason: str = "",
     *,
-    owned_by: list | None = None,
-    waiting: tuple | None = None,
+    owned_by: list[Any] | None = None,
+    waiting: tuple[str | None, ...] | None = None,
 ) -> None:
     """Show on the task what became of its hand-back; never raises.
 
@@ -82,7 +86,7 @@ def record(
     """
     note = {"state": state, "reason": reason}
 
-    def still(status: dict) -> bool:  # checked under the status lock
+    def still(status: dict[str, Any]) -> bool:  # checked under the status lock
         now = [status.get("status"), status.get("completion_id")]
         if owned_by is not None and now != owned_by:
             return False
@@ -103,10 +107,10 @@ def record(
 
 def queue(
     spec: Path,
-    payload: dict,
-    aifactory: dict | None,
+    payload: dict[str, Any],
+    aifactory: dict[str, Any] | None,
     reason: str,
-    owned_by: list | None,
+    owned_by: list[Any] | None,
 ) -> None:
     """Keep ``payload`` for the relay; it replaces what waited for this task.
 
@@ -140,7 +144,7 @@ def discard(spec: Path) -> None:
             (root / f"{_entry_id(spec)}.json").unlink(missing_ok=True)
 
 
-def _deliver(envelope: dict, _entry_id: str) -> bool:
+def _deliver(envelope: dict[str, Any], _entry_id: str) -> bool:
     """True when the entry is finished; raising asks for another try."""
     from agents.handback.send import post  # noqa: PLC0415 - send imports this
 
