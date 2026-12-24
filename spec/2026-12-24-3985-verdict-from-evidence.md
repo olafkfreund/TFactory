@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 3985
 intent: intent/2026-12-24-3985-verdict-from-evidence.md
 ---
