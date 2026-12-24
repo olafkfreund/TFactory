@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1897
 intent: intent/2026-12-24-1897-relay-off-packed-result.md
 ---
