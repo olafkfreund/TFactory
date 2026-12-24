@@ -250,8 +250,6 @@ Revert the commit. A stored `completion_ceiling` field is then ignored.
 - agy-plan r1 F1 [blocker] high [plan/2026-12-24-1889-replay-names-ceiling.md:133-138]: `recorded_ceiling(status)` is specified to match `record["id"] == status.get("completion_id")` and index `sta => fixed (6e52afbd03)
 - agy-plan r1 F2 medium [plan/2026-12-24-1889-replay-names-ceiling.md:128-132]: `_record_ceiling(spec_dir, status)` calls `run_guard.ceiling_exceeded(spec_dir)` inside `write_status_patch => fixed (6e52afbd03)
 - agy-plan r1 F3 low [plan/2026-12-24-1889-replay-names-ceiling.md:97,111-114]: As described in Step 1, `test_a_stored_reason_only_speaks_for_its_own_result` (proving O3) only asserts neg => fixed (6e52afbd03)
-- agy-plan r2: 3 findings
-- agy-plan r2 F1 First-round findings: All three answers match the code. => fixed (10563be6e1)
-- agy-plan r2 F2 Can a replay still report a better result than the first report? Only in the narrow in-process window explicitly accepted in the plan (tokens recorded after the final `wr => fixed (10563be6e1)
-- agy-plan r2 F3 Can a replay report a wrong failure for a good run? No path introduced by the plan does so: a rerun or older image minting a new `completion_id` invalidates any prior `co => fixed (10563be6e1)
+- agy-plan r2: 1 finding
+- agy-plan r2 F1 low: both fields must be removed on a restore even when the first one has a value => fixed (9bc1dedb61)
 - agy-diff r1: 0 findings
