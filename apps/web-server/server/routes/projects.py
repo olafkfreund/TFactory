@@ -1494,10 +1494,9 @@ async def unwatch_project_task_logs(project_id: str, spec_id: str):
 )
 async def get_project_task_logs(project_id: str, spec_id: str):
     """Get logs for a task (delegates to tasks router)."""
-    from . import tasks as tasks_module
+    from .tasks_logs import get_task_logs
 
-    task_id = f"{project_id}:{spec_id}"
-    return await tasks_module.get_task_logs(task_id)
+    return await get_task_logs(f"{project_id}:{spec_id}")
 
 
 # --------------------------------------------------------------------------

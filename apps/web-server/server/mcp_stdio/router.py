@@ -39,6 +39,7 @@ from fastapi import (
     Query,
     Request as FastAPIRequest,
 )
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
@@ -92,6 +93,20 @@ async def _read_json_body(request: FastAPIRequest) -> dict:
         return json.loads(raw)
     except json.JSONDecodeError:
         return {}
+
+
+async def _read_options(request: FastAPIRequest, model: type[BaseModel]):
+    """An action's optional body; 422 if it is bad, so defaults never replace it."""
+    raw = await request.body()
+    if not raw:
+        return None
+    try:
+        return model.model_validate_json(raw)
+    except ValidationError as exc:
+        errors = exc.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+        raise HTTPException(422, errors) from exc
 
 
 async def _audit_mcp_write(
@@ -228,19 +243,18 @@ async def proxy_get_task_status(
 @router.get("/tasks/{task_id}/logs")
 async def proxy_get_task_logs(
     task_id: str,
-    tail: int = Query(default=100),
     _=Depends(_authorized_key(MCP_READ_SCOPE, "viewer")),
 ):
-    from ..routes.tasks import get_task_logs
+    from ..routes.tasks_logs import get_task_logs
 
-    return await get_task_logs(task_id, tail=tail)
+    return await get_task_logs(task_id)
 
 
 @router.get("/tasks/{task_id}/worktree/diff")
 async def proxy_get_worktree_diff(
     task_id: str, _=Depends(_authorized_key(MCP_READ_SCOPE, "viewer"))
 ):
-    from ..routes.tasks import get_worktree_diff
+    from ..routes.tasks_worktree import get_worktree_diff
 
     return await get_worktree_diff(task_id)
 
@@ -582,10 +596,11 @@ async def proxy_approve_plan(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_WRITE_SCOPE)),
 ):
-    from ..routes.tasks import ApprovePlanRequest, approve_plan
+    from ..routes.tasks import ApprovePlanRequest
+    from ..routes.tasks_plan import approve_plan
 
-    body = await _read_json_body(request)
-    result = await approve_plan(task_id, ApprovePlanRequest(**body))
+    options = await _read_options(request, ApprovePlanRequest)
+    result = await approve_plan(task_id, options or ApprovePlanRequest())
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_APPROVE_PLAN,
@@ -607,18 +622,17 @@ async def proxy_create_pr(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_MERGE_SCOPE, "admin")),
 ):
-    from ..routes.tasks import CreatePRFromTaskOptions, create_pr_from_task
+    from ..routes.tasks_worktree import CreatePRFromTaskOptions, create_pr_from_task
 
-    body = await _read_json_body(request)
-    result = await create_pr_from_task(
-        task_id, CreatePRFromTaskOptions(**body) if body else None
-    )
+    options = await _read_options(request, CreatePRFromTaskOptions)
+    result = await create_pr_from_task(task_id, options, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_CREATE_PR,
         "task",
         task_id,
         request,
+        details={"success": result.get("success") is not False},
     )
     return result
 
@@ -629,17 +643,16 @@ async def proxy_merge_worktree(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_MERGE_SCOPE, "admin")),
 ):
-    from ..routes.tasks import WorktreeMergeOptions, merge_worktree
+    from ..routes.tasks_worktree import WorktreeMergeOptions, merge_worktree
 
-    body = await _read_json_body(request)
-    result = await merge_worktree(
-        task_id, WorktreeMergeOptions(**body) if body else None
-    )
+    options = await _read_options(request, WorktreeMergeOptions)
+    result = await merge_worktree(task_id, options, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_MERGE,
         "task",
         task_id,
         request,
+        details={"success": result.get("success") is not False},
     )
     return result
