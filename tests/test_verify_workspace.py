@@ -1728,7 +1728,7 @@ def test_a_reaped_job_with_no_final_status_sends_the_reapers_failure(
 
 
 @pytest.mark.parametrize("relay", [True, False])
-@pytest.mark.parametrize("broken", ["copy", "build"])
+@pytest.mark.parametrize("broken", ["storage", "copy", "build"])
 def test_a_reaped_job_whose_restore_keeps_failing_sends_the_reapers_failure(
     fake_s3: _FakeS3,
     data_root: Path,
@@ -1750,12 +1750,17 @@ def test_a_reaped_job_whose_restore_keeps_failing_sends_the_reapers_failure(
     def build(*_: Any, **__: Any) -> None:
         raise ValueError("unbuildable")
 
+    def unreachable(**_: Any) -> None:
+        raise ConnectionError("storage down")
+
     if broken == "copy":
         monkeypatch.setattr(vw.shutil, "copy2", copy2)
-    else:
+    elif broken == "build":
         monkeypatch.setattr(triager, "build_archived_completion", build)
     monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
     job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay)
+    if broken == "storage":
+        monkeypatch.setattr(fake_s3, "get_object", unreachable)
     job.tick()
 
     assert (job.reaper_sent, job.results()) == (["failed"], [])
@@ -1798,8 +1803,10 @@ def test_a_rerun_between_the_copy_and_the_send_drops_the_old_event(
 ) -> None:
     job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay)
     deliver = vd._deliver_packed_completion
+    reached = []
 
     def rerun_first(path: Path, spec: Path, pending: dict[str, Any]) -> bool:
+        reached.append(rerun)
         if rerun == "dispatched":
             vd._record_spec_worker_ref(spec, dict(job.ref, dispatch_id="d2"))
         else:
@@ -1809,7 +1816,8 @@ def test_a_rerun_between_the_copy_and_the_send_drops_the_old_event(
     monkeypatch.setattr(vd, "_deliver_packed_completion", rerun_first)
     job.tick()
 
-    assert job.results() == []
+    assert reached
+    assert (job.reaper_sent, job.results()) == ([], [])
 
 
 def test_two_replicas_send_one_result_with_the_relay_off(
@@ -1893,7 +1901,7 @@ def test_with_no_webhook_and_the_relay_off_nothing_is_queued(
     assert (job.direct, job.reaper_sent, job.status()) == ([], [], "triaged")
 
 
-@pytest.mark.parametrize("state", ["done", "failed"])
+@pytest.mark.parametrize("state", ["done", "failed", "stuck"])
 def test_with_the_relay_off_a_row_the_job_wrote_still_sends_nothing(
     fake_s3: _FakeS3,
     data_root: Path,
@@ -1904,7 +1912,7 @@ def test_with_the_relay_off_a_row_the_job_wrote_still_sends_nothing(
 ) -> None:
     # Unchanged and a separate follow-up; an unrelated queued event stays put.
     job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
-    job.rows.rows["job-1"]["lifecycle_state"] = state
+    job.rows.rows["job-1"].update(lifecycle_state=state, error="push-back failed")
     other = {"id": "other", "correlation_key": 1, "status": "triaged"}
     ob.enqueue(other, root=data_root / "outbox")
     job.tick()
