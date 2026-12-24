@@ -159,11 +159,11 @@ def _deliver(envelope: dict[str, Any], _entry_id: str) -> bool:
         reason = "gave up: AIFactory did not take it within 24 hours"
         record(spec, "failed", reason, **mine)
         return True
-    if reason := source_identity.refusal(spec):
-        record(spec, "failed", reason, **mine)
+    if refused := source_identity.refusal(spec):
+        record(spec, "failed", refused, **mine)
         return True
-    aifactory = SimpleNamespace(aifactory=envelope["aifactory"])
-    _, reason, temporary = post(spec, envelope["payload"], aifactory)
+    request: Any = SimpleNamespace(aifactory=envelope["aifactory"])
+    _, reason, temporary = post(spec, envelope["payload"], request)
     if temporary:
         record(spec, "retrying", reason, **mine)
         raise RuntimeError(reason)
