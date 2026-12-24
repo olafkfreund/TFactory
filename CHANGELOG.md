@@ -31,6 +31,7 @@ Merged to `dev` since 0.14.8.
 
 ### Added
 
+- The `## CI-native lane` section of the triage report says whether the Jobs lane credentials are limited to the policy's secret refs or withheld, and why (Part of #1649)
 - `GET /api/tfactory/tasks` rows carry `repo`, the same value as the task's
   completion event: the GitHub `owner/name` of the origin TFactory recorded from
   the checkout. It is `null` in every other case (no origin, local path, other

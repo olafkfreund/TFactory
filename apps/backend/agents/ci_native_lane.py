@@ -77,6 +77,8 @@ _JOBS_DENIED = "jobs lane not allowed by policy"
 
 #: ``ci_run`` recorded by this process, keyed by the resolved spec directory.
 _CI_RUNS: dict[str, dict[str, Any]] = {}
+#: ``jobs_lane`` of the same record, under the same key.
+_JOBS_LANES: dict[str, dict[str, Any]] = {}
 
 Sleep = Callable[[float], Awaitable[object]]
 
@@ -542,6 +544,7 @@ def _finish(
         write_json_atomic(findings / "ci_lane.json", document)
     except Exception as exc:  # noqa: BLE001 - no record on disk: no grant
         document["jobs_lane"] = _deny(spec_dir, ci_run, exc)
+    _JOBS_LANES[_key(spec_dir)] = document["jobs_lane"]
     try:
         from agents.workspace_status import write_status_patch  # noqa: PLC0415
 
@@ -566,6 +569,7 @@ async def maybe_run_ci_native_lane(
         # Drop a leftover entry, flag or not (ignored while evaluations overlap).
         _set_gate(spec_dir, None)
         _CI_RUNS.pop(_key(spec_dir), None)
+        _JOBS_LANES.pop(_key(spec_dir), None)
         source = _eligible_source(spec_dir)
     except Exception:  # noqa: BLE001 - not eligible: today's behaviour
         return None
@@ -604,6 +608,17 @@ def read_ci_run(spec_dir: Path, *, memory_only: bool = False) -> dict[str, Any] 
     return ci_run if isinstance(ci_run, dict) else None
 
 
+def _jobs_lane_line(spec_dir: Path) -> str:
+    """Whether the policy left the Jobs lane any credentials; no ref is printed."""
+    # Memory only: the file may be rewritten, or left by an earlier run.
+    jobs_lane = _JOBS_LANES.get(_key(spec_dir))
+    if jobs_lane is None:
+        return ""
+    if jobs_lane.get("allowed") is True:
+        return "- Jobs lane credentials: limited to the policy's secret refs"
+    return f"- Jobs lane credentials: withheld ({jobs_lane.get('reason')})"
+
+
 def report_section(spec_dir: Path) -> str:
     """Markdown for the triage report; empty with the flag off or no record."""
     ci_run = read_ci_run(spec_dir) if _flag_on() else None
@@ -632,6 +647,8 @@ def report_section(spec_dir: Path) -> str:
                 for key in ("tests", "failures", "errors", "skipped")
             )
         )
+    if line := _jobs_lane_line(spec_dir):
+        lines.append(line)
     return "\n".join(lines) + "\n"
 
 
