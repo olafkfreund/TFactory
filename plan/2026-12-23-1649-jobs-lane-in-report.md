@@ -150,3 +150,5 @@ Revert the commit. No data or state is migrated.
 - agy-plan r1 F1 low plan/2026-12-23-1649-jobs-lane-in-report.md:89 (tests/test_ci_native_lane.py:122-140): Step 1 refers to `spec_dir` as "the autouse fixture", but `spec_dir` is a regul => fixed (c52d9f7c70)
 - agy-plan r1 F2 low plan/2026-12-23-1649-jobs-lane-in-report.md:45 (apps/backend/agents/ci_native_lane.py:555-559): Design says `<reason>` is "a fixed text plus a status code", omitting  => fixed (c52d9f7c70)
 - agy-plan r1 F3 low plan/2026-12-23-1649-jobs-lane-in-report.md:80 (tests/test_ci_native_lane.py:568-570): `test_report_drops_the_jobs_line_of_an_earlier_run` should assert the Jobs lane => fixed (c52d9f7c70)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low [tests/test_ci_native_lane.py:1041-1046]: `test_report_takes_no_jobs_line_from_the_file` passes without the production change. Because the `spec_dir` fixture sets `mo => fixed (3a6e05db93)
