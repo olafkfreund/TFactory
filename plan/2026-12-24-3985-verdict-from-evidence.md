@@ -119,3 +119,9 @@ Revert the commit. No data or setting changes. Stored verdicts are not rewritten
 ## Review triage
 
 ## Deviations
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] high plan/2026-12-24-3985-verdict-from-evidence.md:62-65 (apps/backend/agents/triager.py:1244-1276, 1945; apps/backend/agents/triage_report.py:555-565, 603-611): `_drop_c => fixed (0bcc038441)
+- agy-plan r1 F2 [blocker] high plan/2026-12-24-3985-verdict-from-evidence.md:66-69 (apps/backend/agents/val_block.py:45, 130-134, 165-168, 185-230; apps/backend/agents/triager.py:1532; apps/backen => fixed (0bcc038441)
+- agy-plan r1 F3 medium plan/2026-12-24-3985-verdict-from-evidence.md:51-54 (apps/backend/agents/evaluator.py:4295-4300): `_enrich_evaluator_verdicts` is called inside a swallowing `try . => fixed (0bcc038441)
+- agy-plan r1 F4 medium plan/2026-12-24-3985-verdict-from-evidence.md:62-65 (apps/backend/agents/evaluator.py:4385; apps/backend/agents/triage_report.py:390): `_drop_claimed_records` says => fixed (0bcc038441)
+- agy-plan r1 F5 low plan/2026-12-24-3985-verdict-from-evidence.md:59-61 (apps/backend/agents/evaluator.py:3625-3669, 4295-4302; apps/backend/agents/confidence.py:482-492): `_stamp_measur => fixed (0bcc038441)
