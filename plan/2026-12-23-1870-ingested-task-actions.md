@@ -201,3 +201,7 @@ Revert the merge commit. No data or schema changes.
 - agy-plan r1 F2 the approve check already passes without the change => fixed (990b7a303b)
 - agy-plan r1 F3 step 1 does not say which task reference the stop helper uses => fixed (990b7a303b)
 - agy-plan r1 F4 the recover message and the unknown-task 404 are not proven => fixed (tests/test_ingested_task_actions.py)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the changelog line is in a released section => fixed (c46cc8e53f)
+- agy-diff r1 F2 intent and spec are not in files: => rejected: the check excepts the own workflow files of a task
+- agy-diff r1 F3 the reject text is slightly imprecise for a planner task => rejected: the approved text, and true advice for a task that AIFactory built
