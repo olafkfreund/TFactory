@@ -10,6 +10,7 @@ reviewers:
 files:
   - plan/2026-12-23-1879-mcp-stdio-moved-imports.md
   - apps/web-server/server/mcp_stdio/router.py
+  - apps/web-server/server/routes/projects.py
   - tests/test_mcp_stdio_routes.py
   - tests/test_mcp_stdio_authz.py
   - techdocs/specs/tfactory-web-api.openapi.json
@@ -40,6 +41,9 @@ CI did not see it because `tests/test_mcp_stdio_authz.py` put fake
 - **O3.** No role or scope changes. An audit row for create-pr or merge says
   whether the action succeeded.
 - **O4.** A bad body on approve-plan, create-pr or merge runs nothing.
+- **O5.** The portal's own log view (`GET /api/projects/{id}/tasks/{spec}/logs`)
+  answers again. It calls the same moved `get_task_logs` (`routes/projects.py`,
+  line 1500). A scan of `server/` finds no other call to a moved name.
 
 ## Design
 
@@ -47,7 +51,7 @@ CI did not see it because `tests/test_mcp_stdio_authz.py` put fake
 |---|---|---|
 | logs | `routes.tasks_logs.get_task_logs` | `(task_id)`; drop the `tail` query parameter |
 | diff | `routes.tasks_worktree.get_worktree_diff` | `(task_id)` |
-| approve-plan | `routes.tasks_plan.approve_plan` (`ApprovePlanRequest` stays in `routes.tasks`) | `(task_id, ApprovePlanRequest(**body))` |
+| approve-plan | `routes.tasks_plan.approve_plan` (`ApprovePlanRequest` stays in `routes.tasks`) | `(task_id, options or ApprovePlanRequest())` |
 | create-pr | `routes.tasks_worktree.create_pr_from_task`, `CreatePRFromTaskOptions` | `(task_id, options, request)` |
 | merge | `routes.tasks_worktree.merge_worktree`, `WorktreeMergeOptions` | `(task_id, options, request)` |
 
@@ -92,6 +96,14 @@ unchanged and not widened here.
 
 ## Done when
 
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 all five routes reach today's function | the route sweep and `test_logs_diff_and_merge_run_for_real` | pre-merge |
+| O2 a moved function fails CI | the route sweep, red on the old router | pre-merge |
+| O3 access unchanged, the audit row says how it ended | the role tests and `test_proxy_passes_the_body_and_records_the_outcome` | pre-merge |
+| O4 a bad body runs nothing | `test_bad_body_runs_nothing` | pre-merge |
+| O5 the portal's log view answers | `test_logs_diff_and_merge_run_for_real` | pre-merge |
+
 The tests below pass. On the old router the sweep, the real-repository, the body
 and the bad-body tests fail. The three role tests pass both ways: they guard
 access rules that already hold.
@@ -119,7 +131,7 @@ The full trial diff is what these steps describe; it applied cleanly on
      - approve-plan, create-pr and merge pass a non-default body to the function;
        create-pr and merge also pass `request` and audit a returned failure as
        `success: false`.
-     - broken JSON and a non-object body answer 422 on the three, and the
+     - broken JSON, a non-object body and a wrong type answer 422 on the three, and the
        function is not called.
      - real logs, diff and merge on a temporary repository; nothing is pushed.
 
@@ -128,6 +140,9 @@ The full trial diff is what these steps describe; it applied cleanly on
    Traps: the `env` fixture replaces some functions, so take the real ones at
    import time. Create-pr is only ever called as a fake.
    Skills: none
+   - `routes/projects.py` `get_project_task_logs`: import `get_task_logs` from
+     `tasks_logs`; the real-repository test calls it too.
+
 2. `CHANGELOG.md`, `## Unreleased` / `### Fixed`: one line with (#1879).
    `techdocs/specs/tfactory-web-api.openapi.json`: remove the `tail` parameter
    of `/api/mcp-stdio/tasks/{task_id}/logs` (hand edit; no script found that
