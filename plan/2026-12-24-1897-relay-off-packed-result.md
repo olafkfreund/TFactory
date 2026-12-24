@@ -138,3 +138,8 @@ Revert the commit. No data or schema change. Events already queued stay in the o
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] HIGH [apps/backend/agents/verify_dispatch.py:1651], [apps/backend/agents/verify_dispatch.py:1759-1780], [apps/backend/agents/verify_dispatch.py:1833-1841]: Accepting `eva => fixed (6608022d62)
+- agy-plan r1 F2 MEDIUM [plan/2026-12-24-1897-relay-off-packed-result.md:67-68], [plan/2026-12-24-1897-relay-off-packed-result.md:74-75]: Two test-plan ambiguities. First, Step 1 only sta => fixed (6608022d62)
+- agy-plan r1 F3 LOW [spec/2026-12-24-1897-relay-off-packed-result.md:42-45]: The Upgrade section says "An `evaluator_failed` archive that the relay-on sweep was still retrying is restore => fixed (6608022d62)
