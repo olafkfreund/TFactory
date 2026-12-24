@@ -145,3 +145,4 @@ None yet.
 - agy-plan r1 F2 medium plan/2026-12-24-1901-gitlab-attach-mr.md:45,59-61: O3's verification ("`gh` is not run") needs `test_own_merge_request_is_recorded` (or a dedicated test) to pass a => fixed (55842813)
 - agy-plan r1 F3 low plan/2026-12-24-1901-gitlab-attach-mr.md:27-28,55: Host guard checks "host is empty or `github.com`", but `apps/backend/agents/source_identity.py:118-121` appends non => fixed (55842813)
 - agy-plan r2: 0 findings
+- agy-diff r1: 0 findings
