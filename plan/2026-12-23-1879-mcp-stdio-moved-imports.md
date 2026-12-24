@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1879
 tiers:
   1: "standard — five proxy calls and one body helper in one router, access rules unchanged, with regression tests"
@@ -173,3 +173,8 @@ Revert the commit. No data or state is migrated.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 no test sends a wrong field type => fixed (2a1c0b34ae)
+- agy-plan r1 F2 the design table names the old call for approve-plan => fixed (2a1c0b34ae)
+- agy-plan r1 F3 the portal's own log route calls the moved function too, and three other proxies still ignore broken JSON => fixed (2a1c0b34ae)
