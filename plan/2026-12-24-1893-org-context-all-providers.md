@@ -168,3 +168,9 @@ Revert the commit, or set `TFACTORY_ORG_CONTEXT` off.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 low plan/2026-12-24-1893-org-context-all-providers.md:64-68 (and apps/backend/core/client.py:97,186-202): Importing `core.client.should_use_org_context` inside `_with_org => rejected: the SDK is a hard dependency of the backend; one function decides the setting
+- agy-plan r1 F2 low plan/2026-12-24-1893-org-context-all-providers.md:65,127 (and apps/web-server/factory_common/org_context.py:257-269): `build_org_context(..., max_bytes=...)` runs `ma => rejected: the tried code already leaves the argument out when it is None
+- agy-plan r1 F3 low plan/2026-12-24-1893-org-context-all-providers.md:74-76,97-99 (and apps/web-server/factory_common/org_context.py:260-300): `SMALL_CONTEXT_PACK_BYTES = 16_000` only ca => rejected: accepted, bounded and named in the risks
+- agy-plan r1 F4 low plan/2026-12-24-1893-org-context-all-providers.md:59-62 (and apps/backend/agents/review_lane.py:61-65,134-136): For non-Claude providers, `review_lane.py` reuses `gen => rejected: nothing reads the contract by position
