@@ -118,3 +118,4 @@ Revert the commit. Only test support and text change.
 - agy-plan r1 F1 no command runs the terminal test alone or the whole secrets folder => fixed (cd6f0aa4a1)
 - agy-plan r1 F2 the restore order of parents and children is not stated => fixed (cd6f0aa4a1)
 - agy-plan r1 F3 O1 has a grep and no test => rejected: the change is one sentence of text, and the grep fails without it
+- agy-diff r1: 0 findings
