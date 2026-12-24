@@ -98,3 +98,6 @@ None yet.
 - agy-plan r1 F1 medium plan/2026-12-24-1890-gitlab-exact-member-copy.md:53,68: O2's verification step ("the tests that name GitLab or the providers") is not a concrete command or file li => fixed (14535800cf)
 - agy-plan r1 F2 medium plan/2026-12-24-1890-gitlab-exact-member-copy.md:14,60-63: Step 2 edits CHANGELOG.md ("one line under the unreleased fixes"), which conflicts with issue #1890's ex => fixed (14535800cf)
 - agy-plan r1 F3 low plan/2026-12-24-1890-gitlab-exact-member-copy.md:52,57-59: O1 / Step 1 cites `check_factory_github_drift.py` without specifying the runnable command (or noting that ` => fixed (14535800cf)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 low tests/test_git_provider_base_url_guard.py:1-312, tests/test_ratchet_vendored_skip.py:1-30: Neither test file cited in the plan's O2 check exercises `GitLabProvider.ch => rejected: O2 is a regression check by design; the behaviour is tested in the hub
+- agy-diff r1 F2 info plan/2026-12-24-1890-gitlab-exact-member-copy.md:90,93: The pasted drift-checker output in `## Evidence` is truncated at "matches the canonical factor". (cause: buil => fixed (bdbbdd2d0d)
