@@ -71,7 +71,7 @@ Job ends".
      - `restore_packed_workspaces_once`: `webhook` is the stripped
        `TFACTORY_COMPLETION_WEBHOOK`. `_retry_packed_completions` runs when `webhook`.
        For each row, `reaped = record.get("error") in _REAP_REASONS`; pass
-       `publish=publish or (reaped and webhook)` and `job_succeeded` true for `done` or
+       `publish=publish or (reaped and bool(webhook))` and `job_succeeded` true for `done` or
        `reaped`. Count in `queued` the retry-sweep restores and the reaped restores.
        After the loop, when `queued and webhook and not publish_completion`, run
        `completion_outbox.relay_once` in a thread.
@@ -136,3 +136,6 @@ old code on its next tick.
 - agy-plan r1 F3 Medium apps/backend/agents/verify_workspace.py:582-606, plan/2026-12-24-1718-reaped-job-result.md:62-64: => fixed (1f7fee083c)
 - agy-plan r1 F4 Low tests/test_verify_dispatch.py:2770-2818, plan/2026-12-24-1718-reaped-job-result.md:71-73: => fixed (1f7fee083c)
 - agy-plan r1 F5 Low plan/2026-12-24-1718-reaped-job-result.md:67-70, spec/2026-12-24-1718-reaped-job-result.md:86-90: => fixed (1f7fee083c)
+- agy-plan r2: 2 findings
+- agy-plan r2 F1 Low [plan/2026-12-24-1718-reaped-job-result.md] / [apps/backend/agents/verify_dispatch.py]: The plan states `publish=publish or (reaped and bool(webhook))` where `webhook` is t => fixed (679261b2c7)
+- agy-plan r2 F2 Low [spec/2026-12-24-1718-reaped-job-result.md]: Row 2 of the end-states table reads `Wrote its own row (done or failed)` for relay off, omitting a Job-written `stuck` ro => fixed (679261b2c7)

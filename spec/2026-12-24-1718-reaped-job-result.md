@@ -63,7 +63,7 @@ the row says otherwise. All tests are in `tests/test_verify_workspace.py`.
 | End of the Job | Relay | Events | Test |
 |---|---|---|---|
 | Wrote its own row, pushed back | on | one result | the existing `test_sweep_*` tests |
-| Wrote its own row (`done` or `failed`) | off | none, as before | `..._a_row_the_job_wrote_still_sends_nothing` |
+| Wrote its own row (`done`, `failed` or `stuck` with its own reason) | off | none, as before | `..._a_row_the_job_wrote_still_sends_nothing` |
 | Reaped (failed, gone, exit 0), pushed a final result | on, off | one result | `..._with_a_pushed_back_result_sends_that_result_only` |
 | Same, stopped by the token ceiling | on, off | one result, a failure | `..._stopped_by_the_token_ceiling_sends_a_failure` |
 | Same, forged identity | on, off | one result, a failure | `..._with_a_forged_final_result_sends_one_failure` |
