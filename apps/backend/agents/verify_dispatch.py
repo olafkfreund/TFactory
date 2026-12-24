@@ -2046,7 +2046,7 @@ async def restore_packed_workspaces_once(
     return restored
 
 
-def _restore_current_packed_spec(
+def _restore_current_packed_spec(  # noqa: PLR0913 - keyword-only restore options
     spec_dir: Path,
     ref: dict[str, Any],
     data_root: str,
