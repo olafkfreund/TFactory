@@ -190,3 +190,6 @@ Revert the commit. No data or state is migrated.
 - agy-plan r1 F1 no test sends a wrong field type => fixed (2a1c0b34ae)
 - agy-plan r1 F2 the design table names the old call for approve-plan => fixed (2a1c0b34ae)
 - agy-plan r1 F3 the portal's own log route calls the moved function too, and three other proxies still ignore broken JSON => fixed (2a1c0b34ae)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 An import in the test is unused => fixed (340cc931bf)
+- agy-diff r1 F2 Four write proxies still read broken JSON as empty options, and recover does not pass the request => deferred: #1880
