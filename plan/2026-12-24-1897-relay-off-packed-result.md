@@ -153,3 +153,5 @@ Revert the commit. No data or schema change. Events already queued stay in the o
 - agy-plan r1 F3 LOW [spec/2026-12-24-1897-relay-off-packed-result.md:42-45]: The Upgrade section says "An `evaluator_failed` archive that the relay-on sweep was still retrying is restore => fixed (6608022d62)
 - agy-plan r2: 1 finding
 - agy-plan r2 F1 LOW a missing status file must give False, not KeyError => fixed (plan/2026-12-24-1897-relay-off-packed-result.md)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 LOW tests/test_verify_workspace.py:1999-2004: `test_a_row_the_job_wrote_sends_its_result_exactly_once` calls `ob.relay_once(...)` before inspecting `job.direct + job.queu => rejected: two other tests already fail when the drain is missing, as the review says
