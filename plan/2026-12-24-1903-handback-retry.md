@@ -15,6 +15,7 @@ files:
   - plan/2026-12-24-1903-handback-retry.md
   - apps/backend/agents/handback/retry.py
   - apps/backend/agents/handback/send.py
+  - apps/backend/agents/handback/rerun.py
   - apps/backend/agents/completion_outbox.py
   - apps/backend/agents/workspace_status.py
   - apps/web-server/server/background/completion_relay.py
@@ -48,20 +49,29 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
 - Read the owner before the POST. Write a note only while the task still has that
   owner and, from the relay, the entry is still the same one.
 - Store the spec path absolute. An unusable outbox never stops a send.
+- A refusal that cannot be stored is noted `failed`, never `retrying`. The reason
+  reads `HTTP <code>: <detail>; no retry: <error>`.
 - `status.json` gets `handback_delivery: {state, reason}` (`retrying`, `failed`,
-  `sent`); a status change removes it. The task detail shows the first two.
+  `sent`). A status change removes it, and so does a rerun. `rerun_pipeline`
+  writes `status.json` itself, so it pops the note next to `verify_pending`.
+  The task detail shows the first two states.
 - The web server's relay loop always starts; `APP_COMPLETION_RELAY_ENABLED` still
-  decides completion events only.
+  decides completion events only. The log line "Completion relay enabled" is
+  written only when that setting is on.
+- A relay pass creates no folder while nothing was ever queued.
+- The entry's envelope is `{id, spec_dir, payload, aifactory, owner, queued_at}`.
+  It has no top-level `status`. `relay_once` retries an envelope whose `status`
+  is final for ever, past the attempt bound. The task's status is inside `owner`.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 A queued 409 or a 503 is sent again, unchanged, until accepted or duplicate | the 409-then-503 and duplicate tests | pre-merge |
-| O2 The retries end, by number and within 24 hours | the two "bounded" tests | pre-merge |
-| O3 A newer run, verdict or send stops the older retry | the two "newer" tests, the "new send" test and the four "during" cases | pre-merge |
-| O4 A waiting retry survives a web server restart | `test_the_retry_is_on_disk_and_outside_the_completion_queue` and the two "completion events off" tests | pre-merge |
-| O5 A waiting or undelivered correction is shown on the task | the "final refusal" test and the vitest case | pre-merge |
+| O2 The retries end, by number and within 24 hours | the two "bounded" tests and the "no top-level status" test | pre-merge |
+| O3 A newer run, verdict or send stops the older retry | the two "newer" tests, the "new send" test, the three "during" tests (four cases), the "rerun" test and the "removed task" test | pre-merge |
+| O4 A waiting retry survives a web server restart | `test_the_retry_is_on_disk_and_outside_the_completion_queue` the two "completion events off" tests and the "nothing queued" test | pre-merge |
+| O5 A waiting or undelivered correction is shown on the task | the "final refusal" test, the "unusable outbox" tests and the three vitest cases | pre-merge |
 
 ## Steps
 
@@ -69,34 +79,47 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
    - `tests/test_handback_retry.py` (new): fake sender, temporary workspace root,
      zero backoff, driven through `run_one_relay`.
    - `handback/retry.py` (new): `failure(exc) -> (reason, temporary)`, `record`,
-     `owner`, `queue`, `discard`, `relay`. `discard` unlinks under the outbox state
-     lock and suppresses `OSError`.
+     `owner`, `queue`, `discard`, `relay`.
+     - `owner` is `[status, completion_id]`, or `None` on an `OSError`.
+     - `queue` raises `OSError` when `owner` was `None`. It queues nothing when
+       the owner changed during the POST.
+     - `discard` unlinks under the outbox state lock and suppresses `OSError`.
+     - `relay` returns at once when `outbox/handback` does not exist.
    - `handback/send.py`: new `post(spec, payload, request, sender_fn)` holds the
      baseline SHA capture, the POST and the record of it, and reports a
-     `success: false` answer. `send_correction` calls `retry.discard`, then `post`,
-     then `retry.queue` or `retry.record`, with `retry.owner` read before the POST. `SendResult` is unchanged, except that
-     an HTTP error now reads `HTTP <code>: <detail>`.
+     `success: false` answer. `send_correction` reads `retry.owner`, calls
+     `retry.discard`, then `post`, then `retry.queue` or `retry.record`. An
+     `OSError` from `queue` is caught and noted `failed`. `SendResult` is
+     unchanged, except that an HTTP error now reads `HTTP <code>: <detail>`.
+   - `handback/rerun.py`, `rerun_pipeline`: pop `handback_delivery`.
    - `completion_outbox.py`: `relay_once(..., on_dead=None)`, called after
-     `_dead_letter`.
+     `_dead_letter`; `outbox_root(..., create=True)`, so `relay` can look
+     without creating.
    - `workspace_status.py`, `write_status_patch`: pop `handback_delivery` when the
      status changes.
    - `background/completion_relay.py`: `run_one_relay(completions=True)` always
      runs `retry.relay()`; `completion_relay_loop` passes the flag on. Update the
      module docstring.
    - `main.py`: always start the loop, passing
-     `settings.COMPLETION_RELAY_ENABLED`.
+     `settings.COMPLETION_RELAY_ENABLED`; keep the "enabled" log under the setting.
 
+   red: `pytest tests/test_handback_retry.py`, with the new test file on the
+   current code. 21 of 28 cases fail.
    → verify by `pytest tests/test_handback_*.py tests/test_completion_*.py tests/test_web_completion_relay.py tests/test_triager_integration.py`
    plus the test files that import `server.main`
    (`grep -rlE 'server\.main|server import main' tests apps/web-server/tests --include='test_*.py'`),
+   plus the other files that name what changed
+   (`grep -rlE 'workspace_status|rerun_pipeline|task_rerun|outbox_root' tests apps/web-server/tests --include='test_*.py'`),
    and `ruff check` and `ruff format --check` on the changed Python files
    Deps: none
    Traps: no network and a temporary HOME in tests; use `trust_identity_file`; read
    an HTTP error body only once; `read_status(strict_io=True)` so that an unreadable
-   status reschedules instead of dropping the retry.
+   status reschedules instead of dropping the retry; never put `status` at the top
+   level of the envelope; `rerun_pipeline` does not go through `write_status_patch`.
    Skills: none
 2. `TFactoryTaskDetail.tsx`, `StatusPanel`: a warning box (`role="alert"`) for
-   `handback_delivery.state` `retrying` or `failed`, with the reason; one test.
+   `handback_delivery.state` `retrying` or `failed`, with the reason. Three test
+   cases: `failed` and `retrying` warn, `sent` does not.
    → verify by `vitest run src/components/tfactory/__tests__/TFactoryTaskDetail.test.tsx` and
    `tsc --noEmit` in `apps/frontend-web`
    Deps: 1
@@ -113,10 +136,17 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
 
 ## Tests
 
-New: `tests/test_handback_retry.py` (20 cases) and one vitest case. In a trial of
-this design they pass; on the current code 15 of the 20 and the vitest case fail.
-The related Python files, `server.main` importers included, give 746 passed and
-26 skipped on the trial.
+New: `tests/test_handback_retry.py` (28 cases) and three vitest cases. In a trial
+of this design all pass. On the current code 21 of the 28, and 2 of the 3 vitest
+cases, fail; the `sent` case passes there, as no box exists.
+
+The 31 files of Step 1's first two commands give 632 passed and 26 skipped on the
+trial. The 17 further files of the third command give 636 passed. The task detail
+vitest file gives 47 passed and `tsc --noEmit` is clean.
+
+Each guard was removed alone on a copy and a test failed. One exception: the
+state lock in `retry.discard` closes a race between two threads, and no test
+reaches it.
 
 ## Rollback
 
