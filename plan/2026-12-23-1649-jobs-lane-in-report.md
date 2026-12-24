@@ -49,8 +49,9 @@ One line at the end of the section, one of:
 - `- Jobs lane credentials: limited to the policy's secret refs`
 - `- Jobs lane credentials: withheld (<reason>)`
 
-`<reason>` is the string already stored: a fixed text plus a status code. No ref
-and no value is printed. A record without `jobs_lane` gets no line.
+`<reason>` is the string already stored: a fixed text plus a status code, or
+`lane error:` with the class name of the exception. No ref, no value and no
+exception message is printed. A record without `jobs_lane` gets no line.
 
 The decision is kept in process memory (`_JOBS_LANES`, same key as `_CI_RUNS`)
 and read only from there. There is no file fallback: `ci_lane.json` is never
@@ -82,13 +83,13 @@ the earlier run's CI status, which `dev` already shows there.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 the report states the Jobs lane decision | `test_report_says_what_the_jobs_lane_got` (granted, denied, `jobs` with no secrets), `test_report_says_credentials_were_withheld_on_a_blocked_lane`, `test_record_write_failure_is_blocked` (the report shows the replacement) | pre-merge |
-| O1 no line from a file or an earlier run | `test_report_takes_no_jobs_line_from_the_file`, `test_report_drops_the_jobs_line_of_an_earlier_run` | pre-merge |
+| O1 no line from a file or an earlier run | `test_report_takes_no_jobs_line_from_the_file`, `test_report_drops_the_jobs_line_of_an_earlier_run` (the line is there after the first run and gone after the second) | pre-merge |
 
 ## Steps
 
 1. Add the tests at the end of `tests/test_ci_native_lane.py` (they reuse
    `POLICY`, `CI_ONLY`, `FakeGitHub`, `_go`, `_file`, `gate_calls`). In the
-   autouse fixture, next to the `_CI_RUNS` reset (line 140), add
+   `spec_dir` fixture, next to the `_CI_RUNS` reset (line 140), add
    `monkeypatch.setattr(lane, "_JOBS_LANES", {}, raising=False)`. In
    `test_record_write_failure_is_blocked`, also assert the report's
    `withheld (<reason>)` line. See them fail. Then in
