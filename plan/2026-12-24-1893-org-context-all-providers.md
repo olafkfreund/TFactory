@@ -189,3 +189,7 @@ Revert the commit, or set `TFACTORY_ORG_CONTEXT` off.
 - agy-plan r1 F2 low plan/2026-12-24-1893-org-context-all-providers.md:65,127 (and apps/web-server/factory_common/org_context.py:257-269): `build_org_context(..., max_bytes=...)` runs `ma => rejected: the tried code already leaves the argument out when it is None
 - agy-plan r1 F3 low plan/2026-12-24-1893-org-context-all-providers.md:74-76,97-99 (and apps/web-server/factory_common/org_context.py:260-300): `SMALL_CONTEXT_PACK_BYTES = 16_000` only ca => rejected: accepted, bounded and named in the risks
 - agy-plan r1 F4 low plan/2026-12-24-1893-org-context-all-providers.md:59-62 (and apps/backend/agents/review_lane.py:61-65,134-136): For non-Claude providers, `review_lane.py` reuses `gen => rejected: nothing reads the contract by position
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 medium apps/backend/providers/__init__.py:117-120 (and apps/backend/providers/codex_agentic.py:296-298,337-339): On a second `query()` in the same `CodexAgenticProvider`  => fixed (914e60fc47)
+- agy-diff r1 F2 low apps/backend/providers/__init__.py:110-122: `BaseLLMProvider.__init_subclass__` wraps every class that defines `query` in its own `__dict__`; if a future subclass of  => rejected: no provider subclasses another one
+- agy-diff r1 F3 low tests/test_org_context_providers.py:93-99: `test_claude_gets_the_pack_in_the_system_prompt_only` calls `provider._with_org_context(TASK)` on `ClaudeProvider.__new__(C => rejected: the wrapper calls the tested method; no real Claude client in tests
