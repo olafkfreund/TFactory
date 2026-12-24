@@ -76,3 +76,6 @@ None yet.
 - O1: `pytest tests/test_verify_dispatch.py -k org_context` → 1 passed
 
 ## Review triage
+
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low docs/environment-reference.md:369: "Verify Jobs get the setting too." is appended to the `Read in` column (`| `core/client.py` Verify Jobs get the setting too. |`) in => fixed (e005d47fce)
