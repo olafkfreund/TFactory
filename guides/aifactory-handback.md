@@ -134,6 +134,10 @@ The endpoint answers **409** with `detail.action` = `verify_job_running` while t
 verify Job of the earlier run has not ended, or its state cannot be read. Nothing
 is changed and no cycle is counted; send the same request again later.
 
+If `projects.json` cannot be read, or does not list the task's project, the
+webhook answers 409 (`action: checkout_failed`, with the reason) and writes
+nothing. A task that does not exist is still 404.
+
 The endpoint answers **409** with `detail.action` = `no_verdict` when the latest
 run left no verdict: `findings/verdicts.json` is missing, unreadable or holds no
 judged test. The same answer replaces `passed` unless the Triager judged this

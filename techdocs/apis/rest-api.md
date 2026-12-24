@@ -56,6 +56,17 @@ and any HTTP integration.
 > The committed OpenAPI document is authoritative for exact methods, paths,
 > parameters and schemas. The table above is a navigational index.
 
+## Actions on an ingested test task
+
+`task_id` is `project_id:spec_id`, or a bare `spec_id` that one visible project holds.
+
+| Call under `/api/tasks/{task_id}` | Answer for a task under `workspaces/<project>/specs` |
+|---|---|
+| `POST /recover` | re-runs it; 409 while it is active or its verify Job has not ended |
+| `POST /stop` | stops the inline planner; 409 while its verify Job has not ended (the Job is not stopped) |
+| `POST /apply-correction` | 409: TFactory cannot send a task back to a fixer |
+| `POST /worktree/create-pr`, `POST /worktree/merge` | `success: false`; commit accepted tests with `POST /api/tfactory/tasks/{spec_id}/merge` |
+
 ## WebSocket endpoints
 
 Real-time channels under `apps/web-server/server/websockets/`:
