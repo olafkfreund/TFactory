@@ -110,7 +110,7 @@ def test_a_stored_reason_only_speaks_for_its_own_result(tmp_path, sent):
 
 
 def test_usage_written_with_the_final_status_is_counted(tmp_path, sent):
-    spec = _run(tmp_path, 5, usage={"input_tokens": 500, "output_tokens": 0})
+    _run(tmp_path, 5, usage={"input_tokens": 500, "output_tokens": 0})
     run_guard._BASE.clear()
 
     ws.replay_completions(tmp_path)
