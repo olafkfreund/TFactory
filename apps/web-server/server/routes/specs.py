@@ -228,7 +228,11 @@ class PrAttachRequest(BaseModel):
 
     pr_number: int = Field(..., gt=0, description="The opened PR number")
     repo_slug: str | None = Field(
-        default=None, description="owner/name of the PR's repo (for `gh pr comment -R`)"
+        default=None,
+        description=(
+            "owner/name of a GitHub PR's repo, or 'gitlab:group/project' of a merge "
+            "request. TFactory posts comments on GitHub only."
+        ),
     )
 
 
@@ -675,6 +679,53 @@ async def _bound_repo(resolved_id: str) -> str | None:
     return bound_repo
 
 
+# A plain ASCII host name: no "%", no look-alike letters, no trailing dot.
+_PLAIN_HOST_RE = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+
+
+def _gitlab_identity(resolved_id: str, slug: str | None) -> tuple[str, str, str] | None:
+    """What ingest must have recorded for a ``gitlab:`` slug; None for a GitHub one.
+
+    404 unless the project's clone URL names that path; 422 for any other prefix.
+    Only the registration counts: never the request, never the checkout's config.
+    """
+    from agents.source_identity import normalize_remote  # noqa: PLC0415
+    from repo_ref import parse_repo_ref  # noqa: PLC0415
+
+    from .projects import load_projects  # noqa: PLC0415
+
+    ref = parse_repo_ref(slug)
+    # A GitHub owner/name never holds a colon: one left over is an unknown prefix.
+    if not ref or (ref[0] == "github" and ":" not in ref[1]):
+        return None
+    provider, path = ref
+    if provider != "gitlab":
+        raise HTTPException(422, "use owner/name or gitlab:group/project")
+    entry = load_projects().get(resolved_id) or {}
+    origin = normalize_remote(entry.get("clonedFrom")) or ""
+    host, _, bound = origin.partition("/")
+    name = host.partition(":")[0]  # without the port
+    # A local path has no host. A GitHub clone is not a GitLab project.
+    github = f".{name}".endswith(".github.com")
+    if not _PLAIN_HOST_RE.fullmatch(name) or github or bound != path:
+        raise HTTPException(404, "Project not found")
+    return "gitlab", path, origin
+
+
+def _require_ingested_as(
+    gitlab: tuple[str, str, str] | None, source: dict[str, object]
+) -> None:
+    """409 unless ingest recorded this provider, path and host (None: GitHub).
+
+    A task with no record has none of them, so it is refused too.
+    """
+    recorded = tuple(source.get(k) for k in ("provider", "repo_slug", "origin"))
+    if gitlab and recorded != gitlab:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
+        )
+
+
 @contextlib.contextmanager
 def _writing(spec_dir: Path) -> Iterator[None]:
     """The task's writer lock, answering 409 when it cannot be taken."""
@@ -706,7 +757,7 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
 
     from agents import source_identity  # noqa: PLC0415 - like its neighbours
     from agents.tools_pkg.tools.task_control import _spec_dir
-    from repo_ref import is_github  # noqa: PLC0415 - like its neighbours
+    from repo_ref import is_github  # noqa: PLC0415
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -715,7 +766,8 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         db_session = db if isinstance(db, AsyncSession) else None
         await require_project_role(principal, resolved_id, "member", db_session)
     resolved_id = resolved_id or project_id
-    if req.repo_slug:
+    gitlab = _gitlab_identity(resolved_id, req.repo_slug)
+    if req.repo_slug and not gitlab:
         from .projects import load_projects  # noqa: PLC0415
 
         entry = load_projects().get(resolved_id)
@@ -735,7 +787,9 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         )
 
     # May run `gh`, so asked before the lock is taken.
-    bound_repo = await _bound_repo(resolved_id) if request is not None else None
+    bound_repo = (
+        await _bound_repo(resolved_id) if request is not None and not gitlab else None
+    )
     with _writing(spec_dir):
         if not source_path.exists():  # deleted meanwhile
             raise HTTPException(
@@ -751,8 +805,10 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         # The recorded slug, else the repository `origin` names: the project's
         # registration can change after ingest, so it alone cannot fill an empty slug.
         # A record with neither refuses the fill; only a task with no record skips this.
+        _require_ingested_as(gitlab, source)
         if (
             req.repo_slug
+            and not gitlab
             and not source.get("identity_missing")
             and (source_identity.comment_repo(source) or "").lower()
             != req.repo_slug.lower()
@@ -762,7 +818,8 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
             )
         repo_slug = req.repo_slug or recorded
         if (
-            repo_slug
+            not gitlab
+            and repo_slug
             and request is not None
             and (bound_repo or "").lower() != str(repo_slug).lower()
         ):
@@ -778,7 +835,15 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
     # Post it now rather than waiting for a re-run.
-    posted = None
+    posted: dict[str, object] | None = (
+        {
+            "ok": False,
+            "reason": "TFactory posts comments on GitHub only; post "
+            "findings/pr_comment_body.md on the merge request",
+        }
+        if gitlab
+        else None
+    )
     try:
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
