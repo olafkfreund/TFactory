@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1649
 tiers:
   1: "standard — report text from a decision already made, with regression tests; grants nothing and changes no gate"
