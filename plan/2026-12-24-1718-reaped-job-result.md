@@ -129,3 +129,10 @@ old code on its next tick.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] High apps/backend/agents/verify_workspace.py:559-584, plan/2026-12-24-1718-reaped-job-result.md:62-64, spec/2026-12-24-1718-reaped-job-result.md:45: => fixed (1f7fee083c)
+- agy-plan r1 F2 Medium apps/backend/agents/verify_dispatch.py:2046-2055, plan/2026-12-24-1718-reaped-job-result.md:57-60: => fixed (1f7fee083c)
+- agy-plan r1 F3 Medium apps/backend/agents/verify_workspace.py:582-606, plan/2026-12-24-1718-reaped-job-result.md:62-64: => fixed (1f7fee083c)
+- agy-plan r1 F4 Low tests/test_verify_dispatch.py:2770-2818, plan/2026-12-24-1718-reaped-job-result.md:71-73: => fixed (1f7fee083c)
+- agy-plan r1 F5 Low plan/2026-12-24-1718-reaped-job-result.md:67-70, spec/2026-12-24-1718-reaped-job-result.md:86-90: => fixed (1f7fee083c)
