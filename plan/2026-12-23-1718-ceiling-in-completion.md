@@ -143,6 +143,11 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_verify_workspace.py -k token_ceiling` with the code of origin/dev → 8 failed, 1 passed
+- 1: `pytest -n 4` on the eight files of `## Tests` → 368 passed
+- 2: CHANGELOG.md
+- O4: `pytest tests/test_verify_workspace.py -k token_ceiling` → 9 passed
+
 ## Review triage
 
 - agy-plan r1: 2 findings
