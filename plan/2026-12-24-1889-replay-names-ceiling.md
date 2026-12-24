@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1889
 tiers:
   1: "standard — local logic in the status write and the completion builder, with regression tests"
