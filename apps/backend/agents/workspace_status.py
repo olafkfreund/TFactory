@@ -150,7 +150,10 @@ def write_status_patch(
         if "status" in fields:  # the marker belongs to one hand-off (#1857)
             status.pop("verify_pending", None)
         status.update(fields)
+        owed = status.get("completion_id")
         owe_completion(status, previous)
+        if status.get("completion_id") != owed:
+            _record_ceiling(spec_dir, status)
         status["updated_at"] = now_iso()
         write_json_atomic(spec_dir / "status.json", status)
     # Lazy import: stage_events imports this module at top-level, so importing
@@ -162,6 +165,21 @@ def write_status_patch(
     emit_stage_event(spec_dir, status, stage=stage)
     if notify and fields.get("status") in TERMINAL_STATUSES:
         notify_terminal(spec_dir, status)
+
+
+def _record_ceiling(spec_dir: Path, status: dict[str, Any]) -> None:
+    """Keep the ceiling stop with the result it stopped (#1889).
+
+    The usage baseline lives in this process, so a replay elsewhere cannot work
+    the reason out again. The id keeps it from speaking for a later result.
+    """
+    from agents.run_guard import ceiling_exceeded  # noqa: PLC0415
+
+    if reason := ceiling_exceeded(spec_dir, status):
+        status["completion_ceiling"] = {
+            "id": status["completion_id"],
+            "reason": reason,
+        }
 
 
 def patch_status_if(

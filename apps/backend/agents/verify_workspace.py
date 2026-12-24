@@ -50,6 +50,7 @@ from typing import Any
 
 from agents import source_identity, task_lock
 from agents.workspace_status import (
+    FINAL_STATUSES,
     TERMINAL_STATUSES,
     owe_completion,
     worker_ref_lock,
@@ -376,6 +377,24 @@ def _read_json(path: Path) -> dict[str, Any]:
 def pushed_back_ceiling(src: Path) -> str | None:
     """The token-ceiling reason the Job recorded in this archive, if any."""
     reason = _read_json(Path(src) / PUSHED_BACK_MARKER).get("ceiling_reason")
+    return _ceiling_sentence(reason)
+
+
+def recorded_ceiling(status: dict[str, Any]) -> str | None:
+    """The token-ceiling reason stored with this final result, if any (#1889)."""
+    record, owed = status.get("completion_ceiling"), status.get("completion_id")
+    # The status comes back from the sandbox: any value may be anything.
+    # str(): an unhashable planted status must not raise.
+    if str(status.get("status")) not in FINAL_STATUSES:
+        return None
+    if not isinstance(owed, str) or not owed:
+        return None
+    if not isinstance(record, dict) or record.get("id") != owed:
+        return None
+    return _ceiling_sentence(record.get("reason"))
+
+
+def _ceiling_sentence(reason: object) -> str | None:
     # The archive comes from the sandbox and this text goes to the webhook, so
     # only the exact sentence of ``run_guard.ceiling_exceeded`` is taken.
     if isinstance(reason, str) and _CEILING_REASON.fullmatch(reason):
@@ -494,10 +513,22 @@ def _marker_refusal(
 
 
 def _leave_one_announcer(src: Path, stage_completion: object) -> None:
-    """The packed receipt announces this result, so the owed send must not."""
+    """The packed receipt announces this result, so the owed send must not.
+
+    With no receipt the send stays owed. The marker is not restored, so its
+    ceiling reason moves into the status first (#1889).
+    """
     doc = _read_json(src / "status.json")
-    if stage_completion is not None and doc.pop("completion_id", None):
-        write_json_atomic(src / "status.json", doc)
+    if stage_completion is not None:
+        dropped = (doc.pop("completion_id", None), doc.pop("completion_ceiling", None))
+        if not any(dropped):
+            return
+    else:
+        reason = pushed_back_ceiling(src)
+        if not reason or recorded_ceiling(doc):
+            return
+        doc["completion_ceiling"] = {"id": doc.get("completion_id"), "reason": reason}
+    write_json_atomic(src / "status.json", doc)
 
 
 def _rerun_count(spec_dir: Path) -> int:
