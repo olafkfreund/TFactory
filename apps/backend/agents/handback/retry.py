@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError
 
-from agents import completion_outbox as outbox, source_identity
+from agents import completion_outbox, source_identity
 from agents.workspace_status import read_status, write_status_patch
 
 __all__ = ["discard", "failure", "owner", "queue", "record", "relay"]
@@ -43,7 +43,9 @@ def failure(exc: Exception) -> tuple[str, bool]:
 
 
 def _root() -> Path:
-    root: Path = outbox.outbox_root(outbox.outbox_root() / "handback")
+    root: Path = completion_outbox.outbox_root(
+        completion_outbox.outbox_root() / "handback"
+    )
     return root
 
 
@@ -122,7 +124,7 @@ def queue(
     if owner(spec) != owned_by:
         return
     queued_at = datetime.now(UTC).isoformat()
-    outbox.enqueue(
+    completion_outbox.enqueue(
         {
             "id": _entry_id(spec),
             "spec_dir": str(spec.resolve()),  # the relay has another cwd
@@ -140,7 +142,9 @@ def discard(spec: Path) -> None:
     """Drop what waits for this task; never stops the send that replaces it."""
     with suppress(OSError):
         root = _root()
-        with outbox._state_lock(root):  # or a failing delivery writes it back
+        with completion_outbox._state_lock(
+            root
+        ):  # or a failing delivery writes it back
             (root / f"{_entry_id(spec)}.json").unlink(missing_ok=True)
 
 
@@ -171,7 +175,7 @@ def _deliver(envelope: dict[str, Any], _entry_id: str) -> bool:
     return True
 
 
-def _gave_up(entry: outbox.OutboxEntry) -> None:
+def _gave_up(entry: completion_outbox.OutboxEntry) -> None:
     spec = Path(entry.envelope["spec_dir"])
     record(
         spec,
@@ -185,5 +189,5 @@ def _gave_up(entry: outbox.OutboxEntry) -> None:
 
 def relay() -> None:
     """One pass over the waiting hand-backs; creates nothing if none waited."""
-    if (outbox.outbox_root(create=False) / "handback").is_dir():
-        outbox.relay_once(_deliver, root=_root(), on_dead=_gave_up)
+    if (completion_outbox.outbox_root(create=False) / "handback").is_dir():
+        completion_outbox.relay_once(_deliver, root=_root(), on_dead=_gave_up)
