@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1901
 intent: intent/2026-12-24-1901-gitlab-attach-mr.md
 ---
