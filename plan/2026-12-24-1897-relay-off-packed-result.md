@@ -73,7 +73,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
        it to `restore_spec_from_workspace`.
      - New `_holds_restored_result(ref) -> bool`, above `_valid_workspace_ref`. True
        when `vw.restore_outcome(spec_dir, job_id) is True` and
-       `read_status(spec_dir)["status"]` is in `FINAL_STATUSES`.
+       `read_status(spec_dir).get("status")` is in `FINAL_STATUSES`.
      - `_finish_orphan_retry`: call `_mark_spec_reaped` only when
        `_holds_restored_result` is False. The receipt is removed either way.
    - `apps/backend/agents/verify_workspace.py`:
@@ -143,3 +143,5 @@ Revert the commit. No data or schema change. Events already queued stay in the o
 - agy-plan r1 F1 [blocker] HIGH [apps/backend/agents/verify_dispatch.py:1651], [apps/backend/agents/verify_dispatch.py:1759-1780], [apps/backend/agents/verify_dispatch.py:1833-1841]: Accepting `eva => fixed (6608022d62)
 - agy-plan r1 F2 MEDIUM [plan/2026-12-24-1897-relay-off-packed-result.md:67-68], [plan/2026-12-24-1897-relay-off-packed-result.md:74-75]: Two test-plan ambiguities. First, Step 1 only sta => fixed (6608022d62)
 - agy-plan r1 F3 LOW [spec/2026-12-24-1897-relay-off-packed-result.md:42-45]: The Upgrade section says "An `evaluator_failed` archive that the relay-on sweep was still retrying is restore => fixed (6608022d62)
+- agy-plan r2: 1 finding
+- agy-plan r2 F1 LOW a missing status file must give False, not KeyError => fixed (plan/2026-12-24-1897-relay-off-packed-result.md)
