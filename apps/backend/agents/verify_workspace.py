@@ -422,8 +422,12 @@ def _write_sentinel(spec_dir: Path, **fields: Any) -> None:
 def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
     """Copy ``src`` over ``dst``, per file via a temp sibling + rename, so a reader
     never sees a half-written ``status.json``. ``skip_dir`` (relative) is left
-    alone entirely — the project worktree, which lives inside the spec dir."""
+    alone entirely — the project worktree, which lives inside the spec dir.
+
+    ``status.json`` goes last: a copy that fails part-way must not leave a final
+    status with nobody to announce it."""
     copied = 0
+    last: list[Path] = []
     for root, dirs, files in os.walk(src):
         rel_root = Path(root).relative_to(src)
         if skip_dir is not None:
@@ -432,13 +436,22 @@ def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
             rel = rel_root / name
             if rel_root == Path() and name in _NEVER_RESTORED:
                 continue
-            target = dst / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.tf-restore")
-            shutil.copy2(Path(root) / name, tmp, follow_symlinks=False)
-            tmp.replace(target)
+            if rel == Path("status.json"):
+                last.append(rel)
+                continue
+            _copy_file(src / rel, dst / rel)
             copied += 1
+    for rel in last:
+        _copy_file(src / rel, dst / rel)
+        copied += 1
     return copied
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tf-restore")
+    shutil.copy2(source, tmp, follow_symlinks=False)
+    tmp.replace(target)
 
 
 def _restore_max_attempts() -> int:
@@ -513,9 +526,9 @@ def _marker_refusal(
 
 
 def _leave_one_announcer(src: Path, stage_completion: object) -> None:
-    """The packed receipt announces this result, so the owed send must not.
+    """The restoring side announces this result, so the owed send must not.
 
-    With no receipt the send stays owed. The marker is not restored, so its
+    With no announcement the send stays owed. The marker is not restored, so its
     ceiling reason moves into the status first (#1889).
     """
     doc = _read_json(src / "status.json")
@@ -541,6 +554,20 @@ def _superseded(spec_dir: Path, src: Path) -> str | None:
     return "superseded by a rerun" if newer else None
 
 
+def _check_archive(
+    src: Path, job_id: str, expected_ref: dict[str, Any], *, announced: bool
+) -> tuple[str | None, dict[str, Any]]:
+    """Why ``src`` cannot be restored, and its final status if it is announced."""
+    marker = _read_json(src / PUSHED_BACK_MARKER)
+    reason = _marker_refusal(marker, job_id, expected_ref)
+    if reason is not None or not announced:
+        return reason, {}
+    status = _archived_terminal_status(src, marker.get("pushed_at"))
+    if status is None:
+        return "missing or invalid terminal archive status", {}
+    return None, status
+
+
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
     *,
     spec_dir: Path,
@@ -550,7 +577,9 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     data_root: str,
     expected_ref: dict[str, Any],
     retry: Path | None = None,
-    stage_completion: Callable[[Path, dict[str, Any], int], Callable[[], bool] | None]
+    stage_completion: Callable[
+        [Path, dict[str, Any]], Callable[[int], Callable[[], bool]] | None
+    ]
     | None = None,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
@@ -598,16 +627,9 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
         with tempfile.TemporaryDirectory(prefix="tf-restore-") as tmp:
             unpack_workspace(store, uri, tmp)
             src = Path(tmp) / rel
-            marker = _read_json(src / PUSHED_BACK_MARKER)
-            status = None
-            reason = _marker_refusal(marker, job_id, expected_ref)
-            if (
-                reason is None
-                and stage_completion is not None
-                and (status := _archived_terminal_status(src, marker.get("pushed_at")))
-                is None
-            ):
-                reason = "missing or invalid terminal archive status"
+            reason, status = _check_archive(
+                src, job_id, expected_ref, announced=stage_completion is not None
+            )
             with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
@@ -627,11 +649,13 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     return False
                 _refuse_archived_identity(src, spec_dir, status)
                 _leave_one_announcer(src, stage_completion)
+                # Built before the copy: an error here leaves the spec untouched.
+                stage = stage_completion(src, status) if stage_completion else None
                 copied = _copy_spec_tree(src, spec_dir, skip)
                 finish = None
-                if stage_completion is not None and status is not None:
+                if stage is not None:
                     try:
-                        finish = stage_completion(src, status, copied)
+                        finish = stage(copied)
                     except Exception:  # noqa: BLE001 - publication has its own retry
                         _log.exception(
                             "[verify-workspace] could not stage packed completion"

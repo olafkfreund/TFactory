@@ -503,6 +503,7 @@ def _job_runs(
     marker_job_id: str | None = None,
     status: str | None = '{"status": "triaged"}\n',
     source: dict[str, Any] | None = None,
+    ceiling_reason: str | None = None,
 ) -> None:
     """Simulate the verify Job: unpack, produce evidence, mark, push back."""
     workdir = tmp_path / "job-emptydir"
@@ -520,7 +521,7 @@ def _job_runs(
     _write(spec / ".worktree" / ".git", "gitdir: /job/private/path\n")
     _write(workdir / "workspaces" / "demo-repo" / "src" / "app.py", "JOB-EDITED\n")
     if push_back:
-        vw.mark_pushed_back(spec, marker_job_id or job_id)
+        vw.mark_pushed_back(spec, marker_job_id or job_id, ceiling_reason)
         vw.push_back_workspace(root=workdir, job_id=job_id, correlation_key=42)
 
 
@@ -1507,3 +1508,431 @@ def test_a_ceiling_stop_restored_without_a_webhook_is_named_on_replay(
     (event,) = sent
     assert event["outcome"] == "failure"
     assert event["halt_reason"] == "token_ceiling: run used 500 tokens, ceiling 100"
+
+
+# ── A reaped Job that had already pushed back its result (#1718, O3) ─────────
+
+
+class _ReapableRows(_Rows):
+    """``_Rows`` plus what one reconcile-and-reap tick writes."""
+
+    async def recover_in_flight(self) -> list[dict[str, Any]]:
+        return [r for r in self.rows.values() if r["lifecycle_state"] == "running"]
+
+    async def mark_stuck(
+        self, job_id: str, error: str, **_: Any
+    ) -> dict[str, Any] | None:
+        self.rows[job_id].update(lifecycle_state="stuck", error=error)
+        return self.rows[job_id]
+
+
+_CEILING = "token_ceiling: run used 20 tokens, ceiling 10"
+
+
+class _Reaped:
+    """A packed verify Job that wrote no terminal row, and everything it sends."""
+
+    def __init__(
+        self,
+        data_root: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        relay: bool = True,
+        pushed: bool = True,
+        job_exists: bool = True,
+        succeeded: bool = False,
+        ceiling: str | None = None,
+        status: str | None = None,
+        forged: bool = False,
+    ) -> None:
+        from agents import workspace_status as ws  # noqa: PLC0415 - reaper's send
+
+        self.data_root, self.relay = data_root, relay
+        self.reaper_sent: list[str] = []  # the reaper's `failed`
+        self.direct: list[Any] = []  # results sent now: relay off only
+        self.accept = True
+        monkeypatch.setattr(
+            ws,
+            "notify_terminal",
+            lambda _spec, doc: self.reaper_sent.append(doc["status"]),
+        )
+
+        def deliver(envelope: Any, _id: str) -> bool:
+            if self.accept:
+                self.direct.append(envelope)
+            return self.accept
+
+        monkeypatch.setattr(ob, "_default_deliver", deliver)
+        self.spec = _ingested(data_root) if forged else data_root / _SPEC_REL
+        uri = _pack(data_root)
+        # The Job dies after its push-back (or before it) and writes no row.
+        _job_runs(
+            tmp_path,
+            uri,
+            push_back=pushed,
+            status=status or json.dumps(dict(_TERMINAL, completion_id="owed-1")),
+            ceiling_reason=ceiling,
+            source=_FORGED if forged else None,
+        )
+        self.ref = dict(
+            _worker_ref(data_root, uri),
+            dispatch_id="d1",
+            job_name="factory-tfactory-job-1",
+            namespace="factory",
+            rerun_count=0,
+        )
+        vd._record_spec_worker_ref(self.spec, self.ref)
+        row = {"job_id": "job-1", "lifecycle_state": "running", "worker_ref": self.ref}
+        self.rows = _ReapableRows({"job-1": row})
+
+        async def probe(_namespace: str, _job_name: str) -> tuple[bool, bool, bool]:
+            return job_exists, False, succeeded
+
+        self.probe = probe
+
+    def tick(self, ticks: int = 3) -> None:
+        for _ in range(ticks):
+            asyncio.run(
+                vd.reconcile_and_reap_once(
+                    store=self.rows,
+                    probe_fn=self.probe,
+                    data_root=str(self.data_root),
+                    publish_completion=self.relay,
+                )
+            )
+
+    def queued(self) -> list[Any]:
+        return [entry.envelope for entry in ob.pending(self.data_root / "outbox")]
+
+    def results(self) -> list[Any]:
+        """The result events: queued for the relay, or sent with the relay off."""
+        assert not (self.direct if self.relay else self.queued())  # one path only
+        return self.queued() + self.direct
+
+    def status(self) -> str:
+        return json.loads((self.spec / "status.json").read_text())["status"]
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize(
+    ("job_exists", "succeeded"),
+    [(True, False), (False, False), (True, True)],
+    ids=["failed-job", "gone", "handoff"],
+)
+def test_a_reaped_job_with_a_pushed_back_result_sends_that_result_only(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    job_exists: bool,
+    succeeded: bool,
+) -> None:
+    job = _Reaped(
+        data_root,
+        tmp_path,
+        monkeypatch,
+        relay=relay,
+        job_exists=job_exists,
+        succeeded=succeeded,
+    )
+    job.tick()
+
+    assert job.reaper_sent == []
+    assert [e["outcome"] for e in job.results()] == ["success"]
+    assert job.status() == "triaged"
+    assert "completion_id" not in (job.spec / "status.json").read_text()
+    assert not list((data_root / vd._ORPHAN_RETRIES).glob("*.json"))
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize(
+    ("job_exists", "succeeded", "sent", "status"),
+    [
+        (True, False, ["failed"], "failed"),
+        (False, False, ["failed"], "failed"),
+        # A clean exit is a stage handoff: a successor may own the spec (#1014).
+        (True, True, [], "planned"),
+    ],
+    ids=["failed-job", "gone", "handoff"],
+)
+def test_a_reaped_job_that_pushed_nothing_keeps_the_reapers_answer(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    job_exists: bool,
+    succeeded: bool,
+    sent: list[str],
+    status: str,
+) -> None:
+    job = _Reaped(
+        data_root,
+        tmp_path,
+        monkeypatch,
+        relay=relay,
+        pushed=False,
+        job_exists=job_exists,
+        succeeded=succeeded,
+    )
+    job.tick()
+
+    assert (job.reaper_sent, job.results(), job.status()) == (sent, [], status)
+
+
+@pytest.mark.parametrize("relay", [True, False])
+def test_a_reaped_job_stopped_by_the_token_ceiling_sends_a_failure(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay, ceiling=_CEILING)
+    job.tick()
+
+    assert job.reaper_sent == []
+    assert [(e["outcome"], e["halt_reason"]) for e in job.results()] == [
+        ("failure", _CEILING)
+    ]
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize("forged", [False, True], ids=["own", "forged"])
+def test_a_reaped_job_with_no_final_status_sends_the_reapers_failure(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    forged: bool,
+) -> None:
+    job = _Reaped(
+        data_root,
+        tmp_path,
+        monkeypatch,
+        relay=relay,
+        forged=forged,
+        status='{"status": "evaluating"}',
+    )
+    job.tick()
+
+    assert (job.reaper_sent, job.results()) == (["failed"], [])
+    assert job.status() == "failed"
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize("broken", ["storage", "copy", "build"])
+def test_a_reaped_job_whose_restore_keeps_failing_sends_the_reapers_failure(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    broken: str,
+) -> None:
+    from agents import triager  # noqa: PLC0415
+
+    real_copy = vw.shutil.copy2
+
+    def copy2(source: Any, target: Any, **kw: Any) -> Any:
+        if Path(source).name == "verdicts.json" and "tf-restore-" in str(source):
+            raise OSError("disk full")
+        return real_copy(source, target, **kw)
+
+    def build(*_: Any, **__: Any) -> None:
+        raise ValueError("unbuildable")
+
+    def unreachable(**_: Any) -> None:
+        raise ConnectionError("storage down")
+
+    if broken == "copy":
+        monkeypatch.setattr(vw.shutil, "copy2", copy2)
+    elif broken == "build":
+        monkeypatch.setattr(triager, "build_archived_completion", build)
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay)
+    if broken == "storage":
+        monkeypatch.setattr(fake_s3, "get_object", unreachable)
+    job.tick()
+
+    assert (job.reaper_sent, job.results()) == (["failed"], [])
+    assert job.status() == "failed"
+    if broken == "build":  # built before the copy: nothing landed
+        assert not (job.spec / "findings" / "verdicts.json").exists()
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize("rerun", ["accepted", "dispatched"])
+def test_a_rerun_before_the_restore_sends_nothing_for_the_old_attempt(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    rerun: str,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay)
+    _write(job.spec / "status.json", '{"status": "pending", "rerun_count": 1}')
+    if rerun == "dispatched":
+        vd._record_spec_worker_ref(job.spec, dict(job.ref, dispatch_id="d2"))
+    job.tick()
+
+    assert (job.reaper_sent, job.results(), job.status()) == ([], [], "pending")
+    assert not list((data_root / vd._ORPHAN_RETRIES).glob("*.json"))
+
+
+@pytest.mark.parametrize("relay", [True, False])
+@pytest.mark.parametrize("rerun", ["accepted", "dispatched"])
+def test_a_rerun_between_the_copy_and_the_send_drops_the_old_event(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+    rerun: str,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay)
+    deliver = vd._deliver_packed_completion
+    reached = []
+
+    def rerun_first(path: Path, spec: Path, pending: dict[str, Any]) -> bool:
+        reached.append(rerun)
+        if rerun == "dispatched":
+            vd._record_spec_worker_ref(spec, dict(job.ref, dispatch_id="d2"))
+        else:
+            _write(spec / "status.json", '{"status": "pending", "rerun_count": 1}')
+        return deliver(path, spec, pending)
+
+    monkeypatch.setattr(vd, "_deliver_packed_completion", rerun_first)
+    job.tick()
+
+    assert reached
+    assert (job.reaper_sent, job.results()) == ([], [])
+
+
+def test_two_replicas_send_one_result_with_the_relay_off(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+) -> None:
+    from tools.runners import artifact_store  # noqa: PLC0415
+
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
+    unpack = artifact_store.unpack_workspace
+    other: list[bool] = []
+
+    def unpack_then_lose(*args: Any) -> Any:
+        unpack(*args)
+        if not other:  # the second replica restores and sends meanwhile
+            other.append(True)
+            job.tick(1)
+
+    monkeypatch.setattr(artifact_store, "unpack_workspace", unpack_then_lose)
+    job.tick()
+
+    assert other and len(job.results()) == 1
+    assert job.reaper_sent == []
+
+
+def test_a_refused_send_with_the_relay_off_stays_in_the_outbox(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
+    job.accept = False
+    job.tick()
+
+    assert [e["outcome"] for e in job.queued()] == ["success"]
+    assert (job.direct, job.reaper_sent) == ([], [])
+
+
+def test_a_result_that_could_not_be_queued_goes_out_on_a_later_tick(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
+    enqueue, failed = ob.enqueue, []
+
+    def once(*args: Any, **kw: Any) -> str:
+        if not failed:
+            failed.append(True)
+            raise OSError("disk full")
+        return enqueue(*args, **kw)
+
+    monkeypatch.setattr(ob, "enqueue", once)
+    job.tick()
+
+    assert failed and [e["outcome"] for e in job.results()] == ["success"]
+    assert job.reaper_sent == []
+
+
+def test_with_no_webhook_and_the_relay_off_nothing_is_queued(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+) -> None:
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK")
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
+    ob.enqueue({"id": "other"}, root=data_root / "outbox")
+    job.tick()
+
+    (held,) = ob.pending(data_root / "outbox")
+    assert (held.id, held.attempts) == ("other", 0)
+    assert (job.direct, job.reaper_sent, job.status()) == ([], [], "triaged")
+
+
+@pytest.mark.parametrize("state", ["done", "failed", "stuck"])
+def test_with_the_relay_off_a_row_the_job_wrote_still_sends_nothing(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    state: str,
+) -> None:
+    # Unchanged and a separate follow-up; an unrelated queued event stays put.
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=False)
+    job.rows.rows["job-1"].update(lifecycle_state=state, error="push-back failed")
+    other = {"id": "other", "correlation_key": 1, "status": "triaged"}
+    ob.enqueue(other, root=data_root / "outbox")
+    job.tick()
+
+    assert job.direct == []
+    assert job.queued() == [other]
+
+
+@pytest.mark.parametrize("relay", [True, False])
+def test_a_reaped_job_with_a_forged_final_result_sends_one_failure(
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packed_completion: Path,
+    relay: bool,
+) -> None:
+    job = _Reaped(data_root, tmp_path, monkeypatch, relay=relay, forged=True)
+    job.tick()
+
+    assert job.reaper_sent == []
+    assert [e["outcome"] for e in job.results()] == ["failure"]
+    assert job.status() == "triager_failed"
