@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1718
 intent: intent/2026-12-22-1718-verify-attempt-identity.md
 ---
