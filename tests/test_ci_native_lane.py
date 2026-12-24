@@ -1040,6 +1040,7 @@ async def test_report_says_credentials_were_withheld_on_a_blocked_lane(
 
 async def test_report_takes_no_jobs_line_from_the_file(spec_dir, gate_calls):
     await _go(spec_dir, FakeGitHub())
+    assert _GRANTED in lane.report_section(spec_dir).splitlines()
     lane._CI_RUNS.clear()
     lane._JOBS_LANES.clear()  # as in another process
     section = lane.report_section(spec_dir)
