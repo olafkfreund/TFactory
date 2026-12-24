@@ -254,3 +254,4 @@ Revert the commit. A stored `completion_ceiling` field is then ignored.
 - agy-plan r2 F1 First-round findings: All three answers match the code. => fixed (10563be6e1)
 - agy-plan r2 F2 Can a replay still report a better result than the first report? Only in the narrow in-process window explicitly accepted in the plan (tokens recorded after the final `wr => fixed (10563be6e1)
 - agy-plan r2 F3 Can a replay report a wrong failure for a good run? No path introduced by the plan does so: a rerun or older image minting a new `completion_id` invalidates any prior `co => fixed (10563be6e1)
+- agy-diff r1: 0 findings
