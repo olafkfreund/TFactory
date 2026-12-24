@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1718
 tiers:
   1: "standard — local logic in the push-back marker and completion, with a regression test"
