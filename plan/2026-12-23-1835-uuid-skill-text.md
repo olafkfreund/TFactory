@@ -65,7 +65,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 Both skills state the UUID rule | `grep -c "must be a UUID" .claude/skills/handover-to-tfactory/SKILL.md companion-skills/aifactory-handover-to-tfactory/SKILL.md` gives 1 each | pre-merge |
-| O2 The terminal test passes alone and in the failing order | the two pytest commands of step 1 | pre-merge |
+| O2 The terminal test passes alone and in the failing order | the pytest commands of step 1 | pre-merge |
 
 No test is added for O1: the change is one sentence of text, and the grep is
 enough.
@@ -83,7 +83,10 @@ enough.
    `pytest tests/secrets/test_reimport_isolation.py tests/test_mcp_stdio_authz.py::test_terminal_creation_requires_project_admin`
    and
    `pytest tests/obs/test_p6_main_wiring.py tests/secrets/test_p2_rotation.py tests/test_mcp_stdio_authz.py::test_terminal_creation_requires_project_admin`
-   (the second fails before the change).
+   (the second fails before the change), then the terminal test on its own and
+   the whole of `pytest tests/secrets`, because the fixture touches every test
+   there. `restored_modules()` puts all saved modules back first and only then
+   sets each one on its parent, so the order of the list does not matter.
    Deps: none
    Traps: run each pytest with a temporary `HOME`
    Skills: none
