@@ -150,3 +150,7 @@ old code on its next tick.
 - agy-plan r2: 2 findings
 - agy-plan r2 F1 Low [plan/2026-12-24-1718-reaped-job-result.md] / [apps/backend/agents/verify_dispatch.py]: The plan states `publish=publish or (reaped and bool(webhook))` where `webhook` is t => fixed (679261b2c7)
 - agy-plan r2 F2 Low [spec/2026-12-24-1718-reaped-job-result.md]: Row 2 of the end-states table reads `Wrote its own row (done or failed)` for relay off, omitting a Job-written `stuck` ro => fixed (679261b2c7)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 Medium tests/test_verify_workspace.py:1895-1914: `test_with_the_relay_off_a_row_the_job_wrote_still_sends_nothing` only parametrizes `state` over `["done", "failed"]`, om => fixed (5c7ac2088e)
+- agy-diff r1 F2 Low tests/test_verify_workspace.py:1785-1807: `test_a_rerun_between_the_copy_and_the_send_drops_the_old_event` never asserts that the patched `rerun_first` hook actually  => fixed (5c7ac2088e)
+- agy-diff r1 F3 Low tests/test_verify_workspace.py:1730-1765: `test_a_reaped_job_whose_restore_keeps_failing_sends_the_reapers_failure` only parametrizes `broken` over `["copy", "build"] => fixed (5c7ac2088e)
