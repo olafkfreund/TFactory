@@ -161,3 +161,6 @@ Revert the commit. No data or setting changes. Stored verdicts are not rewritten
 - agy-plan r2 F2 medium spec/2026-12-24-3985-verdict-from-evidence.md:42, plan/2026-12-24-3985-verdict-from-evidence.md:42 (apps/backend/agents/evaluator.py:1671, 2090, 2111, 2235, 2795,  => fixed (4b4af624b2)
 - agy-plan r2 F3 low spec/2026-12-24-3985-verdict-from-evidence.md:51-54 (apps/backend/agents/lane_progress.py:124-129): `lane_progress.derive_lane_progress` marks a lane `"executed"` whe => fixed (4b4af624b2)
 - agy-plan r2 F4 low spec/2026-12-24-3985-verdict-from-evidence.md:60 (apps/backend/agents/evaluator.py:1018-1037): Spec states `run_evaluator` records `evaluator_failed` "as it does for  => fixed (4b4af624b2)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 medium apps/backend/agents/evaluator.py:3560-3565, 3668-3676, 4496-4549 (also apps/backend/agents/triager.py:806-825; tests/test_verdict_from_evidence.py:293-307): On the => fixed (48af8f8ecc)
+- agy-diff r1 F2 low apps/backend/agents/val_block.py:130-133: `_never_executed` compares `summary.get("stability") in ("not_run", "error")` without `.strip().lower()`, unlike `lane_progr => fixed (48af8f8ecc)
