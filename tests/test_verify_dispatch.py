@@ -3111,3 +3111,16 @@ async def test_packed_receipt_of_a_replaced_worker_is_dropped(
 
     assert [e.id for e in ob.pending(tmp_path / "outbox")] == []
     assert not receipt.exists()
+
+
+def test_a_job_gets_the_org_context_setting_only_when_it_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def value() -> list[str]:
+        env = _env_of(build_verify_job_manifest(_cfg()))
+        return [e["value"] for e in env if e["name"] == "TFACTORY_ORG_CONTEXT"]
+
+    monkeypatch.delenv("TFACTORY_ORG_CONTEXT", raising=False)
+    assert value() == []
+    monkeypatch.setenv("TFACTORY_ORG_CONTEXT", "true")
+    assert value() == ["true"]
