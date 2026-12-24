@@ -25,7 +25,6 @@ PROJECTS = {"p1": {"org_id": "A"}, "pB": {"org_id": "B"}}
 def env(tmp_path, monkeypatch):
     """mcp_stdio router on SQLite: org A has viewer-a and member-a."""
     import server.mcp_stdio.router  # noqa: F401
-    import server.routes.tasks as tasks_mod
     from server.config import get_settings
     from server.database.models import Base, Organization, OrgMember, User
     from server.mcp_remote.auth import AuthenticatedKey
@@ -130,8 +129,8 @@ def env(tmp_path, monkeypatch):
         calls.append(task_id)
         return {"stopped": task_id}
 
-    async def _get_task_logs(task_id: str, tail: int = 100):
-        calls.append(f"logs:{task_id}:{tail}")
+    async def _get_task_logs(task_id: str):
+        calls.append(f"logs:{task_id}")
         return {"logs": task_id}
 
     async def _get_worktree_diff(task_id: str):
@@ -157,9 +156,9 @@ def env(tmp_path, monkeypatch):
         return RunningTasksResponse(tasks=["p1:s1", "pB:s1"], count=2)
 
     monkeypatch.setattr("server.routes.execution.stop_task", _stop_task)
-    monkeypatch.setattr(tasks_mod, "get_task_logs", _get_task_logs, raising=False)
+    monkeypatch.setattr("server.routes.tasks_logs.get_task_logs", _get_task_logs)
     monkeypatch.setattr(
-        tasks_mod, "get_worktree_diff", _get_worktree_diff, raising=False
+        "server.routes.tasks_worktree.get_worktree_diff", _get_worktree_diff
     )
     monkeypatch.setattr("server.routes.tasks.list_tasks", _list_tasks)
     monkeypatch.setattr("server.routes.execution.get_running_tasks", _get_running_tasks)

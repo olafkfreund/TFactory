@@ -12536,16 +12536,6 @@
               "type": "string",
               "title": "Task Id"
             }
-          },
-          {
-            "name": "tail",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Tail"
-            }
           }
         ],
         "responses": {
