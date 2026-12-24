@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A verify Job that pushed back its result and was then reaped sends that result only, with its own outcome. Before, a `failed` event went out beside it, and the result itself was reported as a failure. A reaped Job with no pushed result is still reported as failed, one reconcile tick later. A restore builds the event before it copies and copies `status.json` last, so a restore that fails part-way cannot leave a final status that nobody announces. With the completion relay off, such a result is queued in the completion outbox and sent once. (#1718)
 - A completion sent again from another process, for example after a web-server restart, still names a token-ceiling stop instead of reporting `success` (#1889)
 - GitLab: a person's access is read from the exact user name and that user's own membership. Before, it came from the first hit of a search, which could be somebody else. Inactive, expired and unclear memberships count as no access (#1890).
 - A verify Job stopped by the token ceiling says so: its completion event carries `halt_reason: token_ceiling: ...`. Before, the event sent after the restore said `verify_job_failed: Job ended without a valid verdict` (#1718).

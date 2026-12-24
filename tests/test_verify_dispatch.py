@@ -1024,7 +1024,8 @@ async def test_dispatch_does_not_fall_back_to_inpod_when_apply_fails(store, spec
 
 
 def _dispatch_spec(tmp_path, status="generated"):
-    spec = tmp_path / "specs" / "verify"
+    # Under the data root's layout, where the packed restore looks for specs.
+    spec = tmp_path / "workspaces" / "p" / "specs" / "verify"
     spec.mkdir(parents=True)
     (spec / "status.json").write_text(
         json.dumps({"status": status, "phase": "gen_functional_complete"})
@@ -1093,6 +1094,8 @@ async def test_uncertain_create_error_is_ended_by_the_reconciler(
     store, tmp_path, monkeypatch, completions
 ):
     spec = _dispatch_spec(tmp_path)
+    # No object storage here: one failed restore decides there is no result.
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
 
     async def apply(_namespace, _manifest):
         raise _ApiError(500)
@@ -2718,6 +2721,7 @@ def test_run_limits_reach_the_dispatched_job(monkeypatch):
 @pytest.mark.parametrize("drift", ["none", "durable", "workspace", "missing"])
 async def test_orphan_retry_after_stuck(store, tmp_path, monkeypatch, drift):
     spec = _dispatch_spec(tmp_path)
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
     job_id = "orphan"
     ref = (await _dispatch(store, job_id, spec)).worker_ref
     path = spec / "status.json"
@@ -2756,6 +2760,14 @@ async def test_orphan_retry_after_stuck(store, tmp_path, monkeypatch, drift):
         vd._record_spec_worker_ref(spec, newer)
     elif drift == "missing":
         (spec / vd.SPEC_WORKER_REF_FILE).unlink()
+    if drift == "none":
+        # The restore gives up on the first tick; the mark then still cannot be
+        # written, so the receipt is kept for another try.
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+        with monkeypatch.context() as blocked:
+            blocked.setattr(vd, "write_json_atomic", unavailable)
+            await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+        assert receipt.exists() and sends == [] and path.read_bytes() == original
     for _ in range(2):
         await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
     assert receipt.exists() == (drift == "missing")
