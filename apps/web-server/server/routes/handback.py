@@ -333,6 +333,8 @@ async def _complete_task_locked(
     from agents.handback.loop import (
         decide_loop,
         failure_signature,
+        has_verdicts,
+        judged_this_run,
         read_loop_state,
         read_round1_ledger,
         record_cycle,
@@ -364,6 +366,13 @@ async def _complete_task_locked(
             status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
         ) from exc
 
+    def _no_verdict(reason: str) -> HTTPException:
+        # Not a pass (#1866): AIFactory records a 4xx as a refused handback.
+        return HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"action": "no_verdict", "reason": reason, "task_id": task_id},
+        )
+
     status = _read_json(spec_dir / "status.json") or {}
     # A stopped planner may still be unwinding (#1785): check before the
     # correction moves the worktree.
@@ -376,7 +385,11 @@ async def _complete_task_locked(
 
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
-    verdicts = _read_json(spec_dir / "findings" / "verdicts.json") or {}
+    verdicts = _read_json(spec_dir / "findings" / "verdicts.json")
+    if verdicts is None or not has_verdicts(verdicts):
+        raise _no_verdict(
+            "findings/verdicts.json is missing, unreadable or holds no verdict"
+        )
     # From round 2 only rejects in the frozen round-1 scope count (#1648).
     current = failure_signature(verdicts, read_round1_ledger(spec_dir))
     cycle, previous = read_loop_state(spec_dir)
@@ -385,6 +398,10 @@ async def _complete_task_locked(
     )
 
     if decision.action == "passed":
+        if not judged_this_run(status):
+            raise _no_verdict(
+                f"the run is at {status.get('status')} without a verdict of its own"
+            )
         return {"action": "passed", "reason": decision.reason, "task_id": task_id}
 
     if decision.action == "stuck":

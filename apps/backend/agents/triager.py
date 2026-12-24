@@ -922,7 +922,7 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
         "project_id": status.get("project_id"),
         "spec_id": status.get("spec_id") or source.get("spec_id"),
         "outcome": outcome,
-        "repo": source.get("repo_slug") or source.get("repo"),
+        "repo": source_identity.event_repo(source),
         "branch": source.get("branch"),
         "pr_number": source.get("pr_number") or None,
         "result": _completion_result_summary(status),
