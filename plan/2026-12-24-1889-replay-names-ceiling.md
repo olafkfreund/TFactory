@@ -236,3 +236,8 @@ Revert the commit. A stored `completion_ceiling` field is then ignored.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] high [plan/2026-12-24-1889-replay-names-ceiling.md:133-138]: `recorded_ceiling(status)` is specified to match `record["id"] == status.get("completion_id")` and index `sta => fixed (6e52afbd03)
+- agy-plan r1 F2 medium [plan/2026-12-24-1889-replay-names-ceiling.md:128-132]: `_record_ceiling(spec_dir, status)` calls `run_guard.ceiling_exceeded(spec_dir)` inside `write_status_patch => fixed (6e52afbd03)
+- agy-plan r1 F3 low [plan/2026-12-24-1889-replay-names-ceiling.md:97,111-114]: As described in Step 1, `test_a_stored_reason_only_speaks_for_its_own_result` (proving O3) only asserts neg => fixed (6e52afbd03)
