@@ -129,10 +129,12 @@ class BaseLLMProvider(ABC):
         These providers have no system prompt, so the pack leads the prompt.
         It keeps its own header: reference material, not instructions.
         """
-        if self._org_context_dir is None or self._org_context_in_system_prompt:
+        if (
+            self._org_context_dir is None
+            or self._org_context_in_system_prompt
+            or self._thread_id  # this session's first prompt carried the pack
+        ):
             return prompt
-        if self._thread_id:
-            return prompt  # the first prompt of this session carried the pack
         from core.client import (  # noqa: PLC0415
             _org_context_text,
             should_use_org_context,
