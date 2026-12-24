@@ -33,61 +33,77 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 - For a packed attempt that is still current, the reaper's mark on the spec waits until
   the restore has decided (`restore_outcome` is not `None`).
-- A row carrying one of the reaper's own reasons counts like `done` when the restored
-  completion is built.
-- With the relay off, a reaped row's restored result is sent once, directly, built from
-  the archive (`on_result`), so a token ceiling still fails it.
-- `status.json` is copied last, so a part-way copy leaves no final status.
+- A row with one of the reaper's own reasons counts like `done`.
+- With the relay off, a reaped row takes the existing durable publication path. There is
+  no direct send and no `on_result` callback. This is the least new code.
+- A non-final archive is refused on that path, so the reaper sends `failed` on the next
+  tick.
+- The event is built from the archive before the tree is copied.
+- The event is queued only when it was built, and only after the current-attempt and
+  replaced checks under `worker_ref_lock`.
+- `status.json` is copied last.
 - No new setting, column or file. No webhook or token in the Job. Which archives are
-  restored, including for refs without `dispatch_id`, does not change.
+  restored does not change.
 - Accepted: with no result, the `failed` event is one tick later, or about 5 minutes
   later when object storage is unreachable.
+
+The table of every Job end and its one event is in the spec, under "How each verify
+Job ends".
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O3 A reaped Job that had already pushed back a result produces that result only, with no competing `failed` event | `test_a_reaped_job_sends_its_pushed_back_result_or_a_failure_never_both`, with the token-ceiling and failing-restore tests beside it | pre-merge |
+| O3 A reaped Job that had pushed back a result produces that result only | `test_a_reaped_job_with_a_pushed_back_result_sends_that_result_only` and the other `_Reaped` tests | pre-merge |
 
 ## Steps
 
 1. One commit. The tried diff does exactly this.
    - `apps/backend/agents/verify_dispatch.py`:
-     - Above `reap_if_orphaned` (about line 1630): constants `_REAPED_VANISHED`,
-       `_REAPED_HANDOFF`, `_REAPED_NO_VERDICT` with the present reason texts, unchanged,
-       and `_REAP_REASONS` holding the three. `reap_if_orphaned` uses them.
+     - Above `reap_if_orphaned`: constants `_REAPED_VANISHED`, `_REAPED_HANDOFF`,
+       `_REAPED_NO_VERDICT` with the present texts, and `_REAP_REASONS` holding them.
+       `reap_if_orphaned` uses them.
      - `_finish_orphan_retry`, inside `if state == "stuck" and rec["error"] == ...`:
-       return without unlinking the receipt when the receipt's `worker_ref` has a
-       `workspace_uri`, `registration` is false, `create_rejected` is not true,
-       `_read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)` equals that ref, and
+       return and keep the receipt when the ref has a `workspace_uri`, `registration`
+       is false, `create_rejected` is not true,
+       `_read_spec_worker_ref(spec_dir / SPEC_WORKER_REF_FILE)` equals the ref, and
        `verify_workspace.restore_outcome(spec_dir, job_id)` is `None`.
-     - `restore_packed_workspaces_once` passes `reaped=record.get("error") in
-       _REAP_REASONS` to `_restore_current_packed_spec`.
-     - `_restore_current_packed_spec`: `job_succeeded` is true for a reaped row. When
-       reaped and not publishing, pass `on_result`, which builds the envelope with
-       `build_archived_completion` (`job_succeeded=True`). After a true restore, call
-       `completion_outbox.discard_superseded` and `triager._deliver_completion`.
+     - `restore_packed_workspaces_once`: `webhook` is the stripped
+       `TFACTORY_COMPLETION_WEBHOOK`. `_retry_packed_completions` runs when `webhook`.
+       For each row, `reaped = record.get("error") in _REAP_REASONS`; pass
+       `publish=publish or (reaped and webhook)` and `job_succeeded` true for `done` or
+       `reaped`. Count in `queued` the retry-sweep restores and the reaped restores.
+       After the loop, when `queued and webhook and not publish_completion`, run
+       `completion_outbox.relay_once` in a thread.
+     - `_stage_packed_completion(src, status, ...)` builds the envelope and returns
+       `None` or a `save(copied)` call. `save` writes the retry file and returns the
+       `_deliver_packed_completion` call.
    - `apps/backend/agents/verify_workspace.py`:
-     - `restore_spec_from_workspace` takes `on_result`. It reads the archived final
-       status for it (a non-final one is not refused), drops the owed `completion_id`,
-       and calls it after the copy.
+     - `restore_spec_from_workspace`: call `stage_completion(src, status)` before
+       `_copy_spec_tree`, outside the inner `try`, so an error is a counted restore
+       failure. Call the returned `stage(copied)` after the copy, inside the `try`.
      - `_copy_spec_tree` copies the root `status.json` last (helper `_copy_file`).
-   - `tests/test_verify_workspace.py`: `_ReapableRows`, `_reap_packed_job`, a
-     `ceiling_reason` argument on `_job_runs`, and three tests with the relay on and
-     off (12 cases: push-back outcomes, token ceiling, failing restore).
+   - `tests/test_verify_workspace.py`: `_ReapableRows`, `_Reaped`, a `ceiling_reason`
+     argument on `_job_runs`, and the tests in the spec table (38 cases).
    - `tests/test_verify_dispatch.py`: `_dispatch_spec` puts the spec under
-     `workspaces/p/specs/verify`; `test_uncertain_create_error_is_ended_by_the_reconciler`
-     and `test_orphan_retry_after_stuck` set `ENV_RESTORE_MAX_ATTEMPTS` to 1.
+     `workspaces/p/specs/verify`. `test_uncertain_create_error_is_ended_by_the_reconciler`
+     and `test_orphan_retry_after_stuck` set `ENV_RESTORE_MAX_ATTEMPTS` to 1. The second
+     one, for `none`, also blocks the `status.json` write on the tick after the restore
+     gave up and checks that the receipt stays.
    - `docs/completion-event-envelope.md`: one paragraph after the token-ceiling one.
    - `CHANGELOG.md`, `## Unreleased`, `### Fixed`: one line.
+
+   red: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py -k "reaped or two_replicas or relay_off or later_tick or orphan_retry_after_stuck"`
+   Write the tests first. On the old code 21 cases in these two files fail.
 
    → verify by `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py
    tests/test_rerun_old_verify_job.py tests/test_completion_owed.py
    tests/test_handback_rerun.py tests/test_completion_envelope.py
    tests/test_completion_outbox.py`
    Deps: none
-   Traps: the replaced-attempt case (`test_orphan_retry_after_stuck[workspace]`) must
-   still drop its receipt, so keep the ref comparison. Tests use a temporary HOME.
+   Traps: a replaced attempt must still drop its receipt, so keep the ref comparison.
+   Tests must not reach a network: patch `completion_outbox._default_deliver`. Tests
+   use a temporary HOME.
    Skills: none
 
 ## Post-merge
@@ -96,8 +112,12 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 ## Tests
 
-The command in step 1. All pass (390 in the trial). On the old code 10 of the 12 new
-cases fail. The two "nothing pushed" cases pass there, as they should.
+The command in step 1. In the trial, the 21 test files that touch verify dispatch,
+restore or the outbox pass (782 cases). On the old code, in the two changed test files,
+21 cases fail and 253 pass: 20 of the 38 new cases, and
+`test_orphan_retry_after_stuck[none]`. The other 18 new cases hold behaviour that must
+not change, or guard the new path. Each guard was removed alone on a copy, and a test
+failed each time.
 
 ## Rollback
 
