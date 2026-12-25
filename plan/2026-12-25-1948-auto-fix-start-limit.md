@@ -21,6 +21,7 @@ files:
   - apps/frontend-web/src/lib/api-adapter.ts
   - tests/test_auto_fix_round_limit.py
   - apps/web-server/.env.example
+  - .env.example
   - docs/environment-reference.md
   - techdocs/specs/tfactory-web-api.openapi.json
   - CHANGELOG.md
@@ -60,7 +61,7 @@ Decisions:
   waiting issue drops out once 100 newer open issues exist; an old tab still
   sends the second start until reloaded.
 - Not covered, follow-ups: the non-delegated start fails every time (it is
-  every polled start without `delegateByDefault`, and all on GitLab); the
+  every polled start without `delegateByDefault`, and all on GitLab and Azure DevOps); the
   delegation runner assigns the coding agent even if the planner failed.
 
 ## Done when
@@ -96,7 +97,7 @@ Decisions:
    only the newest 100 open issues are listed, that a failing import keeps a slot
    and that open tabs must be reloaded), the new row in
    `docs/environment-reference.md` (Portal runtime), the entry in
-   `apps/web-server/.env.example`, the `check-new` docstring in
+   `.env.example`, `apps/web-server/.env.example`, the `check-new` docstring in
    `routes/auto_fix.py` and the same first line in
    `techdocs/specs/tfactory-web-api.openapi.json`.
    Verify: `git diff` shows these; `pytest tests/test_verify_job_settings.py`.
@@ -124,3 +125,8 @@ Revert the merge commit. No data or schema change; the lock file and the
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 the root .env.example lists every setting too => fixed (.env.example)
+- agy-plan r1 F2 the spec does not name tests for double numbers, the marker and earlier tasks => rejected: the three tests exist in tests/test_auto_fix_round_limit.py; only the list in the spec is shorter
+- agy-plan r1 F3 Azure DevOps is missing where the failing start is described => fixed (plan/2026-12-25-1948-auto-fix-start-limit.md)
