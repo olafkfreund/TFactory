@@ -34,7 +34,7 @@ import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from test_plan import ImplementationPlan, Subtask
@@ -999,14 +999,14 @@ def _apply_auth_and_truncate(
     return warnings, subtask_count
 
 
-def _total_replans(plan) -> int:
+def _total_replans(plan: "ImplementationPlan") -> int:
     return sum(s.replan_count or 0 for p in plan.phases for s in p.subtasks)
 
 
 async def _finalize_replan(
     spec_dir: Path,
     project_dir: Path,
-    plan_after,
+    plan_after: "ImplementationPlan",
     replan_request: dict,
     *,
     replaced: bool = True,
@@ -1343,6 +1343,43 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
         return False
 
 
+async def _run_replan_session(
+    spec_dir: Path,
+    project_dir: Path,
+    verbose: bool,
+    plan_before: "ImplementationPlan",
+) -> "ImplementationPlan | None":
+    """Amend the plan in one replan session; None once the failure is recorded."""
+    # 3. Build the replan prompt, invoke the session, validate, retry once.
+    from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
+
+    prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
+    ok_after, plan_after = await _run_session_with_retry(
+        spec_dir,
+        project_dir,
+        prompt,
+        verbose,
+        session_error_phase="planner_replan_session_error",
+        invalid_after_retry_prefix="planner_replan_invalid_",
+    )
+    if not ok_after or plan_after is None:
+        return None
+
+    # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
+    preserve_ok, preserve_err = _check_existing_phases_preserved(
+        plan_before, plan_after
+    )
+    if not preserve_ok:
+        _write_status_patch(
+            spec_dir,
+            status="planner_failed",
+            phase="planner_replan_phases_lost",
+            planner_error=preserve_err,
+        )
+        return None
+    return cast("ImplementationPlan", plan_after)
+
+
 async def _run_planner_replan(
     spec_dir: Path,
     project_dir: Path,
@@ -1369,7 +1406,7 @@ async def _run_planner_replan(
 
         # 1. Load + validate replan_request.json
         rr_ok, rr_err, replan_request = _load_replan_request(spec_dir)
-        if not rr_ok:
+        if not rr_ok or replan_request is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1381,10 +1418,10 @@ async def _run_planner_replan(
         # 2. Load the existing test_plan.json — replan MUST have an
         #    existing plan to amend; if it's missing, the caller should
         #    invoke initial mode instead.
-        ok_before, kind_before, plan_before = _validate_emitted_plan(
+        ok_before, kind_before, validated = _validate_emitted_plan(
             spec_dir, project_dir
         )
-        if not ok_before:
+        if not ok_before or validated is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1394,6 +1431,8 @@ async def _run_planner_replan(
                 ),
             )
             return False
+
+        plan_before = cast("ImplementationPlan", validated)
 
         # A rejection that spends the budget gets no session: its replacement
         # could never be generated. Retire the original and stop (#1910).
@@ -1409,32 +1448,11 @@ async def _run_planner_replan(
             await _finalize_replan(spec_dir, project_dir, plan_before, replan_request)
             return True
 
-        # 3. Build the replan prompt, invoke the session, validate, retry once.
-        from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
-
-        prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
-        ok_after, plan_after = await _run_session_with_retry(
-            spec_dir,
-            project_dir,
-            prompt,
-            verbose,
-            session_error_phase="planner_replan_session_error",
-            invalid_after_retry_prefix="planner_replan_invalid_",
+        # 3 + 4. Run the session and check it kept the existing phases.
+        plan_after = await _run_replan_session(
+            spec_dir, project_dir, verbose, plan_before
         )
-        if not ok_after:
-            return False
-
-        # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
-        preserve_ok, preserve_err = _check_existing_phases_preserved(
-            plan_before, plan_after
-        )
-        if not preserve_ok:
-            _write_status_patch(
-                spec_dir,
-                status="planner_failed",
-                phase="planner_replan_phases_lost",
-                planner_error=preserve_err,
-            )
+        if plan_after is None:
             return False
 
         # 5. Bump replan-count, truncate if over budget, persist, chain forward.
