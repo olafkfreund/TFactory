@@ -417,9 +417,14 @@ def _triaged_empty_warnings(
         and ac_summary.get("total")
         and not ac_summary.get("verified")
     ):
+        lost = ac_summary.get("lost_tests")
+        why = (
+            f"; {lost} planned test(s) were never generated."
+            if lost
+            else " — no committed test exercises any acceptance criterion."
+        )
         warnings.append(
-            f"0/{ac_summary.get('total')} acceptance criteria verified — no "
-            "committed test exercises any acceptance criterion."
+            f"0/{ac_summary.get('total')} acceptance criteria verified{why}"
         )
     return warnings
 
