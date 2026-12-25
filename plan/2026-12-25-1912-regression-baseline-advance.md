@@ -171,6 +171,16 @@ stays at the run it last pointed to.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_regression_baseline_advance.py` on dev → 19 failed, 10 passed
+- 1: `pytest` on every root test that names the regression code or its MCP tool → 1133 passed, 1 skipped
+- 1: `ratchet_lint.py --base origin/dev` → no changed file regressed
+- O1: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+- O2: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+- O3: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+- O4: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+- O5: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+- O6: `pytest tests/test_regression_baseline_advance.py` → 29 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings
