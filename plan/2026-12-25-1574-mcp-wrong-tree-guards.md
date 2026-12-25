@@ -145,6 +145,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_mcp_repo_branch_ingest.py` on dev's code → 7 failed, 11 passed (the 11 guard calls that must keep working)
+- 1: `pytest` on every test file that names mcp, ingest, http_client or task_control → 2048 passed, 1 skipped
+- 1: f674ce27
+- 2: f674ce27
+- 3: guides/spec-sources.md
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_mcp_repo_branch_ingest.py` → 18 passed, with test_remote_only_branch_is_the_tree_verified
+- O2: `pytest tests/test_mcp_repo_branch_ingest.py` → 18 passed, with test_pr_number_without_a_ref_is_refused and test_gitlab_repo_is_still_recorded
+- O3: `pytest tests/test_mcp_repo_branch_ingest.py` → 18 passed, with test_timeout_reports_the_wait_and_says_not_to_repeat
+
 ## Review triage
 
 - A second check (two reviewers, both READY, minor findings): reworded the Why,
