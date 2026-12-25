@@ -157,6 +157,14 @@ Revert the merge commit. No data or schema change.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_delegation_planner_failure.py` with dev's code → 15 failed, 1 passed
+- 1: `pytest` over the delegation, Auto-Fix and agent service tests → 498 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev` → passed
+- 2: 199e4d14
+- O1: `pytest tests/test_delegation_planner_failure.py` → 16 passed
+- O2: `pytest tests/test_delegation_planner_failure.py` → 16 passed
+- O3: `pytest tests/test_delegation_planner_failure.py` → 16 passed
+
 ## Review triage
 
 - agy-plan r1: 6 findings
