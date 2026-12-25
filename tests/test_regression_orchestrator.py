@@ -191,7 +191,7 @@ def test_a_run_cut_off_mid_corpus_records_nothing(
     class _Killed:
         def run(self, entry: CorpusEntry) -> TestOutcome:
             ran.append(entry.test_id)
-            if len(ran) > 1:
+            if entry.test_id == "b":
                 raise KeyboardInterrupt  # not an Exception, like a killed process
             return TestOutcome(
                 test_id=entry.test_id,
@@ -207,4 +207,4 @@ def test_a_run_cut_off_mid_corpus_records_nothing(
         cli.main([*argv, "--workspace", str(tmp_path)], runner=_Killed())
     reg = regression_dir(tmp_path, "demo")
     assert not reg.exists() or not list(reg.iterdir())
-    assert (len(ran), notified) == (2, [])
+    assert (ran, notified) == (["a", "a", "b"], [])  # "a" is tried twice

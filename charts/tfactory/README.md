@@ -227,7 +227,7 @@ then the last block's copy back and restart again.
   `DeadlineExceeded` and its pod, with the log, is removed. The project whose
   run was cut off records no result and requests no revert; projects already
   finished keep theirs, and projects listed after it do not run. That repeats on
-  every run that hits the limit, so raise the value then. The lane Jobs it
+  every run that hits the limit, so raise the value then (`null`: no limit). The lane Jobs it
   started end on their own timeout. A cut-off run can leave a `_nixrun-*` folder
   (a copy of the checkout) at the root of the workspaces volume, and the lane's
   workspace archives (keys under `tfactory/_/tfsbx-`) in the object store; delete

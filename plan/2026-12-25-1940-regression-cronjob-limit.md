@@ -112,7 +112,7 @@ None yet.
 - 1 red: `pytest tests/helm/test_regression_cronjob_limits.py tests/test_regression_orchestrator.py` with dev's chart → 6 failed, 6 passed (the cut-off test is a guard and passes there)
 - 1: `pytest tests/helm tests/test_regression*.py` → 228 passed, 2 skipped
 - 1: `helm lint charts/tfactory` → 0 failed
-- 1: `helm template rel charts/tfactory` before and after → only generated secrets differ
+- 1: `helm template rel charts/tfactory` before and after → no difference
 - 2: c441c1be
 - O1: `pytest tests/helm/test_regression_cronjob_limits.py` → passed
 - O2: `pytest tests/helm/test_regression_cronjob_limits.py` → passed
@@ -124,3 +124,7 @@ None yet.
 - agy-plan r1 F1 the test for a cut-off run does not cover the revert request => fixed (plan/2026-12-25-1940-regression-cronjob-limit.md, step 1)
 - agy-plan r1 F2 dependencies leaves out #1936 => rejected: that field lists package changes; #1936 is merged
 - agy-plan r1 F3 a kill between the coverage trend and the stored run leaves one trend point => rejected: moments long, and no result, baseline or revert depends on it
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the cut-off test stops on the second try of the first test, not mid corpus => fixed (tests/test_regression_orchestrator.py)
+- agy-diff r1 F2 the null test also passes without the change => rejected: it guards the default together with the test of the default limit
+- agy-diff r1 F3 the chart README does not say that null removes the limit => fixed (charts/tfactory/README.md)
