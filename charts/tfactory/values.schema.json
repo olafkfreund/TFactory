@@ -15,6 +15,12 @@
       }
     },
     "replicaCount": {"type": "integer", "minimum": 1, "maximum": 5},
+    "regressionSchedule": {
+      "type": "object",
+      "properties": {
+        "activeDeadlineSeconds": {"type": ["integer", "null"], "minimum": 1}
+      }
+    },
     "resources": {"type": "object"},
     "podSecurityContext": {"type": "object"},
     "containerSecurityContext": {"type": "object"},

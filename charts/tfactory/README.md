@@ -219,8 +219,19 @@ then the last block's copy back and restart again.
   to run on the portal pod's node, because that is where the volume is attached.
   It stays `Pending` while no portal pod is scheduled or that node has no room
   for `regressionSchedule.resources`, and no later run starts until that Job
-  finishes or is deleted. `ReadWriteOncePod` cannot be shared, so the render
-  fails.
+  ends. `ReadWriteOncePod` cannot be shared, so the render fails.
+- Kubernetes ends a regression Job after
+  `regressionSchedule.activeDeadlineSeconds` (default 82800, 23 hours), time
+  spent `Pending` included, and the next scheduled run can then start. All
+  listed projects share the limit. The Job is then marked failed with reason
+  `DeadlineExceeded` and its pod, with the log, is removed. The project whose
+  run was cut off records no result and requests no revert; projects already
+  finished keep theirs, and projects listed after it do not run. That repeats on
+  every run that hits the limit, so raise the value then. The lane Jobs it
+  started end on their own timeout. A cut-off run can leave a `_nixrun-*` folder
+  (a copy of the checkout) at the root of the workspaces volume, and the lane's
+  workspace archives (keys under `tfactory/_/tfsbx-`) in the object store; delete
+  them while no run or verify is going.
 - Taints on that node must be covered by the `tolerations` value: tolerations a
   RuntimeClass adds to the portal pod do not reach the CronJob pod.
 - A portal upgrade during a run may wait for the volume until the run ends.
@@ -229,6 +240,8 @@ then the last block's copy back and restart again.
   for an unfinished `<fullname>-regression-*` Job (for release `tfactory`,
   `tfactory-regression-*`) whose pod cannot attach the volume, and delete it: it
   keeps its Job active, and no new run starts.
+- A Job created before the upgrade to a chart with the time limit has none:
+  delete any unfinished `<fullname>-regression-*` Job once.
 
 ## Requirements
 

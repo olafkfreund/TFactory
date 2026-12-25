@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _BACKEND = Path(__file__).parent.parent / "apps" / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
@@ -17,6 +19,7 @@ from agents.regression import (  # noqa: E402
     RegressionRequest,
     TestOutcome,
     TestStatus,
+    cli,  # noqa: E402
     load_latest,
     regression_dir,
     run_regression,
@@ -176,3 +179,32 @@ def test_no_corpus_is_clean_empty_run(tmp_path):
     assert run.totals["total"] == 0
     assert not diff.has_regressions
     assert (reg / "r1-report.md").is_file()
+
+
+def test_a_run_cut_off_mid_corpus_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Job deadline kills the process (#1940): no result, no revert request."""
+    ran: list[str] = []
+    notified: list[object] = []
+
+    class _Killed:
+        def run(self, entry: CorpusEntry) -> TestOutcome:
+            ran.append(entry.test_id)
+            if len(ran) > 1:
+                raise KeyboardInterrupt  # not an Exception, like a killed process
+            return TestOutcome(
+                test_id=entry.test_id,
+                lane=entry.lane,
+                framework=entry.framework,
+                status=TestStatus.FAILED,
+            )
+
+    monkeypatch.setattr(cli, "notify_aifactory", lambda *a, **_k: notified.append(a))
+    _catalog(tmp_path, "a", "b")
+    argv = ["run", "--project", "demo", "--repo-root", str(tmp_path)]
+    with pytest.raises(KeyboardInterrupt):
+        cli.main([*argv, "--workspace", str(tmp_path)], runner=_Killed())
+    reg = regression_dir(tmp_path, "demo")
+    assert not reg.exists() or not list(reg.iterdir())
+    assert (len(ran), notified) == (2, [])
