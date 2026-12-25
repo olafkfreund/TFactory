@@ -60,8 +60,9 @@ marker's reason, which is the one the event uses, as `restored_ceiling`.
 
 - The send is untouched: `completion_id` is still popped, so nothing is owed.
 - Every restore first drops an earlier `restored_ceiling`.
-- `restored_ceiling` counts only while there is no `completion_id`. A later
-  result mints one, so the key cannot speak for it.
+- `restored_ceiling` counts only while there is no `completion_id` and the status
+  is a final one, as for `recorded_ceiling`. A later result mints an id, so the
+  key cannot speak for it.
 - Only the exact ceiling sentence is taken.
 
 Rejected: keeping `completion_id` and marking it sent. It changes the announce
@@ -114,7 +115,8 @@ No model changes (both routes return a plain dict), so
    - `tests/test_tfactory_routes_tasks.py`, before
      `test_list_and_get_task_filter_by_visible_projects`: add
      `test_list_and_get_task_say_why_a_run_stopped` (cases: all rejected, no
-     verdicts, recorded ceiling, restored ceiling, both keys for another
+     verdicts, recorded ceiling, restored ceiling with rejected and with passed
+     verdicts, both keys for another
      result's id) and `test_a_successful_run_has_no_halt_reason`. See the first
      fail with `KeyError: 'halt_reason'`. A ceiling reason must be exactly
      `token_ceiling: run used N tokens, ceiling M`.
@@ -177,3 +179,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 restored_ceiling lacks the FINAL_STATUSES guard of its sibling => fixed (apps/backend/agents/verify_workspace.py)
+- agy-plan r1 F2 the ceiling cases do not cover a passed base status => fixed (tests/test_tfactory_routes_tasks.py)
+- agy-plan r1 F3 no automated check that no extra file is read => rejected: the function takes only the already loaded status, as the review says itself
