@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1928
 spec: spec/2026-12-25-1928-unique-temp-names.md
 tiers:
