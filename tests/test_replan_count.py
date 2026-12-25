@@ -232,3 +232,35 @@ async def test_doubled_stored_counts_do_not_raise_the_cap_past_42(
 def test_replan_prompt_leaves_the_count_to_the_code():
     prompt = Path(planner.__file__).parents[1] / "prompts" / "planner_replan.md"
     assert "Do not change any `replan_count`" in prompt.read_text()
+
+
+def test_new_subtasks_never_push_out_an_older_one() -> None:
+    """The model put two into phase 1 of a full plan and gave one a false count."""
+    before = _plan(
+        [_sub(f"s{i}") for i in range(20)],
+        [_sub(f"t{i}", replan_count=1) for i in range(10)],
+    )
+    after = ImplementationPlan.from_dict(before.to_dict())
+    extra = _plan([_sub("x", replan_count=-5, status="completed"), _sub("y")])
+    after.phases[0].subtasks += extra.phases[0].subtasks
+
+    planner._restore_existing_subtasks(before, after)
+    planner._truncate_subtasks(after, 31)
+
+    kept = [s for p in after.phases for s in p.subtasks]
+    assert [s.id for s in kept[:30]] == [f"s{i}" for i in range(20)] + [
+        f"t{i}" for i in range(10)
+    ]
+    assert [s.id for s in kept[30:]] == ["x"]
+    assert (kept[30].replan_count, kept[30].status) == (0, SubtaskStatus.PENDING)
+
+
+@pytest.mark.parametrize(("status", "lost"), [("pending", 0), ("stuck", 1)])
+def test_a_stuck_replacement_does_not_hide_the_lost_test(
+    status: str, lost: int
+) -> None:
+    gone = "FAILED: rejected, not generated again: r"
+    plan = _plan(
+        [_sub("a", status="failed", actual_output=gone)], [_sub("a-r1", status=status)]
+    )
+    assert len(gen_functional._lost_subtask_warnings(plan)) == lost

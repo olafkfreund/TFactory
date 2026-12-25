@@ -734,19 +734,23 @@ def _restore_existing_subtasks(plan_before, plan_after) -> None:
     """Keep the pre-session subtasks; take only the new ones from the model.
 
     The model rewrites the whole plan and can drop an earlier rejection's count
-    or status, which would generate a retired subtask again (#1910).
+    or status, which would generate a retired subtask again (#1910). New ones go
+    last, so the cap never cuts an older one, and start uncounted and pending.
     """
+    from test_plan import SubtaskStatus  # noqa: PLC0415 - keeps the module light
+
     seen = {s.id for p in plan_before.phases for s in p.subtasks}
-    old = {p.phase: p for p in plan_before.phases}
-    new_phases = []
-    for phase in plan_after.phases:
-        new = [s for s in phase.subtasks if s.id not in seen]
-        if phase.phase in old:
-            old[phase.phase].subtasks += new
-        else:
-            phase.subtasks = new
-            new_phases.append(phase)
-    plan_after.phases = plan_before.phases + new_phases
+    old = _existing_phase_ids(plan_before)
+    new = [s for p in plan_after.phases for s in p.subtasks if s.id not in seen]
+    for subtask in new:
+        subtask.replan_count = 0
+        subtask.status = SubtaskStatus.PENDING
+    added = [p for p in plan_after.phases if p.phase not in old]
+    for phase in added:
+        phase.subtasks = []
+    plan_after.phases = plan_before.phases + added
+    if plan_after.phases:
+        plan_after.phases[-1].subtasks += new
 
 
 def _session_error_text(error_info: object, when: str) -> str:

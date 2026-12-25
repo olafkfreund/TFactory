@@ -769,10 +769,13 @@ def _lost_subtask_warnings(plan: "ImplementationPlan") -> list[str]:
         f"subtask {st.id} produced no test: {st.actual_output or 'no reason recorded'}"
         for i, st in enumerate(subtasks)
         if st.status == SubtaskStatus.FAILED
-        # Retired by a replan: its replacement answers for it (#1910).
+        # Retired by a replan: its replacement answers for it, unless stuck (#1910).
         and not (
             (st.actual_output or "").startswith("FAILED: rejected, not generated again")
-            and bases[i] in bases[i + 1 :]
+            and any(
+                base == bases[i] and later.status != SubtaskStatus.STUCK
+                for base, later in zip(bases[i + 1 :], subtasks[i + 1 :], strict=True)
+            )
         )
     ]
 

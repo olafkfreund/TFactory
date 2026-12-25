@@ -221,18 +221,23 @@ replacements, also ones with committed tests.
   lost, so the extra condition and the changed warning text are not needed. Only
   `_lost_subtask_warnings` changes, and `tests/test_lost_subtasks.py` (two cases)
   and `tests/test_source_suite.py` (the expected line) with it.
+- After the diff review: new subtasks from the model always go last, start pending and
+  uncounted, whichever phase the model put them in. Before, one placed in an older phase
+  could push an older subtask past the cap and lower the replan count.
+- After the diff review: a rejected test is still named as lost when its replacement
+  got stuck.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_lost_subtasks.py tests/test_replan_count.py tests/test_source_suite.py` on dev → 12 failed, 41 passed
-- 1: `pytest tests/test_lost_subtasks.py tests/test_replan_count.py tests/test_source_suite.py` → 53 passed
-- 1: `pytest` on every test file that names the planner or the generator → 2892 passed, 1 skipped
+- 1: `pytest tests/test_lost_subtasks.py tests/test_replan_count.py tests/test_source_suite.py` → 56 passed
+- 1: `pytest` on every test file that names the planner or the generator → 2895 passed, 1 skipped
 - 2: apps/backend/prompts/planner_replan.md
-- O1: `pytest tests/test_replan_count.py` → passed within the 53
-- O2: `pytest tests/test_replan_count.py` → passed within the 53
-- O3: `pytest tests/test_replan_count.py` → passed within the 53
-- O4: `pytest tests/test_replan_count.py` → passed within the 53
-- O5: `pytest tests/test_replan_count.py` → passed within the 53
+- O1: `pytest tests/test_replan_count.py` → passed within the 56
+- O2: `pytest tests/test_replan_count.py` → passed within the 56
+- O3: `pytest tests/test_replan_count.py` → passed within the 56
+- O4: `pytest tests/test_replan_count.py` → passed within the 56
+- O5: `pytest tests/test_replan_count.py` → passed within the 56
 
 ## Review triage
 
@@ -241,3 +246,7 @@ replacements, also ones with committed tests.
 - agy-plan r1 F2 done-when table omits the 7th test and restart case; cap test may only bound from above => fixed (plan/2026-12-25-1910-replan-count-once.md: all tests mapped, restart case is test_one_rejection_counts_once; the cap test asserts == 42)
 - agy-plan r1 F3 smoke guide step 5 expectation wrong for the replacement subtask => fixed (guides/planner-manual-smoke.md: count 1, failed, last_replan_stuck false; plan step 2 says the same)
 - agy-plan r1 F4 plan does not state the default of replaced or the None check => fixed (plan/2026-12-25-1910-replan-count-once.md step 1; the code has replaced: bool = True and 'is None')
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 [blocker] new subtasks in an older phase push older ones past the cap, which loses tests and lowers the replan count => fixed (apps/backend/agents/planner.py; tests/test_replan_count.py::test_new_subtasks_never_push_out_an_older_one)
+- agy-diff r1 F2 a stuck or already completed replacement hides the lost test => fixed (apps/backend/agents/gen_functional.py; tests/test_replan_count.py::test_a_stuck_replacement_does_not_hide_the_lost_test)
+- agy-diff r1 F3 some new cases pass without the change => rejected: they guard the merge with #1911; 12 other cases fail without the change
