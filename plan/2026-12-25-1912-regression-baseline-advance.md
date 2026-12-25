@@ -188,3 +188,6 @@ stays at the run it last pointed to.
 - agy-plan r1 F2 run id ordering assumes now_run_id-style ids => fixed (apps/backend/agents/regression/orchestrator.py comment and the plan Design; the CLI, trigger and HTTP route all take ids from cli.now_run_id, so ran_at is not compared)
 - agy-plan r1 F3 store.py wording mismatches; a partial run overwrites an unreadable baseline.json => fixed (apps/backend/agents/regression/store.py save_run now tests that the pointer file does not exist; tests/test_regression_baseline_advance.py::test_partial_run_does_not_replace_a_damaged_pointer; docs/regression-suite.md; plan Step 1 and Design)
 - agy-plan r1 F4 SKIPPED rule not stated in Design => fixed (plan/2026-12-25-1912-regression-baseline-advance.md Design; docs/regression-suite.md now names skipped and quarantined; no code change, it matches diff.py)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the dropped-test case passes without the change => fixed (tests/test_regression_baseline_advance.py)
+- agy-diff r1 F2 the failed-write case never proved that the write was tried => fixed (tests/test_regression_baseline_advance.py)
