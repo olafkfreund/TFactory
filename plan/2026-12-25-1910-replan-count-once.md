@@ -224,6 +224,16 @@ replacements, also ones with committed tests.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_lost_subtasks.py tests/test_replan_count.py tests/test_source_suite.py` on dev → 12 failed, 41 passed
+- 1: `pytest tests/test_lost_subtasks.py tests/test_replan_count.py tests/test_source_suite.py` → 53 passed
+- 1: `pytest` on every test file that names the planner or the generator → 2892 passed, 1 skipped
+- 2: apps/backend/prompts/planner_replan.md
+- O1: `pytest tests/test_replan_count.py` → passed within the 53
+- O2: `pytest tests/test_replan_count.py` → passed within the 53
+- O3: `pytest tests/test_replan_count.py` → passed within the 53
+- O4: `pytest tests/test_replan_count.py` → passed within the 53
+- O5: `pytest tests/test_replan_count.py` → passed within the 53
+
 ## Review triage
 
 - agy-plan r1: 4 findings
