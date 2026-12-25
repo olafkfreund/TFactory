@@ -57,8 +57,9 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
   pass then fail (`[0,1,1]` or `[0,0,1]`). A recovery (`[0,1,0]`) does not
   count: left-over data does not go away. Exit codes other than 0 and 1 (a killed
   run) do not count. Each failing run must show a pytest result (`N failed` or
-  `N errors`), so a cut-off run does not count. A failing run that shows a lost
+  `N error(s)`), so a cut-off run does not count. A failing run that shows a lost
   connection or a client timeout (`requests` or `httpx` names) does not count.
+  The measured stability must be `flaky`: a runner error after two runs does not count.
 - Add the reason in `_stamp_measured_signals`, tagged `system`, so the triage
   report and the hand-back show it under "Measured". The verdict does not change.
 - The wording states the measured fact, then possible causes: a test that is not
@@ -127,3 +128,10 @@ Revert the commits. No stored format changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 a setup error prints "1 error", not "errors" => fixed (tests/test_shared_state_reason.py)
+- agy-plan r1 F2 a runner error after two runs matches the codes => fixed (apps/backend/agents/evaluator.py)
+- agy-plan r1 F3 test that the verdict stays and the text also names a product fault => fixed (tests/test_shared_state_reason.py)
+- agy-plan r1 F4 the JUnit text should be limited to the api lane => fixed (frameworks/junit/descriptor.yaml)
+- agy-plan r1 F5 the prompt test comes before the prompt edit => rejected: both steps go in one commit, so no commit is left failing
