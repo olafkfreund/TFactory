@@ -100,7 +100,24 @@ Statuses already posted stay on GitHub.
 
 ## Deviations
 
+- Step 1: the checks before a status is posted are a function of their own
+  (`_pr_status_target`), and `_run_pr_status_side_effect` takes the findings
+  folder from `spec_dir`, because the lint ratchet limits arguments and return
+
 ## Evidence
+
+- 1 red: `pytest tests/test_triager_pr_status_ingest.py` on dev's code → 9 failed, 2 passed (no policy and GitLab: nothing is posted there today either)
+- 1: `pytest tests/test_triager_pr_status_ingest.py tests/test_triager_pr_status.py` → 20 passed
+- 1: `pytest` on the 80 test files that name the triager, ingest, handover, status or gate code → 2161 passed, 1 skipped
+- 1: a fetch into the shared tracking ref while another process holds its lock → test_ingests_of_one_project_do_not_fight_over_the_policy fails
+- 1: 2088864b
+- 2: guides/pr-gate.md
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_spec_ingest_posts_on_the_verified_commit
+- O2: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_handover_posts_on_the_handed_over_commit
+- O3: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_write_back_head_never_gets_success
+- O4: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_no_policy_on_the_default_branch_posts_nothing
+- O5: guides/pr-gate.md
 
 ## Review triage
 
@@ -109,4 +126,4 @@ Statuses already posted stay on GitHub.
 - agy-plan r1 F2 no test puts a conflicting policy on the branch under test => rejected: the test origin always puts a looser policy with the gate on, on the branch under test, in every ingest test
 - agy-plan r1 F3 empty file, None policy and a missing file against a git failure => fixed (tests/test_triager_pr_status_ingest.py)
 - agy-plan r1 F4 the written head guard needs a non-empty commit => fixed (plan/2026-12-25-1908-quality-gate-status.md)
-- agy-plan r1 F5 the handover path still reads the project root's working copy => rejected: existing behaviour, unchanged here and stated in the spec
+- agy-plan r1 F5 the handover path still reads the project root's working copy => rejected: existing behaviour, unchanged here (Rules in the plan and Risks in the spec name only spec ingest)

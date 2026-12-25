@@ -83,7 +83,6 @@ def test_skips_when_gate_disabled(tmp_path):
     spec = _spec_with(tmp_path, quality_gate={"enabled": False}, verdicts=[_accept()])
     out = _run_pr_status_side_effect(
         tmp_path,
-        spec / "findings",
         {"source_sha": "x", "origin": "github.com/a/b"},
         spec,
         tree_sha="x",
@@ -93,7 +92,7 @@ def test_skips_when_gate_disabled(tmp_path):
 
 def test_skips_when_no_sha_or_repo(tmp_path):
     spec = _spec_with(tmp_path, quality_gate={"enabled": True}, verdicts=[_accept()])
-    out = _run_pr_status_side_effect(tmp_path, spec / "findings", {}, spec, tree_sha="")
+    out = _run_pr_status_side_effect(tmp_path, {}, spec, tree_sha="")
     assert out["skipped"] and "no sha/repo" in out["reason"]
 
 
@@ -101,7 +100,6 @@ def test_skips_when_verdicts_missing(tmp_path):
     spec = _spec_with(tmp_path, quality_gate={"enabled": True}, verdicts=None)
     out = _run_pr_status_side_effect(
         tmp_path,
-        spec / "findings",
         {"source_sha": "abc", "origin": "github.com/a/b"},
         spec,
         tree_sha="abc",
@@ -117,7 +115,6 @@ def test_posts_dry_run_when_enabled(tmp_path, monkeypatch):
     spec = _spec_with(tmp_path, quality_gate={"enabled": True}, verdicts=[_accept()])
     out = _run_pr_status_side_effect(
         tmp_path,
-        spec / "findings",
         {"source_sha": "abc", "origin": "github.com/acme/w", "pr_number": 5},
         spec,
         tree_sha="abc",
@@ -144,7 +141,6 @@ def test_failing_gate_reports_failure_state(tmp_path):
     spec = _spec_with(tmp_path, quality_gate={"enabled": True}, verdicts=[bad])
     out = _run_pr_status_side_effect(
         tmp_path,
-        spec / "findings",
         {"source_sha": "abc", "origin": "github.com/a/b"},
         spec,
         tree_sha="abc",

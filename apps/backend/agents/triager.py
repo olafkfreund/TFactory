@@ -1809,9 +1809,30 @@ def _load_quality_gate_policy(spec_dir: Path):
     return GatePolicy.from_mapping(block)
 
 
+def _pr_status_target(
+    source_meta: dict[str, Any], tree_sha: str
+) -> tuple[str, str, str]:
+    """``(sha, repo_slug, "")``, or ``("", "", why)`` when no status may be posted."""
+    provider = source_meta.get("provider") or "github"
+    sha = source_meta.get("source_sha") or ""
+    # Only the checkout's origin: ``repo_slug`` and ``repo`` are only named.
+    repo_slug = source_identity.event_repo(source_meta) or ""
+    named = project_of(source_meta.get("repo_slug") or source_meta.get("repo"))
+    reason = ""
+    if not is_github(provider):
+        reason = f"provider {provider!r} is not GitHub"
+    elif not sha or not repo_slug:
+        reason = "no sha/repo in source.json"
+    elif named and named.casefold() != repo_slug.casefold():
+        reason = f"repo {named!r} is not the checked-out repository"
+    elif tree_sha != sha:
+        # A rerun after a write-back tests a later tree than ``source_sha``.
+        reason = "the checkout was not at source_sha"
+    return ("", "", reason) if reason else (sha, repo_slug, "")
+
+
 def _run_pr_status_side_effect(
     project_dir,
-    findings_dir,
     source_meta,
     spec_dir,
     *,
@@ -1835,26 +1856,11 @@ def _run_pr_status_side_effect(
     if not policy.enabled:
         return {"skipped": True, "reason": "quality_gate not enabled"}
 
-    provider = source_meta.get("provider") or "github"
-    if not is_github(provider):
-        return {"skipped": True, "reason": f"provider {provider!r} is not GitHub"}
+    sha, repo_slug, reason = _pr_status_target(source_meta, tree_sha)
+    if reason:
+        return {"skipped": True, "reason": reason}
 
-    sha = source_meta.get("source_sha")
-    # Only the checkout's origin: ``repo_slug`` and ``repo`` are the caller's word.
-    repo_slug = source_identity.event_repo(source_meta)
-    if not sha or not repo_slug:
-        return {"skipped": True, "reason": "no sha/repo in source.json"}
-    named = project_of(source_meta.get("repo_slug") or source_meta.get("repo"))
-    if named and named.casefold() != repo_slug.casefold():
-        return {
-            "skipped": True,
-            "reason": f"repo {named!r} is not the checked-out repository",
-        }
-    # A rerun after a write-back tests a later tree than ``source_sha``.
-    if tree_sha != sha:
-        return {"skipped": True, "reason": "the checkout was not at source_sha"}
-
-    verdicts_path = findings_dir / "verdicts.json"
+    verdicts_path = spec_dir / "findings" / "verdicts.json"
     try:
         gate = evaluate_gate(verdicts_path, policy)
     except ValueError as exc:
@@ -2130,7 +2136,6 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         try:
             pr_status_summary = _run_pr_status_side_effect(
                 project_dir,
-                findings_dir,
                 source_meta,
                 spec_dir,
                 tree_sha=tree_sha,
