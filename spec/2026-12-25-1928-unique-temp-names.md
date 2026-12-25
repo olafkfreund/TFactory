@@ -14,12 +14,14 @@ writers use it. Two gaps in the helper are closed first:
 
 - **Mode.** `mkstemp` creates `0600`. The six writers create `0666` less the
   umask today. A keyword `perms`, default `0o600`, is passed to `os.open` with
-  `O_CREAT | O_EXCL`; the six pass `0o666`. The kernel applies the umask. The
+  `O_CREAT | O_EXCL` in the opener of `open()`; the six pass `0o666`. The kernel applies the umask. The
   name is `.<target>.tmp.<16 hex>`. Existing callers keep `0600`.
 - **Failed rename.** `os.replace` sits in the `else` branch, so a failed rename
   leaves the temporary file. It moves inside the `try`.
 - **Interrupt.** Cleanup catches `BaseException`, not `Exception`, so Ctrl-C and
-  `SystemExit` also remove the temporary file. The error is raised again.
+  `SystemExit` also remove the temporary file. The one handler also covers
+  opening the file; `open()` closes the descriptor itself if it fails, so the
+  helper never closes it by hand. The error is raised again.
 
 Content is unchanged: the same `json.dumps` arguments, and no fsync before or
 after. The explicit UTF-8 encoding changes no bytes: five writers emit ASCII
@@ -47,5 +49,6 @@ after. The explicit UTF-8 encoding changes no bytes: five writers emit ASCII
 
 - O1: two threads held at the rename, both must succeed.
 - O2: the rename fails; the old file stays and no temporary file is left. The
-  same when the `with` body raises `OSError` or `KeyboardInterrupt`.
+  same when the `with` body raises `OSError` or `KeyboardInterrupt`, and when
+  opening fails (an unknown `encoding`, `LookupError`).
 - O3: with umask `022` the file is `0644`; the helper's default stays `0600`.

@@ -56,17 +56,22 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
 
 1. Code and tests → verify by `pytest tests/test_atomic_temp_names.py tests/test_tests_catalog.py`
    - `core/file_utils.py` `atomic_write`: add `perms: int = 0o600`; replace
-     `mkstemp` with `os.open(filepath.parent / f".{filepath.name}.tmp.{secrets.token_hex(8)}", O_WRONLY | O_CREAT | O_EXCL | O_BINARY-if-present, perms)`;
-     move `os.replace` inside the `try` so a failed rename also unlinks, and catch `BaseException` there so Ctrl-C and `SystemExit` unlink too; drop
-     the `else` and the `tempfile` import; update the docstring.
+     `mkstemp` and `os.fdopen` with `open(tmp, mode, encoding=..., opener=...)`,
+     where `tmp` is `filepath.parent / f".{filepath.name}.tmp.{secrets.token_hex(8)}"`
+     and the opener is `os.open(path, O_WRONLY | O_CREAT | O_EXCL | O_BINARY-if-present, perms)`.
+     One `try` holds the `open`, the body and `os.replace`; it catches
+     `BaseException` (Ctrl-C, `SystemExit`), unlinks (a missing file is
+     ignored) and raises again. Never close the descriptor by hand: `open()`
+     does it when it fails. Drop the `tempfile` import; update the docstring.
    - `agents/regression/_io.py` `write_json`,
      `agents/flaky_history.py` `_write_store`,
      `agents/regression/coverage_trend.py` `_write`,
      `emit/docs/targets/repo.py` `publish` (registry only),
      `agents/evaluator.py` `_maybe_stamp_red_proof`,
      `tests_catalog/io.py` `save_catalog`: write inside
-     `with atomic_write(path, perms=0o666) as f:`. Drop their `mkdir` and
-     rename lines. In `tests_catalog/io.py` also drop `_CATALOG_TMP`,
+     `with atomic_write(path, perms=0o666) as f:`. Drop their rename lines
+     and the `mkdir` of the target's folder (`atomic_write` makes it). Keep
+     `self._root.mkdir` in `publish`: the plan page is written there first. In `tests_catalog/io.py` also drop `_CATALOG_TMP`,
      `_catalog_tmp_path` and `import os`.
    - `tests/test_atomic_temp_names.py`: new. The draft is
      `/tmp/claude-1000/s/816111508701/scratchpad/wave4/tf1928-tests/test_atomic_temp_names.py`
@@ -74,7 +79,9 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
      at `os.replace` both succeed; a failing `os.replace` keeps the old file and
      leaves no temporary file; with umask `022` the file is `0644`. For
      `atomic_write` itself: `OSError` and `KeyboardInterrupt` in the body keep
-     the old file; the default mode is `0600`. Red-proof stubs are patched
+     the old file; an unknown `encoding` raises `LookupError` and leaves no
+     temporary file; with umask `022` the default mode is `0600`. `publish` into a
+     missing folder writes the page. Red-proof stubs are patched
      before the threads start.
    - `tests/test_tests_catalog.py`
      `test_save_catalog_no_tmp_file_left_on_disk`: assert the folder holds only
@@ -97,13 +104,14 @@ None. It ships with the next release.
 
 ## Tests
 
-`pytest tests/test_atomic_temp_names.py tests/test_tests_catalog.py` → 72
-passed with the fix. The new file alone on the old code: 13 failed, 8 passed
-(the six two-writer cases, the six failed-rename cases and the
-`KeyboardInterrupt` case fail; the mode cases and the `OSError` body case pass,
-as intended).
+`pytest tests/test_atomic_temp_names.py tests/test_tests_catalog.py` → 74
+passed with the fix. The new file alone on the old code: 14 failed, 9 passed
+(the six two-writer cases, the six failed-rename cases, the
+`KeyboardInterrupt` body case and the failed-open case fail, the last with
+`Bad file descriptor` masking the `LookupError`; the mode cases, the `OSError` body case and
+the missing-folder case pass, as intended: they guard against regressions).
 
-Related tests, on the trial copy. In `tests/`: 146 files, 3369 passed, 3
+Related tests, on the trial copy. In `tests/`: 146 files, 3371 passed, 3
 failed, 2 skipped. In `apps/web-server/`, run from that folder: 9 files, 197
 passed. The files are chosen by:
 
@@ -136,3 +144,8 @@ Revert the commit. No data or schema changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 plan drops the repo.py publish mkdir that the page write needs => fixed (plan/2026-12-25-1928-unique-temp-names.md step 1 keeps self._root.mkdir; the patch code keeps it; guard test_publish_creates_a_missing_root in tests/test_atomic_temp_names.py)
+- agy-plan r1 F2 interrupt during os.fdopen leaks the temporary file => fixed (apps/backend/core/file_utils.py now uses open() with an opener inside one try that catches BaseException; open() closes its own descriptor; tests/test_atomic_temp_names.py test_failed_open_leaves_no_temp; spec and plan updated)
+- agy-plan r1 F3 default-mode test does not pin the umask => fixed (tests/test_atomic_temp_names.py test_atomic_write_stays_private_by_default sets umask 022)
