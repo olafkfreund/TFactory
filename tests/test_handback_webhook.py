@@ -143,6 +143,53 @@ async def test_passed_when_no_failures(tmp_path):
     assert res["action"] == "passed"
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        {"last_failure_signature": ["t_ok"]},
+        # The re-run renamed the test; round 1 knows its file.
+        {"round1_ledger": {"failing": ["t_old"], "failing_files": ["OrderTest.java"]}},
+    ],
+)
+async def test_failed_test_that_did_not_run_is_not_passed(tmp_path, before):
+    """#1929: a reject that turns into a `not run` flag does not close the loop."""
+    sd = _seed(tmp_path, failures=(), source_extra={"correction_cycle": 1, **before})
+    row = {
+        "test_id": "t_ok",
+        "test_file": "/w/tests/OrderTest.java",
+        "verdict": "flag",
+        "reasons": ["not run: no Java sandbox"],
+        "reasons_source": ["system"],
+    }
+    (sd / "findings" / "verdicts.json").write_text(json.dumps({"verdicts": [row]}))
+    with pytest.raises(HTTPException) as exc:
+        await _call()
+    assert exc.value.status_code == 409
+    assert "t_ok" in exc.value.detail["reason"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "row"),
+    [
+        # Never failed: an acceptance criterion or the security lane do not block.
+        ({}, {"acceptance_criterion": "AC1", "lane": "security"}),
+        # The judge's own text is not a measured "not run".
+        ({"last_failure_signature": ["t_ok"]}, {"reasons_source": ["model"]}),
+    ],
+)
+async def test_not_run_that_blocks_nothing_still_passes(tmp_path, extra, row):
+    sd = _seed(tmp_path, failures=(), source_extra={"correction_cycle": 1, **extra})
+    row = {
+        "test_id": "t_ok",
+        "verdict": "flag",
+        "reasons": ["not run: no Java sandbox"],
+        "reasons_source": ["system"],
+        **row,
+    }
+    (sd / "findings" / "verdicts.json").write_text(json.dumps({"verdicts": [row]}))
+    assert (await _call())["action"] == "passed"
+
+
 async def test_already_running_does_not_double_fire(tmp_path):
     _seed(tmp_path, status="planning")  # a run is in flight
     res = await _call()
