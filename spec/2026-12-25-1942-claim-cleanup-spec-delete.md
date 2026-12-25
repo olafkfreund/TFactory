@@ -27,7 +27,9 @@ week-old claim.
 ### Delete
 
 `_delete_task_dir` (`apps/web-server/server/routes/tasks.py`) becomes async and,
-under the task lock and before `rmtree`, refuses with 409 when:
+under the task lock and before `rmtree`, refuses with 409 when (the agent
+service is always asked for `project_id:spec_id`, its own key, even when the
+request named a bare spec id):
 
 - the agent service of this process runs the task, or still waits for a slot to
   start it (`is_running`, new `is_queued`);
@@ -37,8 +39,9 @@ under the task lock and before `rmtree`, refuses with 409 when:
 - `status` is queued, planning, generating, executing, evaluating, triaging,
   reviewing, running or in_progress;
 - `status` is pending, planned, planned_empty, replan_needed or evaluated, and
-  `updated_at` is within the watchdog's stall deadline (15 minutes by default)
-  or cannot be read;
+  `updated_at` is within the watchdog's stall deadline (15 minutes by
+  default); when `updated_at` is missing or unparsable, as in the pfactory
+  pickup's `pending`, the mtime of `status.json` counts instead;
 - `review_status` is reviewing, with the same age rule;
 - it is `generated` with `verify_pending` (a verify is being started);
 - `planner_running` is true;
@@ -64,9 +67,20 @@ when there is no workspace copy, after the same link and refusal checks. One hel
 copies; only the workspace root or the project path itself may be a link.
 
 The week on a pending result is a way out: with Job verify off, or the job row
-gone, nothing ever decides the restore.
+gone, nothing ever decides the restore. It does not override the Job probe,
+which has no age limit: while a spec names a `k8s-job` and the cluster cannot
+be asked, delete stays refused. The message says so: restore the access, or
+remove `worker_ref.json` from the task folder once no Job runs. Likewise an
+unreadable `status.json` is refused until someone repairs or removes it.
+
+`queued`, `executing`, `running` and `in_progress` have no age limit either. No
+code found writes them to `status.json` (they appear in the job store and in
+plan and metadata files), so they cannot strand a spec today.
 
 ### Portal
+
+The list stays mounted behind the task page, so a delete remounts it. A refusal
+is shown in the page header, because the confirm dialog closes at once.
 
 The task page gets a Delete button with a confirm dialog (the house
 `AlertDialog`). It calls `DELETE /api/tasks/{project_id}:{spec_id}`, shows the
@@ -96,6 +110,14 @@ server's reason on a refusal, and returns to the list on success.
   protected. None is queued that way today.
 - A spec just handed over with auto-fire off cannot be deleted for 15 minutes.
 - The cockpit's Remove action now gets 409 for a live spec.
+- A server restart during evaluating or triaging (or a `reviewing` status) can
+  leave the status there with nothing running. Boot recovery clears only
+  planning, generating and `generated` with `verify_pending`; the watchdog that
+  marks the others stalled (`APP_LIVENESS_SWEEP_ENABLED`) is off by default.
+  Delete keeps refusing, because age alone does not show that nothing runs, and
+  the stop and rerun routes refuse these states too. The message says what to
+  do: once nothing runs, set status to failed in `status.json` on the server.
+  With the watchdog on, it marks them stalled, which can be deleted.
 
 ## Verification
 
