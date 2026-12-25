@@ -21,9 +21,11 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
 - D3. Both templates read `((.Values.persistence).data) | default dict`, so
   `helm upgrade --reuse-values` with no `persistence` key still renders.
 - D4. Rendering fails when enabled, `accessMode` is not `ReadWriteMany` and the
-  server can have more than one pod: `autoscaling.maxReplicas > 1` with
-  autoscaling, else `replicaCount > 1` without rmux (rmux pins 1). With
-  `existingClaim`, `accessMode` states what that claim supports.
+  server can have more than one pod. The count is the Deployment's replicas
+  (1 with rmux, else `replicaCount`) and, with autoscaling, the larger of that
+  and `autoscaling.maxReplicas`: the Deployment starts at its own replicas even
+  under an HPA. With `existingClaim`, `accessMode` states what that claim
+  supports, and the same rule applies.
 - D5. No strategy change. The Deployment already uses `maxSurge: 0`, so at one
   replica the old pod is stopped before the new one needs the volume.
 - D6. When enabled, the pod `securityContext` gets `fsGroupChangePolicy:
@@ -33,9 +35,19 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
   (`core/mcp_credentials.py:72`, `cli/mcp_commands.py:64`). The default render
   is unchanged. `fsGroup: 65532` is already set; the root filesystem stays
   read-only.
-- D7. The operator copies the folder out and back with `kubectl exec` and `tar`,
-  with `umask 077`, a `tar -tf` check before the upgrade, and no `.` entry in the
-  archive (GNU tar fails on it when the root belongs to another user). The
+- D7. The operator copies the folder out and back with `kubectl exec` and the
+  image's BusyBox tools, with a local `umask 077`, a `tar -tf` check before the
+  upgrade, and no `.` entry in the archive (the volume root belongs to another
+  user). Copy-out, in the folder: `find . -mindepth 1 -maxdepth 1 -exec tar -cf -
+  {} +`, which keeps dotfiles and takes any name. Copy-in: `umask 0 && tar -C
+  <folder> -xf -`, because BusyBox tar applies the umask to the modes it
+  restores. A folder the new pod has already made keeps its own mode. The
+  upgrade is in a second README code block, so a pasted block stops at the copy
+  out. BusyBox tar cannot fill a read-only folder it has just made: the copy
+  back fails, the archive is kept, and `chmod u+w` plus a second copy back
+  finishes it. Until the
+  copy back and restart, the new pod runs on an empty volume with a new token
+  and JWT secret; the README says so. The
   setting goes in the values file: an upgrade without it deletes the claim. The
   chart adds no migration job.
 
@@ -69,12 +81,16 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
   upgrade. README says to use the values file.
 - A node change during a rollout can show a short Multi-Attach error until the
   old pod has detached.
-- The restore commands were not run against a cluster.
+- The restore commands were not run against a cluster or the image. They are
+  tested with a local BusyBox 1.37; the image has 1.38 or later.
 
 ## Verification
 
 - O1: render tests for the chart claim, `existingClaim` and the fsGroup policy.
 - O2: render test with defaults and `persistence=null`; diff of the default
   `helm template` output before and after.
-- O3: render tests for `replicaCount=2` and autoscaling, and RWX passing.
-- O4: review of `charts/tfactory/README.md`.
+- O3: render tests for `replicaCount=2` (also with `existingClaim`, and with
+  `autoscaling.maxReplicas=1`) and autoscaling, and RWX passing.
+- O4: review of `charts/tfactory/README.md`, and a test that runs its two
+  `kubectl exec` commands with BusyBox on a temporary folder.
+- `helm lint --strict charts/tfactory` passes.
