@@ -220,9 +220,10 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
     # A run stopped at the token ceiling (#1510) says so, whatever it judged.
     if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
         outcome, halt_reason = "failure", ceiling
-    if halt_reason is None:
-        return {"outcome": outcome}
-    return {"outcome": outcome, "halt_reason": halt_reason}
+    derived = {"outcome": outcome}
+    if halt_reason is not None:
+        derived["halt_reason"] = halt_reason
+    return derived
 
 
 def _summary_row(status_path: Path) -> dict[str, Any]:
