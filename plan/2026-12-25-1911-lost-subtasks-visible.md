@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1911
 tiers:
   1: "standard - local logic in gen_functional and the rerun reset, with a regression test"
