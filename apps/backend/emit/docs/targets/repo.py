@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from core.file_utils import atomic_write
+
 from ..bundle import DocBundle, TargetResult
 from . import registry as reg
 
@@ -43,9 +45,8 @@ class RepoDocsTarget:
             plans = reg.upsert(
                 existing, bundle.registry_entry, updated_at=self._updated_at
             )
-            tmp = reg_path.with_suffix(".json.tmp")
-            tmp.write_text(reg.dump_registry(plans))
-            tmp.replace(reg_path)
+            with atomic_write(reg_path, perms=0o666) as f:
+                f.write(reg.dump_registry(plans))
 
             # 3) regenerate the human index
             (self._root / reg.INDEX_FILE).write_text(reg.render_index(plans))
