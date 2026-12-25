@@ -124,9 +124,9 @@ Stop if either command printed an error: the upgrade destroys the only other
 copy. Only when both succeeded:
 
 ```bash
-helm upgrade <release> charts/tfactory -f <your values>
-kubectl rollout status deploy/<name>
-kubectl exec -i deploy/<name> -- sh -c 'umask 0 && tar -C /home/nonroot/.tfactory -xf -' < tfactory-data.tar &&
+helm upgrade <release> charts/tfactory -f <your values> &&
+  kubectl rollout status deploy/<name> &&
+  kubectl exec -i deploy/<name> -- sh -c 'umask 0 && tar -C /home/nonroot/.tfactory -xf -' < tfactory-data.tar &&
   kubectl rollout restart deploy/<name>
 ```
 

@@ -70,7 +70,10 @@ def test_a_change_policy_you_set_is_kept() -> None:
 
 
 def test_rmux_pins_one_pod_so_read_write_once_renders() -> None:
-    _render("persistence.data.enabled=true", "rmux.enabled=true", "replicaCount=2")
+    data, (claim,), _ = _render(
+        "persistence.data.enabled=true", "rmux.enabled=true", "replicaCount=2"
+    )
+    assert data["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
 
 
 def test_existing_claim_is_used_and_none_is_created() -> None:
