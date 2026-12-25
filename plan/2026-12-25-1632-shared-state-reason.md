@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1632
 tiers:
   1: "standard - a new branch in the verdict reasons with a regression test"
