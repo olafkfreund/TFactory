@@ -18,16 +18,21 @@ the Triager's own terminal status.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
 from agents import source_identity
+from agents.workspace_status import read_status
 from agents.workspace_status import truthy as _truthy
 
+from .loop import judged_this_run
 from .request import build_correction_request
 from .send import SendResult, send_correction
 
-__all__ = ["maybe_handback"]
+__all__ = ["handback_restored", "maybe_handback"]
+
+_log = logging.getLogger(__name__)
 
 
 # ``_truthy`` is the shared env-truthiness check (agents.workspace_status, #451),
@@ -85,3 +90,35 @@ def maybe_handback(spec_dir: Path | str, *, sender_fn=None) -> SendResult | None
         )
     except Exception:  # noqa: BLE001 — best-effort, must not break the pipeline
         return None
+
+
+def _has_links(spec: Path) -> bool:
+    """True when a directory the hand-back writes in holds a symlink."""
+    return any(
+        path.is_symlink()
+        for top in (spec / "findings", spec / "context")
+        for path in (top, *top.glob("*"))
+    )
+
+
+def handback_restored(spec_dir: Path | str, claim: Path) -> None:
+    """Send the hand-back for a verify Job's restored result (#1906).
+
+    The Job gets no send flag: AIFactory's address and token stay on the control
+    plane. An unfinished run may carry an earlier run's verdicts, so it is skipped.
+    The Job wrote the restored tree: a symlink in it would redirect the control
+    plane's writes, so nothing is written or sent. ``claim`` is created before the
+    send, so two control-plane processes send one result once.
+    """
+    spec = Path(spec_dir)
+    if not (_send_enabled() and judged_this_run(read_status(spec))):
+        return
+    if _has_links(spec):
+        _log.warning("[handback] not sent, the restored result has a symlink: %s", spec)
+        return
+    claim.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        claim.touch(exist_ok=False)
+    except FileExistsError:
+        return
+    maybe_handback(spec)

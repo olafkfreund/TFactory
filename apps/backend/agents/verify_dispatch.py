@@ -865,6 +865,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         "TFACTORY_TRIAGER_GIT_WRITE",
         "TFACTORY_TRIAGER_PR_COMMENT",
         "TFACTORY_PR_STATUS",
+        # #1906. Not TFACTORY_HANDBACK_SEND: the control plane sends, after restore.
+        "TFACTORY_HANDBACK_PREPARE",
     ):
         _sfx_val = os.environ.get(_sfx_var)
         if _sfx_val:
@@ -1532,6 +1534,7 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
 # of it for callers that hold a spec dir and nothing else.
 SPEC_WORKER_REF_FILE = "worker_ref.json"
 _PACKED_COMPLETIONS = ".packed-verify-completions"
+_HANDBACK_CLAIMS = ".handback-claims"
 
 
 def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
@@ -2032,6 +2035,8 @@ async def restore_packed_workspaces_once(
                 job_succeeded=record["lifecycle_state"] == "done" or reaped,
             )
             restored += bool(ok)
+            if ok:
+                await asyncio.to_thread(_hand_back, spec_dir, ref, data_root)
         except Exception:  # noqa: BLE001 - a bad spec must not stop the sweep
             _log.warning(
                 "[verify-dispatch] workspace restore skipped for %s",
@@ -2172,15 +2177,36 @@ def _deliver_packed_completion(
     return restored
 
 
+def _hand_back(spec_dir: Path, ref: dict[str, Any], data_root: str) -> None:
+    """Hand a just-restored result back to AIFactory, if sending is on (#1906).
+
+    shortcut: one POST at a time inside the tick (30 s timeout each); run it
+    apart if reaping lags. One empty claim file stays per dispatch.
+    """
+    try:
+        from agents.handback.trigger import (  # noqa: PLC0415 - heavy imports
+            handback_restored,
+        )
+
+        name = f"{ref['job_id']}/{ref.get('dispatch_id')}"
+        claim = Path(data_root) / _HANDBACK_CLAIMS / str(uuid5(NAMESPACE_URL, name))
+        handback_restored(spec_dir, claim)
+    except Exception:  # noqa: BLE001 - a hand-back must not stop the sweep
+        _log.warning(
+            "[verify-dispatch] hand-back skipped for %s", spec_dir, exc_info=True
+        )
+
+
 def _retry_packed_completions(data_root: Path) -> int:
     retry_root = data_root / _PACKED_COMPLETIONS
     restored = 0
     for path in retry_root.glob("workspaces/*/specs/*/*.json"):
         spec_dir = data_root / path.relative_to(retry_root).parent
         try:
-            restored += _deliver_packed_completion(
-                path, spec_dir, json.loads(path.read_text())
-            )
+            pending = json.loads(path.read_text())
+            if _deliver_packed_completion(path, spec_dir, pending):
+                restored += 1
+                _hand_back(spec_dir, pending["worker_ref"], str(data_root))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError):

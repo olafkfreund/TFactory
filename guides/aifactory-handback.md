@@ -149,6 +149,29 @@ The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.
 
+## With verify Jobs
+
+With `TFACTORY_VERIFY_EXEC=kubejob` and a packed workspace (object storage), the
+verify Job prepares the hand-back and the control plane sends it, once, after it
+restores the Job's result. A Job that writes the shared volume directly has no
+restore, so nothing is sent for it.
+
+`TFACTORY_HANDBACK_SEND=1` alone is not enough in a cluster. Set these on the
+TFactory pod:
+
+- `TFACTORY_AIFACTORY_API_URL`, before the task is ingested: the address is
+  recorded then, and the default is `localhost:3101`.
+- `APP_API_TOKEN`: AIFactory's token.
+- For the automatic re-test: `TFACTORY_SELF_API_URL` (default `localhost:3103`),
+  `APP_INBOUND_HANDBACK_ENABLED=true` and `APP_INBOUND_HANDBACK_SECRET`. Without
+  the callback nothing counts the cycles and nothing is re-tested.
+- `TFACTORY_HANDBACK_MAX_CYCLES`, to change the cap. The restore keeps the
+  control plane's cycle count, whatever the Job's copy says.
+
+Only `TFACTORY_HANDBACK_PREPARE` is passed to the Job. Nothing is sent when the
+restored `findings/` or `context/` holds a symlink. A control plane that stops
+between the restore and the send does not send; run the hand-back by hand.
+
 ## When AIFactory cannot take it yet
 
 A 409 because the task waits in AIFactory's build queue, or a 503, is not final.

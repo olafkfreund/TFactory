@@ -91,6 +91,10 @@ _NEVER_RESTORED = frozenset(
 )
 
 
+_SOURCE_JSON = Path("context") / "source.json"
+_LOOP_KEYS = ("correction_cycle", "last_failure_signature", "round1_ledger")
+
+
 def _open_store() -> tuple[Any, Any] | None:
     """``(ArtifactStore, StoreConfig)`` for the configured endpoint, or None.
 
@@ -402,6 +406,26 @@ def _ceiling_sentence(reason: object) -> str | None:
     return None
 
 
+def _keep_loop_state(src: Path, spec_dir: Path) -> None:
+    """Put the control plane's correction-loop keys into the unpacked copy.
+
+    Only the control plane writes them (``routes/handback.py``). A Job that could
+    lower the count would lift the cap on paid corrections (#1906). Before the
+    copy, and never through a link the Job packed.
+    """
+    path = src / _SOURCE_JSON
+    for place in (path.parent, path):
+        if place.is_symlink():
+            place.unlink()
+    if not path.exists():
+        return
+    ours, job = _read_json(spec_dir / _SOURCE_JSON), _read_json(path)
+    merged = {k: v for k, v in (job or ours).items() if k not in _LOOP_KEYS}
+    merged.update({k: ours[k] for k in _LOOP_KEYS if k in ours})
+    if merged != job:
+        write_json_atomic(path, merged)
+
+
 def restore_outcome(spec_dir: Path, job_id: str) -> bool | None:
     """The recorded restore outcome for THIS job, or None if not yet decided.
 
@@ -659,6 +683,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     return False
                 _refuse_archived_identity(src, spec_dir, status)
                 _leave_one_announcer(src, stage_completion)
+                _keep_loop_state(src, spec_dir)
                 # Built before the copy: an error here leaves the spec untouched.
                 stage = stage_completion(src, status) if stage_completion else None
                 copied = _copy_spec_tree(src, spec_dir, skip)
