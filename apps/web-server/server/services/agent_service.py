@@ -497,6 +497,7 @@ class AgentService:
     def __init__(self) -> None:
         self.settings = get_settings()
         self.running_tasks: dict[str, asyncio.subprocess.Process] = {}
+        self._awaiting_admission: set[str] = set()
         self._log_callbacks: dict[str, list[Callable]] = {}
         self._progress_callbacks: dict[str, list[Callable]] = {}
         self._task_log_writers: dict[str, tuple[TaskLogWriter, TaskLogWriter]] = {}
@@ -3719,6 +3720,10 @@ class AgentService:
         """Check if a task is currently running."""
         return task_id in self.running_tasks
 
+    def is_queued(self, task_id: str) -> bool:
+        """Whether this process still waits to start the task (no slot yet)."""
+        return task_id in self._awaiting_admission
+
     def get_running_tasks(self) -> list[str]:
         """Get list of running task IDs."""
         return list(self.running_tasks.keys())
@@ -3752,6 +3757,14 @@ class AgentService:
     _ADMISSION_POLL_SECONDS: float = 2.0
 
     async def _await_verify_admission(self, task_id: str) -> None:
+        """Wait for a slot; ``is_queued`` is true meanwhile (#1942)."""
+        self._awaiting_admission.add(task_id)
+        try:
+            await self._poll_verify_admission(task_id)
+        finally:
+            self._awaiting_admission.discard(task_id)
+
+    async def _poll_verify_admission(self, task_id: str) -> None:
         """Block until the durable store grants this verify an admission slot.
 
         Polls :func:`job_state_store.try_admit_verify` (atomic count→grant under
