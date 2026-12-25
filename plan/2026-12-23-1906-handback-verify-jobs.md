@@ -46,6 +46,7 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
 |---|---|---|
 | O1 a failing Job result is handed back when sending is on, with or without a webhook | `test_restored_verify_result_is_handed_back_once_by_the_control_plane`, `test_a_result_finished_by_the_completion_retry_is_handed_back` | pre-merge |
 | O2 nothing is sent by default | the first of those, `send=None` cases | pre-merge |
+| Nothing is sent for an unfinished run or a rewritten address | the first of those, `generated_empty` and `http://evil` cases | pre-merge |
 | O3 `PREPARE=0` works in a Job | `test_verify_job_gets_the_prepare_flag_but_never_the_send` | pre-merge |
 | O4 the Job never holds the AIFactory token | the same test | pre-merge |
 | One result is sent once | `test_a_second_process_does_not_send_the_same_result` | pre-merge |
@@ -59,8 +60,9 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
    - `apps/backend/agents/verify_dispatch.py`:
      - `build_verify_job_manifest`: add `"TFACTORY_HANDBACK_PREPARE"` to the
        triager tuple, with the comment that `SEND` is left out on purpose.
-     - New `_hand_back(spec_dir, data_root)`: read `worker_ref.json`, build the
-       claim path `<data_root>/.handback-claims/uuid5(job_id/dispatch_id)`,
+     - New `_hand_back(spec_dir, ref, data_root)`: `ref` is the reference the
+       caller just restored (not read again: a rerun may have replaced it).
+       Build the claim path `<data_root>/.handback-claims/uuid5(job_id/dispatch_id)`,
        call `handback_restored`. It never raises. Add a `shortcut:` comment:
        one POST at a time inside the tick.
      - Call it in `restore_packed_workspaces_once` when `ok` (in
@@ -69,11 +71,12 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
    - `apps/backend/agents/handback/trigger.py`: add
      `handback_restored(spec_dir, claim)`. Order: `_send_enabled()` and
      `judged_this_run(...)`; no symlink in `findings/` or `context/`;
-     `claim.touch(exist_ok=False)`; `maybe_handback`.
+     make the claim folder; `claim.touch(exist_ok=False)`; `maybe_handback`.
    - `apps/backend/agents/verify_workspace.py`, `restore_spec_from_workspace`:
-     read `context/source.json` before `_copy_spec_tree`; after it, put back
-     `correction_cycle`, `last_failure_signature`, `round1_ledger`
-     (`_keep_loop_state`).
+     before `_copy_spec_tree`, `_keep_loop_state(src, spec_dir)` edits the
+     unpacked copy: remove a link at `context` or `context/source.json`; drop
+     `correction_cycle`, `last_failure_signature`, `round1_ledger` and put the
+     control plane's values in; an unreadable file becomes the control plane's.
    - `tests/test_verify_workspace.py`: the tests above.
      → verify by `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py`
    Deps: none
@@ -115,3 +118,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] The loop keys are put back after the copy, so a link at context/source.json is read or erased before the symlink check, and absent keys or an unreadable file are not covered => fixed (plan/2026-12-23-1906-handback-verify-jobs.md)
+- agy-plan r1 F2 The claim is named from worker_ref.json read again after the lock, which a rerun may have replaced, and the claim folder may be missing => fixed (plan/2026-12-23-1906-handback-verify-jobs.md)
+- agy-plan r1 F3 The outcome table does not name the unfinished-run and rewritten-address cases => fixed (plan/2026-12-23-1906-handback-verify-jobs.md)
+- agy-plan r1 F4 An empty TFACTORY_HANDBACK_PREPARE means off in the pod but is not forwarded => rejected: every setting in that list counts an empty value as not set, and the documented way to turn it off is 0

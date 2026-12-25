@@ -24,11 +24,15 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   or `context/` would redirect the control plane's writes, so nothing is
   written or sent.
 - Before sending, a claim file is created with O_EXCL in
-  `<data_root>/.handback-claims/`, one per job and dispatch. Two control-plane
+  `<data_root>/.handback-claims/`, one per job and dispatch,
+  named from the worker reference that was just restored, not read again. Two control-plane
   processes (a rolling update) send one result once.
 - The restore keeps the control plane's `correction_cycle`,
   `last_failure_signature` and `round1_ledger`. Only the callback route writes
-  them, so the Job's copy is never newer.
+  them, so the Job's copy is never newer. This happens in the unpacked copy,
+  before anything reaches the task's folder: a key the control plane does not
+  have is removed, an unreadable file counts as absent, and a link at `context`
+  or `context/source.json` is removed first, never read or written through.
 
 ## Alternatives rejected
 
