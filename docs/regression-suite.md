@@ -120,6 +120,11 @@ regressionSchedule:
   projects: [myapp, shop]  # each must have a worktree at <mountPath>/<project>
 ```
 
+The CronJob pod mounts the workspaces volume. Unless `workspaces.accessMode` is
+`ReadWriteMany`, it runs on the portal pod's node and stays `Pending` if it
+cannot be placed there. It gets the chart's `nodeSelector` and `tolerations`.
+`ReadWriteOncePod` is refused at render time.
+
 ### On demand (HTTP)
 
 ```

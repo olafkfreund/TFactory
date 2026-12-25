@@ -4,12 +4,14 @@ Configuration settings for TFactory Web Server.
 Settings are loaded from environment variables with sensible defaults.
 """
 
+import json
 import os
 import secrets
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, NoDecode
 
 from .paths import get_data_dir, get_data_file, write_secret_file
 
@@ -71,7 +73,7 @@ class Settings(BaseSettings):
 
     # CORS — localhost defaults. Override or extend via APP_CORS_ORIGINS env var.
     # Accepts a comma-separated string ("https://a.com,https://b.com") or a JSON list.
-    CORS_ORIGINS: list[str] = [
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = [
         "http://localhost:3100",
         "http://localhost:3000",
         "https://localhost:3100",
@@ -85,8 +87,7 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             stripped = v.strip()
             if stripped.startswith("["):
-                # Let pydantic handle JSON-list form natively
-                return stripped
+                return json.loads(stripped)
             return [s.strip() for s in stripped.split(",") if s.strip()]
         return v
 

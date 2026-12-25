@@ -26,7 +26,10 @@ variables are grouped at the end under
 ## How to set variables
 
 - **Local dev (docker-compose):** copy `.env.example` to `.env` next to
-  `docker-compose.yml` and uncomment the values you need.
+  `docker-compose.yml` and uncomment the values you need. Every value in
+  `.env` is passed into the container; compose itself sets `HOME`, `APP_HOST`,
+  `APP_PORT`, `APP_DEBUG`, `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`,
+  `TFACTORY_WORKSPACE_ROOT` and `PROJECT_WORKSPACE_ROOT`, which win over `.env`.
 - **Live cluster (gitops / Helm):** variables are set on the TFactory
   control-plane Deployment. In the gitops repo these live under
   `apps/tfactory/manifests`; the Helm chart exposes the equivalent values.
@@ -429,7 +432,7 @@ the compose-oriented list.
 | `APP_SSL_ENABLED` | off | No | Default OFF | Serve HTTPS; generates a self-signed cert if no cert/key path is given. | `server/config.py` |
 | `APP_SSL_CERTFILE` | generated | No | — | Path to the TLS certificate (self-signed under the data dir if unset). | `server/config.py` |
 | `APP_SSL_KEYFILE` | generated | No | — | Path to the TLS private key. | `server/config.py` |
-| `APP_CORS_ORIGINS` | localhost set | No | — | Extra CORS origins (comma-separated string or JSON list). | `server/config.py` |
+| `APP_CORS_ORIGINS` | localhost set | No | — | Allowed CORS origins (comma-separated string or JSON list). Replaces the localhost defaults, so list every origin you use. | `server/config.py` |
 | `TFACTORY_DATA_DIR` | `./data` | No | — | Bind-mounted host dir for the container's `/home/nonroot/.tfactory`. | `docker-compose.yml` |
 
 ### Authentication and sessions
