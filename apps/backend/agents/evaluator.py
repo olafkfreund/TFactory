@@ -129,6 +129,7 @@ from agents.workspace_status import (
     write_status_patch,
 )
 from core.child_env import child_env
+from core.file_utils import atomic_write
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
@@ -4804,9 +4805,9 @@ def _maybe_stamp_red_proof(
         if stamped is None:
             return
         doc["red_proof"] = stamped
-        tmp = verdicts_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(doc, indent=2))
-        tmp.replace(verdicts_path)  # a failed write must not truncate the live file
+        # a failed write must not truncate the live file
+        with atomic_write(verdicts_path, perms=0o666) as f:
+            f.write(json.dumps(doc, indent=2))
     except Exception as exc:  # noqa: BLE001 - red proof never fails the verify
         _eval_log.warning("red proof skipped: %s", exc)
 

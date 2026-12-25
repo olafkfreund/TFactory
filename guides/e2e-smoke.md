@@ -308,12 +308,10 @@ Track in follow-up issues; not blockers for `v0.1.0-mvp` shipping.
 
 ### Known reliability questions
 
-- **Replan loop bound.** If Gen-Functional rejects → Planner replan →
-  Gen-Functional rejects → loop continues until `replan_count >= 2`
-  (Task 5 commit 5 stuck-at-2 logic). What if the LLM keeps hallucinating
-  *different* ghost targets? Each gets a new `replan_count=0`. The
-  whole-task budget is implicit (per-subtask × subtask-count); add an
-  explicit per-task ceiling in Phase 2.
+- **Replan loop bound.** A rejected subtask is replaced by the Planner's
+  replan and is not generated again. A task gets 12 counted rejections in
+  total (`_GLOBAL_REPLAN_BUDGET`); the last one starts no Planner session, and
+  the task then verifies what is committed or fails.
 - **Verdict-from-Evaluator validation gaps.** The validator
   (`_validate_verdicts`) checks the top-level array + verdict-value enum
   + test_id presence. It does NOT enforce that the Evaluator's verdict

@@ -312,11 +312,13 @@ def _write_replan_request(
     subtask_id: str,
     reason: str,
     failed_target: str,
+    replan_count: int,
 ) -> None:
     """Write context/replan_request.json for the Planner's replan mode.
 
     Schema matches what the planner_replan.md prompt + the planner's
     _load_replan_request helper expect: {subtask_id, reason, failed_target}.
+    ``replan_count`` is the subtask's count before this rejection (#1910).
     """
     rr = spec_dir / "context" / "replan_request.json"
     rr.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +328,7 @@ def _write_replan_request(
                 "subtask_id": subtask_id,
                 "reason": reason,
                 "failed_target": failed_target,
+                "replan_count": replan_count,
                 "rejected_at": _now_iso(),
             },
             indent=2,
@@ -735,9 +738,9 @@ def _committed_test_subtasks(
 
     A subtask counts as committed when it's COMPLETED *and* its first
     ``files_to_create`` path actually exists on disk. Used to decide whether a
-    re-run that finds no PENDING subtasks (all remaining ones went STUCK) should
+    re-run that finds no PENDING subtasks (all remaining ones were rejected) should
     still verify what exists rather than short-circuit to ``generated_empty``
-    (#707): a couple of stuck subtasks must not zero out the whole spec's verify.
+    (#707): a couple of rejected subtasks must not zero out the whole spec's verify.
     """
     # lazy import: test_plan pulls SDK deps, kept out of module import
     from test_plan import SubtaskStatus  # noqa: PLC0415
@@ -760,11 +763,20 @@ def _lost_subtask_warnings(plan: "ImplementationPlan") -> list[str]:
     # lazy import: test_plan pulls SDK deps, kept out of module import
     from test_plan import SubtaskStatus  # noqa: PLC0415
 
+    subtasks = [st for phase in plan.phases for st in phase.subtasks]
+    bases = [re.sub(r"(-r\d+)+$", "", st.id) for st in subtasks]
     return [
         f"subtask {st.id} produced no test: {st.actual_output or 'no reason recorded'}"
-        for phase in plan.phases
-        for st in phase.subtasks
+        for i, st in enumerate(subtasks)
         if st.status == SubtaskStatus.FAILED
+        # Retired by a replan: its replacement answers for it, unless stuck (#1910).
+        and not (
+            (st.actual_output or "").startswith("FAILED: rejected, not generated again")
+            and any(
+                base == bases[i] and later.status != SubtaskStatus.STUCK
+                for base, later in zip(bases[i + 1 :], subtasks[i + 1 :], strict=True)
+            )
+        )
     ]
 
 
@@ -808,6 +820,7 @@ def _reject_subtask_for_replan(
         subtask_id=subtask.id,
         reason=reason,
         failed_target=getattr(subtask, "target", "") or "",
+        replan_count=subtask.replan_count,
     )
     # (A) #707: persist WHY on the subtask so it travels with the plan into
     # test_plan.json (the planner marks it stuck later; the reason rides along).

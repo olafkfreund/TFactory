@@ -1,7 +1,7 @@
 """Atomic IO helpers for the tests catalog — Task 3 (#19).
 
 Provides ``load_catalog`` and ``save_catalog`` with a crash-safe atomic-write
-pattern (write to ``.json.tmp`` then ``os.replace`` to the final name).
+pattern (write to a uniquely named temp file then ``os.replace`` to the final name).
 
 The catalog path is always::
 
@@ -27,8 +27,9 @@ Usage::
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
+
+from core.file_utils import atomic_write
 
 from .schema import CatalogError, TestsCatalog
 
@@ -38,17 +39,11 @@ from .schema import CatalogError, TestsCatalog
 
 _CATALOG_DIR = ".tfactory"
 _CATALOG_FILE = "tests-catalog.json"
-_CATALOG_TMP = "tests-catalog.json.tmp"
 
 
 def _catalog_path(repo_root: Path) -> Path:
     """Return the canonical catalog path for *repo_root*."""
     return repo_root / _CATALOG_DIR / _CATALOG_FILE
-
-
-def _catalog_tmp_path(repo_root: Path) -> Path:
-    """Return the temporary write path for the atomic-write dance."""
-    return repo_root / _CATALOG_DIR / _CATALOG_TMP
 
 
 # ---------------------------------------------------------------------------
@@ -119,17 +114,13 @@ def save_catalog(repo_root: Path, catalog: TestsCatalog) -> Path:
         OSError: If the directory cannot be created or the file cannot be
             written.
     """
-    catalog_dir = repo_root / _CATALOG_DIR
-    catalog_dir.mkdir(parents=True, exist_ok=True)
-
     final_path = _catalog_path(repo_root)
-    tmp_path = _catalog_tmp_path(repo_root)
 
     payload = json.dumps(
         catalog.to_dict(), indent=2, sort_keys=True, ensure_ascii=False
     )
 
-    tmp_path.write_text(payload, encoding="utf-8")
-    os.replace(tmp_path, final_path)
+    with atomic_write(final_path, perms=0o666) as f:
+        f.write(payload)
 
     return final_path
