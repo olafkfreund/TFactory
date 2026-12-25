@@ -164,6 +164,17 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/helm/test_data_persistence.py` on dev → 8 failed, 4 passed
+- 1: `pytest tests/helm/test_data_persistence.py` with BusyBox 1.37.0 on PATH → 12 passed
+- 1: `helm lint --strict charts/tfactory` → 1 chart linted, 0 failed
+- 1: `pytest` on the root tests that read the charts → 191 passed, 1 skipped
+- 2: charts/tfactory/README.md
+- O1: `pytest tests/helm/test_data_persistence.py` → 12 passed
+- O2: `pytest tests/helm/test_data_persistence.py` → 12 passed
+- O3: `pytest tests/helm/test_data_persistence.py` → 12 passed
+- O4: charts/tfactory/README.md
+- O4: `pytest tests/helm/test_data_persistence.py` → 12 passed
+
 ## Review triage
 
 - agy-plan r1: 4 findings
