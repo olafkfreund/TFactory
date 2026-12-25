@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1943
 tiers:
   1: "standard - runner choice and the not-run verdict in the jest lane, with regression checks"
