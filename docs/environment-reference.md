@@ -146,13 +146,14 @@ the per-task Nix Kubernetes Job (RFC-0005 / RFC-0016). See
 | `TFACTORY_NIX_RUNNER_IMAGE` | unset | Required for Nix lane | — | Container image for the per-task Nix verify Job. Without it, the Nix lane is unavailable and the lane falls back to host/docker. | `agents/evaluator.py`, `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_IN_IMAGE` | off | No | Default OFF | The Nix store is baked into the runner image (node-agnostic); skip mounting the Nix store PVC. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_STORE_PVC` | unset | No | — | PVC name holding the shared Nix store (ignored when `TFACTORY_NIX_IN_IMAGE` is set). | `agents/nix_env.py`, `agents/verify_dispatch.py` |
-| `TFACTORY_WORKSPACES_PVC` | unset | No | — | PVC name for the shared workspaces / data root mounted into the Nix Job. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_SANDBOX_NAMESPACE` | `factory` | No | — | Kubernetes namespace the Nix/verify Jobs are created in. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
+| `TFACTORY_DEPLOY_DRYRUN_SA` | unset | No | — | ServiceAccount the deploy-lane Job runs as for `kubectl create --dry-run=server` (VAL-2). Unset: the kubectl step does not run. Not in verify Jobs yet. | `agents/nix_env.py` |
 | `TFACTORY_NIX_JOB_CONCURRENCY` | `4` | No | — | Max Nix verify Jobs dispatched in parallel in the image-local regime (the fan-out is `S x (3 + M)` Jobs per spec). Clamped to a minimum of 1. | `agents/nix_env.py` |
 | `TFACTORY_DATA_ROOT` | unset | No | — | Data-root path used to derive the Nix Job's co-mount subPath. | `agents/nix_env.py` |
 | `TFACTORY_VERIFY_EXEC` | `inpod` | No | — | Verify execution mode: `kubejob` dispatches a separate verify Job, and a task whose Job cannot be created fails and can be rerun; anything else, or no runner image, runs in-pod. | `agents/verify_dispatch.py` |
+| `TFACTORY_RED_PROOF` | off | No | Default OFF | Label each verdict with its red proof: whether the test fails without the change. Truthy to enable. | `agents/evaluator.py` |
 | `TFACTORY_EQUIVALENCE_LANE` | off | No | Default OFF | Enable the source-vs-port equivalence lane. Truthy to enable. | `agents/evaluator.py` |
-| `TFACTORY_EQUIVALENCE_BACKEND` | `docker` | No | — | Equivalence-lane backend (`docker`, or a Nix backend). | `agents/equivalence_lane.py` |
+| `TFACTORY_EQUIVALENCE_BACKEND` | `docker` | No | — | Equivalence-lane backend: `docker`, or `kube` (a Kubernetes Job; verify Jobs need this). | `agents/equivalence_lane.py` |
 | `TFACTORY_EQUIVALENCE_IMAGE` | `tfactory-runner-nix:latest` / `tfactory-runner-pytest:latest` | No | — | Image for the equivalence lane (default depends on backend). | `agents/equivalence_lane.py` |
 | `TFACTORY_VERDICT_VOTES` | `3` | No | — | Best-of-N independent evaluation passes for the verdict. | `agents/evaluator.py` |
 | `TFACTORY_CI_PARITY` | `1` | No | Default ON | Apply CI-parity defaults in the docker runner. Set `0` to disable. | `tools/runners/docker_runner.py` |
@@ -175,6 +176,34 @@ as env, never as argv). These control the Job image and how secrets are
 sourced. Provider credentials (`OPENAI_API_KEY`, `GITHUB_TOKEN`, etc.) are
 forwarded from the pod env, or sourced via `secretKeyRef` when a provider
 Secret is named.
+
+The evaluator and triager run in that Job, so their settings are forwarded too,
+when set on the control plane. `TFACTORY_BACKSTAGE_TOKEN` and
+`TFACTORY_STAGE_EVENT_WEBHOOK` count as secrets: the Job reads them only from
+the provider Secret's keys `tfactory-backstage-token` and
+`tfactory-stage-event-webhook`. Without a provider Secret, or without their key in
+it, they do not reach the Job. If the Backstage URL is set, the fact is then
+posted with no token, and a Backstage that requires one rejects it (the run is
+not affected). The webhook and Backstage URLs must be reachable under the Job's
+NetworkPolicy.
+
+A verify Job has no container engine. Leave `TFACTORY_VERIFY_BACKEND` unset or
+set `nixjob`, do not set `TFACTORY_RUNNER_MODE=docker`, and give the
+equivalence lane `TFACTORY_EQUIVALENCE_BACKEND=kube` (not tried in a Job).
+
+These do not reach the Job: `TFACTORY_DEPLOY_DRYRUN_SA` (held: the server dry
+run is not tried from a verify Job, so VAL-2 kubectl stays `not_run`); settings
+for work the control plane does (intake, planning, first generation, review
+lane, completion webhook and outbox, hand-back send); `TFACTORY_VAL3_*` (the
+target gets no workspace and no time budget inside the Job yet, so VAL-3 stays
+`not_run`); `TFACTORY_TRIAGER_GIT_SIGN` (the Job has no signing key, so its
+commits are unsigned); `TFACTORY_TRIAGER_HARVEST_GLOBAL` (its output would be
+lost with the Job); `TFACTORY_DOCS_*` (docs emission does not run in verify
+Jobs yet: the switch, the targets and their credentials are not forwarded, and
+the local copy would be lost); and `TFACTORY_DATA_ROOT` and
+`TFACTORY_WORKSPACE_ROOT` (control-plane paths). The documented settings that
+are not forwarded are listed, with reasons, in `NOT_FORWARDED` in
+`tests/test_verify_job_settings.py`.
 
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
@@ -250,6 +279,8 @@ Controls where TFactory publishes the docs it generates.
 
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
+| `TFACTORY_DOCS_EMIT` | off | No | Default OFF | Emit test-result docs when triage ends. Not in verify Jobs yet. | `emit/docs/emit_docs.py` |
+| `TFACTORY_DOCS_GIT_WRITE` | off | No | Default OFF | Let remote docs targets commit; otherwise a dry run. | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_DIR` | derived | No | — | Override the local output directory for emitted docs. | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_BACKSTAGE` | off | No | Default OFF | Enable the Backstage TechDocs emission target (also on when `BACKSTAGE_BASE_URL` is set). | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_CONFLUENCE` | off | No | Default OFF | Enable the Confluence emission target (also on when `CONFLUENCE_BASE_URL` is set). | `emit/docs/emit_docs.py` |
