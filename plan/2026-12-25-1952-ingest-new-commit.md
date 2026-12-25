@@ -193,11 +193,11 @@ is an extra key that old code ignores.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
+- 1 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 6 passed
 - 1: `pytest tests/test_ingest_new_commit.py` → 33 passed
-- 2 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
-- 2: `pytest` over the ingest, identity, lock, route and hand-back tests → 2293 passed
-- 3 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
+- 2 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 6 passed
+- 2: `pytest` over the ingest, identity, lock, route and hand-back tests → 2294 passed
+- 3 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 6 passed
 - 3: `pytest apps/web-server/tests` for the ingest, delete and source commit routes → 21 passed
 - 3: `python scripts/ratchet_lint.py --base origin/dev` → passed
 - 4: 523ef206
