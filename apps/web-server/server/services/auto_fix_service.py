@@ -25,8 +25,11 @@ overkill for the demo workflow this powers).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,6 +146,8 @@ def _existing_issue_numbers(project_path: Path) -> set[str]:
 
     Spec dirs follow the pattern ``NNN-gh{ISSUE}-{slug}`` where ISSUE
     is the integer issue/MR/work-item number from the source provider.
+    Other specs have no such marker; their number is in ``requirements.json``
+    (``metadata`` or ``githubIssue``).
     """
     specs_dir = project_path / ".tfactory" / "specs"
     if not specs_dir.exists():
@@ -151,25 +156,19 @@ def _existing_issue_numbers(project_path: Path) -> set[str]:
     for d in specs_dir.iterdir():
         if not d.is_dir():
             continue
-        # Match "NNN-gh{ISSUE}-..." or "NNN-mr{N}-..." (GitLab/ADO future-proof)
-        name = d.name
-        for prefix in (
-            "-gh",
-            "-mr",
-            "-wi",
-        ):  # gh=github, mr=gitlab MR, wi=ado work item
-            if prefix not in name:
-                continue
-            tail = name.split(prefix, 1)[1]
-            digits = ""
-            for ch in tail:
-                if ch.isdigit():
-                    digits += ch
-                else:
-                    break
-            if digits:
-                out.add(str(int(digits)))  # decimal form, matches IssueData.number
-                break
+        # Missed here, an issue already started is paid for twice (#1948).
+        req: Any = {}
+        with contextlib.suppress(OSError, ValueError):
+            req = json.loads((d / "requirements.json").read_text())
+        for block, key in (
+            ("metadata", "githubIssueNumber"),  # POST /tasks
+            ("githubIssue", "number"),  # import
+        ):
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                out.add(str(int(str(req[block][key]))))
+        # Anchored: a slug may hold "-gh2-" too. gh=github, mr=gitlab, wi=ado.
+        if marker := re.match(r"\d+-(?:gh|mr|wi)(\d+)", d.name):
+            out.add(str(int(marker[1])))  # decimal form, matches IssueData.number
     return out
 
 
@@ -383,6 +382,9 @@ async def check_new_issues(project_id: str) -> list[dict[str, Any]]:
             }
         )
 
+    # A list paged by offset repeats an issue when one is opened mid-read (#1948).
+    new = list({i["number"]: i for i in new}.values())
+
     logger.info(
         "[auto_fix] check_new_issues project=%s provider=%s existing=%s new=%s",
         sanitize_log(project_id),
@@ -450,9 +452,9 @@ async def start_auto_fix(project_id: str, issue_number: int | str) -> dict[str, 
     specs_dir = project_path / ".tfactory" / "specs"
     if specs_dir.exists():
         prefix = _issue_prefix_for(provider_type)
-        marker = f"-{prefix}{issue_number}-"
+        marker = rf"\d+-{prefix}{issue_number}-"
         for d in specs_dir.iterdir():
-            if d.is_dir() and marker in d.name:
+            if d.is_dir() and re.match(marker, d.name):
                 spec_id = d.name
                 break
 
@@ -608,7 +610,7 @@ async def _pull_clone_if_any(project_id: str) -> None:
 
 
 async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
-    """Manual-poll convenience: find new issues + start each one.
+    """Manual-poll convenience: find new issues + start the oldest few.
 
     Also advances delegated tasks (#94): for items already in
     ``status="delegated"``, scan the provider for Copilot's resulting PR
@@ -624,6 +626,31 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
     if not cfg:
         raise ValueError(f"Project {project_id} not found")
 
+    from ..routes.projects import load_projects
+
+    # One round per project at a time (#1948): two tabs, or replicas on one data
+    # volume, would list the same issues and start each of them twice.
+    lock = Path(load_projects()[project_id]["path"]) / ".tfactory" / "auto_fix.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {
+                "checked": 0,
+                "started": [],
+                "waiting": 0,
+                "errors": [],
+                "delegation": {},
+                "busy": True,  # nothing was listed: waiting=0 says nothing
+            }
+        return await _run_round(project_id)
+
+
+async def _run_round(project_id: str) -> dict[str, Any]:
+    """One poll; the caller holds the project's round lock."""
+    from ..config import get_settings
+
     # Fast-forward portal-managed clones before we look for new issues.
     await _pull_clone_if_any(project_id)
 
@@ -631,7 +658,19 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
     started: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    for iss in new_issues:
+    # Every start is a paid run: take the oldest few, the rest wait (#1948).
+    limit = get_settings().AUTO_FIX_MAX_STARTS_PER_ROUND
+    batch = sorted(new_issues, key=lambda i: int(i["number"]))[:limit]
+    waiting = len(new_issues) - len(batch)
+    if waiting:
+        logger.info(
+            "[auto_fix] project=%s: %s new issue(s) wait for a later round (limit %s)",
+            sanitize_log(project_id),
+            waiting,
+            limit,
+        )
+
+    for iss in batch:
         try:
             result = await start_auto_fix(project_id, iss["number"])
             started.append({**iss, **result})
@@ -661,6 +700,7 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
     return {
         "checked": len(new_issues),
         "started": started,
+        "waiting": waiting,
         "errors": errors,
         "delegation": delegation_summary,
     }
