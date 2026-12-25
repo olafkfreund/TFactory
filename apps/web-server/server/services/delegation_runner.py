@@ -77,6 +77,7 @@ async def run_delegation(
     """
     from server.services.agent_service import get_agent_service  # noqa: PLC0415
     from server.websockets.events import broadcast_event, emit_task_status  # noqa: PLC0415
+
     from .delegation_formatter import render_plan_as_comment
 
     task_id = f"{project_id}:{spec_id}"
@@ -277,11 +278,11 @@ async def _record_failure(
 ) -> None:
     """Say on the task why it was not delegated."""
     # Lazy, as in run_delegation: agent_service would be an import cycle.
-    from server.services.agent_service import (
+    from server.services.agent_service import (  # noqa: PLC0415
         TaskLogWriter,
         TaskPhase,
         get_agent_service,
-    )  # noqa: PLC0415
+    )
     from server.websockets.events import emit_task_status  # noqa: PLC0415
 
     task_id = f"{project_id}:{spec_id}"

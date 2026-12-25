@@ -635,11 +635,12 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
         and provider_type in ("github", "gitlab")
         and isinstance(issue_number, int)
     ):
-        from ..services.auto_fix_service import _provider_for
         from server.services.delegation_runner import (
             PlannerFailedError,
             run_delegation,
         )
+
+        from ..services.auto_fix_service import _provider_for
 
         try:
             provider = _provider_for(project_id)
