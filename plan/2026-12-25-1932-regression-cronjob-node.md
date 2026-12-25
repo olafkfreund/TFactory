@@ -113,6 +113,15 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/helm/test_regression_cronjob_scheduling.py` on dev → 4 failed
+- 1: `pytest tests/helm/test_regression_cronjob_scheduling.py` → 4 passed
+- 1: `helm lint charts/tfactory` with the schedule on → 0 charts failed
+- 2: docs/regression-suite.md
+- O1: `pytest tests/helm/test_regression_cronjob_scheduling.py` → 4 passed
+- O2: `pytest tests/helm/test_regression_cronjob_scheduling.py` → 4 passed
+- O3: charts/tfactory/README.md
+- O4: `helm template rel charts/tfactory` piped to sha256sum → 17186c03e64661ac before and after
+
 ## Review triage
 
 - agy-plan r1: 3 findings
