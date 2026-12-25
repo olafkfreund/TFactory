@@ -257,7 +257,8 @@ describe('<TFactoryTaskDetail> verdicts tab', () => {
       ],
     };
     const fetchFn = makeUrlAwareFetch({
-      '/spec-x': { jsonBody: sampleDetail() },
+      // A running task: a tab click on a finished one also refetches the detail.
+      '/spec-x': { jsonBody: sampleDetail({ status: 'evaluating' }) },
       '/spec-x/verdicts.json': { jsonBody: verdictsBody },
     });
     render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
@@ -364,7 +365,8 @@ describe('<TFactoryTaskDetail> report tab', () => {
 
   it('does not refetch report on subsequent tab opens', async () => {
     const fetchFn = makeUrlAwareFetch({
-      '/spec-x': { jsonBody: sampleDetail() },
+      // A running task: a tab click on a finished one also refetches the detail.
+      '/spec-x': { jsonBody: sampleDetail({ status: 'evaluating' }) },
       '/spec-x/triage-report.md': { textBody: '# Report\n' },
     });
     render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
