@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1932
 spec: spec/2026-12-25-1932-regression-cronjob-node.md
 tiers:
