@@ -2873,18 +2873,23 @@ def _per_class_stability(
     )
 
 
-def _jvm_bundles(
-    spec_dir: Path,
-    project_dir: Path,
+def _by_root(
     subtasks: Iterable[dict[str, Any]],
-    runner_fn: Callable[[Path, Path, int], DockerRunResult],
     root_of: Callable[[dict[str, Any]], Path],
-    require_report: bool = False,
-) -> list[EvaluatorSignals]:
+) -> dict[Path, list[dict[str, Any]]]:
     groups: dict[Path, list[dict[str, Any]]] = {}
     for subtask in subtasks:
         groups.setdefault(root_of(subtask), []).append(subtask)
+    return groups
 
+
+def _jvm_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    groups: dict[Path, list[dict[str, Any]]],
+    runner_fn: Callable[[Path, Path, int], DockerRunResult],
+    require_report: bool = False,
+) -> list[EvaluatorSignals]:
     bundles = []
     for group in groups.values():
         reports: list[str | None] = []
@@ -2916,7 +2921,14 @@ def _jvm_bundles(
             # #1929: a run that reported no test case did not run the suite, so
             # its exit code is neither a test failure nor a flake.
             last = (
-                next((r for r, t in zip(shared.runs, reports) if t is None), None)
+                next(
+                    (
+                        r
+                        for r, t in zip(shared.runs, reports, strict=False)
+                        if t is None
+                    ),
+                    None,
+                )
                 if shared
                 else None
             )
@@ -3320,9 +3332,11 @@ def _java_bundles(
     return _jvm_bundles(
         spec_dir,
         project_dir,
-        subtasks,
+        _by_root(
+            subtasks,
+            lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
+        ),
         java_runner,
-        lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
         require_report,
     )
 
@@ -3505,11 +3519,13 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         bundles += _jvm_bundles(
             spec_dir,
             project_dir,
-            kotlin,
-            kotlin_runner,
-            lambda st: nix_env._gradle_module_dir(
-                project_dir, Path(st["files_to_create"][0])
+            _by_root(
+                kotlin,
+                lambda st: nix_env._gradle_module_dir(
+                    project_dir, Path(st["files_to_create"][0])
+                ),
             ),
+            kotlin_runner,
         )
     if java:
         bundles += _java_bundles(spec_dir, project_dir, java, staged_tests)

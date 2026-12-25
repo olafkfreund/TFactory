@@ -31,7 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..confidence import reason_lines
+from agents.confidence import reason_lines
+
 from .request import blocker_category, round1_ledger
 
 __all__ = [
@@ -95,7 +96,7 @@ NOT_RUN = "not run: "
 
 
 def unrun_failures(
-    verdicts: dict, ledger: dict[str, Any], previous: set[str]
+    verdicts: dict[str, Any], ledger: dict[str, Any], previous: set[str]
 ) -> set[str]:
     """test_ids that failed before and could not run this time.
 
