@@ -10,7 +10,7 @@ Covers:
 - load_catalog raises CatalogError("file", ...) for malformed JSON
 - load_catalog parses a real catalog
 - save_catalog creates .tfactory/ dir if absent
-- Atomic write: no .json.tmp left on disk after save_catalog
+- Atomic write: no temporary file left on disk after save_catalog
 - Byte-identical round-trip: save same catalog twice → bytes match
 - migrate_v0_1_workspace end-to-end with synthetic spec_dir
 - Migration with existing entries: dedup by test_id
@@ -307,10 +307,10 @@ def test_save_catalog_returns_final_path(tmp_path: Path):
 
 
 def test_save_catalog_no_tmp_file_left_on_disk(tmp_path: Path):
-    """After save_catalog, the .json.tmp temp file is cleaned up."""
+    """After save_catalog, only the catalog is left in the directory."""
     save_catalog(tmp_path, _empty_catalog())
-    tmp_file = tmp_path / ".tfactory" / "tests-catalog.json.tmp"
-    assert not tmp_file.exists(), ".json.tmp was not cleaned up after save"
+    names = [p.name for p in (tmp_path / ".tfactory").iterdir()]
+    assert names == ["tests-catalog.json"], "temp file was left after save"
 
 
 def test_save_catalog_byte_identical_round_trip(tmp_path: Path):
