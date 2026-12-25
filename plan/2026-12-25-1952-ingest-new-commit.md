@@ -15,6 +15,8 @@ files:
   - spec/2026-12-25-1952-ingest-new-commit.md
   - plan/2026-12-25-1952-ingest-new-commit.md
   - apps/backend/agents/tools_pkg/tools/task_control.py
+  - apps/backend/agents/task_lock.py
+  - apps/backend/agents/source_identity.py
   - apps/web-server/server/routes/specs.py
   - tests/test_ingest_new_commit.py
   - guides/spec-sources.md
@@ -34,18 +36,24 @@ Decisions, by the manager on the owner's pre-approval of 2026-12-23:
 - `source_sha` in the request counts only as full 40 or 64 hex, lower-cased.
   Absent or anything else: today's behaviour. It never chooses the checkout.
 - Replace when stopped (as today), or: status in `TERMINAL_STATUSES`,
-  `evaluator_failed` or `evaluated_empty`, the SHA is neither the recorded
-  `source_sha` nor `requested_sha`, the identity record exists, no live planner,
-  no unfinished verify Job, and the new checkout succeeds, contains the SHA and
+  `evaluator_failed`, `evaluated_empty` or `stuck`, the SHA is neither the
+  recorded `source_sha` nor `requested_sha`, the identity record exists, nothing
+  may still work on the run, and the new checkout succeeds, contains the SHA and
   is not the tree already tested (`source_sha`). Otherwise `409`. Nothing is
   queued. `stalled` can still recover, so it is not replaced.
-- `requested_sha` is recorded only when the checkout contains it.
+- "May still work" is the delete route's `_refuse_delete_of_live_task` (#1942),
+  whatever the status says; any refusal counts. The route holds the task lock
+  from before that check to the end of the create.
+- `requested_sha` is recorded only when the checkout contains it, as an identity
+  key, so the record outside the workspace holds it.
 - A new commit that was not taken (run not ended, live planner, failed
-  checkout, missing commit, unfinished Job) answers with a text that does not
+  checkout, missing commit, possible live work) answers with a text that does not
   start with `spec already exists`, which AIFactory reads as delivered.
 - Kept from the old attempt: verdicts and reports as `findings/previous_run`,
   and `correction_cycle`, `last_failure_signature`, `round1_ledger`, and
-  `pr_number` when the request has none. All else is removed. `rerun_count` goes up for an ended, not stopped, attempt.
+  `pr_number` when the request has none. All else is removed. `rerun_count` goes up for an ended, not stopped, attempt and is kept for a
+  stopped one. A run with no verdict leaves the older previous run; its reports
+  stay as `findings/<name>.superseded`, not served by an endpoint.
 - No new folder, endpoint, setting or dependency.
 
 ## Done when
@@ -54,20 +62,22 @@ Decisions, by the manager on the owner's pre-approval of 2026-12-23:
 |---|---|---|
 | O1 A new commit handed over after the earlier run has ended is tested | test_a_new_commit_is_tested_after_the_end, test_a_new_commit_the_branch_has_passed_is_tested, test_a_run_the_evaluator_ended_is_replaced, test_the_attached_pr_still_gets_the_verdict | pre-merge |
 | O2 The same commit stays a 409 and changes nothing | test_the_same_commit_stays_refused, test_a_repeat_of_a_commit_the_branch_has_passed_is_refused, test_an_older_commit_of_the_tested_tree_is_refused | pre-merge |
-| O3 While a run goes on, a new commit is refused and nothing the run uses is replaced | test_a_new_commit_waits_for_the_running_attempt, test_a_live_verify_job_blocks_the_new_commit | pre-merge |
-| O4 The earlier run's verdicts and reports stay readable | test_a_new_commit_is_tested_after_the_end, test_a_run_with_no_verdict_keeps_the_older_one, test_a_failed_write_gives_the_ended_run_back, test_a_stopped_attempt_keeps_its_verdicts | pre-merge |
+| O3 While a run goes on, a new commit is refused and nothing the run uses is replaced | test_a_new_commit_waits_for_the_running_attempt, test_a_live_verify_job_blocks_the_new_commit, test_a_run_still_at_work_is_kept_whatever_its_status_says, test_the_live_work_check_runs_under_the_task_lock | pre-merge |
+| O4 The earlier run's verdicts and reports stay readable | test_a_new_commit_is_tested_after_the_end, test_a_run_with_no_verdict_keeps_the_older_one, test_a_failed_write_gives_the_ended_run_back, test_a_stopped_attempt_keeps_its_verdicts, test_the_reports_of_a_run_with_no_verdict_are_set_aside | pre-merge |
 | O5 An ended run is not given up for a commit that cannot be tested | test_a_commit_not_pushed_yet_keeps_the_run_until_it_is, test_a_failed_checkout_keeps_the_run_and_a_retry_works, test_a_first_commit_not_pushed_yet_is_tested_later | pre-merge |
 
 ## Steps
 
-Line numbers are from `dev` before #1942 and #1947. Those merge first; rebase,
-then start. Only `CHANGELOG.md` is expected to overlap.
+Line numbers are approximate. #1942 is in `dev`; step 3 uses its check.
 
 1. `tests/test_ingest_new_commit.py` (new): call `specs.ingest_spec` against a
    real temporary git origin with `TFACTORY_AUTO_PLAN=0`. Cases: same commit
    (running and ended, and no SHA) is 409 and unchanged; new commit with status
    pending, planning, triaging, evaluated, stalled is 409 with its own text and
-   unchanged; `evaluator_failed` and `evaluated_empty` are replaced; a stopped
+   unchanged; `evaluator_failed`, `evaluated_empty` and `stuck` are replaced; a review in
+   progress or a result not yet restored keeps the run; the check runs under the
+   lock after recovery; a rewritten `source.json` keeps the named commit; a
+   stopped attempt keeps `rerun_count`; a no-verdict run's report is set aside; a stopped
    attempt keeps its verdicts; an attached `pr_number` survives; an older commit
    of the tested tree is refused; new commit after
    `triaged` is replaced, previous run readable, loop keys carried,
@@ -79,7 +89,7 @@ then start. Only `CHANGELOG.md` is expected to overlap.
    repeat, no identity record, a live planner and a status that turns
    non-terminal before the move are all 409 (the last two with their own text); a failing `status.json` write gives
    the ended run back
-   → verify by running it before steps 2 and 3: 20 of the 25 tests fail.
+   → verify by running it before steps 2 and 3: 27 of the 32 tests fail.
    Deps: none
    Traps: run with a temporary HOME. Never a real portal.
    Skills: none
@@ -90,10 +100,11 @@ then start. Only `CHANGELOG.md` is expected to overlap.
      docstring;
    - new exception `HandoverNotTestedError`, helper `_contains(clone, sha,
      head)` (`git merge-base --is-ancestor`), and keyword
-     `unfinished_job: str | None = None`;
+     `live_work: str | None = None`;
    - rename `replace_stopped` to `replace_old`;
    - add `_is_replaceable(attempt)` beside `_is_stopped`: stopped, or
-     status in `TERMINAL_STATUSES | {"evaluator_failed", "evaluated_empty"}` and
+     status in `TERMINAL_STATUSES | {"evaluator_failed", "evaluated_empty",
+     "stuck"}` and
      `_is_new_commit(attempt)`: `requested_sha` is set, not in the `source_sha` /
      `requested_sha` of `source_identity.load(attempt, spec_dir)`, and that does
      not say `identity_missing`. Do not change the shared status set. Use it for
@@ -102,13 +113,16 @@ then start. Only `CHANGELOG.md` is expected to overlap.
      commit, else the `spec already exists` `FileExistsError`;
    - run the `live_planner` check when `stop_state` is set or the attempt is not
      stopped;
-   - then, when `unfinished_job` is set and the attempt to be replaced is not
-     stopped, raise `HandoverNotTestedError(unfinished_job)`, before any move;
+   - then, when `live_work` is set and the attempt to be replaced is not
+     stopped, raise `HandoverNotTestedError(live_work)`, before any move;
    - after the checkout, set `contained` (checkout succeeded and `_contains`);
      when replacing a not stopped attempt without it, raise
      `HandoverNotTestedError`, and when `source_sha` equals the old attempt's,
      raise the `FileExistsError`; both inside the `try` that gives the old one
      back;
+   - add `requested_sha` to `source_identity._KEYS`;
+   - in `task_lock.holds_task_lock`, a `locked=True` keyword runs the creator
+     without taking the lock (the lock is not re-entrant);
    - before the identity record is renamed: put `requested_sha` into `source`
      when `contained`, and when replacing copy `correction_cycle`,
      `last_failure_signature`, `round1_ledger`, `pr_number` from
@@ -119,7 +133,8 @@ then start. Only `CHANGELOG.md` is expected to overlap.
      `_RUN_REPORTS` (`follow_symlinks=False`) into the new `findings`, call
      `handback.rerun._keep_previous_run(spec_dir, old_status)`, unlink the new
      `findings/verdicts.json`, take over `previous_run`, and set
-     `rerun_count` = old + 1 unless the old phase is `stopped`. Only the new
+     `rerun_count` = old, plus 1 unless the old phase is `stopped` (omitted
+     when 0). Import from `agents.handback.rerun`. Only the new
      folder is written, so a give-back finds the old one untouched
    → verify by the new tests plus `tests/test_spec_ingest_workspace.py` and
    `tests/test_task_lock.py`.
@@ -131,13 +146,13 @@ then start. Only `CHANGELOG.md` is expected to overlap.
 3. `apps/web-server/server/routes/specs.py`: add
    `source_sha: str | None` to `SpecIngestRequest` with a description (it is the
    OpenAPI text; no OpenAPI file is committed). In `ingest_spec`, after
-   `safe_spec_id`, when `req.source_sha` is set, await
-   `rerun.refuse_while_verify_job_runs(rerun.spec_dir_for(...))` and keep
-   the text of `VerifyJobUnfinishedError` as `unfinished_job` instead of
-   raising. Pass it and
-   `requested_sha=req.source_sha` to the create call, and turn
-   `HandoverNotTestedError` into a 409 with its own text. No `await` between the
-   probe and the create
+   `safe_spec_id`, when `req.source_sha` is set, enter
+   `task_lock.task_lock(spec_dir)` around the create. Inside it, a new
+   `_live_work(spec_dir, project_root, git_env)` runs `task_control._recover`
+   and then `tasks._refuse_delete_of_live_task`; on its `HTTPException` it
+   returns a text of its own. Pass that as `live_work`, with
+   `requested_sha=req.source_sha` and `locked=True`, and turn
+   `HandoverNotTestedError` into a 409 with its own text
    → verify by the new tests and `apps/web-server/tests/test_specs_route.py`.
    Deps: 2
    Traps: none
@@ -158,7 +173,9 @@ then start. Only `CHANGELOG.md` is expected to overlap.
 pytest tests/test_ingest_new_commit.py tests/test_spec_ingest_workspace.py \
   tests/test_task_lock.py tests/test_handover_worktree.py \
   tests/test_stop_during_ingest.py tests/test_verify_branch_ingest.py \
-  apps/web-server/tests/test_specs_route.py
+  tests/test_source_identity.py tests/test_source_identity_narrow.py \
+  apps/web-server/tests/test_specs_route.py \
+  apps/web-server/tests/test_delete_task_route.py
 ruff check <changed files> && ruff format --check <changed files>
 ```
 
@@ -174,11 +191,6 @@ is an extra key that old code ignores.
 None yet.
 
 ## Evidence
-
-Trial run (scratch copy, not the branch): 217 passed and 2 failed for the files
-above. The 2 (`test_spec_ingest_workspace.py`) come from running inside a copy
-with no `origin` remote; that file passes from another working folder. On old
-code the new file has 20 failed, 5 passed.
 
 ## Review triage
 
@@ -199,3 +211,10 @@ Review findings, all checked in the code and fixed:
 - No test for the verdicts of a replaced stopped attempt. Added.
 - Not changed: the new test functions have no type annotations, as in the
   neighbouring test files.
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] live runs can be replaced (review lane, Evaluator after evaluator_failed, unrestored packed result) => fixed (apps/web-server/server/routes/specs.py): `_live_work` reuses the delete route's `_refuse_delete_of_live_task` (#1942), and any refusal keeps the run. test_a_run_still_at_work_is_kept_whatever_its_status_says covers the review lane and the unrestored result. Rejected within it: the Evaluator case. `_maybe_run_equivalence_lane` is a plain synchronous call right after the status write, with no suspension on the server's event loop, so no ingest can run in between (spec Risks).
+- agy-plan r1 F2 [blocker] the Job probe runs outside the task lock and before recovery => fixed (apps/web-server/server/routes/specs.py, apps/backend/agents/task_lock.py): the lock is held from recovery and the check to the end of the create, using `locked=True` because the lock is not re-entrant. test_the_live_work_check_runs_under_the_task_lock.
+- agy-plan r1 F3 reports of a run with no verdicts are lost => rejected: they are not deleted. `_keep_previous_run` sets them aside as findings/<name>.superseded in the new workspace, and an empty result does not replace an older kept verdict (#1852). The documents overstated this and now say so, including that no endpoint serves those files (guides/spec-sources.md, spec, plan). test_the_reports_of_a_run_with_no_verdict_are_set_aside.
+- agy-plan r1 F4 a run ended as `stuck` is never tested again => fixed (apps/backend/agents/tools_pkg/tools/task_control.py): `stuck` is written to status.json by the hand-back route's `_mark_stuck` and is now replaceable. The correction-loop counters are carried over. test_a_run_the_evaluator_ended_is_replaced[stuck].
+- agy-plan r1 F5 requested_sha can be rewritten; a stopped attempt's rerun_count resets; wrong import path in the plan => fixed (apps/backend/agents/source_identity.py, task_control.py, plan): `requested_sha` is now an identity key, a stopped attempt keeps its count, and the plan names `agents.handback.rerun`. test_a_rewritten_source_file_does_not_forget_the_named_commit, test_a_stopped_attempt_keeps_its_rerun_count.
