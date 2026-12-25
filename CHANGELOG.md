@@ -7,6 +7,7 @@ Merged to `dev` since 0.14.8.
 ### Fixed
 
 - Verify Job names end in a 12-hex hash of the full job id, and the verify reaper leaves a row alone when the Job under its name belongs to another job id. (Factory#3922, #1699)
+- A pytest lane run that was killed (pod eviction, restart, out of memory) left its `_nixrun-*` copy of the project on the workspaces volume for good. The web server now removes copies older than 48 hours at start and once a day, and a lane run removes those beside its checkout. Root-owned files that versions before #1391 may have left stay; the log warns and they need a one-off manual delete (#1947).
 
 ## Unreleased
 

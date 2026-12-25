@@ -27,6 +27,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -821,6 +822,77 @@ def _new_junit_artifacts_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="run-", dir=_JUNIT_ARTIFACTS_ROOT))
 
 
+# A killed run skips the ``finally`` that removes its scratch (#1947). Far above
+# the longest run (two 900s dispatches, plus queueing for the dispatch gate), so a live one is safe.
+_SCRATCH_MAX_AGE_S = 48 * 3600
+_SCRATCH_NAME = re.compile(r"_nixrun-[0-9a-f]{12}")
+
+
+def _make_folders_removable(top: str) -> None:
+    """Give the owner rwx on *top* and its folders, never through a link.
+
+    ``copytree`` keeps the checkout's modes, and ``rmtree`` cannot empty a read-only folder.
+    """
+
+    def fix(path: str) -> None:
+        with contextlib.suppress(OSError):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode) and mode & stat.S_IRWXU != stat.S_IRWXU:
+                Path(path).chmod(stat.S_IMODE(mode) | stat.S_IRWXU)
+
+    fix(top)
+    for folder, subfolders, _ in os.walk(top):  # each is fixed before walk enters it
+        for name in subfolders:
+            fix(f"{folder}/{name}")
+
+
+def _sweep_stale_scratches(parent: Path) -> None:
+    """Remove per-run scratch folders under *parent* that no run can still own.
+
+    Age is ctime, not mtime: ``copytree`` gives a new scratch the checkout's mtime.
+    """
+    cutoff = time.time() - _SCRATCH_MAX_AGE_S
+    try:
+        if parent.is_symlink():
+            return
+        with os.scandir(parent) as entries:
+            found = [e for e in entries if _SCRATCH_NAME.fullmatch(e.name)]
+    except OSError:  # housekeeping must never fail the run
+        return
+    for entry in found:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_ctime >= cutoff:
+                continue
+        except OSError:  # raced with another sweep
+            continue
+        _log.info("removing stale scratch %s", entry.path)
+        _make_folders_removable(entry.path)
+        shutil.rmtree(entry.path, ignore_errors=True)
+        if os.path.lexists(entry.path):
+            _log.warning("could not fully remove stale scratch %s", entry.path)
+
+
+def sweep_leftover_scratches(*roots: Path) -> None:
+    """Sweep each volume root and its spec folders, for runs that never repeat (#1947).
+
+    A verify run puts its scratch in the spec folder, a regression run in the
+    volume root. A linked root, ``workspaces``, project, ``specs`` or spec
+    folder is skipped; links above the root are followed.
+    """
+    for root in roots:
+        try:
+            if root.is_symlink():
+                continue
+            _sweep_stale_scratches(root)
+            for spec in root.glob("workspaces/*/specs/*"):
+                if not any(p.is_symlink() for p in (spec, *spec.parents[:4])):
+                    _sweep_stale_scratches(spec)
+        except OSError as exc:  # the other root is still swept
+            _log.warning("could not sweep %s: %s", root, exc)
+
+
 def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest isolation and staging
     spec_dir: Path,
     project_dir: Path,
@@ -897,6 +969,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
     # (so the Job can co-mount it by subPath) and is removed after the run — the
     # same isolation the docker path gets from _stage_sut_into_scratch.
     src = Path(project_dir)
+    _sweep_stale_scratches(src.parent)
     scratch = src.parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
     name = Path(test_file).name
     if source_revision is None:
