@@ -98,6 +98,25 @@ logger = logging.getLogger(__name__)
 _STARTUP_BUGS = (NameError, AttributeError)
 
 
+async def _sweep_scratches_daily() -> None:
+    """Remove stale ``_nixrun-*`` copies from the volumes, at start and daily (#1947)."""
+    _add_backend_to_path()
+    # Late imports: apps/backend is on sys.path only after the call above.
+    from agents.liveness_sweep import default_workspace_root  # noqa: PLC0415
+    from agents.nix_env import sweep_leftover_scratches  # noqa: PLC0415
+
+    from .services.project_workspace_service import workspace_root  # noqa: PLC0415
+
+    while True:
+        try:
+            await asyncio.to_thread(
+                sweep_leftover_scratches, workspace_root(), default_workspace_root()
+            )
+        except Exception:  # noqa: BLE001 — housekeeping must not stop the loop
+            logger.exception("#1947 scratch sweep failed (continuing)")
+        await asyncio.sleep(24 * 3600)
+
+
 def _add_backend_to_path() -> None:
     """Put apps/backend on ``sys.path`` so ``agents.*`` is importable.
 
@@ -272,6 +291,9 @@ async def lifespan(app: FastAPI):
             raise
         except Exception:  # noqa: BLE001 — a GC error must not block boot
             logger.exception("#742 worktree GC failed (continuing)")
+
+    # Scratch copies left by killed lane runs (#1947): at start, then daily.
+    app.state.instance_tasks.append(asyncio.create_task(_sweep_scratches_daily()))
 
     # Liveness watchdog driver (#95): periodically flag silent stages as
     # `stalled`. OFF by default; opt in with APP_LIVENESS_SWEEP_ENABLED.
