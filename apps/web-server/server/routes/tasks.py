@@ -1644,10 +1644,8 @@ def _refuse_linked_task_dir(spec_dir: Path, root: Path) -> None:
 
 async def _refuse_delete_of_live_task(spec_dir: Path, task_id: str) -> None:
     """409 while the task runs, is queued or waits for its result (#1942)."""
-    from agents import (
-        verify_dispatch as vd,  # noqa: PLC0415 - heavy
-        verify_workspace as vw,  # noqa: PLC0415 - heavy
-    )
+    import agents.verify_dispatch as vd  # noqa: PLC0415 - heavy
+    import agents.verify_workspace as vw  # noqa: PLC0415 - heavy
     from agents.handback.rerun import (  # noqa: PLC0415 - heavy
         RerunRefusedError,
         planner_running,
