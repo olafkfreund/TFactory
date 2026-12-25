@@ -6,6 +6,7 @@ point with events (never sleeps) and drives the other side from the parent.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import multiprocessing
 import os
@@ -763,7 +764,7 @@ def test_delete_releases_the_lock_of_a_killed_move(tmp_path: Path) -> None:
     locked = _lock_file(tree)
     _kill_at(tmp_path, _at_locked, lambda: _ingest(tmp_path, **kw))
     assert locked.exists()
-    _delete_task_dir(_spec_dir(tmp_path))
+    asyncio.run(_delete_task_dir(_spec_dir(tmp_path)))
     assert not locked.exists()
     _git(Path(kw["project_root"]), "worktree", "add", "-q", "--detach", str(tree))
 
@@ -780,7 +781,7 @@ def test_an_unreadable_gitfile_refuses_the_move_not_the_delete(
     with pytest.raises(task_lock.TaskBusyError, match="cannot be locked"):
         _ingest(tmp_path, **kw)
     assert link.exists() and not _aside(tmp_path)
-    _delete_task_dir(_spec_dir(tmp_path))
+    asyncio.run(_delete_task_dir(_spec_dir(tmp_path)))
     assert not _spec_dir(tmp_path).exists()
 
 
@@ -804,7 +805,7 @@ def test_a_gitfile_with_a_nul_byte_can_be_deleted(tmp_path: Path) -> None:
 
     kw, _ = _stopped_git(tmp_path)
     (_spec_dir(tmp_path) / ".worktree" / ".git").write_bytes(b"gitdir: a\0b\n")
-    _delete_task_dir(_spec_dir(tmp_path))
+    asyncio.run(_delete_task_dir(_spec_dir(tmp_path)))
     assert not _spec_dir(tmp_path).exists()
 
 
