@@ -1,0 +1,153 @@
+"""A Nix lane whose workspace cannot be packed is not a failed test (#1936)."""
+
+from __future__ import annotations
+
+import pytest
+from agents.confidence import apply_environment_override
+from agents.deploy_lane import _discover_deploy_files
+from agents.nix_env import run_deploy_lane_via_nix
+from agents.regression import nix_runner
+from agents.regression.corpus import CorpusEntry
+from agents.regression.retry import RetryingRunner
+from agents.regression.runner import LaneNotCollectedError, run_corpus
+from agents.stability_runner import StabilityRun, classify_stability_runs
+from tools.runners.docker_runner import DockerRunResult
+from tools.runners.kube_sandbox import KubeJobSandbox, _collected
+
+
+def _entry(test_id: str) -> CorpusEntry:
+    return CorpusEntry(
+        test_id=test_id,
+        lane="unit",
+        framework="pytest",
+        language="python",
+        test_file="test_a.py",
+    )
+
+
+def _runner(monkeypatch, tmp_path, out: str) -> nix_runner.NixJobRunner:
+    monkeypatch.setattr(
+        nix_runner,
+        "run_pytest_lane_via_nix",
+        lambda *a, **k: DockerRunResult(1, out, "", []),
+    )
+    return nix_runner.NixJobRunner(spec_dir=tmp_path, project_dir=tmp_path)
+
+
+def test_lane_without_object_store_is_not_run(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    res = KubeJobSandbox("img").run(["pytest"], workdir=str(tmp_path))
+
+    run = StabilityRun(returncode=res.returncode, stdout_tail=res.stdout[-500:])
+    stability = classify_stability_runs([run] * 3, seed=0, rerun_count=3)
+    verdict = {"verdict": "reject"}
+    apply_environment_override(verdict, {"failure_kind": stability.failure_kind})
+
+    assert verdict["verdict"] == "not_run"
+
+
+def test_deploy_steps_without_object_store_are_not_run(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    (tmp_path / "main.tf").write_text('resource "null_resource" "a" {}\n')
+
+    res = run_deploy_lane_via_nix(
+        tmp_path,
+        files=_discover_deploy_files(tmp_path),
+        required_scans=("tfsec", "trivy"),
+        target_level="VAL-1",
+        sandbox=KubeJobSandbox("img"),
+    )
+
+    block = str(res.verification)
+    assert "lane not collected" in block
+    assert "failed" not in block
+
+
+def test_regression_run_without_object_store_stops(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    lost = KubeJobSandbox("img").run(["pytest"], workdir=str(tmp_path))
+    runner = _runner(monkeypatch, tmp_path, lost.stdout)
+
+    with pytest.raises(LaneNotCollectedError):
+        run_corpus([_entry("t")], RetryingRunner(runner, 2))
+
+
+def test_marker_printed_by_a_test_does_not_stop_the_run(monkeypatch, tmp_path) -> None:
+    out = "__TF_LANE_NOT_COLLECTED__\n__PYTEST_EXIT=1\n"
+    runner = _runner(monkeypatch, tmp_path, out)
+
+    assert run_corpus([_entry("t")], runner)[0].status.is_fail
+
+
+def test_lane_that_cannot_fetch_its_input_stops_the_run(monkeypatch, tmp_path) -> None:
+    def cleanup() -> None:
+        raise RuntimeError("no results")
+
+    log = "[kube-sandbox] lane input fetch failed\n__TF_LANE_NOT_COLLECTED__"
+    lost = _collected(cleanup, False, log)
+    with pytest.raises(LaneNotCollectedError):
+        run_corpus([_entry("a")], _runner(monkeypatch, tmp_path, lost.stdout))
+
+
+def test_results_lost_after_the_lane_ran_fail_only_that_entry(
+    monkeypatch, tmp_path
+) -> None:
+    def cleanup() -> None:
+        raise RuntimeError("no results")
+
+    lost = _collected(cleanup, False, "OOMKilled")
+    runner = _runner(monkeypatch, tmp_path, lost.stdout)
+
+    outcomes = run_corpus([_entry("a"), _entry("b")], runner)
+
+    assert [o.status.is_fail for o in outcomes] == [True, True]
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "__TF_LANE_NOT_COLLECTED__\n1 failed, assert 0\n",
+        "1 failed, assert x == '__TF_LANE_NOT_COLLECTED__'\n",
+    ],
+)
+def test_marker_in_test_output_is_still_an_assertion(out) -> None:
+    run = StabilityRun(returncode=1, stdout_tail=out)
+
+    assert classify_stability_runs([run] * 3, seed=0, rerun_count=3).failure_kind == (
+        "assertion"
+    )
+
+
+def test_lost_lane_with_a_reason_on_stderr_is_environment() -> None:
+    # bats and cargo put their own reason on stderr, after the sandbox's marker.
+    run = StabilityRun(
+        returncode=1,
+        stdout_tail="[kube-sandbox] lane pack failed: x\n__TF_LANE_NOT_COLLECTED__",
+        stderr_tail="missing exit marker",
+    )
+
+    stability = classify_stability_runs([run] * 3, seed=0, rerun_count=3)
+
+    assert stability.failure_kind == "environment"
+
+
+def test_one_lost_run_does_not_hide_the_runs_that_failed() -> None:
+    failed = StabilityRun(returncode=1, stdout_tail="E   assert 0\n1 failed")
+    lost = StabilityRun(returncode=1, stdout_tail="__TF_LANE_NOT_COLLECTED__")
+
+    stability = classify_stability_runs([failed, failed, lost], seed=0, rerun_count=3)
+
+    assert stability.failure_kind == "assertion"
+
+
+def test_fetch_failure_printed_by_a_test_with_lost_results_does_not_stop_the_run(
+    monkeypatch, tmp_path
+) -> None:
+    def cleanup() -> None:
+        raise RuntimeError("no results")
+
+    printed = "[kube-sandbox] lane input fetch failed\n__TF_LANE_NOT_COLLECTED__"
+    lost = _collected(cleanup, False, f"{printed}\n__PYTEST_EXIT=1")
+    runner = _runner(monkeypatch, tmp_path, lost.stdout)
+
+    assert run_corpus([_entry("a")], runner)[0].status.is_fail

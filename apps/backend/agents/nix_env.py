@@ -41,6 +41,7 @@ from agents.source_suite import required_suites, stage_pinned_checkout
 from agents.stability_runner import all_skipped
 from agents.task_contract import read_task_contract
 from tools.runners.docker_runner import DockerRunResult
+from tools.runners.kube_sandbox import lane_not_collected
 from tools.runners.nix_provisioner import (
     Manifest,
     generate_flake,
@@ -2121,6 +2122,7 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
 
     out = res.stdout or ""
+    lost = lane_not_collected(out)  # last line only: step output cannot forge it
     precomputed: dict[tuple[str, ...], StepResult] = {}
     for i, step in enumerate(runnable):
         code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
@@ -2128,12 +2130,15 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
             out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
         )
         status = "passed" if code == 0 else "failed"
+        reason = None if status == "passed" else f"exit {code}"
+        if lost:
+            status, code, reason = "not_run", None, "lane not collected"
         precomputed[tuple(step.argv)] = StepResult(
             name=step.name,
             level=step.level,
             status=status,
             returncode=code,
-            reason=None if status == "passed" else f"exit {code}",
+            reason=reason,
             output=seg,
         )
 

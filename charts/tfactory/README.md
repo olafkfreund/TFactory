@@ -43,6 +43,67 @@ migration job mode, customCABundle for TLS-intercepting proxies.
 | `oidc` | OIDC SSO settings (Epic #26 P3). |
 | `kms` | At-rest encryption backend (Epic #26 P2 — see below). |
 | `global.customCABundle` | TLS-intercepting proxy support. |
+| `extraEnv` | Extra env entries for the portal pod and the regression CronJob (see below). |
+
+## Object store (`extraEnv`)
+
+Nix test lanes pack the workspace into an S3-compatible object store, and the
+chart does not deploy or configure one. Without it those lanes do not run: a
+verify reports `not_run`, and a regression run stops with an error and saves
+nothing. Set the variables with `extraEnv`:
+
+| Variable | Value |
+| --- | --- |
+| `S3_ENDPOINT` | Store URL, reachable from the portal pod and the lane Job pods. |
+| `S3_BUCKET` | An existing bucket (default `factory-artifacts`). |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | Credentials; take them from a Secret. |
+| `S3_REGION` | Optional (default `us-east-1`). |
+
+```yaml
+extraEnv:
+  - name: S3_ENDPOINT
+    value: http://minio.minio.svc.cluster.local:9000
+  - name: S3_BUCKET
+    value: factory-artifacts
+  - name: S3_ACCESS_KEY
+    valueFrom:
+      secretKeyRef:
+        name: tfactory-object-store
+        key: s3-access-key
+  - name: S3_SECRET_KEY
+    valueFrom:
+      secretKeyRef:
+        name: tfactory-object-store
+        key: s3-secret-key
+```
+
+With `TFACTORY_VERIFY_EXEC=kubejob`, also set
+`TFACTORY_VERIFY_PROVIDER_SECRET_NAME` to a Secret that holds `s3-access-key`
+and `s3-secret-key`. Otherwise the keys are copied as plain values into the
+verify Job spec. That setting reads every other provider secret from the same
+Secret too, as optional keys, so a key missing from it does not reach the Job.
+`S3_REGION` is not passed on to kubejob verify Jobs; they use `us-east-1`.
+
+The default NetworkPolicy only allows egress to public addresses on 443, so the
+example address above is blocked. A store in another namespace needs the same
+rule for the portal and CronJob and for the lane Job pods:
+
+```yaml
+networkPolicy:
+  egress:
+    extraRules: &store
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: minio
+        ports:
+          - protocol: TCP
+            port: 9000
+  jobPods:
+    extraEgressRules: *store
+```
+
+Do not repeat a name the chart already sets.
 
 ## At-rest encryption (`kms`)
 

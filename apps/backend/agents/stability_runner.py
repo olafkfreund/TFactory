@@ -36,6 +36,7 @@ from enum import Enum
 from pathlib import Path
 
 from agents.run_result import RunResultLike
+from tools.runners.kube_sandbox import lane_not_collected
 
 # How many times to re-run. Three is the smallest N that can yield
 # all four verdict outcomes (stable, flaky, consistent_fail, error)
@@ -105,7 +106,6 @@ _IMPORT_MARKERS = (
 # quoting styles, never a regex over prose: inferring cause from prose is the
 # defect this issue exists to fix.
 _ENVIRONMENT_MARKERS = (
-    "__TF_LANE_NOT_COLLECTED__",
     "KeyError: 'TFACTORY_TARGET_URL'",
     'KeyError: "TFACTORY_TARGET_URL"',
     # #1343: the lane's Nix env failed to build -- no test code ran.
@@ -167,7 +167,7 @@ def classify_pytest_failure(stdout: str, returncode: int) -> str:
     text = stdout or ""
     if _APP_NOT_HEALTHY_MARKER in text:
         return "app_not_healthy"
-    if any(marker in text for marker in _ENVIRONMENT_MARKERS):
+    if lane_not_collected(text) or any(m in text for m in _ENVIRONMENT_MARKERS):
         return "environment"
     if returncode in _SHELL_NOT_RUN_CODES:
         return "environment"
@@ -244,7 +244,15 @@ class StabilityResult:
         """
         if self.verdict != StabilityVerdict.CONSISTENT_FAIL or not self.runs:
             return None
-        return classify_pytest_failure(self._combined_output, self.runs[0].returncode)
+        # A lost lane is read from its own stdout (bats and cargo add stderr
+        # after it) and is no evidence about the runs that did report.
+        ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
+        if not ran:
+            return "environment"
+        return classify_pytest_failure(
+            "\n".join(f"{r.stdout_tail}\n{r.stderr_tail}" for r in ran),
+            self.runs[0].returncode,
+        )
 
     @property
     def failure_detail(self) -> str | None:

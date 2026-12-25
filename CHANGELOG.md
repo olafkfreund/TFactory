@@ -44,6 +44,7 @@ Merged to `dev` since 0.14.8.
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
   stuck before this release are not changed (#1857)
+- Helm chart: `extraEnv` was documented but no template read it, so a chart-only install could not set the object store (`S3_ENDPOINT` and the other `S3_*` variables) and no packed test lane ran. It now reaches the portal pod and the regression CronJob; the chart README lists the variables. Before upgrading, check any `extraEnv` you already set: it is now applied, must be a list of named entries, and changing it restarts the portal. A lane that cannot be packed is now `not_run` in the deploy lane, and stops a regression run, instead of counting as failed. A lane that ran but whose results could not be brought back is `not_run` in the deploy lane and still counted as failed in a regression run. So is a lane whose pod never started (unschedulable, image pull error), as before (#1936). Test output that only prints the lane marker is no longer read as an environment problem.
 
 ### Security
 

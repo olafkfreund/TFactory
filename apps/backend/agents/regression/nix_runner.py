@@ -27,9 +27,11 @@ from pathlib import Path
 from agents.coverage_delta import parse_coverage
 from agents.nix_env import run_pytest_lane_via_nix
 from tools.runners.docker_runner import DockerRunResult
+from tools.runners.kube_sandbox import lane_never_ran
 
 from .corpus import CorpusEntry
 from .models import TestOutcome, TestStatus
+from .runner import LaneNotCollectedError
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +119,10 @@ class NixJobRunner:
                 "TFACTORY_NIX_RUNNER_IMAGE unset); refusing to silently "
                 "fall back to the host runner"
             )
+        # Stop only when the lane never ran. Results lost after it ran (OOM kill,
+        # failed push-back) stay one failed entry, or it would end every run.
+        if lane_never_ran(result.stdout):
+            raise LaneNotCollectedError(result.stdout[-500:])
         logger.info(
             "regression: ran test_id=%s on Nix-Job substrate -> rc=%s",
             entry.test_id,
