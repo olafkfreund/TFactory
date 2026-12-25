@@ -13,6 +13,7 @@ route); no per-route dependency is needed. Errors map to HTTP codes:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
