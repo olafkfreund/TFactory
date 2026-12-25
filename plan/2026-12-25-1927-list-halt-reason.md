@@ -178,6 +178,13 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest` on the three changed test files on dev → 11 failed, 270 passed
+- 1: `pytest` on the three changed test files → 281 passed
+- 1: `pytest -n 4` on the related tests → 1823 passed
+- O1: `pytest tests/test_tfactory_routes_tasks.py` → passed within the 281
+- O2: `pytest tests/test_tfactory_routes_tasks.py tests/test_verify_workspace.py` → passed within the 281
+- O3: `pytest tests/test_tfactory_routes_tasks.py` → passed within the 281
+
 ## Review triage
 
 - agy-plan r1: 3 findings
