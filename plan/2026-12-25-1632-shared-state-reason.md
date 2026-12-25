@@ -127,6 +127,14 @@ Revert the commits. No stored format changes.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_shared_state_reason.py` on dev's code → 6 failed, 11 passed (the 11 are cases that must get no reason)
+- 1: `pytest` on the eleven files under Tests → 582 passed
+- 1: f7ece303
+- 2: frameworks/karate/descriptor.yaml
+- 2: frameworks/junit/descriptor.yaml
+- O1: `pytest tests/test_shared_state_reason.py` → 17 passed, with test_api_pass_then_fail_names_shared_state
+- O2: `pytest tests/test_shared_state_reason.py` → 17 passed, with test_every_api_lane_framework_prompt_covers_shared_state
+
 ## Review triage
 
 - agy-plan r1: 5 findings
