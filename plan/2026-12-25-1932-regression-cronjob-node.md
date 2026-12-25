@@ -60,8 +60,11 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
      `tfactory.selectorLabels` plus `app.kubernetes.io/component: server`;
    - tests (marked `helm`): default and unset access mode, `ReadWriteMany`,
      `ReadWriteOncePod`; the matched labels equal the Deployment's selector plus
-     the component and are on the server pod; `.Values.affinity` is not copied.
-   Verify with the commands under Tests; the four new cases fail before the change.
+     the component and are on the server pod; `.Values.affinity` is not copied;
+     `tolerations` equal the portal pod's for `ReadWriteOnce` and are rendered
+     for `ReadWriteMany` too (O2).
+   Verify with the commands under Tests; the four new cases fail before
+   the change (the `ReadWriteMany` one on its missing `tolerations`).
    Deps: none
    Traps: the CronJob pod must not get `tfactory.selectorLabels` as its own
    labels (it would join the Service). `helm` must be on `PATH` or the tests skip.
@@ -79,7 +82,8 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
      regression Job whose pod cannot attach the volume;
    - `docs/regression-suite.md`, after the "Nightly schedule" YAML: the node
      rule, `nodeSelector` and `tolerations`, the refusal;
-   - `CHANGELOG.md`, Unreleased, Fixed: one entry with the post-upgrade step,
+   - `CHANGELOG.md`, Unreleased, Fixed: one entry with the refusal of
+     `ReadWriteOncePod` (such a values file rendered before) and the post-upgrade step,
      ending `(#1932)`.
    Verify by reading the diff.
    Deps: 1
@@ -110,3 +114,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 step 1 does not name the tolerations test, and two cases would pass before the change => fixed (plan/2026-12-25-1932-regression-cronjob-node.md: the tests are named; all four cases do fail before the change, the ReadWriteMany one on its missing tolerations)
+- agy-plan r1 F2 the changelog entry does not name the refused values file => fixed (plan/2026-12-25-1932-regression-cronjob-node.md; the entry in the tried patch already names it)
+- agy-plan r1 F3 a required podAntiAffinity on the release label in the chart's affinity would keep the CronJob pod off the portal's node => rejected: with one portal replica nobody needs such a rule, and the pod then stays Pending with the reason shown, which the README describes
