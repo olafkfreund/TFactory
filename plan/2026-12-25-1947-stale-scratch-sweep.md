@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1947
 spec: spec/2026-12-25-1947-stale-scratch-sweep.md
 tiers:
