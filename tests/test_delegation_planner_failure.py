@@ -278,7 +278,7 @@ async def test_plan_written_in_the_worktree_is_posted(tmp_path, monkeypatch):
     the process exit, so the runner has to wait for the monitor. A real plan
     has pending subtasks, and nothing may overwrite ``status: planned``.
     """
-    spec_dir = _project(tmp_path)
+    _project(tmp_path)
     plan = {"phases": [{"subtasks": [{"description": "do it", "status": "pending"}]}]}
     backend = tmp_path / "backend"
     backend.mkdir()

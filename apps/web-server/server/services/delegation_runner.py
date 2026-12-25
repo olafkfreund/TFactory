@@ -25,6 +25,7 @@ helper does not gate on either — it assumes the policy decision is done.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -213,10 +214,8 @@ async def _run_planner(
             # The monitor retries a failed run only on attempt 1. Our kill must
             # not start a paid run that nothing judges.
             agent_service._task_profiles.setdefault(task_id, {})["attempt"] = 2
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 proc.kill()
-            except ProcessLookupError:
-                pass
         await _wait_for_monitor(agent_service, task_id, proc)
         # The monitor may start a retry (profile failover, model fallback), also
         # when the stopped run answers 0. That run is the one to judge.
