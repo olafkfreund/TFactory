@@ -125,6 +125,13 @@ The CronJob pod mounts the workspaces volume. Unless `workspaces.accessMode` is
 cannot be placed there. It gets the chart's `nodeSelector` and `tolerations`.
 `ReadWriteOncePod` is refused at render time.
 
+A run that exceeds `regressionSchedule.activeDeadlineSeconds` (default 82800,
+23 hours, for all listed projects together) is ended by Kubernetes, so a stuck
+run cannot block later ones for good. The cut-off project records no result and
+requests no revert, and projects listed after it do not run. A test can take up to an hour in the worst case (two
+attempts of two 900 s lane Jobs), so raise the value for a large or slow corpus,
+and lower it if the schedule is more frequent than daily. `null` removes it.
+
 ### On demand (HTTP)
 
 ```
