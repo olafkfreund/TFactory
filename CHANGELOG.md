@@ -12,6 +12,20 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
+  a project starts at most 3, oldest first; the rest wait for a later poll and the
+  log and the `check-new` answer (`waiting`) say how many. Change the limit with
+  `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` (0 starts none). Overlapping polls of one
+  project no longer start an issue twice, and the page no longer sends a second
+  start for each issue the server had just started, which with delegation planned
+  the issue twice. Waiting issues start only on a later poll: every 5 minutes or
+  on Refresh, while Auto-Fix New is on and the project's GitHub Issues page is
+  open, or on a direct `check-new` call. A poll lists only the newest 100 open
+  issues, so an older waiting issue can drop out and then never starts on its own;
+  start it with its button. An issue that fails to import is retried first and
+  keeps a slot, so if nothing new starts, check the server log. A poll also skips
+  issues already made into a task or imported by hand. Reload open portal tabs
+  after upgrading: an old tab still sends the second start.
 - A spec that was handed over can be deleted from its page in the portal (#1942). Deleting is refused (409, with the reason) while the spec runs, is queued or waits for its verify Job or that Job's result, when its `status.json` cannot be read and when its folder is, or is under, a link. A spec resting between stages (`pending`, `planned`, `evaluated` and the like, or a review that died) can be deleted once its `status.json` is older than the stall deadline (15 minutes by default). The same rule now applies to `DELETE /api/tasks/{task_id}`, which used to delete a running spec.
 - Hand-back claim files (`.handback-claims/` in the data folder) are removed once they are a week old, while Job verify is on (#1942). They used to stay for good.
 - GitLab lists apply the label and branch filter on the server and read every page up to the limit, so labelled issues behind the first page are found. Azure DevOps work items count as closed in every process, custom states included (the hub's fix, Factory#4062).

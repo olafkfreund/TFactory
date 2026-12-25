@@ -13059,7 +13059,7 @@
           "Auto-Fix"
         ],
         "summary": "Check New Issues",
-        "description": "Manually trigger a poll: find new issues + start each one.\n\nThis is what the frontend's \"Poll now\" / refresh button calls,\nand also what the 5-min auto-poll loop in ``useAutoFix.ts`` calls\nwhen the toggle is enabled.\n\nThe auto-poll in the frontend is per-project + only runs while the\nuser has the GitHub Issues view open \u2014 there's intentionally no\nserver-side cron.  This endpoint is the polling primitive both\ninvocations share.",
+        "description": "Manually trigger a poll: find new issues + start the oldest few.\n\nThis is what the frontend's \"Poll now\" / refresh button calls,\nand also what the 5-min auto-poll loop in ``useAutoFix.ts`` calls\nwhen the toggle is enabled.\n\nThe auto-poll in the frontend is per-project + only runs while the\nuser has the GitHub Issues view open \u2014 there's intentionally no\nserver-side cron.  This endpoint is the polling primitive both\ninvocations share.",
         "operationId": "check_new_issues_api_projects__projectId__auto_fix_check_new_post",
         "parameters": [
           {
