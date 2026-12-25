@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1947
 intent: intent/2026-12-25-1947-stale-scratch-sweep.md
 ---
