@@ -138,9 +138,13 @@ def test_failed_write_keeps_old_file_and_no_temp(name, tmp_path, monkeypatch):
 def test_failed_body_keeps_old_file_and_no_temp(error, tmp_path):
     target = _seed(tmp_path, "run.json")
 
-    with pytest.raises(error), atomic_write(target) as f:
-        f.write("half")
-        raise error
+    def write_half() -> None:
+        with atomic_write(target) as f:
+            f.write("half")
+            raise error
+
+    with pytest.raises(error):
+        write_half()
 
     assert target.read_text() == '{"verdicts": []}'
     assert _temp_files(tmp_path) == []
