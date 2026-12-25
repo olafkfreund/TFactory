@@ -188,6 +188,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_portal_merge_1913.py tests/test_git_writer.py` on dev → 26 failed, 4 passed
+- 1: `pytest` on the four changed test files → 214 passed
+- 1: `pytest` on the related root tests → 2198 passed
+- 2: `pytest` on the four changed test files → 214 passed
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_portal_merge_1913.py` → passed within the 214
+- O2: `pytest tests/test_portal_merge_1913.py` → passed within the 214
+- O3: `pytest tests/test_portal_merge_1913.py` → passed within the 214
+- O4: `pytest tests/test_portal_merge_1913.py` → passed within the 214
+
 ## Review triage
 
 - agy-plan r1: 4 findings
