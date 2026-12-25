@@ -206,3 +206,4 @@ Revert the commit. Frontend only, no stored data.
 - agy-plan r1 F5 Logs tab on a finished run connects twice => fixed (apps/frontend-web/src/components/tfactory/TFactoryTaskDetail.tsx: refreshOn is the run key once the run ended)
 - agy-plan r1 F6 reconnect fires while hidden; Live flashes after a drop => fixed (apps/frontend-web/src/components/tfactory/TFactoryLogViewer.tsx: the backoff timer parks when hidden, close clears Live, and a parked socket shows closed with no alert or spinner)
 - agy-plan r1 F7 no test for 404 clearing data or for the new merge count => fixed (apps/frontend-web/src/components/tfactory/__tests__/TFactoryTaskDetail.refresh.test.tsx)
+- agy-diff r1: 0 findings
