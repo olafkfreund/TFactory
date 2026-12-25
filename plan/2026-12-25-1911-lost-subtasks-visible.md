@@ -2,7 +2,7 @@
 status: draft
 issue: 1911
 tiers:
-  1: "standard - local logic in gen_functional with a regression test"
+  1: "standard - local logic in gen_functional and the rerun reset, with a regression test"
   2: "standard - ledger and traceability grading with a regression test"
   3: "light - changelog"
 reviewers:
@@ -61,7 +61,12 @@ Decided by the manager on the owner's pre-approval of 2026-12-23:
   `gen_functional_warnings`. The status stays `generated`, the phase is
   `gen_functional_partial_verify`. The lines are also written when the pass
   stops on a rejection: the replan budget can end there and go straight to the
-  Evaluator, with no later pass.
+  Evaluator, with no later pass. They go in the same `replan_needed` write.
+- A patch that adds lost lines keeps the earlier warning lines, without
+  duplicates. This also holds in the no-pending branch and on
+  `assertion_drift_rejected`, which already counts committed tests. With
+  nothing lost, every branch writes what it writes today (the no-pending
+  branches still write their own list, which can be `[]`).
 - `rerun_pipeline` drops `gen_functional_warnings`. A rerun makes a new plan
   that reuses subtask ids.
 - A `failed` subtask with no verdict under its base id (without `-rN`) is lost.
@@ -97,33 +102,37 @@ in a later pass keeps its grade even if its retry was lost.
 | O1 Earlier passes' tests are counted and verified | `pytest tests/test_lost_subtasks.py` | pre-merge |
 | O2 A lost subtask is named with its reason | `pytest tests/test_lost_subtasks.py` | pre-merge |
 | O3 Its criterion is not verified or passed | `pytest tests/test_lost_subtasks.py` | pre-merge |
-| O4 A successful run is unchanged | the existing gen_functional, ledger, traceability and triager tests | pre-merge |
+| O4 A successful run is unchanged: no warnings key, no `lost_tests` in any criterion or in `summary` | `test_clean_run_adds_no_warnings_and_no_lost_tests` and the existing gen_functional, ledger, traceability and triager tests | pre-merge |
 
 ## Steps
 
-1. `apps/backend/agents/gen_functional.py`, with the first two tests of the new
-   file `tests/test_lost_subtasks.py`:
-   - add `_lost_subtask_warnings(plan)`;
+1. `apps/backend/agents/gen_functional.py`, with the step 1 tests (below) in
+   the new file `tests/test_lost_subtasks.py`:
+   - add `_lost_subtask_warnings(plan)` and `_lost_patch(spec_dir, plan, *own)`,
+     which returns nothing when nothing is lost, else `gen_functional_warnings`
+     as earlier lines, then `own`, then lost lines;
    - after the loop, use `_committed_test_subtasks` for the failure condition and
-     for `tests_generated`, and add the lost lines to
-     `gen_functional_warnings` (keep earlier lines, no duplicates) in the failed
-     and the `generated` patch;
-   - write the same lines before returning on a rejection;
-   - in the no-pending branch, a lost subtask makes the run partial, and the lines
-     are added to both warning lists (the "stuck" sentence is left out when
-     nothing is stuck and the loss alone makes it partial);
+     for `tests_generated`, and add `_lost_patch` to the failed, the
+     `assertion_drift_rejected` and the `generated` patch;
+   - in `_reject_subtask_for_replan`, add `_lost_patch` to the `replan_needed`
+     write (no second status write after the replan is scheduled);
+   - in the no-pending branch, a lost subtask makes the run partial, and both
+     patches add `_lost_patch` to their own lines (the "stuck" sentence is left
+     out when nothing is stuck and the loss alone makes it partial);
    - `handback/rerun.py`: pop `gen_functional_warnings` with the other per-run
      keys.
 
-   Verify by `pytest tests/test_lost_subtasks.py tests/test_gen_functional*.py tests/test_handback_rerun.py`.
+   Verify by `pytest tests/test_lost_subtasks.py -k "clean_run or later or drift or suite or no_pending or rejection or rerun"`
+   and `pytest tests/test_gen_functional*.py tests/test_handback_rerun.py`.
    Deps: none
-   Traps: write `gen_functional_warnings` only when something is lost
+   Traps: add `gen_functional_warnings` only when something is lost
    Skills: none
 2. `apps/backend/agents/ac_fidelity.py`, `traceability.py`, `triager.py`, with
    the other tests:
    - `_base_id` helper; collect lost subtasks over all phases, replan phases
      included; downgrade the grade; add `lost_tests` and the summary count; list
-     them in `render_markdown` as `never generated`;
+     them in `render_markdown` as `never generated`, without also printing
+     `(no test covers this criterion)` for a criterion that has only lost tests;
    - `build_traceability`: for an `unverified` criterion with lost tests,
      `failed` becomes `not_run` unless all its verdicts are rejects;
    - `_triaged_empty_warnings`: change the end of the 0/N line when `lost_tests`
@@ -141,12 +150,31 @@ in a later pass keeps its grade even if its retry was lost.
 
 ## Tests
 
-`tests/test_lost_subtasks.py` (13 tests). On `dev` nine fail and four pass (a
-failed subtask covered by a replan verdict stays `verified`; a source suite does
-not hide a pass that generated nothing; a rejected-only and an `unverifiable`
-criterion stay `failed`). With the fix all pass. Run them with the test files of
-gen_functional, ledger, traceability, triager, planner, evaluator, verify
-pipeline and hand-back.
+`tests/test_lost_subtasks.py` (15 tests). On `dev` ten fail and five pass.
+
+Step 1:
+
+- `clean_run_adds_no_warnings_and_no_lost_tests` (passes on `dev`)
+- `drift_rejection_names_the_lost_subtask` (fails)
+- `later_pass_with_only_session_errors_keeps_earlier_tests` (fails)
+- `later_successful_pass_counts_earlier_tests` (fails)
+- `suite_does_not_hide_that_nothing_was_generated` (passes)
+- `no_pending_pass_names_the_lost_subtask`, keeps an earlier line (fails)
+- `rejection_names_the_lost_subtask_and_keeps_earlier_lines` (fails)
+- `rerun_drops_the_previous_runs_warnings` (fails)
+
+Step 2:
+
+- `lost_subtask_is_reported_and_criterion_is_not_verified`, with the report
+  lines (fails)
+- `lost_replan_retry_counts_against_its_criterion` (fails)
+- `failed_subtask_covered_by_a_replan_verdict_is_not_lost` (passes)
+- `traceability_of_a_criterion_with_a_lost_test`, three cases: accept plus
+  reject (fails), reject only (passes), `unverifiable` (passes)
+- `zero_verified_warning_stays_when_tests_were_lost` (fails)
+
+With the fix all pass. Run them with the test files of gen_functional, ledger,
+traceability, triager, planner, evaluator, verify pipeline and hand-back.
 
 ## Rollback
 
@@ -158,3 +186,9 @@ Revert the commits. No stored data changes shape except the optional
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 no clean-run key-absence check; tests not listed per step => fixed (tests/test_lost_subtasks.py; plan/2026-12-25-1911-lost-subtasks-visible.md)
+- agy-plan r1 F2 no-pending branch drops earlier warning lines; drift patch lacks lost lines => fixed (apps/backend/agents/gen_functional.py). The drift patch already wrote the committed count, so only the lost lines were missing there
+- agy-plan r1 F3 rejection writes status a second time after the replan is scheduled => fixed (apps/backend/agents/gen_functional.py: lost lines are now in the replan_needed write)
+- agy-plan r1 F4 lost-only criterion also prints 'no test covers this criterion' => fixed (apps/backend/agents/ac_fidelity.py)
