@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1915
 intent: intent/2026-12-25-1915-chart-data-volume.md
 ---
