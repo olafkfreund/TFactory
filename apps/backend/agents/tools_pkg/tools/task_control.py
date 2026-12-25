@@ -885,6 +885,72 @@ def _default_branch(
     return f"could not resolve origin's default branch: {err}", ""
 
 
+def _snapshot_quality_gate(
+    base_clone: Path, context_dir: Path, *, git_env: dict[str, str] | None = None
+) -> str | None:
+    """Keep ``quality_gate:`` from origin's default branch for the Triager (#1908).
+
+    Not from the commit under test: its author could loosen their own gate. A
+    file of its own, so no other reader of ``tfactory_yml.json`` changes.
+    Returns a warning, or None; without the file the gate stays disabled."""
+    warning, name = _default_branch(base_clone, git_env=git_env)
+    if warning:
+        return f"quality gate policy not read: {warning}"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(git_env or {})
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 — fixed argv; the ref name is prefixed
+            ["git", "-C", str(base_clone), *args],  # noqa: S607
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+
+    # One ref per spec, and no shared ref on the side (--refmap=): two ingests of
+    # a project must not fight over one ref.
+    ref = f"refs/tfactory/gate/{context_dir.parent.name}"
+    try:
+        fetch = _git(
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+            f"+refs/heads/{name}:{ref}",
+        )
+        if fetch.returncode != 0:
+            return f"quality gate policy not read: {fetch.stderr.strip()[:200]}"
+        listed = _git("ls-tree", "--name-only", ref, "--", ".tfactory.yml")
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return None  # no .tfactory.yml on the default branch
+        blob = _git("cat-file", "blob", f"{ref}:.tfactory.yml")
+        if blob.returncode != 0:
+            return f"quality gate policy not read: {blob.stderr.strip()[:200]}"
+        import yaml  # type: ignore[import-untyped]  # noqa: PLC0415
+        from tfactory_yml.parser import load_tfactory_yml_text  # noqa: PLC0415
+
+        # An empty file counts as no file, as for the file loader.
+        empty = yaml.safe_load(blob.stdout) is None
+        gate = None if empty else load_tfactory_yml_text(blob.stdout).quality_gate
+        if gate is not None:
+            (context_dir / "quality_gate.json").write_text(
+                json.dumps({"quality_gate": gate.model_dump(mode="json")}, indent=2)
+            )
+    except Exception as exc:  # noqa: BLE001 — the gate must never fail an ingest
+        return f"quality gate policy not read: {str(exc)[:200]}"
+    finally:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _git("update-ref", "-d", ref)
+    return None
+
+
 def _correlation_from_contract(contract: dict[str, Any] | None) -> int | None:
     """The origin issue number from the task contract, or None.
 
@@ -1440,6 +1506,16 @@ def create_spec_ingest_workspace(
                 _rollback_handover(spec_dir, project_root, spec_id)
             raise
         (context_dir / "source.json").write_text(json.dumps(source, indent=2))
+        if (
+            not checkout_failed_reason
+            and (base_clone / ".git").exists()
+            and (
+                gate_warning := _snapshot_quality_gate(
+                    base_clone, context_dir, git_env=git_env
+                )
+            )
+        ):
+            warnings.append(gate_warning)
 
         status: dict[str, Any] = {
             "task_id": spec_id,
