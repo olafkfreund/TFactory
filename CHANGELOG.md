@@ -13,6 +13,8 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A `gh` call that runs out of time now ends in time, also when something it started
+  still holds its output (Factory#4068).
 - Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
   a project starts at most 3, oldest first; the rest wait for a later poll and the
   log and the `check-new` answer (`waiting`) say how many. Change the limit with
