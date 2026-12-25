@@ -276,7 +276,8 @@ Track in follow-up issues; not blockers for `v0.1.0-mvp` shipping.
 - **Live log streaming.** The WS endpoint (Task 9 commit 3) sends ONE
   payload on connect — a snapshot of the last 200 lines per file. Live
   tail-as-file-grows would need a `watchdog`-backed loop on the backend.
-  Deferred — operators can refresh the tab to see new lines.
+  Deferred — the portal's Logs tab reconnects with each detail poll (5 s)
+  while the run is active, to take a new snapshot; there is no server push.
 - **Per-test coverage XML wiring.** The Evaluator's `coverage_delta`
   primitive is fully tested but the **input** (per-test coverage XML
   files at `findings/runs/<test_id>/coverage.xml`) isn't emitted by the

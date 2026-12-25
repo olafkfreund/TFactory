@@ -14,6 +14,7 @@
 #                     drains outright (Factory#550)
 #   hpa             — disabled by default (single replica)
 #   networkPolicy   — default-deny + explicit 443 egress
+#   persistence     — OFF; PVC for the app data directory (#1915)
 #   migrations      — Alembic Job mode (autoApply=false in prod)
 #   postgres        — bundled (CNPG) OR external (via ExternalSecret)
 #   externalSecrets — store config for the 4 supported backends
@@ -358,6 +359,29 @@ rmux:
   # Memory cap for the rmux daemon socket dir.  10Mi covers the
   # socket + lockfile with plenty of margin.
   rmuxEmptyDirSizeLimit: 10Mi
+
+# ---------------------------------------------------------------------------
+# App data directory, /home/nonroot/.tfactory (#1915).
+#
+# Holds the project registry (projects.json), verification run data
+# (workspaces/), portal settings, saved CLI profiles and credentials, and the
+# generated .jwt_secret and .token.  Off (default) it is an emptyDir: all of
+# that is lost when the pod is replaced.
+#
+# Turning it on replaces the pod, so copy the folder out first -- see
+# README.md "App data persistence".  More than one replica needs
+# ReadWriteMany; the chart refuses to render otherwise.
+# ---------------------------------------------------------------------------
+persistence:
+  data:
+    enabled: false
+    # Use a claim you made yourself; the chart then creates none.
+    existingClaim: ""
+    size: 10Gi
+    # Empty string picks the cluster default.
+    storageClass: ""
+    # ReadWriteMany only lets several pods attach; running several is not supported.
+    accessMode: ReadWriteOnce
 
 # ---------------------------------------------------------------------------
 # Portal-managed project workspaces (epic #82).

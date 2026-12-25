@@ -216,6 +216,12 @@ replacements, also ones with committed tests.
 
 ## Deviations
 
+- Merge with #1911 is smaller than planned. `_finish_without_pending` stays as
+  #1911 has it: a rejected subtask nothing replaced is already named there as
+  lost, so the extra condition and the changed warning text are not needed. Only
+  `_lost_subtask_warnings` changes, and `tests/test_lost_subtasks.py` (two cases)
+  and `tests/test_source_suite.py` (the expected line) with it.
+
 ## Evidence
 
 ## Review triage

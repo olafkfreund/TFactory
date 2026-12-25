@@ -121,15 +121,18 @@ def test_normalized_ingest_retains_nested_verification_suite(tmp_path, project):
 
 
 @pytest.mark.parametrize(
-    "left",
+    "left, warning",
     [
-        {"status": SubtaskStatus.STUCK},
-        # rejected and replaced by a replan (#1910)
-        {"status": SubtaskStatus.FAILED, "replan_reason": "r"},
+        ({"status": SubtaskStatus.STUCK}, "remaining subtasks are stuck"),
+        # rejected by a replan, nothing replaced it (#1910): named as lost (#1911)
+        (
+            {"status": SubtaskStatus.FAILED, "replan_reason": "r"},
+            "subtask other produced no test",
+        ),
     ],
 )
 async def test_stuck_generation_is_reported_with_a_source_suite(
-    tmp_path, project, monkeypatch, left
+    tmp_path, project, monkeypatch, left, warning
 ):
     root, git = project
     stuck = Subtask(id="other", description="Other", **left)
@@ -140,7 +143,7 @@ async def test_stuck_generation_is_reported_with_a_source_suite(
     assert await gen_functional.run_gen_functional(spec, root)
     status = json.loads((spec / "status.json").read_text())
     assert status["phase"] == "gen_functional_partial_verify"
-    assert "remaining subtasks are stuck" in status["gen_functional_warnings"][0]
+    assert warning in status["gen_functional_warnings"][0]
 
 
 @pytest.mark.parametrize(
