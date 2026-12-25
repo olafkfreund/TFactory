@@ -41,6 +41,7 @@ from agents.source_suite import required_suites, stage_pinned_checkout
 from agents.stability_runner import all_skipped
 from agents.task_contract import read_task_contract
 from tools.runners.docker_runner import DockerRunResult
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.nix_provisioner import (
     Manifest,
     generate_flake,
@@ -2121,6 +2122,7 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
 
     out = res.stdout or ""
+    lost = lane_not_collected(out)  # last line only: step output cannot forge it
     precomputed: dict[tuple[str, ...], StepResult] = {}
     for i, step in enumerate(runnable):
         code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
@@ -2128,12 +2130,15 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
             out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
         )
         status = "passed" if code == 0 else "failed"
+        reason = None if status == "passed" else f"exit {code}"
+        if lost:
+            status, reason = "not_run", "lane not collected"
         precomputed[tuple(step.argv)] = StepResult(
             name=step.name,
             level=step.level,
             status=status,
-            returncode=code,
-            reason=None if status == "passed" else f"exit {code}",
+            returncode=None if lost else code,
+            reason=reason,
             output=seg,
         )
 
@@ -2296,6 +2301,10 @@ def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:
     return _browser_targets(spec_dir, project_dir, text_exts="py") or None
 
 
+# In findings/: what the sandbox said when the browser lane never got its workspace.
+BROWSER_NOT_RUN = "browser_not_run.txt"
+
+
 def run_browser_evidence(
     spec_dir: Path, project_dir: Path, *, port: int = 8099, mount: str = "/work"
 ) -> dict | None:
@@ -2308,6 +2317,8 @@ def run_browser_evidence(
     the gap honestly). Proven live 2026-06-17.
     """
     env = environment_from_contract(spec_dir)
+    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    not_run.unlink(missing_ok=True)
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
     if sandbox is None:
@@ -2370,9 +2381,18 @@ def run_browser_evidence(
     # signal (the in-container DockerRunner path is blocked in k3d). The evaluator
     # turns it into the stability signal so a passing UI test can be ACCEPTED and
     # its acceptance criterion reach VERIFIED.
-    results = parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+    # A lane that never ran leaves only an older run's junit, if any (#1936).
+    never_ran = lane_never_ran(res.stdout or "")
+    results = (
+        {}
+        if never_ran
+        else parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+    )
     shots = collect_screenshots(project_dir, findings)
     videos = collect_videos(project_dir, findings)
+    if never_ran:
+        findings.mkdir(parents=True, exist_ok=True)
+        not_run.write_text(res.stdout, encoding="utf-8")
     if results:
         findings.mkdir(parents=True, exist_ok=True)
         (findings / "browser_evidence.json").write_text(json.dumps(results, indent=2))

@@ -338,6 +338,12 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
+# Extra environment variables (Kubernetes ``env`` entries) for the portal pod
+# and the regression CronJob. Use it for the object store that verify runs need
+# (see README, "Object store"); take secrets from a Secret with ``valueFrom``.
+# Do not repeat a name the chart already sets.
+extraEnv: []
+
 # Epic #44 R3 — rmux Live Agent Console (opt-in dev/demo capability).
 # Pointing this at a bank-pilot image (built with ``WITH_RMUX=false``)
 # is safe: the pod logs a warning and the feature stays disabled
