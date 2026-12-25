@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1913
 intent: intent/2026-12-25-1913-portal-test-merge.md
 ---
