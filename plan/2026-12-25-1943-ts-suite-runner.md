@@ -99,6 +99,23 @@ case also pass on the old code: they guard unchanged behaviour. Also run `tests/
 
 Revert the commit. No data or config changes.
 
+## Deviations
+
+- For the lint limits: the Docker fallback's staging and its Vitest command are
+  two helpers in `evaluator.py`, and `run_jest_lane_via_nix` lost its `timeout`
+  argument, which no caller passed (300 s, as before).
+
+## Evidence
+
+- 1 red: `pytest tests/test_ts_api_runner_1943.py` with dev's code → 23 failed (dev's functions take no framework argument; with a shim that drops it, 14 of the first 17 fail on behaviour)
+- 1: `pytest` over the Jest, planner, evaluator, nix, stability and prompt tests → 897 passed
+- 1: `gates` → no changed file regressed
+- 2: 9125644b
+- O1: `pytest tests/test_ts_api_runner_1943.py` → 23 passed
+- O2: `pytest tests/test_ts_api_runner_1943.py` → 23 passed, both prompt places included
+
+## Review triage
+
 - agy-plan r1: 5 findings
 - agy-plan r1 F1 [blocker] package.json alone could move a Jest suite to vitest; vitest image and not-run handling unchecked => fixed (apps/backend/agents/nix_env.py `_vitest_dir`: the label decides first, `vi.` counts only for vitest API names outside comments and with no `jest.` call, an unlabelled suite with `jest.` calls stays on jest, and the Docker fallback keeps jest where both are declared; apps/backend/agents/evaluator.py `_resolve_jest_runner_fn`; the image exists: docker/tfactory-runner-vitest/Dockerfile, built by .github/workflows/runner-images.yml; a missing image or dependency is `not run:`)
 - agy-plan r1 F2 [blocker] vitest suites without vitest in the nearest package.json still run under jest and fail => fixed (apps/backend/agents/nix_env.py `_vitest_dir` and `_require_vitest_ran`; tests/test_ts_api_runner_1943.py)
