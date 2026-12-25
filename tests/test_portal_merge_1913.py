@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "backend")
 
 from agents import source_identity  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
-from server.routes import projects, tasks_worktree, tfactory_tasks  # noqa: E402
+from server.routes import projects, tasks_worktree  # noqa: E402
 from server.routes.tfactory_tasks import (  # noqa: E402
     MergeRequest,
     merge_accepted_tests,
