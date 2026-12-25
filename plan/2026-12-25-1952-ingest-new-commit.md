@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1952
 spec: spec/2026-12-25-1952-ingest-new-commit.md
 tiers:
