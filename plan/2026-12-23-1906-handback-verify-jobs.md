@@ -117,6 +117,17 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_verify_workspace.py` with the old code from origin/dev → 9 failed, 155 passed
+- 1: c60c5043
+- 1: `pytest tests/test_verify_workspace.py tests/test_verify_dispatch.py` → 329 passed
+- 1: `pytest -n 4` on all tests except docker, helm, rmux and postgres → 8233 passed, 71 skipped
+- 1: `pytest tests/test_verify_workspace.py tests/test_handback*.py` after the last import change → 459 passed
+- 2: guides/aifactory-handback.md
+- O1: `pytest tests/test_verify_workspace.py` → passed, part of the 459
+- O2: `pytest tests/test_verify_workspace.py` → passed, part of the 459
+- O3: `pytest tests/test_verify_workspace.py` → passed, part of the 459
+- O4: `pytest tests/test_verify_workspace.py` → passed, part of the 459
+
 ## Review triage
 
 - agy-plan r1: 4 findings
