@@ -155,6 +155,29 @@ async def test_an_old_planned_status_does_not_count(tmp_path):
     assert json.loads((spec_dir / "status.json").read_text()) == {"issue_number": 7}
 
 
+def test_an_old_planned_status_in_the_worktree_is_dropped_too(tmp_path):
+    spec_dir = _project(tmp_path)
+    copy = (
+        tmp_path
+        / ".tfactory"
+        / "worktrees"
+        / "tasks"
+        / SPEC
+        / ".tfactory"
+        / "specs"
+        / SPEC
+    )
+    copy.mkdir(parents=True)
+    for folder in (spec_dir, copy):
+        (folder / "status.json").write_text('{"status": "planned"}')
+    agent = _agent(spec_dir)
+
+    asyncio.run(delegation_runner._run_planner(agent, "p:" + SPEC, tmp_path, SPEC))
+
+    assert "planned" not in (spec_dir / "status.json").read_text()
+    assert "planned" not in (copy / "status.json").read_text()
+
+
 @pytest.mark.asyncio
 async def test_the_task_can_be_tried_again(tmp_path):
     spec_dir = _project(tmp_path)
@@ -170,11 +193,12 @@ async def test_the_task_can_be_tried_again(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_monitors_retry_is_the_run_that_counts(tmp_path):
+@pytest.mark.parametrize("code", [-15, 0], ids=["killed", "stopped-with-0"])
+async def test_the_monitors_retry_is_the_run_that_counts(tmp_path, code):
     """On a rate limit the monitor kills the planner and starts another one."""
     spec_dir = _project(tmp_path)
     provider = _provider()
-    agent = _agent(spec_dir, code=-15)
+    agent = _agent(spec_dir, code=code)
     task_id = "p:" + SPEC
     second = _agent(spec_dir, status={"status": "planned"}, plan=PLAN)
     retry = second.start_task_execution.return_value
@@ -194,6 +218,8 @@ async def test_the_monitors_retry_is_the_run_that_counts(tmp_path):
     error, _ = await _delegate(tmp_path, agent, provider)
 
     assert error is None
+    assert "do it" in provider.add_comment.await_args.args[1]
+    assert task_id not in agent.running_tasks
     provider.assign_to_user.assert_awaited_once()
 
 

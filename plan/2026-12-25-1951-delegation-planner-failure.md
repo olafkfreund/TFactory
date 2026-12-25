@@ -155,15 +155,18 @@ Revert the merge commit. No data or schema change.
 
 ## Deviations
 
+- A retry that the monitor starts is judged also when the stopped run answered 0, and an old
+  `planned` is dropped in the task's worktree too (diff review).
+
 ## Evidence
 
 - 1 red: `pytest tests/test_delegation_planner_failure.py` with dev's code → 15 failed, 1 passed
 - 1: `pytest` over the delegation, Auto-Fix and agent service tests → 498 passed
 - 1: `python scripts/ratchet_lint.py --base origin/dev` → passed
 - 2: 199e4d14
-- O1: `pytest tests/test_delegation_planner_failure.py` → 16 passed
-- O2: `pytest tests/test_delegation_planner_failure.py` → 16 passed
-- O3: `pytest tests/test_delegation_planner_failure.py` → 16 passed
+- O1: `pytest tests/test_delegation_planner_failure.py` → 18 passed
+- O2: `pytest tests/test_delegation_planner_failure.py` → 18 passed
+- O3: `pytest tests/test_delegation_planner_failure.py` → 18 passed
 
 ## Review triage
 
@@ -174,3 +177,7 @@ Revert the merge commit. No data or schema change.
 - agy-plan r1 F4 the already running branch is unspecified => fixed (apps/web-server/server/services/delegation_runner.py `_run_planner`: a run already in running_tasks is joined and status.json is not touched first; tests/test_delegation_planner_failure.py `test_a_second_click_waits_for_the_running_planner`; plan/ and spec/ 2026-12-25-1951-delegation-planner-failure.md say so)
 - agy-plan r1 F5 no named tests for no paid retry after a timeout and no auto-continue; MagicMock running_tasks breaks the v1 tests => fixed (plan/2026-12-25-1951-delegation-planner-failure.md Done when names the tests; tests/test_delegation_v1_gaps.py stubs now set running_tasks = {}, which the join in F4 needs)
 - agy-plan r1 F6 a 60 s monitor timeout leaves the task in running_tasks and blocks retry => rejected: the monitor removes the entry when it finishes, so the 409 is temporary and the task is not stuck for good. The change does not alter running_tasks; the plan states the 409.
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 the retry test also passes on dev => fixed (tests/test_delegation_planner_failure.py)
+- agy-diff r1 F2 a retry is not judged when the stopped run answered 0 => fixed (apps/web-server/server/services/delegation_runner.py)
+- agy-diff r1 F3 an old planned status in the worktree can be copied back => fixed (apps/web-server/server/services/delegation_runner.py)

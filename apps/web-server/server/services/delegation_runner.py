@@ -185,7 +185,11 @@ async def _run_planner(
     # is left alone.
     proc = agent_service.running_tasks.get(task_id)
     if proc is None:
-        _forget_planned(project_path / ".tfactory" / "specs" / spec_id)
+        inner = Path(".tfactory") / "specs" / spec_id
+        _forget_planned(project_path / inner)
+        # The monitor copies the worktree's status back, so clear that one too.
+        worktree = project_path / ".tfactory" / "worktrees" / "tasks" / spec_id
+        _forget_planned(worktree / inner)
         proc = await agent_service.start_task_execution(
             task_id=task_id,
             project_path=project_path,
@@ -214,10 +218,10 @@ async def _run_planner(
             except ProcessLookupError:
                 pass
         await _wait_for_monitor(agent_service, task_id, proc)
-        # After a failed run the monitor may start a retry (profile failover,
-        # model fallback). That run is the one to judge.
+        # The monitor may start a retry (profile failover, model fallback), also
+        # when the stopped run answers 0. That run is the one to judge.
         retry = agent_service.running_tasks.get(task_id)
-        if timed_out or proc.returncode == 0 or retry in (None, proc):
+        if timed_out or retry in (None, proc):
             break
         proc = retry
     return proc, timed_out
