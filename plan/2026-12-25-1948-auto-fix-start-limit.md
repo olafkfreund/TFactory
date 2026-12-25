@@ -122,6 +122,9 @@ Revert the merge commit. No data or schema change; the lock file and the
 
 ## Deviations
 
+- The search for an issue's task folder compares the parts of the name instead of building
+  a pattern from the number, because the code scanner reports that. Same matches.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_auto_fix_round_limit.py` with dev's code → 13 failed
@@ -141,3 +144,5 @@ Revert the merge commit. No data or schema change; the lock file and the
 - agy-plan r1 F1 the root .env.example lists every setting too => fixed (.env.example)
 - agy-plan r1 F2 the spec does not name tests for double numbers, the marker and earlier tasks => rejected: the three tests exist in tests/test_auto_fix_round_limit.py; only the list in the spec is shorter
 - agy-plan r1 F3 Azure DevOps is missing where the failing start is described => fixed (plan/2026-12-25-1948-auto-fix-start-limit.md)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 a task named like gh2fa hides issue 2 => fixed (tests/test_auto_fix_round_limit.py::test_a_marker_inside_a_slug_is_not_the_issue)

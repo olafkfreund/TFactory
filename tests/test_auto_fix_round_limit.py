@@ -137,7 +137,7 @@ async def test_a_marker_inside_a_slug_is_not_the_issue(board, tmp_path):
 
     service, started, _ = board
     project_routes.load_projects()["p1"]["settings"]["gitProvider"] = "gitlab"
-    for name in ("001-mr5-gh2-actions", "002-mr4-like-mr1-crash"):
+    for name in ("001-mr5-gh2-actions", "002-mr4-like-mr1-crash", "003-mr2fa-login"):
         (tmp_path / ".tfactory" / "specs" / name).mkdir(parents=True)
     await service.check_new_and_start_all("p1")
     assert started == ["mr1", "mr2", "mr3"]

@@ -168,7 +168,7 @@ def _existing_issue_numbers(project_path: Path) -> set[str]:
             with contextlib.suppress(KeyError, TypeError, ValueError):
                 out.add(str(int(str(req[block][key]))))
         # Anchored: a slug may hold "-gh2-" too. gh=github, mr=gitlab, wi=ado.
-        if marker := re.match(r"\d+-(?:gh|mr|wi)(\d+)", d.name):
+        if marker := re.match(r"\d+-(?:gh|mr|wi)(\d+)(?:-|$)", d.name):
             out.add(str(int(marker[1])))  # decimal form, matches IssueData.number
     return out
 
@@ -453,9 +453,13 @@ async def start_auto_fix(project_id: str, issue_number: int | str) -> dict[str, 
     specs_dir = project_path / ".tfactory" / "specs"
     if specs_dir.exists():
         prefix = _issue_prefix_for(provider_type)
-        marker = rf"\d+-{prefix}{issue_number}-"
         for d in specs_dir.iterdir():
-            if d.is_dir() and re.match(marker, d.name):
+            marker = re.match(r"\d+-(gh|mr|wi)(\d+)-", d.name)
+            if (
+                marker
+                and (marker[1], int(marker[2])) == (prefix, issue_number)
+                and d.is_dir()
+            ):
                 spec_id = d.name
                 break
 
