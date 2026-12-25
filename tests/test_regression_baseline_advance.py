@@ -132,7 +132,7 @@ def test_dangling_baseline_is_replaced(tmp_path, caplog):
     assert "unreadable regression baseline" in caplog.text
 
 
-def test_failed_baseline_write_keeps_the_old_one(tmp_path, monkeypatch):
+def test_failed_baseline_write_keeps_the_old_one(tmp_path, monkeypatch, caplog):
     _run(tmp_path, "r1", {"a": P})
     write = store.write_json
 
@@ -145,6 +145,7 @@ def test_failed_baseline_write_keeps_the_old_one(tmp_path, monkeypatch):
     assert not _run(tmp_path, "r2", {"a": P}).has_regressions
     assert _baseline(tmp_path) == "r1"
     assert (regression_dir(tmp_path, "demo") / "r2-report.json").is_file()
+    assert "baseline not updated" in caplog.text
 
 
 def test_test_added_while_held_is_protected(tmp_path):
@@ -159,6 +160,7 @@ def test_test_added_while_held_is_protected(tmp_path):
 def test_dropped_test_that_returns_failing_is_a_regression(tmp_path):
     _run(tmp_path, "r1", {"a": P, "b": P})
     _run(tmp_path, "r2", {"a": P})
+    assert _baseline(tmp_path) == "r2"
     assert _run(tmp_path, "r3", {"a": P, "b": F}).regressions == ("b",)
 
 
