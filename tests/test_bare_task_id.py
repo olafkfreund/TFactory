@@ -6,6 +6,7 @@ folder moved aside, so only other's folder is left.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import multiprocessing
 import os
@@ -436,7 +437,7 @@ def test_a_delete_that_dies_keeps_the_old_attempt(
 
     monkeypatch.setattr(shutil, "rmtree", die)
     with pytest.raises(OSError, match="disk"):
-        tasks._delete_task_dir(_dir(replaced, "proj"))
+        asyncio.run(tasks._delete_task_dir(_dir(replaced, "proj")))
     assert (_dir(replaced, "proj") / "status.json").is_file()
     assert task_lock.read_marker(_dir(replaced, "proj"))["done"] is False
 
@@ -459,11 +460,11 @@ def test_a_delete_keeps_the_worktree_of_the_old_attempt(
     with monkeypatch.context() as patch:
         patch.setattr(shutil, "rmtree", die)
         with pytest.raises(OSError, match="disk"):
-            tasks._delete_task_dir(spec_dir)
+            asyncio.run(tasks._delete_task_dir(spec_dir))
     lock_tests._git(tmp_path / "clone", "worktree", "prune")
     assert lock_tests._git(tree, "status", "--porcelain").startswith("M  built.py")
 
-    tasks._delete_task_dir(spec_dir)
+    asyncio.run(tasks._delete_task_dir(spec_dir))
     assert lock_tests._ingest(tmp_path, **kw)["status"] == "pending"
     lock_tests._assert_clean(tmp_path, sha)
     assert (tree / "built.py").read_text() == "x = 1\n"
