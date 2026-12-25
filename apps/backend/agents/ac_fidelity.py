@@ -122,6 +122,27 @@ def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
         return []
 
 
+def _lost_tests(
+    test_plan: dict[str, Any],
+    vby: dict[str, Any],
+    regen: dict[str, Any],
+) -> dict[str, list[dict[str, str]]]:
+    """Planned tests that were never generated, by base id."""
+    # #1911: a failed subtask with no verdict under its base id is a planned
+    # test that never existed. Replan phases count: they retry an AC's subtask.
+    lost: dict[str, list[dict[str, str]]] = {}
+    for ph in test_plan.get("phases", []) or []:
+        for s in ph.get("subtasks", []) or []:
+            sid = s.get("id", "")
+            if s.get("status") == "failed" and not (
+                _find_verdict(vby, sid) or _find_regen(regen, sid)
+            ):
+                lost.setdefault(_base_id(sid), []).append(
+                    {"test_id": sid, "reason": s.get("actual_output") or ""}
+                )
+    return lost
+
+
 def build_ac_ledger(
     test_plan: dict[str, Any],
     verdicts: list[dict[str, Any]],
@@ -155,18 +176,7 @@ def build_ac_ledger(
 
     vby = {v.get("test_id"): v for v in (verdicts or []) if v.get("test_id")}
     regen = _regen_lookup(verdicts or [])
-    # #1911: a failed subtask with no verdict under its base id is a planned
-    # test that never existed. Replan phases count: they retry an AC's subtask.
-    lost: dict[str, list[dict[str, str]]] = {}
-    for ph in test_plan.get("phases", []) or []:
-        for s in ph.get("subtasks", []) or []:
-            sid = s.get("id", "")
-            if s.get("status") == "failed" and not (
-                _find_verdict(vby, sid) or _find_regen(regen, sid)
-            ):
-                lost.setdefault(_base_id(sid), []).append(
-                    {"test_id": sid, "reason": s.get("actual_output") or ""}
-                )
+    lost = _lost_tests(test_plan, vby, regen)
     acs: list[dict] = []
     # Counted from the grades actually produced, so adding a grade can never
     # KeyError the ledger the way a fixed-key dict would.

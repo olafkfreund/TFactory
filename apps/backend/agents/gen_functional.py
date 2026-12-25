@@ -1523,6 +1523,75 @@ def _maybe_scaffold_auth(spec_dir: Path, pending: list) -> None:
         pass
 
 
+async def _finish_without_pending(
+    spec_dir: Path,
+    project_dir: Path,
+    plan: "ImplementationPlan",
+    suites: dict[str, dict[str, str]],
+) -> bool:
+    """Nothing left to generate: verify what earlier passes committed, or say why not."""
+    from test_plan import SubtaskStatus  # noqa: PLC0415
+
+    lost = _lost_subtask_warnings(plan)
+    # (B) #707: no pending subtasks left, but earlier runs may have
+    # committed real test files for subtasks that are now COMPLETED
+    # (the rest went STUCK via the replan budget). Verify what we CAN
+    # instead of emitting nothing — don't let a couple of stuck
+    # subtasks zero out a spec whose other tests are ready to run.
+    committed = _committed_test_subtasks(spec_dir, plan)
+    if committed:
+        stuck = any(
+            not st.source_suite and st.status == SubtaskStatus.STUCK
+            for phase in plan.phases
+            for st in phase.subtasks
+        )
+        partial = bool(lost) or stuck or len(committed) > len(suites)
+        # only lost subtasks: nothing is stuck, so do not say so
+        own = (
+            [
+                f"partial plan: verifying {len(committed)} committed "
+                "test(s); remaining subtasks are stuck (see replan_reasons)"
+            ]
+            if stuck or (partial and not lost)
+            else []
+        )
+        _write_status_patch(
+            spec_dir,
+            status="generated",
+            phase=(
+                "gen_functional_partial_verify"
+                if partial
+                else "gen_functional_complete"
+            ),
+            tests_generated=len(committed) - len(suites),
+            **{
+                "gen_functional_warnings": own,
+                **_lost_patch(spec_dir, plan, *own),
+            },
+        )
+        await _advance_to_evaluator(spec_dir, project_dir)
+        _advance_to_review(spec_dir, project_dir)
+        return True
+    # #1253: this is the LEGITIMATE zero — the plan asked for nothing,
+    # so nothing was generated. State it as a machine-readable reason,
+    # not only as prose in a warning, so the completion envelope can
+    # tell it apart from "generation silently produced nothing". A
+    # warning nobody parses is the same green as no warning at all.
+    own = ["no pending subtasks to generate"]
+    _write_status_patch(
+        spec_dir,
+        status="generated_empty",
+        phase="gen_functional_no_pending",
+        tests_generated=0,
+        verify_skip_reason="no pending subtasks to generate",
+        **{
+            "gen_functional_warnings": own,
+            **_lost_patch(spec_dir, plan, *own),
+        },
+    )
+    return True
+
+
 async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
     spec_dir: Path,
     project_dir: Path,
@@ -1571,7 +1640,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
             phase=f"gen_functional_{mode}_started",
         )
 
-        from test_plan import ImplementationPlan, SubtaskStatus
+        from test_plan import ImplementationPlan
 
         plan_file = spec_dir / "test_plan.json"
         if not plan_file.exists():
@@ -1587,64 +1656,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
         suites = validate_suite_plan(spec_dir, project_dir, plan.to_dict())
         pending = _collect_pending_subtasks(plan)
         if not pending:
-            lost = _lost_subtask_warnings(plan)
-            # (B) #707: no pending subtasks left, but earlier runs may have
-            # committed real test files for subtasks that are now COMPLETED
-            # (the rest went STUCK via the replan budget). Verify what we CAN
-            # instead of emitting nothing — don't let a couple of stuck
-            # subtasks zero out a spec whose other tests are ready to run.
-            committed = _committed_test_subtasks(spec_dir, plan)
-            if committed:
-                stuck = any(
-                    not st.source_suite and st.status == SubtaskStatus.STUCK
-                    for phase in plan.phases
-                    for st in phase.subtasks
-                )
-                partial = bool(lost) or stuck or len(committed) > len(suites)
-                # only lost subtasks: nothing is stuck, so do not say so
-                own = (
-                    [
-                        f"partial plan: verifying {len(committed)} committed "
-                        "test(s); remaining subtasks are stuck (see replan_reasons)"
-                    ]
-                    if stuck or (partial and not lost)
-                    else []
-                )
-                _write_status_patch(
-                    spec_dir,
-                    status="generated",
-                    phase=(
-                        "gen_functional_partial_verify"
-                        if partial
-                        else "gen_functional_complete"
-                    ),
-                    tests_generated=len(committed) - len(suites),
-                    **{
-                        "gen_functional_warnings": own,
-                        **_lost_patch(spec_dir, plan, *own),
-                    },
-                )
-                await _advance_to_evaluator(spec_dir, project_dir)
-                _advance_to_review(spec_dir, project_dir)
-                return True
-            # #1253: this is the LEGITIMATE zero — the plan asked for nothing,
-            # so nothing was generated. State it as a machine-readable reason,
-            # not only as prose in a warning, so the completion envelope can
-            # tell it apart from "generation silently produced nothing". A
-            # warning nobody parses is the same green as no warning at all.
-            own = ["no pending subtasks to generate"]
-            _write_status_patch(
-                spec_dir,
-                status="generated_empty",
-                phase="gen_functional_no_pending",
-                tests_generated=0,
-                verify_skip_reason="no pending subtasks to generate",
-                **{
-                    "gen_functional_warnings": own,
-                    **_lost_patch(spec_dir, plan, *own),
-                },
-            )
-            return True
+            return await _finish_without_pending(spec_dir, project_dir, plan, suites)
 
         tests_generated = 0
         total = len(pending)
