@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1910
 tiers:
   1: "standard - local logic in the replan loop; a multi-pass test checks the loop and cost bounds"
