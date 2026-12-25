@@ -435,6 +435,31 @@ def pvc_subpath(workdir: str | None, data_root: str = _DEFAULT_DATA_ROOT) -> str
     return norm[len(root) :]
 
 
+_NOT_COLLECTED = "__TF_LANE_NOT_COLLECTED__"
+
+
+def lane_not_collected(out: str) -> bool:
+    """Whether the sandbox's marker is the last line, as a whole line.
+
+    Only there: a test can print the same text, and must not hide a failure.
+    """
+    return out.rstrip().splitlines()[-1:] == [_NOT_COLLECTED]
+
+
+def lane_never_ran(out: str) -> bool:
+    """Whether the lane never got its workspace: pack or input fetch failed."""
+    if not lane_not_collected(out):
+        return False
+    if out.startswith("[kube-sandbox] lane pack failed: "):
+        return True
+    # The fetch failure ends the Job, so only the collection notice follows it.
+    job = out.rpartition("\n[kube-sandbox] lane results not collected: ")[0] or out
+    return job.rstrip().splitlines()[-2:] == [
+        "[kube-sandbox] lane input fetch failed",
+        _NOT_COLLECTED,
+    ]
+
+
 def _collected(
     cleanup: Callable[[], None] | None, succeeded: bool, output: str
 ) -> JobRunResult:
@@ -566,9 +591,10 @@ class KubeJobSandbox:
             if "x-amz-tagging=" not in out_url.lower()
             else ""
         )
+        # 2>&1: the pod log does not order two pipes, and the marker must be last.
         wrapped = (
-            'set -e; set -o pipefail; curl -fsS "$TF_LANE_IN_URL" | tar -xz -C /work '
-            "|| { echo '[kube-sandbox] lane input fetch failed'; "
+            'set -e; set -o pipefail; { curl -fsS "$TF_LANE_IN_URL" | tar -xz -C /work; } '
+            "2>&1 || { echo '[kube-sandbox] lane input fetch failed'; "
             "echo __TF_LANE_NOT_COLLECTED__; exit 1; }; set +o pipefail; "
             f"set +e; timeout -k 10 {budget} bash -c {lane_command}; rc=$?; "
             "find /work -type l -lname '/*' -delete; "
