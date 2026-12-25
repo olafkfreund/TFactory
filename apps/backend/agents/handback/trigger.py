@@ -22,8 +22,7 @@ import logging
 import os
 from pathlib import Path
 
-from agents import source_identity
-from agents.workspace_status import read_status
+from agents import source_identity, workspace_status
 from agents.workspace_status import truthy as _truthy
 
 from .loop import judged_this_run
@@ -111,7 +110,7 @@ def handback_restored(spec_dir: Path | str, claim: Path) -> None:
     send, so two control-plane processes send one result once.
     """
     spec = Path(spec_dir)
-    if not (_send_enabled() and judged_this_run(read_status(spec))):
+    if not (_send_enabled() and judged_this_run(workspace_status.read_status(spec))):
         return
     if _has_links(spec):
         _log.warning("[handback] not sent, the restored result has a symlink: %s", spec)
