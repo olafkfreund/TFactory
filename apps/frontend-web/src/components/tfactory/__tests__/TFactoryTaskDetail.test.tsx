@@ -170,6 +170,30 @@ describe('<TFactoryTaskDetail> status tab', () => {
     // JSON pretty-printed in the panel
     expect(screen.getByTestId('panel-status').textContent).toMatch(/triaged/);
   });
+
+  it('says that a correction did not reach AIFactory (#1903)', async () => {
+    const detail = sampleDetail();
+    const jsonBody = {
+      ...detail,
+      status_json: { ...detail.status_json, handback_delivery: { state: 'failed', reason: 'HTTP 422: no triage' } },
+    };
+    render(<TFactoryTaskDetail specId="spec-x" fetchFn={makeUrlAwareFetch({ '/spec-x': { jsonBody } })} />);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/Correction not delivered.*HTTP 422/));
+  });
+
+  it.each([
+    ['retrying', true],
+    ['sent', false],
+  ])('warns about a %s hand-back only while AIFactory lacks it (#1903)', async (state, warns) => {
+    const detail = sampleDetail();
+    const jsonBody = {
+      ...detail,
+      status_json: { ...detail.status_json, handback_delivery: { state, reason: '' } },
+    };
+    render(<TFactoryTaskDetail specId="spec-x" fetchFn={makeUrlAwareFetch({ '/spec-x': { jsonBody } })} />);
+    await waitFor(() => expect(screen.getByTestId('status-panel')).toBeTruthy());
+    expect(screen.queryByRole('alert') !== null).toBe(warns);
+  });
 });
 
 // ── Lanes tab ────────────────────────────────────────────────────────

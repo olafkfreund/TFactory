@@ -115,6 +115,7 @@ function StatusPanel({ statusJson, outcome }: { statusJson: Record<string, unkno
   const updated = statusJson.updated_at as string | undefined;
   const warnings = (statusJson.planner_warnings as string[] | undefined) ?? [];
   const evaluatorError = statusJson.evaluator_error as string | undefined;
+  const handback = statusJson.handback_delivery as { state?: string; reason?: string } | null | undefined;
 
   return (
     <div data-testid="status-panel" className="space-y-4">
@@ -137,6 +138,21 @@ function StatusPanel({ statusJson, outcome }: { statusJson: Record<string, unkno
           <div>
             <p className="font-medium">Evaluator error</p>
             <p className="font-mono text-xs opacity-90">{evaluatorError}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Correction AIFactory has not taken (#1903) */}
+      {(handback?.state === 'retrying' || handback?.state === 'failed') && (
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+          <div>
+            <p className="font-medium">
+              {handback.state === 'failed'
+                ? 'Correction not delivered to AIFactory'
+                : 'Correction waiting for AIFactory, will be sent again'}
+            </p>
+            <p className="font-mono text-xs opacity-90">{handback.reason}</p>
           </div>
         </div>
       )}

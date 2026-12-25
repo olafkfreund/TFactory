@@ -112,11 +112,12 @@ def _parse_iso(value: str) -> datetime:
     return dt
 
 
-def outbox_root(outbox_root: Path | str | None = None) -> Path:
+def outbox_root(outbox_root: Path | str | None = None, *, create: bool = True) -> Path:
     """Resolve the outbox directory.
 
     Precedence: explicit arg → ``$TFACTORY_WORKSPACE_ROOT/outbox`` →
-    ``~/.tfactory/outbox``. The directory is created on demand.
+    ``~/.tfactory/outbox``. The directory is created on demand unless
+    ``create`` is false.
     """
     if outbox_root is not None:
         root = Path(outbox_root)
@@ -124,7 +125,8 @@ def outbox_root(outbox_root: Path | str | None = None) -> Path:
         env = os.environ.get("TFACTORY_WORKSPACE_ROOT")
         base = Path(env).expanduser() if env else (Path.home() / ".tfactory")
         root = base / "outbox"
-    root.mkdir(parents=True, exist_ok=True)
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 
@@ -335,6 +337,7 @@ def relay_once(
     *,
     root: Path | str | None = None,
     now: datetime | None = None,
+    on_dead: Callable[[OutboxEntry], None] | None = None,
 ) -> RelayStats:
     """Attempt delivery of every *due* outbox entry exactly once.
 
@@ -392,6 +395,8 @@ def relay_once(
             if rejected or (entry.attempts >= max_attempts and not final):
                 _dead_letter(root_dir, path, entry)
                 stats.dead_lettered += 1
+                if on_dead:
+                    on_dead(entry)
                 continue
 
             entry.next_attempt_at = _iso(
