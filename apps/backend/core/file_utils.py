@@ -16,7 +16,7 @@ Usage:
 import json
 import logging
 import os
-import tempfile
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,17 +28,20 @@ def atomic_write(
     filepath: str | Path,
     mode: Literal["w", "wb", "wt"] = "w",
     encoding: str | None = "utf-8",
+    perms: int = 0o600,
 ) -> Iterator[IO]:
     """
     Atomic file write using temp file and rename.
 
-    Writes to .tmp file first, then atomically replaces target file
+    Writes to a uniquely named temp file first, then atomically replaces target file
     using os.replace() which is atomic on POSIX systems and same-volume Windows.
 
     Args:
         filepath: Target file path
         mode: File open mode (default: "w", text mode only)
         encoding: File encoding for text modes, None for binary (default: "utf-8")
+        perms: Permission bits of the new file, before the umask (default: owner
+            only; 0o666 gives what a plain write would)
 
     Yields:
         File handle to temp file
@@ -50,33 +53,31 @@ def atomic_write(
     actual_encoding = None if "b" in mode else encoding
 
     # Create temp file in same directory for atomic rename
-    fd, tmp_path = tempfile.mkstemp(
-        dir=filepath.parent, prefix=f".{filepath.name}.tmp.", suffix=""
-    )
-
+    tmp_path = filepath.parent / f".{filepath.name}.tmp.{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        f = os.fdopen(fd, mode, encoding=actual_encoding)
-    except Exception:
-        os.close(fd)
-        os.unlink(tmp_path)
-        raise
-
-    try:
-        with f:
+        # open() closes the descriptor itself if it fails after os.open
+        with open(
+            tmp_path,
+            mode,
+            encoding=actual_encoding,
+            opener=lambda path, _: os.open(path, flags, perms),
+        ) as f:
             yield f
-    except Exception:
-        # Clean up temp file on error (replace didn't happen yet)
+        # Atomic replace - only runs if no exception was raised
+        os.replace(tmp_path, filepath)
+    except BaseException:  # also Ctrl-C and SystemExit
+        # Clean up temp file on error
         try:
             os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass  # it was never created
         except Exception as cleanup_err:
             logging.warning(
                 f"Failed to cleanup temp file {tmp_path}: {cleanup_err}",
                 exc_info=True,
             )
         raise
-    else:
-        # Atomic replace - only runs if no exception was raised
-        os.replace(tmp_path, filepath)
 
 
 def write_json_atomic(
