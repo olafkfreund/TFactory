@@ -158,6 +158,15 @@ by `APP_API_TOKEN` falls back to `.token`, and credentials saved with a
 
 ## Evidence
 
+- 1 red: `pytest tests/test_compose_file.py` on dev → 11 failed, 1 passed
+- 1: `pytest tests/test_compose_file.py` → 12 passed
+- 2 red: `pytest tests/test_compose_file.py` on dev → 11 failed, 1 passed
+- 2: `pytest -n 4` on the related tests → 4117 passed, 1 failed (test_real_create_then_reap, needs a real terminal multiplexer session)
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_compose_file.py` → passed within the 12
+- O2: `pytest tests/test_compose_file.py` → passed within the 12
+- O3: `pytest tests/test_compose_file.py` → passed within the 12
+
 ## Review triage
 
 - agy-plan r1: 4 findings
