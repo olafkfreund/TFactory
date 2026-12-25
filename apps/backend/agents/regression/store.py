@@ -16,12 +16,15 @@ The directory is the seam — callers resolve it via :func:`regression_dir`.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from agents.regression._io import write_json
 
 from .models import RegressionRun
+
+logger = logging.getLogger(__name__)
 
 _LATEST = "latest.json"
 _BASELINE = "baseline.json"
@@ -38,7 +41,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text())
         return data if isinstance(data, dict) else None
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):  # ValueError: bad JSON or not UTF-8
         return None
 
 
@@ -47,20 +50,25 @@ def save_run(reg_dir: Path, run: RegressionRun, *, set_latest: bool = True) -> P
 
     Returns the path the run was written to. The first run saved also becomes
     the baseline if none is set yet, so the very next run has something to
-    diff against.
+    diff against. Later moves are made by the orchestrator.
     """
     path = reg_dir / f"{run.run_id}.json"
     write_json(path, run.to_dict())
     if set_latest:
         write_json(reg_dir / _LATEST, {"run_id": run.run_id})
-    if _read_json(reg_dir / _BASELINE) is None:
+    if not (reg_dir / _BASELINE).exists():  # unreadable: a full run replaces it
         write_json(reg_dir / _BASELINE, {"run_id": run.run_id})
     return path
 
 
 def load_run(reg_dir: Path, run_id: str) -> RegressionRun | None:
     data = _read_json(reg_dir / f"{run_id}.json")
-    return RegressionRun.from_dict(data) if data else None
+    if not data:
+        return None
+    try:
+        return RegressionRun.from_dict(data)
+    except (AttributeError, KeyError, TypeError, ValueError):  # wrong shape
+        return None
 
 
 def _pointer(reg_dir: Path, name: str) -> RegressionRun | None:
@@ -77,7 +85,10 @@ def load_latest(reg_dir: Path) -> RegressionRun | None:
 
 def load_baseline(reg_dir: Path) -> RegressionRun | None:
     """Return the run new runs are diffed against, or None."""
-    return _pointer(reg_dir, _BASELINE)
+    run = _pointer(reg_dir, _BASELINE)
+    if run is None and (reg_dir / _BASELINE).exists():
+        logger.warning("regression: unreadable regression baseline in %s", reg_dir)
+    return run
 
 
 def set_baseline(reg_dir: Path, run_id: str) -> None:

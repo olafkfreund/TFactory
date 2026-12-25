@@ -27,7 +27,7 @@ import logging as _logging
 import os
 import traceback
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,6 +43,7 @@ from agents.completion_envelope import (
     CompletionEvidence,
 )
 from agents.confidence import add_system_reason
+from agents.handback.rerun import _git_head
 from agents.run_guard import ceiling_exceeded
 from agents.source_suite import (
     generated_path_conflicts,
@@ -56,7 +57,7 @@ from agents.workspace_status import (
     truthy,
     write_status_patch,
 )
-from repo_ref import is_github
+from repo_ref import is_github, project_of
 
 _triage_log = _logging.getLogger(__name__)
 
@@ -417,9 +418,14 @@ def _triaged_empty_warnings(
         and ac_summary.get("total")
         and not ac_summary.get("verified")
     ):
+        lost = ac_summary.get("lost_tests")
+        why = (
+            f"; {lost} planned test(s) were never generated."
+            if lost
+            else " — no committed test exercises any acceptance criterion."
+        )
         warnings.append(
-            f"0/{ac_summary.get('total')} acceptance criteria verified — no "
-            "committed test exercises any acceptance criterion."
+            f"0/{ac_summary.get('total')} acceptance criteria verified{why}"
         )
     return warnings
 
@@ -1788,13 +1794,16 @@ def _run_pr_side_effect(project_dir, findings_dir, source_meta, report_md) -> di
 def _load_quality_gate_policy(spec_dir: Path):
     """Build the WS1 GatePolicy from the snapshotted ``.tfactory.yml``.
 
-    Reads the ``quality_gate`` block of ``context/tfactory_yml.json`` (written by
+    Reads the ``quality_gate`` block of ``context/quality_gate.json`` (written
+    by spec ingest, #1908), else of ``context/tfactory_yml.json`` (written by
     the snapshotter). Returns a default (disabled) policy when the file or block
     is absent or unreadable — the gate must never be the thing that breaks a run.
     """
     from agents.quality_gate import GatePolicy
 
-    cfg_path = spec_dir / "context" / "tfactory_yml.json"
+    cfg_path = spec_dir / "context" / "quality_gate.json"
+    if not cfg_path.exists():
+        cfg_path = spec_dir / "context" / "tfactory_yml.json"
     if not cfg_path.exists():
         return GatePolicy()
     try:
@@ -1805,15 +1814,46 @@ def _load_quality_gate_policy(spec_dir: Path):
     return GatePolicy.from_mapping(block)
 
 
+def _pr_status_target(
+    source_meta: dict[str, Any], tree_sha: str
+) -> tuple[str, str, str]:
+    """``(sha, repo_slug, "")``, or ``("", "", why)`` when no status may be posted."""
+    provider = source_meta.get("provider") or "github"
+    sha = source_meta.get("source_sha") or ""
+    # Only the checkout's origin: ``repo_slug`` and ``repo`` are only named.
+    repo_slug = source_identity.event_repo(source_meta) or ""
+    named = project_of(source_meta.get("repo_slug") or source_meta.get("repo"))
+    reason = ""
+    if not is_github(provider):
+        reason = f"provider {provider!r} is not GitHub"
+    elif not sha or not repo_slug:
+        reason = "no sha/repo in source.json"
+    elif named and named.casefold() != repo_slug.casefold():
+        reason = f"repo {named!r} is not the checked-out repository"
+    elif tree_sha != sha:
+        # A rerun after a write-back tests a later tree than ``source_sha``.
+        reason = "the checkout was not at source_sha"
+    return ("", "", reason) if reason else (sha, repo_slug, "")
+
+
 def _run_pr_status_side_effect(
-    project_dir, findings_dir, source_meta, spec_dir
+    project_dir,
+    source_meta,
+    spec_dir,
+    *,
+    tree_sha: str,
+    written_sha: str = "",
 ) -> dict:
     """Publish the WS1 quality-gate commit status (dry-run by default).
 
     No-op unless the ``.tfactory.yml`` ``quality_gate`` block is enabled. Reads
     ``findings/verdicts.json``, evaluates the gate, and posts a GitHub commit
-    status to the head SHA. Best-effort: any failure is captured into the
-    returned summary, never raised.
+    status to ``source_sha`` in the checked-out GitHub repository, and only when
+    ``tree_sha`` (the checkout's HEAD before the write-back) is that commit.
+    ``written_sha`` is
+    the commit the git write-back pushed, the new PR head: it was not verified,
+    so it gets ``pending`` or ``failure``, never ``success``. Best-effort: any
+    failure is captured into the returned summary, never raised.
     """
     from agents.quality_gate import evaluate_gate
 
@@ -1821,12 +1861,11 @@ def _run_pr_status_side_effect(
     if not policy.enabled:
         return {"skipped": True, "reason": "quality_gate not enabled"}
 
-    sha = source_meta.get("sha")
-    repo_slug = source_meta.get("repo_slug") or source_meta.get("repo")
-    if not sha or not repo_slug:
-        return {"skipped": True, "reason": "no sha/repo in source.json"}
+    sha, repo_slug, reason = _pr_status_target(source_meta, tree_sha)
+    if reason:
+        return {"skipped": True, "reason": reason}
 
-    verdicts_path = findings_dir / "verdicts.json"
+    verdicts_path = spec_dir / "findings" / "verdicts.json"
     try:
         gate = evaluate_gate(verdicts_path, policy)
     except ValueError as exc:
@@ -1849,6 +1888,29 @@ def _run_pr_status_side_effect(
         target_url=target_url,
     )
     result = post_pr_status(request, dry_run=_pr_status_dry_run())
+    written_head = None
+    if written_sha and written_sha != sha:
+        # The head may also hold commits pushed during the run: claim nothing on it.
+        note = "Not verified. " + (
+            f"Tests passed on {sha[:7]}"
+            if gate.passed
+            else f"On {sha[:7]}: {gate.summary}"
+        )
+        head = post_pr_status(
+            replace(
+                request,
+                sha=written_sha,
+                state="pending" if gate.passed else gate.state,
+                description=note,
+            ),
+            dry_run=_pr_status_dry_run(),
+        )
+        written_head = {
+            "sha": written_sha,
+            "ok": head.ok,
+            "argv": list(head.argv),
+            "error": head.error,
+        }
     return {
         "skipped": False,
         "passed": gate.passed,
@@ -1860,6 +1922,7 @@ def _run_pr_status_side_effect(
         "ok": result.ok,
         "argv": list(result.argv),
         "error": result.error,
+        **({"written_head": written_head} if written_head else {}),
     }
 
 
@@ -2037,6 +2100,8 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # a "Committed (accept) | 5" table.
         findings_dir = spec_dir / "findings"
         source_meta = _load_source_meta(spec_dir)
+        # Read before the write-back moves it (#1908).
+        tree_sha = _git_head(project_dir)
         git_result_summary = _run_git_side_effect(
             project_dir, committed, flagged, source_meta
         )
@@ -2075,7 +2140,11 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # TFACTORY_PR_STATUS=1). Best-effort — never breaks the run.
         try:
             pr_status_summary = _run_pr_status_side_effect(
-                project_dir, findings_dir, source_meta, spec_dir
+                project_dir,
+                source_meta,
+                spec_dir,
+                tree_sha=tree_sha,
+                written_sha=git_result_summary.get("commit_sha") or "",
             )
         except Exception as exc:  # noqa: BLE001 — gate must never break triage
             _triage_log.warning("pr_status side-effect failed: %s", exc)

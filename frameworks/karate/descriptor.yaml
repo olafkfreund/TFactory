@@ -64,6 +64,12 @@ context_block: |
     - Factor shared flows into a callable feature: * def r = call read('login.feature')
     - Drive cases with Scenario Outline + Examples, not copy-paste.
 
+  Shared state (a database behind the service outlives each scenario and run):
+    - Each scenario creates its own data with unique names (java.util.UUID) and
+      asserts on that data only, never on global counts, order or stats.
+    - Delete it through the API afterwards when there is an endpoint, also after a
+      failure (afterScenario). Never connect to the database directly.
+
   Do NOT:
     - write Java step-definition glue (Karate has none — the .feature IS the test);
     - assert on volatile fields (timestamps, generated ids) with exact values;
