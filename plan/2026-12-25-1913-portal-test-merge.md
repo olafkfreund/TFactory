@@ -192,6 +192,10 @@ None yet.
 - 1: `pytest` on the four changed test files → 214 passed
 - 1: `pytest` on the related root tests → 2198 passed
 - 2: `pytest` on the four changed test files → 214 passed
+- 1: `pytest` on the 11 files named under Tests → 522 passed
+- 1: `pytest tests/test_portal_merge_1913.py tests/test_git_writer.py` on Python 3.13.13 → 60 passed
+- 3: `tsc --noEmit` in apps/frontend-web → exit 0
+- 3: `vitest run webmcp.test.ts TFactoryTaskDetail.test.tsx TFactoryPortal.test.tsx` → 57 passed
 - 3: CHANGELOG.md
 - O1: `pytest tests/test_portal_merge_1913.py` → passed within the 214
 - O2: `pytest tests/test_portal_merge_1913.py` → passed within the 214
@@ -205,3 +209,9 @@ None yet.
 - agy-plan r1 F2 TFactoryTaskDetail.test.tsx missing from files: and Step 1 => fixed (plan/2026-12-25-1913-portal-test-merge.md)
 - agy-plan r1 F3 symlink check order, loop errors, .git on dry run, and return before push when unchanged => fixed (apps/backend/tools/git_writer.py, apps/web-server/server/routes/tfactory_tasks.py, tests/test_portal_merge_1913.py, plan/2026-12-25-1913-portal-test-merge.md, spec/2026-12-25-1913-portal-test-merge.md). The check runs before mkdir and now tests is_symlink() on each component below the clone, because resolve() does not report a loop from Python 3.13; a dry run refuses a .git path; unchanged skips the push and answers pushed: false
 - agy-plan r1 F4 allowed root must be spec_dir.resolve()/tests => fixed (plan/2026-12-25-1913-portal-test-merge.md, spec/2026-12-25-1913-portal-test-merge.md, tests/test_portal_merge_1913.py)
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 two refusal tests also pass on the old code because they check only the code 400 => fixed (tests/test_portal_merge_1913.py)
+- agy-diff r1 F2 the frontend and Python 3.13 runs are not in the evidence => fixed (plan/2026-12-25-1913-portal-test-merge.md)
+- agy-diff r1 F3 a folder that is not a git repository answers 400 instead of 409 => fixed (apps/web-server/server/routes/tfactory_tasks.py)
+- agy-diff r1 F4 a symlink loop in the tests folder can raise => fixed (apps/web-server/server/routes/tfactory_tasks.py)
+- agy-diff r1 F5 the changelog leaves out the failure text => rejected: the API page has it, and the changelog names what the push needs

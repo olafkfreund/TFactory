@@ -204,19 +204,20 @@ def test_a_metadata_drift_error_names_the_project_not_the_temp_tree(task) -> Non
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "reason"),
     [
-        {"repo_dir": "/tmp/anywhere"},
-        {"dry_run": False, "target_branch": "main"},
+        ({"repo_dir": "/tmp/anywhere"}, "repo_dir is not accepted"),
+        ({"dry_run": False, "target_branch": "main"}, "recorded branch"),
     ],
 )
-def test_a_client_cannot_choose_where_to_write(task, body) -> None:
+def test_a_client_cannot_choose_where_to_write(task, body, reason) -> None:
     record, origin, _ = task
     record()
     before = _git("rev-parse", "main", cwd=origin)
     with pytest.raises(HTTPException) as exc:
         merge_accepted_tests("001", MergeRequest(**body))
     assert exc.value.status_code == 400
+    assert reason in exc.value.detail
     assert _git("rev-parse", "main", cwd=origin) == before
 
 
@@ -224,13 +225,19 @@ def test_a_file_outside_the_task_is_not_committed(task, tmp_path: Path) -> None:
     record, _, _ = task
     spec = record()
     (tmp_path / "secret").write_text("s")
+    loop = spec / "tests" / "loop.py"
+    loop.symlink_to(loop)
     verdicts = {
-        "verdicts": [{"verdict": "accept", "test_file": str(tmp_path / "secret")}]
+        "verdicts": [
+            {"verdict": "accept", "test_file": str(tmp_path / "secret")},
+            {"verdict": "accept", "test_file": "tests/loop.py"},
+        ]
     }
     (spec / "findings" / "verdicts.json").write_text(json.dumps(verdicts))
     with pytest.raises(HTTPException) as exc:
         merge_accepted_tests("001", MergeRequest(dry_run=False))
     assert exc.value.status_code == 400
+    assert "no readable test files" in exc.value.detail
 
 
 def test_a_symlink_on_the_branch_cannot_lead_the_write_out(

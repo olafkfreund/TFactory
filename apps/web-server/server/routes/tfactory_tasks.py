@@ -1156,7 +1156,7 @@ def _merge_checkout(spec_dir: Path, branch: str, *, push: bool) -> Iterator[Path
         )
 
     local = f"refs/heads/{branch}"
-    if not push and run("show-ref", "--verify", "--quiet", local).returncode != 0:
+    if not push and run("show-ref", "--verify", "--quiet", local).returncode == 1:
         raise HTTPException(400, f"no local branch {branch!r} in the task's project")
     # A killed merge leaves its worktree entry, which keeps the branch held. Drop
     # only our own: `worktree prune` would also drop ones mounted elsewhere.
@@ -1257,8 +1257,9 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
             p = spec_dir / tf
         # verdicts.json is workspace-written: only the task's own tests/ is
         # committed, else it could push any path of the branch.
-        real = p.resolve()
-        if not (p.is_file() and real.is_relative_to(spec_root / "tests")):
+        if not (
+            p.is_file() and (real := p.resolve()).is_relative_to(spec_root / "tests")
+        ):
             continue
         try:
             content = p.read_text(encoding="utf-8")
