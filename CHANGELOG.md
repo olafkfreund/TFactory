@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- GitLab lists apply the label and branch filter on the server and read every page up to the limit, so labelled issues behind the first page are found. Azure DevOps work items count as closed in every process, custom states included (the hub's fix, Factory#4062).
 - Two writers of one file no longer share a temporary file, so one can no longer move the other's half-written data into place: regression runs and quarantine, flaky history, coverage trend, tests catalog, docs registry and red-proof verdicts. A failed write now leaves no temporary file (#1928).
 - A replan counts a rejection once. The model and the code both raised `replan_count`, so a subtask was stuck after one rejection and the replan budget of 12 ran out after 6. On a full 30-subtask plan the replacement subtask is now kept: the cap grows by one per counted rejection, to 41 at most. The rejection that spends the budget starts no Planner session. The rejected subtask is marked `failed` and only its replacement is generated; a replan that adds no replacement leaves it pending. Counts already stored in a plan are not changed. (#1910)
 - Helm chart: the regression CronJob pod could start on a node that cannot attach a ReadWriteOnce workspaces volume, so the nightly run did nothing. It now runs on the portal pod's node unless `workspaces.accessMode` is `ReadWriteMany`, gets the chart's `tolerations`, and `ReadWriteOncePod` is refused at render time. The default render is unchanged. After upgrading, delete any unfinished `<fullname>-regression-*` Job: one stuck attaching the volume blocks every later run. (#1932)
@@ -66,6 +67,7 @@ Merged to `dev` since 0.14.8.
 - A server that dies while starting a verify no longer leaves the task at `generated`: after the
   restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
   stuck before this release are not changed (#1857)
+- Helm chart: `extraEnv` was documented but no template read it, so a chart-only install could not set the object store (`S3_ENDPOINT` and the other `S3_*` variables) and no packed test lane ran. It now reaches the portal pod and the regression CronJob; the chart README lists the variables. Before upgrading, check any `extraEnv` you already set: it is now applied, must be a list of named entries, and changing it restarts the portal. A lane that cannot be packed is now `not_run` in the deploy lane, and stops a regression run, instead of counting as failed. A lane that ran but whose results could not be brought back is `not_run` in the deploy lane and still counted as failed in a regression run. So is a lane whose pod never started (unschedulable, image pull error), as before (#1936). Test output that only prints the lane marker is no longer read as an environment problem.
 
 ### Security
 

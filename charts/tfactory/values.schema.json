@@ -78,6 +78,14 @@
         "backend": {"enum": ["fernet", "aws_kms", "vault_transit", "azure_kv", "gcp_kms"]}
       }
     },
+    "extraEnv": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {"name": {"type": "string", "minLength": 1}}
+      }
+    },
     "global": {
       "type": "object",
       "properties": {

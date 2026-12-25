@@ -90,6 +90,7 @@ from agents.mutate_probe import (
 from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
+    BROWSER_NOT_RUN,
     _api_targets,
     _require_vitest_ran,
     _vitest_dir,
@@ -132,6 +133,7 @@ from agents.workspace_status import (
 )
 from core.child_env import child_env
 from core.file_utils import atomic_write
+from tools.runners.kube_sandbox import lane_never_ran
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
@@ -2037,6 +2039,12 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         StabilityVerdict,
     )
 
+    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    if not_run.is_file():
+        lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR, runs=(lost,), seed=0, rerun_count=1
+        )
     ev_path = Path(spec_dir) / "findings" / "browser_evidence.json"
     if not ev_path.is_file():
         return None
@@ -2989,7 +2997,8 @@ def _jvm_bundles(
         if require_report and (
             shared is None
             or (
-                shared.verdict != StabilityVerdict.ERROR
+                not shared.never_ran  # already environment, not_run (#1936)
+                and shared.verdict != StabilityVerdict.ERROR
                 and not (reports and all(reports))
             )
         ):
@@ -3336,7 +3345,7 @@ def _build_source_suite_bundle(
     file = project_dir / rel
     evidence: dict[str, Any] = dict(ref)
     reason = "required pytest suite did not produce passing test evidence"
-    passed = False
+    passed = never_ran = False
     try:
         sha = pinned_revision(spec_dir)
         if ref["source_sha"] != sha:
@@ -3362,8 +3371,11 @@ def _build_source_suite_bundle(
             evidence["junit"] = junit.relative_to(spec_dir).as_posix()
             passed = result.returncode == 0 and executed > 0 and failed == 0
         validate_source_file(project_dir, rel, sha)
+        never_ran = lane_never_ran(result.stdout or "")
         if passed:
             reason = "required pytest suite passed at the ingested revision"
+        elif never_ran:
+            reason = "required pytest suite did not run: the lane got no workspace"
         elif result.returncode:
             reason = f"required pytest suite exited {result.returncode}"
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
@@ -3373,7 +3385,7 @@ def _build_source_suite_bundle(
         "test_id": st["id"],
         "test_file": rel,
         "lane": "unit",
-        "verdict": "accept" if passed else "reject",
+        "verdict": "accept" if passed else "not_run" if never_ran else "reject",
         "source_suite": evidence,
     }
     add_system_reason(verdict, reason)

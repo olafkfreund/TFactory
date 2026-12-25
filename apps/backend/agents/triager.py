@@ -1382,7 +1382,7 @@ def _source_suite_evidence(
             isinstance(evidence, dict)
             and all(evidence.get(key) == value for key, value in ref.items())
             and (
-                row.get("verdict") == "reject"
+                row.get("verdict") in ("reject", "not_run")
                 or (
                     row.get("verdict") == "accept"
                     and sha is not None
@@ -2174,12 +2174,15 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         accepted_count = len(committed) + source_passed
         committed_count = 0 if delivery_error else len(committed)
         flagged_count = len(flagged)
-        rejected_count = len(rejects) + source_failed
+        # A suite that never ran blocks the run but is not a rejected test.
+        rejected_count = len(rejects) + sum(
+            row["verdict"] == "reject" for row in source_suites
+        )
         # A verdict is terminal even if no test landed. The completion
         # envelope carries product and delivery failures.
         final_status = (
             "triaged"
-            if accepted_count + flagged_count + rejected_count > 0
+            if accepted_count + flagged_count + rejected_count > 0 or source_suites
             else "triaged_empty"
         )
         triager_warnings = _triaged_empty_warnings(
