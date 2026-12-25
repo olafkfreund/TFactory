@@ -143,6 +143,14 @@ Revert the commit. No data or schema changes.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_atomic_temp_names.py` on dev → 14 failed, 9 passed
+- 1: `pytest tests/test_atomic_temp_names.py` → 23 passed
+- 1: `pytest -n 4` on the related tests → 3603 passed, 7 skipped, 6 xfailed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_atomic_temp_names.py` → passed within the 23
+- O2: `pytest tests/test_atomic_temp_names.py` → passed within the 23
+- O3: `pytest tests/test_atomic_temp_names.py` → passed within the 23
+
 ## Review triage
 
 - agy-plan r1: 3 findings
