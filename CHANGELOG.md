@@ -12,6 +12,23 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- `docker compose up` now passes `.env` to the app, and a data folder that uid 65532
+  cannot write (the first start on Linux) now stops the app with the one `chown`
+  command to run, instead of a traceback (#1925). No file is re-owned for you. Values in
+  `.env` that were ignored before now apply, except `HOME`, `APP_HOST`, `APP_PORT`,
+  `APP_DEBUG`, `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`, `TFACTORY_WORKSPACE_ROOT`
+  and `PROJECT_WORKSPACE_ROOT`. Check `.env` before
+  upgrading: `APP_API_TOKEN` replaces the generated token, `APP_DISABLE_AUTH=true`
+  makes the server refuse to start unless `APP_ALLOW_INSECURE_AUTH=true` is set, an
+  incomplete KMS setting also stops it, and `DATABASE_URL` switches the database.
+  Under Docker Compose a line like `KEY=   # text`, as older `.env.example` files had,
+  now sets `KEY` to `# text`: remove such comments.
+  `./data` is no longer part of the
+  image build context. Needs Docker Compose 2.24.0 or newer, or podman-compose 1.2.0 or newer.
+  Provider API keys and base URLs in `.env` apply too, so agents may use and bill
+  them. A comma-separated or empty `APP_CORS_ORIGINS` no longer crashes the server
+  at start (an empty value allows no origin). `pydantic-settings` 2.7.0 or newer
+  is now required.
 - `GET /api/tfactory/tasks` and `GET /api/tfactory/tasks/{spec_id}` carry `halt_reason` beside `outcome` when there is one, for tasks that are `triaged`, `triaged_empty` or `triager_failed` and have a verdict count, so a rejected run can be told from one that stopped for another reason. Such a run that stopped at its token ceiling now reads `outcome: failure` there, as in its completion event. A run that ended `evaluator_failed` or `stuck` still shows neither field. A run restored and announced from a verify Job before this release is not backfilled. (#1927)
 - The portal's merge of accepted tests works for ingested tasks. It reads the branch spec ingest records, takes the folder from the task's project (a `repo_dir` sent by a client is refused), and pushes to the recorded origin and branch. Only files in the task's `tests/` folder are committed, and symlinked and `.git` paths are refused. The recorded branch is pushed even when it is the default branch. Without an origin, the branch must not be checked out anywhere. `merge_method` `squash` or `rebase` on a task worktree is refused instead of doing a plain merge, and GitLab merge requests refuse `rebase`. On GitLab, a plain `merge` still follows the merge request's own squash setting. A repeated merge says the tests are already on the branch, and the answer says when a commit stayed local. The push needs `GH_TOKEN`/`GITHUB_TOKEN` in the web pod (chart: `mcpCredentials.providers.github`) or an SSH origin; other HTTPS hosts, GitLab included, cannot be pushed to from here (#1913).
 - The portal's task page follows the run. The Evidence tab loads per-test evidence without opening Verdicts first. Verdicts and merge count are fetched again when the run's status or status time changes; the report and acceptance ledger too, when their tab is open. A failed fetch keeps what was shown and is retried on the next tab click. The Logs tab takes a new snapshot with each detail poll and says Live only when a recent one brought new lines. A dropped log stream is not reconnected while the page is hidden or after the run ended. A task that fails to load is not polled and shows a Retry button. A finished run is no longer polled: a tab click, or coming back to the hidden page, looks again, so a hand-back or rerun does not show on an untouched page until then. (#1914)
