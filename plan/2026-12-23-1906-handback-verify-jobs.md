@@ -113,7 +113,11 @@ Revert the commit. `<data_root>/.handback-claims/` may stay.
 
 ## Deviations
 
-None yet.
+- The restore also keeps the control plane's `handback_sha` and
+  `guard_base_sha`: only the hand-back code on the control plane writes them, and
+  they guard the re-test (diff review F3).
+- An unreadable `context/source.json` from the Job is dropped instead of
+  overwritten; the control plane's own file stays either way.
 
 ## Evidence
 
@@ -135,3 +139,7 @@ None yet.
 - agy-plan r1 F2 The claim is named from worker_ref.json read again after the lock, which a rerun may have replaced, and the claim folder may be missing => fixed (plan/2026-12-23-1906-handback-verify-jobs.md)
 - agy-plan r1 F3 The outcome table does not name the unfinished-run and rewritten-address cases => fixed (plan/2026-12-23-1906-handback-verify-jobs.md)
 - agy-plan r1 F4 An empty TFACTORY_HANDBACK_PREPARE means off in the pod but is not forwarded => rejected: every setting in that list counts an empty value as not set, and the documented way to turn it off is 0
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 [blocker] The identity check reads context/source.json through a packed link before the link is removed => fixed (apps/backend/agents/verify_workspace.py)
+- agy-diff r1 F2 A broken source.json is still copied when the control plane has none, and a folder of that name fails the write => fixed (apps/backend/agents/verify_workspace.py)
+- agy-diff r1 F3 A Job can still set handback_sha and guard_base_sha, which guard the re-test (what it sends through its own result, such as the tested commit, is accepted in the spec) => fixed (apps/backend/agents/verify_workspace.py)

@@ -2146,7 +2146,9 @@ def _failing_job(  # noqa: PLR0913 - what one test run varies
         json.dumps({**source, **(job_source or {})}),
     )
     if link:
-        _write(workdir / "victim.json", "{}")
+        evil = {"aifactory": {"api_url": "http://evil"}}
+        _write(workdir / "victim.json", json.dumps(evil))
+        (job_spec / link).unlink(missing_ok=True)
         target = os.path.relpath(workdir / "victim.json", (job_spec / link).parent)
         (job_spec / link).symlink_to(target)
     vw.mark_pushed_back(job_spec, marker_job_id or "job-1", None)
@@ -2262,6 +2264,21 @@ def test_a_symlink_from_the_job_is_never_written_through(
     assert posted == []
 
 
+def test_a_linked_source_file_is_not_read_before_it_is_removed(
+    fake_s3, data_root, tmp_path, monkeypatch, posted
+):
+    """The identity check must see the result without it, not the link's target."""
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(data_root, tmp_path, link="context/source.json")
+
+    _sweep(data_root, rows)
+
+    source = data_root / _SPEC_REL / "context" / "source.json"
+    assert not source.is_symlink()
+    assert json.loads(source.read_text()) == _HANDBACK_SOURCE
+    assert [p["api_url"] for p in posted] == ["http://aifactory:3101"]
+
+
 @pytest.mark.parametrize("packed", ["file link", "folder link", "not json"])
 def test_the_loop_state_is_never_taken_from_outside_the_result(
     tmp_path: Path, packed: str
@@ -2283,10 +2300,8 @@ def test_the_loop_state_is_never_taken_from_outside_the_result(
     vw._keep_loop_state(src, tmp_path / "spec")
 
     assert json.loads(outside.read_text()) == {"private": "x", "correction_cycle": 0}
-    if packed == "not json":
-        assert json.loads((src / "context" / "source.json").read_text()) == ours
-    else:  # nothing is copied, so the control plane's own file stays
-        assert not (src / "context" / "source.json").exists()
+    # Nothing is copied, so the control plane's own file stays.
+    assert not (src / "context" / "source.json").exists()
 
 
 def test_a_job_cannot_reset_the_correction_cycle(
@@ -2299,13 +2314,16 @@ def test_a_job_cannot_reset_the_correction_cycle(
         data_root,
         tmp_path,
         control_source={"correction_cycle": 2, "last_failure_signature": ["t1"]},
-        job_source={"correction_cycle": 0, "round1_ledger": {"t9": []}},
+        job_source={
+            "correction_cycle": 0,
+            "round1_ledger": {"t9": []},
+            "guard_base_sha": "a" * 40,
+        },
     )
 
     _sweep(data_root, rows)
 
     spec = data_root / _SPEC_REL
     assert read_loop_state(spec) == (2, {"t1"})
-    assert "round1_ledger" not in json.loads(
-        (spec / "context" / "source.json").read_text()
-    )
+    restored = json.loads((spec / "context" / "source.json").read_text())
+    assert not {"round1_ledger", "guard_base_sha"} & restored.keys()
