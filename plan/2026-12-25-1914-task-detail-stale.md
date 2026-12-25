@@ -186,6 +186,16 @@ Revert the commit. Frontend only, no stored data.
 
 ## Evidence
 
+- 1 red: `vitest run TFactoryTaskDetail.refresh.test.tsx` on dev → 22 failed, 4 passed
+- 1: `vitest run TFactoryTaskDetail.refresh.test.tsx` → 26 passed
+- 2: `npm test` → 586 passed
+- 2: `npm run typecheck`, `npm run lint` and `npm run build` → exit 0, 0 lint errors
+- 3: CHANGELOG.md
+- O1: `vitest run TFactoryTaskDetail.refresh.test.tsx` → 26 passed
+- O2: `vitest run TFactoryTaskDetail.refresh.test.tsx` → 26 passed
+- O3: `vitest run TFactoryTaskDetail.refresh.test.tsx` → 26 passed
+- O4: `vitest run TFactoryTaskDetail.refresh.test.tsx` → 26 passed
+
 ## Review triage
 
 - agy-plan r1: 7 findings
