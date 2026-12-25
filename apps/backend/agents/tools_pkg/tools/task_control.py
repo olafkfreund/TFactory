@@ -936,9 +936,9 @@ def _snapshot_quality_gate(
         import yaml  # noqa: PLC0415
         from tfactory_yml.parser import load_tfactory_yml_text  # noqa: PLC0415
 
-        if yaml.safe_load(blob.stdout) is None:
-            return None  # an empty file counts as no file, as for the file loader
-        gate = load_tfactory_yml_text(blob.stdout).quality_gate
+        # An empty file counts as no file, as for the file loader.
+        empty = yaml.safe_load(blob.stdout) is None
+        gate = None if empty else load_tfactory_yml_text(blob.stdout).quality_gate
         if gate is not None:
             (context_dir / "quality_gate.json").write_text(
                 json.dumps({"quality_gate": gate.model_dump(mode="json")}, indent=2)
