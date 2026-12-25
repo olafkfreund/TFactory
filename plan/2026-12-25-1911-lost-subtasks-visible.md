@@ -183,7 +183,22 @@ Revert the commits. No stored data changes shape except the optional
 
 ## Deviations
 
+- Steps 1 and 2: the added branches pushed two functions over the lint limits,
+  so `_lost_tests` (`ac_fidelity.py`) and `_finish_without_pending`
+  (`gen_functional.py`) hold that code now. The behaviour is the same.
+
 ## Evidence
+
+- 1 red: `pytest tests/test_lost_subtasks.py` on dev → 10 failed, 5 passed
+- 1: `pytest tests/test_lost_subtasks.py` → 15 passed
+- 1: `pytest` on every root test that names the generator, ledger, triager, planner or evaluator → 3797 passed, 5 skipped
+- 2: `pytest tests/test_lost_subtasks.py tests/test_ac_fidelity.py tests/test_gen_functional*.py` → 203 passed
+- 2: `ratchet_lint.py --base origin/dev` → no changed file regressed
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_lost_subtasks.py` → 15 passed
+- O2: `pytest tests/test_lost_subtasks.py` → 15 passed
+- O3: `pytest tests/test_lost_subtasks.py` → 15 passed
+- O4: `pytest tests/test_lost_subtasks.py` → 15 passed
 
 ## Review triage
 
