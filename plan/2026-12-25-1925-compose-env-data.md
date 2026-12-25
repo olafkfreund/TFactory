@@ -160,9 +160,11 @@ by `APP_API_TOKEN` falls back to `.token`, and credentials saved with a
 
 - 1 red: `pytest tests/test_compose_file.py` on dev → 11 failed, 1 passed
 - 1: `pytest tests/test_compose_file.py` → 12 passed
+- 1: `docker compose config --quiet` without a .env file, and with .env.example copied to .env → exit 0 both times
 - 2 red: `pytest tests/test_compose_file.py` on dev → 11 failed, 1 passed
 - 2: `pytest -n 4` on the related tests → 4117 passed, 1 failed (test_real_create_then_reap, needs a real terminal multiplexer session)
 - 3: CHANGELOG.md
+- 3: `pytest tests/test_compose_file.py tests/test_verify_job_settings.py` → 15 passed
 - O1: `pytest tests/test_compose_file.py` → passed within the 12
 - O2: `pytest tests/test_compose_file.py` → passed within the 12
 - O3: `pytest tests/test_compose_file.py` → passed within the 12
@@ -174,3 +176,6 @@ by `APP_API_TOKEN` falls back to `.token`, and credentials saved with a
 - agy-plan r1 F2 spec runs docker compose config without --quiet, which prints secrets => fixed (spec/2026-12-25-1925-compose-env-data.md, Verification O1)
 - agy-plan r1 F3 test count is wrong and Step 2 names only two of the three web-server settings tests => fixed (plan/2026-12-25-1925-compose-env-data.md: Step 2 names test_pydantic_credential_repr.py too). The count part is rejected: on the old code the no-chown guard fails too, because it stops at KeyError 'command'; the plan's Tests section says so and now reads 12 passed, 11 failing without the fix
 - agy-plan r1 F4 the reason for not pinning TFACTORY_WORKSPACE_ROOT is false => fixed (docker-compose.yml pins it and PROJECT_WORKSPACE_ROOT at their defaults; tests/test_compose_file.py, spec, plan, .env.example, ContainerAPP.md, CHANGELOG.md and docs/environment-reference.md agree)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the compose config and job settings runs are not in Evidence => fixed (plan/2026-12-25-1925-compose-env-data.md)
+- agy-diff r1 F2 a test can write token files in the home folder => fixed (tests/test_compose_file.py)

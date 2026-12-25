@@ -122,6 +122,9 @@ def test_app_command_matches_the_image_command() -> None:
 def test_cors_value_from_env_file_loads(
     monkeypatch: pytest.MonkeyPatch, raw: str, expected: list[str]
 ) -> None:
+    # Settings writes a token file when none is given.
+    monkeypatch.setenv("APP_API_TOKEN", "test")
+    monkeypatch.setenv("APP_JWT_SECRET", "test")
     # env_file now puts APP_CORS_ORIGINS in the app's environment
     monkeypatch.setenv("APP_CORS_ORIGINS", raw)
     assert Settings(_env_file=None).CORS_ORIGINS == expected
