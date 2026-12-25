@@ -779,7 +779,7 @@ def test_pr_attachment_checks_stored_repository_without_slug(
     assert source.read_text() == '{"repo_slug":"b/hidden"}'
 
 
-def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
+def test_accepted_test_merge_refuses_a_client_folder(env, tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
     (spec_dir / "findings").mkdir(parents=True)
@@ -799,10 +799,8 @@ def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
             "target_branch": "feature",
         },
     )
-    assert (response.status_code, response.json()) == (
-        404,
-        {"detail": "Project not found"},
-    )
+    assert response.status_code == 400
+    assert "repo_dir is not accepted" in response.json()["detail"]
 
 
 def test_visible_member_gets_403_for_admin_merge(env, tmp_path, monkeypatch):
@@ -1135,67 +1133,6 @@ def test_multi_org_member_can_register_under_the_selected_parent(
     )
     assert created.status_code == 201
     assert env.registered[created.json()["id"]]["org_id"] == "B"
-
-
-def test_accepted_test_merge_uses_verified_worktree(env, tmp_path, monkeypatch):
-    from tools import git_writer
-
-    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
-    root = tmp_path / "p1"
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / "README").write_text("x")
-    subprocess.run(["git", "-C", str(root), "add", "README"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        check=True,
-    )
-    worktree = root / ".tfactory" / "worktrees" / "tasks" / "s1"
-    worktree.parent.mkdir(parents=True)
-    subprocess.run(
-        ["git", "-C", str(root), "worktree", "add", "-qb", "feature", str(worktree)],
-        check=True,
-    )
-    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
-    (spec_dir / "findings").mkdir(parents=True)
-    (spec_dir / "tests").mkdir()
-    (spec_dir / "tests" / "test_x.py").write_text("assert True")
-    (spec_dir / "status.json").write_text('{"status":"triaged"}')
-    (spec_dir / "findings" / "verdicts.json").write_text(
-        '{"verdicts":[{"verdict":"accept","test_file":"tests/test_x.py"}]}'
-    )
-    captured = {}
-
-    def writer(request, **_kw):
-        captured["repo_dir"] = request.repo_dir
-        return SimpleNamespace(
-            ok=True,
-            dry_run=False,
-            committed_paths=(),
-            commit_sha="abc",
-            argv_log=(),
-            error=None,
-        )
-
-    monkeypatch.setattr(git_writer, "write_tests_to_branch", writer)
-    env.current_principal["value"] = {"id": "owner", "org_id": "A"}
-    response = env.client.post(
-        "/api/tfactory/tasks/s1/merge",
-        params={"project_id": "p1"},
-        json={"dry_run": False, "repo_dir": str(worktree), "target_branch": "feature"},
-    )
-    assert response.status_code == 200, response.text
-    assert captured["repo_dir"] == worktree.resolve()
 
 
 def test_worktree_terminal_requires_admin(env, tmp_path):

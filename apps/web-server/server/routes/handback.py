@@ -357,6 +357,7 @@ async def _complete_task_locked(
         read_loop_state,
         read_round1_ledger,
         record_cycle,
+        unrun_failures,
     )
     from agents.handback.rerun import (
         RerunRefusedError,
@@ -420,6 +421,12 @@ async def _complete_task_locked(
         if not judged_this_run(status):
             raise _no_verdict(
                 f"the run is at {status.get('status')} without a verdict of its own"
+            )
+        # A test that failed before and could not run now is not a pass (#1929).
+        ledger = read_round1_ledger(spec_dir) or {}
+        if unrun := unrun_failures(verdicts, ledger, previous or set()):
+            raise _no_verdict(
+                "failing test(s) did not run this time: " + ", ".join(sorted(unrun))
             )
         return {"action": "passed", "reason": decision.reason, "task_id": task_id}
 

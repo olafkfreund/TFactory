@@ -8,8 +8,12 @@ regressions on `main` are caught without anyone triggering a run. Default-off;
 requires workspaces.enabled (the per-project worktrees live on that PVC) and
 rbac.jobSandbox.enabled (the run creates ephemeral Nix Jobs).
 */}}
+{{- $accessMode := .Values.workspaces.accessMode | default "ReadWriteOnce" }}
 {{- if not .Values.workspaces.enabled }}
 {{- fail "regressionSchedule.enabled=true requires workspaces.enabled=true (the per-project worktrees live on the workspaces PVC)" }}
+{{- end }}
+{{- if eq $accessMode "ReadWriteOncePod" }}
+{{- fail "regressionSchedule.enabled=true cannot use workspaces.accessMode=ReadWriteOncePod: the portal pod holds the claim, so the CronJob pod can never mount it" }}
 {{- end }}
 apiVersion: batch/v1
 kind: CronJob
@@ -56,6 +60,21 @@ spec:
           {{- with .Values.nodeSelector }}
           nodeSelector:
             {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if ne $accessMode "ReadWriteMany" }}
+          # The portal already has the volume attached, so run on its node.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "tfactory.selectorLabels" . | nindent 22 }}
+                      app.kubernetes.io/component: server
           {{- end }}
           containers:
             - name: regression
