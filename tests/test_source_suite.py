@@ -120,11 +120,19 @@ def test_normalized_ingest_retains_nested_verification_suite(tmp_path, project):
     assert suite["path"] == REL
 
 
+@pytest.mark.parametrize(
+    "left",
+    [
+        {"status": SubtaskStatus.STUCK},
+        # rejected and replaced by a replan (#1910)
+        {"status": SubtaskStatus.FAILED, "replan_reason": "r"},
+    ],
+)
 async def test_stuck_generation_is_reported_with_a_source_suite(
-    tmp_path, project, monkeypatch
+    tmp_path, project, monkeypatch, left
 ):
     root, git = project
-    stuck = Subtask(id="other", description="Other", status=SubtaskStatus.STUCK)
+    stuck = Subtask(id="other", description="Other", **left)
     spec = _prepare(tmp_path, git, phases=[Phase(1, "Other", subtasks=[stuck])])
     assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
     monkeypatch.setattr(gen_functional, "_advance_to_evaluator", AsyncMock())

@@ -312,11 +312,13 @@ def _write_replan_request(
     subtask_id: str,
     reason: str,
     failed_target: str,
+    replan_count: int,
 ) -> None:
     """Write context/replan_request.json for the Planner's replan mode.
 
     Schema matches what the planner_replan.md prompt + the planner's
     _load_replan_request helper expect: {subtask_id, reason, failed_target}.
+    ``replan_count`` is the subtask's count before this rejection (#1910).
     """
     rr = spec_dir / "context" / "replan_request.json"
     rr.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +328,7 @@ def _write_replan_request(
                 "subtask_id": subtask_id,
                 "reason": reason,
                 "failed_target": failed_target,
+                "replan_count": replan_count,
                 "rejected_at": _now_iso(),
             },
             indent=2,
@@ -735,9 +738,9 @@ def _committed_test_subtasks(
 
     A subtask counts as committed when it's COMPLETED *and* its first
     ``files_to_create`` path actually exists on disk. Used to decide whether a
-    re-run that finds no PENDING subtasks (all remaining ones went STUCK) should
+    re-run that finds no PENDING subtasks (all remaining ones were rejected) should
     still verify what exists rather than short-circuit to ``generated_empty``
-    (#707): a couple of stuck subtasks must not zero out the whole spec's verify.
+    (#707): a couple of rejected subtasks must not zero out the whole spec's verify.
     """
     # lazy import: test_plan pulls SDK deps, kept out of module import
     from test_plan import SubtaskStatus  # noqa: PLC0415
@@ -781,6 +784,7 @@ def _reject_subtask_for_replan(
         subtask_id=subtask.id,
         reason=reason,
         failed_target=getattr(subtask, "target", "") or "",
+        replan_count=subtask.replan_count,
     )
     # (A) #707: persist WHY on the subtask so it travels with the plan into
     # test_plan.json (the planner marks it stuck later; the reason rides along).
@@ -1560,13 +1564,18 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
         if not pending:
             # (B) #707: no pending subtasks left, but earlier runs may have
             # committed real test files for subtasks that are now COMPLETED
-            # (the rest went STUCK via the replan budget). Verify what we CAN
-            # instead of emitting nothing — don't let a couple of stuck
+            # (the rest were rejected). Verify what we CAN
+            # instead of emitting nothing — don't let a couple of rejected
             # subtasks zero out a spec whose other tests are ready to run.
             committed = _committed_test_subtasks(spec_dir, plan)
             if committed:
                 partial = len(committed) > len(suites) or any(
-                    not st.source_suite and st.status == SubtaskStatus.STUCK
+                    not st.source_suite
+                    and (
+                        st.status == SubtaskStatus.STUCK
+                        # rejected and replaced by a replan (#1910)
+                        or (st.status == SubtaskStatus.FAILED and st.replan_reason)
+                    )
                     for phase in plan.phases
                     for st in phase.subtasks
                 )
@@ -1582,7 +1591,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
                     gen_functional_warnings=(
                         [
                             f"partial plan: verifying {len(committed)} committed "
-                            "test(s); remaining subtasks are stuck (see replan_reasons)"
+                            "test(s); remaining subtasks are stuck or rejected (see replan_reasons)"
                         ]
                         if partial
                         else []
