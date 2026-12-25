@@ -305,7 +305,8 @@ def _locate_local(args: dict[str, Any]) -> tuple[tuple[str, str] | None, str | N
 _REPO_DESC = (
     "GitHub repo to verify, owner/name or https URL. The cluster TFactory "
     "(TFACTORY_API_URL) clones it itself and checks out the ref; the project's "
-    "local root_path is not used."
+    "local root_path is not used. gitlab:/azure_devops: values are only "
+    "recorded: the registered project's clone is verified."
 )
 _SPEC_TEXT_DESC = (
     "Cluster mode only: the acceptance-criteria text of the spec (the cluster "
@@ -313,6 +314,14 @@ _SPEC_TEXT_DESC = (
 )
 _PID_DESC = (
     "Optional project id or name; needed when the same spec id exists in two projects"
+)
+
+
+# The GitHub shapes the ingest route checks out (specs.py ``_GITHUB_SLUG_RE``).
+# Any other unqualified value is only recorded, and the registered clone verified.
+# ``gitlab:`` / ``azure_devops:`` are record-only on purpose (#1901).
+_GITHUB_REPO_RE = re.compile(
+    r"(?:https://github\.com/|git@github\.com:)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(?:\.git)?/?"
 )
 
 
@@ -373,7 +382,10 @@ async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str,
     """Cluster branch of both creation tools: preview first, then one ingest POST."""
     project_id, spec_id = args["project_id"], args["spec_id"]
     confirm = bool(args.get("confirm", False))
-    tree = "cluster_clone" if args.get("repo") else "cluster_project"
+    repo = args.get("repo")
+    tree = (
+        "cluster_clone" if repo and provider_of(repo) == "github" else "cluster_project"
+    )
     if from_spec:
         ref = args.get("ref") or args.get("branch")
         spec_text = args["spec_text"]
@@ -413,7 +425,18 @@ async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str,
     try:
         return _format_json(await _remote_ingest(payload, tree))
     except Exception as exc:  # noqa: BLE001 - MCPHTTPError et al: one line
-        return _format_error(str(exc))
+        msg = str(exc)
+        # 504 / 524: a proxy in front of the web-server gave up first.
+        if any(
+            s in msg
+            for s in (" timed out after ", "returned HTTP 504:", "returned HTTP 524:")
+        ):
+            msg += (
+                f". The cluster may still be cloning: wait, then check task_status "
+                f"for {spec_id!r}. Call again only if it is still unknown after "
+                "several minutes."
+            )
+        return _format_error(msg)
 
 
 async def _cluster_get(args: dict[str, Any], report: str | None) -> dict[str, Any]:
@@ -473,6 +496,21 @@ def _verify_args_error(args: dict[str, Any]) -> str | None:
             "repo needs a cluster TFactory: set TFACTORY_API_URL (and "
             "TFACTORY_MCP_KEY) in the MCP server environment, or omit repo to "
             "use a local project checkout"
+        )
+    repo = args.get("repo")
+    if (
+        repo
+        and provider_of(repo) == "github"
+        and not _GITHUB_REPO_RE.fullmatch(repo.strip())
+    ):
+        return (
+            "repo must be a GitHub owner/name or https URL, or gitlab:/"
+            f"azure_devops: qualified, got {repo!r}"
+        )
+    if args.get("pr_number") and not (args.get("branch") or args.get("ref")):
+        return (
+            "pr_number does not select the checkout: pass the pull request's "
+            "branch as branch (or ref), else that branch is not selected"
         )
     if args.get("branch") and args.get("ref"):
         return "send either branch or ref, not both"
@@ -1684,7 +1722,10 @@ def create_task_control_tools() -> list:
                 },
                 "pr_number": {
                     "type": "integer",
-                    "description": "Optional PR number the verdict is posted back to",
+                    "description": (
+                        "Optional PR number the verdict is posted back to; "
+                        "needs branch or ref"
+                    ),
                 },
                 "spec_text": {
                     "type": "string",
@@ -1963,7 +2004,10 @@ def create_task_control_tools() -> list:
                 },
                 "pr_number": {
                     "type": "integer",
-                    "description": "Optional PR number the verdict is posted back to",
+                    "description": (
+                        "Optional PR number the verdict is posted back to; "
+                        "needs branch or ref"
+                    ),
                 },
                 "branch": {
                     "type": "string",

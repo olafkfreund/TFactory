@@ -102,6 +102,16 @@ Either way it fetches the ref into a detached per-run worktree and records
 ingest also takes `source_branch` (the AIFactory build handoff); send `ref` or
 `source_branch`, not both — both is a `400`.
 
+With `TFACTORY_API_URL` set, the MCP tool sends the spec to that TFactory, and
+`repo` (a GitHub `owner/name` or https URL) makes it clone that repository;
+`branch` is an alias of `ref`. A `gitlab:` or `azure_devops:` value is only
+recorded (the registered project's clone is verified). Any other `repo` value is
+refused. `pr_number`
+only says where the verdict is posted, so the tool refuses it without `branch`
+or `ref` instead of verifying the default branch. The clone can take minutes:
+if the call times out, wait and check `task_status`; call again only if the task
+is still unknown after several minutes.
+
 ```bash
 curl -H "Authorization: Bearer acw_…" -H "Content-Type: application/json" \
   -d '{"project_id":"demo","spec_id":"login-1","spec_text":"Feature: Login\n  Scenario: ok\n    Then a session is created","target_paths":["src/auth.py"]}' \
