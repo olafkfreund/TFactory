@@ -69,7 +69,8 @@ Rules, all decided by the manager on the owner's pre-approval of 2026-12-23:
      `regressionSchedule.activeDeadlineSeconds`, type `["integer", "null"]`,
      `minimum: 1`. This place does not clash with #1936.
    - New `tests/helm/test_regression_cronjob_limits.py`; append the cut-off test
-     to `tests/test_regression_orchestrator.py`.
+     to `tests/test_regression_orchestrator.py`. It drives `regression.cli.main`
+     with a spy for `notify_aifactory`, which must not be called.
    -> verify by the commands under Tests.
    Deps: none
    Traps: render tests only, never a cluster. The default render must not change.
@@ -108,30 +109,9 @@ None yet.
 
 ## Evidence
 
-Trial copies, after the review fixes:
-
-- `tests/helm` and `tests/test_regression*.py` on dev: 216 passed, 3 skipped.
-- `tests/helm` and the orchestrator test with the patch on #1936: 81 passed,
-  3 skipped.
-- The two new or changed test files on the old code: 6 failed, 6 passed.
-- Without `int64` the values-file test fails.
-- `helm lint`: 0 failed. The default render does not differ.
-- After the last fixes, root chart and regression tests: 221 passed, 1 skipped
-  on the trial copy and on dev `b16d3032`; 232 passed, 1 skipped on #1936.
-  The helm files, run one at a time, passed on all three.
-
 ## Review triage
 
-Draft review by three reviewers (design, operations, proof). All confirmed:
-
-- Jobs created before the upgrade get no limit: changelog, README, After merge.
-- A cut-off run can leave a `_nixrun-*` copy: README, spec Risks. Sweep is a
-  follow-up.
-- It can also leave the lane's object store archives: README, spec Risks.
-- The changelog entry at the top did not apply on newer dev: moved down.
-- The new orchestrator test now has type annotations.
-- `--reuse-values` gets no limit: changelog, spec Risks. Read from Helm's
-  behaviour, not run.
-- Projects after the cut-off one never run: README, guide, spec Risks.
-- How to recognise a cut-off run: README.
-- No test guarded `int64`: values-file test added.
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 the test for a cut-off run does not cover the revert request => fixed (plan/2026-12-25-1940-regression-cronjob-limit.md, step 1)
+- agy-plan r1 F2 dependencies leaves out #1936 => rejected: that field lists package changes; #1936 is merged
+- agy-plan r1 F3 a kill between the coverage trend and the stored run leaves one trend point => rejected: moments long, and no result, baseline or revert depends on it
