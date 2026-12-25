@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1942
 spec: spec/2026-12-25-1942-claim-cleanup-spec-delete.md
 tiers:
