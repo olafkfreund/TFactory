@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from agents.handback.loop import NOT_RUN
 from agents.run_result import RunResultLike
 from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 
@@ -359,7 +360,13 @@ def check_stability(
                 runs=tuple(runs),
                 seed=seed,
                 rerun_count=rerun_count,
-                error_message=f"{type(exc).__name__}: {exc}"[:500],
+                # #1943: a "not run: <reason>" keeps its prefix, which the
+                # verdict step reads.
+                error_message=(
+                    str(exc)
+                    if str(exc).startswith(NOT_RUN)
+                    else f"{type(exc).__name__}: {exc}"
+                )[:500],
             )
         runs.append(
             StabilityRun(
