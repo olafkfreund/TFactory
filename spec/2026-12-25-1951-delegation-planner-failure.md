@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1951
 intent: intent/2026-12-25-1951-delegation-planner-failure.md
 ---
