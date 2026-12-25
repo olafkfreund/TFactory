@@ -267,6 +267,9 @@ spec:
               value: "/etc/tfactory/gcp-sa.json"
             {{- end }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /api/health

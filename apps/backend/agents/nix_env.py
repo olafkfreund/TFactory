@@ -36,11 +36,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.source_suite import required_suites, stage_pinned_checkout
 from agents.stability_runner import all_skipped
 from agents.task_contract import read_task_contract
 from tools.runners.docker_runner import DockerRunResult
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.nix_provisioner import (
     Manifest,
     generate_flake,
@@ -1719,7 +1721,9 @@ def playwright_test_dir(project_dir: Path) -> str | None:
     return None
 
 
-def _nearest_vitest_package(project_dir: Path, rel: str) -> str | None:
+def _nearest_vitest_package(
+    project_dir: Path, rel: str, unless_jest: bool = False
+) -> str | None:
     """Repo-relative dir of the NEAREST package.json above ``rel`` when it
     declares vitest, else None (TFactory#1600: a ``ts/daterange/`` subpackage
     with its own vitest was run under root jest, "Cannot find module 'vitest'").
@@ -1734,11 +1738,68 @@ def _nearest_vitest_package(project_dir: Path, rel: str) -> str | None:
             except (OSError, ValueError):
                 return None
             deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-            if "vitest" in deps:
+            if "vitest" in deps and not (unless_jest and "jest" in deps):
                 return d.relative_to(root).as_posix()
             return None
         d = d.parent
     return None
+
+
+# What the file itself is written for. Comments do not count.
+_CODE = r"^(?![ \t]*/?\*)(?:(?!//)[^\n])*?"
+_VITEST_IMPORT_RE = re.compile(
+    _CODE + r"""(?:\bfrom|\brequire\()\s*["']vitest["']""", re.MULTILINE
+)
+# API names only: a local `vi` (the date-fns locale) is not vitest.
+_VI_CALL_RE = re.compile(
+    _CODE + r"\bvi\.(?:fn|mock|spyOn|mocked|hoisted|stubGlobal|stubEnv|"
+    r"useFakeTimers|importActual)\s*[(<]",
+    re.MULTILINE,
+)
+_JEST_CALL_RE = re.compile(_CODE + r"\bjest\.\w+\s*[(<]", re.MULTILINE)
+# Printed by vitest's default reporter only when at least one test ran.
+_VITEST_RAN_RE = re.compile(r"^\s*Tests\s.*\d+ (?:passed|failed)", re.MULTILINE)
+
+
+def _vitest_dir(
+    framework: str | None,
+    project_dir: Path,
+    rel: str,
+    test_file: Path,
+    jest_first: bool = False,
+) -> str | None:
+    """Repo-relative dir to run vitest from, or None for a Jest suite (#1943).
+
+    The subtask's framework decides first; package.json only when it says nothing.
+    ``jest_first``: a lane that always ran Jest keeps it where both are declared.
+    """
+    fw = str(framework or "").strip().lower()
+    if fw != "vitest":
+        try:
+            text = Path(test_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        jest_code = _JEST_CALL_RE.search(text)
+        if not (
+            _VITEST_IMPORT_RE.search(text)
+            or (_VI_CALL_RE.search(text) and not jest_code)
+        ):
+            if fw == "jest" or jest_code:
+                return None
+            return _nearest_vitest_package(project_dir, rel, unless_jest=jest_first)
+    root = Path(project_dir).resolve()
+    d = (root / rel).parent
+    while d != root and not (d / "package.json").is_file():
+        d = d.parent
+    return d.relative_to(root).as_posix()
+
+
+def _require_vitest_ran(output: str, code: int) -> None:
+    """A vitest that failed without running a test did not run it (#1943)."""
+    if code == 0 or _VITEST_RAN_RE.search(output or ""):
+        return
+    tail = " | ".join((output or "").strip().splitlines()[-3:]) or "no output"
+    raise RuntimeError(f"{NOT_RUN}vitest ran no test (exit {code}): {tail}"[:500])
 
 
 def run_jest_lane_via_nix(
@@ -1746,8 +1807,8 @@ def run_jest_lane_via_nix(
     project_dir: Path,
     spec_dir: Path,
     *,
-    timeout: int = 300,
     reruns: int = 1,
+    framework: str | None = None,
 ) -> DockerRunResult | None:
     """Run ONE jest spec inside the per-task Nix dev shell as a k8s Job.
 
@@ -1837,7 +1898,7 @@ def run_jest_lane_via_nix(
             '|| { echo "__JEST_SETUP_FAILED: jest runner missing after install"; '
             "exit 127; }"
         )
-        vt_dir = _nearest_vitest_package(pd, rel)
+        vt_dir = _vitest_dir(framework, pd, rel, test_file)
         if vt_dir is not None:
             # TFactory#1600: the package declares vitest, so install ITS deps
             # (lockfile-exact when there is one) and run vitest from its dir.
@@ -1854,7 +1915,8 @@ def run_jest_lane_via_nix(
                 'vitest missing after install"; exit 127; }'
             )
             one = (
-                f"cd {pkg} && ./node_modules/.bin/vitest run {sub} 2>&1; "
+                f"cd {pkg} && ./node_modules/.bin/vitest run --no-color "
+                f"--reporter=default {sub} 2>&1; "
                 f"echo __PYTEST_EXIT=$?"
             )
         else:
@@ -1879,7 +1941,11 @@ def run_jest_lane_via_nix(
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+        res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
+        if vt_dir is not None:
+            _require_vitest_ran(
+                res.stdout, _parse_exit_marker(res.stdout, "__PYTEST_EXIT=")
+            )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
         _drop_generated_flake(plan)
@@ -2121,6 +2187,7 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
 
     out = res.stdout or ""
+    lost = lane_not_collected(out)  # last line only: step output cannot forge it
     precomputed: dict[tuple[str, ...], StepResult] = {}
     for i, step in enumerate(runnable):
         code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
@@ -2128,12 +2195,15 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
             out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
         )
         status = "passed" if code == 0 else "failed"
+        reason = None if status == "passed" else f"exit {code}"
+        if lost:
+            status, reason = "not_run", "lane not collected"
         precomputed[tuple(step.argv)] = StepResult(
             name=step.name,
             level=step.level,
             status=status,
-            returncode=code,
-            reason=None if status == "passed" else f"exit {code}",
+            returncode=None if lost else code,
+            reason=reason,
             output=seg,
         )
 
@@ -2296,6 +2366,10 @@ def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:
     return _browser_targets(spec_dir, project_dir, text_exts="py") or None
 
 
+# In findings/: what the sandbox said when the browser lane never got its workspace.
+BROWSER_NOT_RUN = "browser_not_run.txt"
+
+
 def run_browser_evidence(
     spec_dir: Path, project_dir: Path, *, port: int = 8099, mount: str = "/work"
 ) -> dict | None:
@@ -2308,6 +2382,8 @@ def run_browser_evidence(
     the gap honestly). Proven live 2026-06-17.
     """
     env = environment_from_contract(spec_dir)
+    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    not_run.unlink(missing_ok=True)
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
     if sandbox is None:
@@ -2370,9 +2446,18 @@ def run_browser_evidence(
     # signal (the in-container DockerRunner path is blocked in k3d). The evaluator
     # turns it into the stability signal so a passing UI test can be ACCEPTED and
     # its acceptance criterion reach VERIFIED.
-    results = parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+    # A lane that never ran leaves only an older run's junit, if any (#1936).
+    never_ran = lane_never_ran(res.stdout or "")
+    results = (
+        {}
+        if never_ran
+        else parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+    )
     shots = collect_screenshots(project_dir, findings)
     videos = collect_videos(project_dir, findings)
+    if never_ran:
+        findings.mkdir(parents=True, exist_ok=True)
+        not_run.write_text(res.stdout, encoding="utf-8")
     if results:
         findings.mkdir(parents=True, exist_ok=True)
         (findings / "browser_evidence.json").write_text(json.dumps(results, indent=2))
