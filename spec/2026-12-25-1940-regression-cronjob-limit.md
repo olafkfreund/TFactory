@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1940
 intent: intent/2026-12-25-1940-regression-cronjob-limit.md
 ---
