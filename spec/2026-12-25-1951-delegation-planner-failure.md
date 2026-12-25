@@ -19,6 +19,9 @@ use. `services/agent_service.py` gets two small changes for a planner-only run.
    so every good plan would be refused. Without the second, the monitor restarts
    `run.py` without `--stop-after-planning` for the pending subtasks; that run
    cannot build (#1114) and can overwrite `delegated`.
+   A delegation for a task that already has a run in `running_tasks` starts
+   nothing: it waits for that run and judges it, without touching `status.json`
+   first.
 1. After the planner process ends, wait (at most 60 s) until the process monitor
    has let go of it (`running_tasks[task_id] is not proc`). The monitor copies
    the worktree files into the spec folder first and writes its own end state
@@ -30,7 +33,9 @@ use. `services/agent_service.py` gets two small changes for a planner-only run.
    `status.json` says `planned`. The exit code alone is not enough:
    `cli/build_commands.py` ignores the result of `run_planner`, so a failed
    session (`planner_failed`) and an empty plan (`planned_empty`) exit 0. Any
-   other status fails closed, including a source halt or a services halt.
+   other status fails closed, including a source halt or a services halt. The status
+   must be this run's: before the start the runner drops a `planned` left in the
+   main `status.json` by an earlier run.
 3. On failure: no comment, no assignment. Write an error entry to the task log,
    set the planning phase to `failed` (this carries the state: the task list
    shows it as needing review with errors), set the plan status too (only
@@ -60,14 +65,13 @@ only, never into an HTTP answer.
 - A planner that succeeds but leaves another status now blocks delegation. It
   fails closed and can be retried.
 - If the monitor takes more than 60 s, the run is judged on what was copied by
-  then. It is refused, unless an earlier run left `planned` there; then it is
-  accepted. The same holds for a run that exits 0 without writing a status.
+  then. Without this run's `planned` it is refused and can be retried.
 - Not covered: see "Not covered" in the plan.
 
 ## Verification
 
 - O1: `tests/test_delegation_planner_failure.py`, one case per end, plus the
-  monitor's retry.
+  monitor's retry and a second delegation during a run.
 - O2: the same file: task log, queue item, 502 answer, second run.
 - O3: the same file, with the real agent service, monitor and `run_planner`;
   only the model calls are faked.
