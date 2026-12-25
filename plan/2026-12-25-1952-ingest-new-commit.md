@@ -192,6 +192,20 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
+- 1: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- 2 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
+- 2: `pytest` over the ingest, identity, lock, route and hand-back tests → 2293 passed
+- 3 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
+- 3: `pytest apps/web-server/tests` for the ingest, delete and source commit routes → 21 passed
+- 3: `python scripts/ratchet_lint.py --base origin/dev` → passed
+- 4: 523ef206
+- O1: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- O2: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- O3: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- O4: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- O5: `pytest tests/test_ingest_new_commit.py` → 32 passed
+
 ## Review triage
 
 Review findings, all checked in the code and fixed:
