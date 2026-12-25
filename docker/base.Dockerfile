@@ -5,7 +5,7 @@
 # <cstdint> under GCC 16; drop the flag once upstream fixes the include.
 # The source archive is pinned by version and sha256 (its build dependencies are
 # not); Dependabot does not read this line, so bump both together by hand.
-FROM cgr.dev/chainguard/python:latest-dev@sha256:d810424026be55b9c07a3fa366a0910c3c2d27a90e8c81b4cd1f64c80b8d037d AS ladybug-wheel
+FROM cgr.dev/chainguard/python:latest-dev@sha256:5d13bf641363d42f0427273db2ee330ed8c6a1137bc2b838d8fd487475013e74 AS ladybug-wheel
 USER root
 RUN apk add --no-cache cmake
 RUN python3 -m venv /tmp/venv \
@@ -15,7 +15,7 @@ RUN python3 -m venv /tmp/venv \
         --no-binary real-ladybug --require-hashes -w /wheels -r /tmp/ladybug.txt \
  && [ "$(ls /wheels/real_ladybug-*.whl | wc -l)" = 1 ]
 
-FROM cgr.dev/chainguard/python:latest-dev@sha256:d810424026be55b9c07a3fa366a0910c3c2d27a90e8c81b4cd1f64c80b8d037d AS runtime
+FROM cgr.dev/chainguard/python:latest-dev@sha256:5d13bf641363d42f0427273db2ee330ed8c6a1137bc2b838d8fd487475013e74 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/olafkfreund/TFactory"
 USER root
 
