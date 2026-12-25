@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from agents import evaluator
 from agents.confidence import apply_environment_override
 from agents.deploy_lane import _discover_deploy_files
 from agents.nix_env import run_deploy_lane_via_nix
@@ -58,9 +61,35 @@ def test_deploy_steps_without_object_store_are_not_run(monkeypatch, tmp_path) ->
         sandbox=KubeJobSandbox("img"),
     )
 
-    block = str(res.verification)
-    assert "lane not collected" in block
-    assert "failed" not in block
+    lost = [s for s in res.steps if s.reason == "lane not collected"]
+    assert lost
+    assert {(s.status, s.returncode) for s in lost} == {("not_run", None)}
+    assert not [s for s in res.steps if s.status == "failed"]
+
+
+def test_marker_printed_by_a_deploy_step_still_fails(tmp_path) -> None:
+    (tmp_path / "main.tf").write_text('resource "null_resource" "a" {}\n')
+    log = "".join(
+        f"__DEPLOY_STEP_{i}_BEGIN\n__TF_LANE_NOT_COLLECTED__\n"
+        f"__DEPLOY_STEP_{i}_EXIT=1\n"
+        for i in range(10)
+    )
+
+    class Sandbox:
+        def run(self, *a, **k):
+            return DockerRunResult(1, log, "", [])
+
+    res = run_deploy_lane_via_nix(
+        tmp_path,
+        files=_discover_deploy_files(tmp_path),
+        required_scans=("tfsec", "trivy"),
+        target_level="VAL-1",
+        sandbox=Sandbox(),
+    )
+
+    ran = [s for s in res.steps if s.returncode is not None]
+    assert ran
+    assert {(s.status, s.returncode) for s in ran} == {("failed", 1)}
 
 
 def test_regression_run_without_object_store_stops(monkeypatch, tmp_path) -> None:
@@ -151,3 +180,85 @@ def test_fetch_failure_printed_by_a_test_with_lost_results_does_not_stop_the_run
     runner = _runner(monkeypatch, tmp_path, lost.stdout)
 
     assert run_corpus([_entry("a")], runner)[0].status.is_fail
+
+
+def test_marker_on_stderr_does_not_hide_a_failure() -> None:
+    run = StabilityRun(
+        returncode=1,
+        stdout_tail="E   assert 0\n1 failed",
+        stderr_tail="__TF_LANE_NOT_COLLECTED__",
+    )
+
+    stability = classify_stability_runs([run] * 3, seed=0, rerun_count=3)
+
+    assert stability.failure_kind == "assertion"
+
+
+# Rust, the Java api lane and bats check per test that it ran, after the runs.
+
+_PACK_FAILED = "[kube-sandbox] lane pack failed: no S3\n__TF_LANE_NOT_COLLECTED__"
+_RAN_BUT_LOST = (
+    "OOMKilled\n[kube-sandbox] lane results not collected: x\n__TF_LANE_NOT_COLLECTED__"
+)
+
+
+def _per_test_lane(monkeypatch, tmp_path: Path, lane: str, out: str):
+    spec_dir, project_dir = tmp_path / "spec", tmp_path / "project"
+    language, framework, name = {
+        "rust": ("rust", "cargo", "tests/calc.rs"),
+        "java": ("java", "junit", "OrderApiTest.java"),
+        "shell": ("shell", "bats", "tests/calc.bats"),
+    }[lane]
+    st = {
+        "id": "st",
+        "status": "completed",
+        "lane": "api" if lane == "java" else "unit",
+        "language": language,
+        "framework": framework,
+        "target": "t",
+        "rationale": "AC#1",
+        "files_to_create": [name],
+    }
+    (spec_dir / name).parent.mkdir(parents=True)
+    (spec_dir / name).write_text("x\n")
+    project_dir.mkdir()
+    result = DockerRunResult(1, out, "", [])
+    for target in (
+        "agents.nix_rust_lane.run_cargo_lane_via_nix",
+        "agents.nix_shell_lane.run_bats_lane_via_nix",
+        "agents.nix_env.run_maven_lane_via_nix",
+    ):
+        monkeypatch.setattr(target, lambda *a, **k: result)
+    monkeypatch.setattr("agents.nix_env.nix_runner_from_env", object)
+    lanes = {"rust": [], "java": [], "shell": []} | {lane: [st]}
+    api = lanes.pop("java")
+    bundles = evaluator._build_all_bundles(
+        spec_dir, project_dir, [], [], api, [], [], **lanes
+    )
+    return spec_dir, bundles
+
+
+@pytest.mark.parametrize("lane", ["rust", "java", "shell"])
+@pytest.mark.parametrize("judged", ["accept", "flag", "reject"])
+def test_per_test_lane_that_never_ran_is_not_run(
+    monkeypatch, tmp_path, lane, judged
+) -> None:
+    spec_dir, bundles = _per_test_lane(monkeypatch, tmp_path, lane, _PACK_FAILED)
+    doc = {"verdicts": [{"test_id": "st", "verdict": judged}]}
+
+    evaluator._enrich_evaluator_verdicts(spec_dir, doc, bundles)
+
+    assert doc["verdicts"][0]["verdict"] == "not_run"
+
+
+# bats already reads a lost lane as environment, with or without results.
+@pytest.mark.parametrize("lane", ["rust", "java"])
+def test_per_test_lane_with_lost_results_keeps_its_verdict(
+    monkeypatch, tmp_path, lane
+) -> None:
+    spec_dir, bundles = _per_test_lane(monkeypatch, tmp_path, lane, _RAN_BUT_LOST)
+    doc = {"verdicts": [{"test_id": "st", "verdict": "reject"}]}
+
+    evaluator._enrich_evaluator_verdicts(spec_dir, doc, bundles)
+
+    assert doc["verdicts"][0]["verdict"] in ("reject", "flag")

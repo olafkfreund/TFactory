@@ -549,3 +549,32 @@ async def test_mixed_run_writes_generated_tests_and_required_red_still_blocks(
     assert status["git_writer"]["committed_paths"] == generated.files_to_create
     assert status["source_suites_failed"] == 1
     assert triager._build_completion_envelope(spec, status)["outcome"] == "failure"
+
+
+@pytest.mark.asyncio
+async def test_required_suite_that_never_ran_is_not_run_not_a_reject(
+    tmp_path, project, monkeypatch
+):
+    root, git = project
+    spec = _prepare(tmp_path, git)
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    lost = "[kube-sandbox] lane pack failed: no S3\n__TF_LANE_NOT_COLLECTED__"
+    monkeypatch.setattr(
+        evaluator, "_maybe_nix_verify", lambda *a, **kw: DockerRunResult(1, lost)
+    )
+    monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
+    monkeypatch.setenv("TFACTORY_TRIAGER_GIT_WRITE", "0")
+
+    assert await evaluator.run_evaluator(spec, root)
+    assert await triager.run_triager(spec, root)
+
+    [row] = json.loads((spec / "findings/verdicts.json").read_text())["verdicts"]
+    assert row["verdict"] == "not_run"
+    status = json.loads((spec / "status.json").read_text())
+    assert status["rejected_count"] == 0
+    # "triaged", or the portal shows this failed run as an empty one.
+    assert status["status"] == "triaged"
+    # A required suite that did not run still cannot end the run as a success.
+    assert triager._build_completion_envelope(spec, status)["outcome"] == "failure"
+    report = (spec / "findings/triage_report.md").read_text()
+    assert "**not_run**" in report

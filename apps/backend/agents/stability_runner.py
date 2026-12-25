@@ -36,7 +36,7 @@ from enum import Enum
 from pathlib import Path
 
 from agents.run_result import RunResultLike
-from tools.runners.kube_sandbox import lane_not_collected
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 
 # How many times to re-run. Three is the smallest N that can yield
 # all four verdict outcomes (stable, flaky, consistent_fail, error)
@@ -164,10 +164,14 @@ def classify_pytest_failure(stdout: str, returncode: int) -> str:
         - ``"unknown"`` — neither pattern matched (includes a clean pass,
           and any failure shape this heuristic doesn't recognise).
     """
-    text = stdout or ""
+    # The lane marker counts on stdout only: a test can print it on stderr.
+    return _classify(stdout or "", returncode, lane_not_collected(stdout or ""))
+
+
+def _classify(text: str, returncode: int, lost: bool) -> str:
     if _APP_NOT_HEALTHY_MARKER in text:
         return "app_not_healthy"
-    if lane_not_collected(text) or any(m in text for m in _ENVIRONMENT_MARKERS):
+    if lost or any(m in text for m in _ENVIRONMENT_MARKERS):
         return "environment"
     if returncode in _SHELL_NOT_RUN_CODES:
         return "environment"
@@ -229,6 +233,11 @@ class StabilityResult:
         return self.verdict == StabilityVerdict.STABLE
 
     @property
+    def never_ran(self) -> bool:
+        """No run got its workspace: nothing here says anything about the test."""
+        return bool(self.runs) and all(lane_never_ran(r.stdout_tail) for r in self.runs)
+
+    @property
     def failure_kind(self) -> str | None:
         """Deterministic classification of *why* a CONSISTENT_FAIL failed (#629).
 
@@ -242,6 +251,9 @@ class StabilityResult:
         marker search across whatever each run's truncated tail happened to
         retain).
         """
+        # Any verdict: the per-test "did it run" checks make this an ERROR.
+        if self.never_ran:
+            return "environment"
         if self.verdict != StabilityVerdict.CONSISTENT_FAIL or not self.runs:
             return None
         # A lost lane is read from its own stdout (bats and cargo add stderr
@@ -249,9 +261,10 @@ class StabilityResult:
         ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
         if not ran:
             return "environment"
-        return classify_pytest_failure(
+        return _classify(
             "\n".join(f"{r.stdout_tail}\n{r.stderr_tail}" for r in ran),
             self.runs[0].returncode,
+            lost=False,
         )
 
     @property
