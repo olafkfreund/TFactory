@@ -21,17 +21,17 @@ spec that never runs again, and a copy a run may still use is not.
 
 ## Affected
 
-The pytest lane callers, which share the workspaces volume: the web pod (inline
-verify), verify Jobs, and the regression CronJob. A verify run's scratch is in the
-spec folder; a regression run's is in the volume root. Lane (sandbox) Jobs do not
-mount the volume (since #1391): they work on a packed copy, and the non-root
+The pytest lane callers that share the workspaces volume: the web pod (inline
+verify) and the regression CronJob. A verify run's scratch is in the spec folder;
+a regression run's is in the volume root. Verify Jobs and lane (sandbox) Jobs
+work on a packed copy in an `emptyDir` (lane Jobs since #1391), and the non-root
 caller unpacks the results. Jobs from before that did mount it and may have left
 root-owned files that the non-root sweeper cannot delete.
 
 ## Constraints
 
 - Deleting cannot be undone, so doubt means keep.
-- Follow no links. Remove only names this code makes.
+- Follow no links at or below a swept root. Remove only names this code makes.
 - No new setting, service or dependency.
 
 ## Open questions
