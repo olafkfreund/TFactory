@@ -103,6 +103,7 @@ Statuses already posted stay on GitHub.
 - Step 1: the checks before a status is posted are a function of their own
   (`_pr_status_target`), and `_run_pr_status_side_effect` takes the findings
   folder from `spec_dir`, because the lint ratchet limits arguments and return
+  points.
 
 ## Evidence
 
@@ -111,6 +112,8 @@ Statuses already posted stay on GitHub.
 - 1: `pytest` on the 80 test files that name the triager, ingest, handover, status or gate code → 2161 passed, 1 skipped
 - 1: a fetch into the shared tracking ref while another process holds its lock → test_ingests_of_one_project_do_not_fight_over_the_policy fails
 - 1: 2088864b
+- 1: 6975609d
+- 1: `pytest tests/test_triager*.py tests/test_reason_provenance.py` after the split → 147 passed
 - 2: guides/pr-gate.md
 - 2: CHANGELOG.md
 - O1: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_spec_ingest_posts_on_the_verified_commit
