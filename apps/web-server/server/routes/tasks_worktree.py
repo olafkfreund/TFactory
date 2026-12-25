@@ -63,6 +63,7 @@ class CreatePRFromTaskOptions(BaseModel):
 
 class WorktreeMergeOptions(BaseModel):
     noCommit: bool | None = False
+    merge_method: str | None = None
 
 
 class ConflictResolveOptions(BaseModel):
@@ -1794,6 +1795,12 @@ async def merge_worktree(
         return refusal
     if options is None:
         options = WorktreeMergeOptions()
+    if options.merge_method not in (None, "merge"):
+        return {
+            "success": False,
+            "error": f"merge_method {options.merge_method!r} is not supported for a "
+            "task worktree; only 'merge' is. Nothing was changed.",
+        }
 
     # Parse task_id to get spec_id
     # task_id could be "project_id:spec_id" or just "spec_id"

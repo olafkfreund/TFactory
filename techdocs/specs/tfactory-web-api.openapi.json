@@ -7703,7 +7703,7 @@
           "TFactory Tasks"
         ],
         "summary": "Merge Accepted Tests",
-        "description": "Commit the accepted (and optionally flagged) tests to the feature\nbranch via the Triager's git_writer. Dry-run by default \u2014 returns the\nexact git argv + the files that would be committed, nothing written.",
+        "description": "Commit the accepted (and optionally flagged) tests to the feature\nbranch via the Triager's git_writer, and push it when the task records an\norigin. Dry-run by default \u2014 returns the exact git argv + the files that\nwould be committed, nothing written.",
         "operationId": "merge_accepted_tests_api_tfactory_tasks__spec_id__merge_post",
         "parameters": [
           {
@@ -21290,6 +21290,17 @@
             ],
             "title": "Nocommit",
             "default": false
+          },
+          "merge_method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merge Method"
           }
         },
         "type": "object",
