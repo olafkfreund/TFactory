@@ -448,6 +448,11 @@ regressionSchedule:
   schedule: "0 3 * * *"
   # Project ids to re-run; each must have a worktree at <mountPath>/<project>.
   projects: []
+  # Seconds one run (all projects) may take, waiting to be scheduled included,
+  # before Kubernetes ends it. A stuck run blocks every later one, so the default
+  # (23 h) ends it before the next nightly start. Raise it for a corpus that
+  # needs longer, lower it for a more frequent schedule; null removes the limit.
+  activeDeadlineSeconds: 82800
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   resources:
