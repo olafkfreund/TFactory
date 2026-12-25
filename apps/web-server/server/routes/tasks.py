@@ -1603,13 +1603,22 @@ async def update_task(task_id: str, update: TaskUpdate):
 
 # A run, or the queue for one, will still write a task in these states (#1942).
 _BUSY_STATUSES = frozenset(
-    "queued planning generating executing evaluating triaging reviewing "
-    "running in_progress".split()
+    [
+        "queued",
+        "planning",
+        "generating",
+        "executing",
+        "evaluating",
+        "triaging",
+        "reviewing",
+        "running",
+        "in_progress",
+    ]
 )
 # Between stages. The next one starts within seconds, or never (auto-fire off, a
 # restart, a failed schedule), so these count as busy only while still recent.
 _HANDOFF_STATUSES = frozenset(
-    "pending planned planned_empty replan_needed evaluated".split()
+    ["pending", "planned", "planned_empty", "replan_needed", "evaluated"]
 )
 _RESULT_WAIT_SECONDS = 7 * 24 * 3600
 
@@ -1635,8 +1644,10 @@ def _refuse_linked_task_dir(spec_dir: Path, root: Path) -> None:
 
 async def _refuse_delete_of_live_task(spec_dir: Path, task_id: str) -> None:
     """409 while the task runs, is queued or waits for its result (#1942)."""
-    from agents import verify_dispatch as vd  # noqa: PLC0415 - heavy
-    from agents import verify_workspace as vw  # noqa: PLC0415 - heavy
+    from agents import (
+        verify_dispatch as vd,  # noqa: PLC0415 - heavy
+        verify_workspace as vw,  # noqa: PLC0415 - heavy
+    )
     from agents.handback.rerun import (  # noqa: PLC0415 - heavy
         RerunRefusedError,
         planner_running,
@@ -1657,7 +1668,7 @@ async def _refuse_delete_of_live_task(spec_dir: Path, task_id: str) -> None:
             "worker_ref.json from the task folder once no Job runs."
         ) from exc
 
-    from ..services.agent_service import get_agent_service  # noqa: PLC0415 - heavy
+    from server.services.agent_service import get_agent_service  # noqa: PLC0415 - heavy
 
     # shortcut: this process only; ask the job-state store once replicas > 1.
     service = get_agent_service()
@@ -1708,23 +1719,28 @@ async def _refuse_delete_of_live_task(spec_dir: Path, task_id: str) -> None:
         raise refused("Cannot delete: the task still waits for its verify result")
 
 
-async def _delete_task_dir(spec_dir: Path) -> None:
-    """Remove a workspace task while no one is writing it (#1843).
+def _restore_absent(spec_dir: Path) -> bool:
+    """Whether there is a folder to delete, after putting back what is recoverable.
 
     With the folder absent an ingest was killed (#1861): what it set aside is put
     back first, so the marker goes only when nothing is left to recover.
     """
     from agents.tools_pkg.tools.task_control import restore_interrupted  # noqa: PLC0415
 
+    if not spec_dir.exists():
+        restore_interrupted(spec_dir)
+    task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
+    return spec_dir.exists()
+
+
+async def _delete_task_dir(spec_dir: Path) -> None:
+    """Remove a workspace task while no one is writing it (#1843)."""
     # <root>/workspaces/<project>/specs/<id>: only the root itself may be a link.
     root = spec_dir.parents[3]
     _refuse_linked_task_dir(spec_dir, root)
     try:
         with task_lock.task_lock(spec_dir):
-            if not spec_dir.exists():
-                restore_interrupted(spec_dir)
-            task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
-            if spec_dir.exists():
+            if _restore_absent(spec_dir):
                 project_id = spec_dir.parents[1].name
                 await _refuse_delete_of_live_task(
                     spec_dir, f"{project_id}:{spec_dir.name}"

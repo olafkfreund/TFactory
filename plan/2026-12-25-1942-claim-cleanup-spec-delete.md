@@ -146,6 +146,8 @@ empty files with no later use.
 
 ## Deviations
 
+- For the lint limits, `_restore_absent` holds what `_delete_task_dir` does before it
+  deletes, in the same order.
 
 ## Evidence
 
