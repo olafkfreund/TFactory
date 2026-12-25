@@ -18,8 +18,8 @@ files:
   - apps/web-server/server/routes/github_pr.py
   - apps/web-server/server/mcp_remote/tools.py
   - apps/backend/tools/git_writer.py
-  - apps/backend/runners/github/providers/gitlab_provider.py
   - apps/frontend-web/src/components/tfactory/TFactoryTaskDetail.tsx
+  - apps/frontend-web/src/components/tfactory/__tests__/TFactoryTaskDetail.test.tsx
   - apps/frontend-web/src/lib/webmcp.ts
   - apps/frontend-web/src/lib/tfactory-api.ts
   - tests/test_portal_merge_1913.py
@@ -50,9 +50,14 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   `--no-checkout --detach`, hooks off, `git_env()`, and removed afterwards.
   Not registered or not a git repo: 409. No existing checkout is touched.
 - Only a `test_file` that resolves under the spec dir's `tests/` is
-  committed, at its resolved path; others are skipped.
-- `write_tests_to_branch` refuses symlinked and `.git` paths. This applies to
-  the Triager's write too.
+  committed, at its resolved path; others are skipped. The allowed root is
+  `spec_dir.resolve() / "tests"`, so a symlinked `tests` folder is not
+  followed.
+- `write_tests_to_branch` refuses `.git` path parts in
+  `_validate_relative_path` (dry run too) and symlinked paths in the write
+  loop, before `mkdir`, by `is_symlink()` on each component below the clone,
+  so a symlink loop is the same refusal on every Python version. This applies
+  to the Triager's write too.
 - The recorded branch is pushed even when it is the default branch (a task
   ingested to test `main`). The UI note and the API page say so.
 - No origin: the branch must not be checked out anywhere (the project, or a
@@ -60,8 +65,8 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - An origin but no recorded branch: one 400, with or without `target_branch`.
   An API caller could commit such a task before with `repo_dir`; it cannot now.
 - When the commit fails and nothing is staged, the write succeeds with
-  `unchanged: true` (also for the Triager). Other commit errors show stderr,
-  else stdout.
+  `unchanged: true` and nothing is pushed (also for the Triager). Other commit
+  errors show stderr, else stdout.
 - The answer has `pushed` and `unchanged`; the portal says "local commit only,
   not pushed" or "already on the branch".
 - A git error that names the temporary worktree names the project path instead.
@@ -76,8 +81,12 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 - Dry run stays the default and runs no git write.
 - Worktree merge: `merge_method` other than none or `merge` answers
   `success: false` with the reason, before any git call. MCP enum `["merge"]`.
-- PR merge route: unknown method 400; `rebase` on GitLab 400. GitLab provider
-  raises on anything but `merge`/`squash` and always sends `squash`.
+- PR merge route: unknown method 400; `rebase` on GitLab 400. The provider
+  files under `apps/backend/runners/github/providers/` are vendored from the
+  Factory hub and are not edited (`factory-github-drift.yml`).
+- Known limit: on GitLab, `merge` sends no `squash` value, so the merge
+  request's own squash setting applies. Changelog and API page say so. The fix
+  belongs in the hub, see Follow-up.
 
 ## Done when
 
@@ -85,9 +94,9 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
 |---|---|---|
 | O1 Preview finds the branch | `test_preview_finds_source_branch` | pre-merge |
 | O2 A real merge lands on the branch, no checkout changed | `test_real_merge_pushes_and_leaves_the_clone_alone`, `test_without_an_origin_the_commit_stays_on_the_local_branch`, `test_without_an_origin_a_checked_out_branch_is_refused` | pre-merge |
-| O3 No client folder, no write or read outside | `test_a_client_cannot_choose_where_to_write`, `test_a_file_outside_the_task_is_not_committed`, `test_only_the_task_tests_folder_is_committed`, `test_a_symlink_on_the_branch_cannot_lead_the_write_out`, `test_a_symlink_to_dotgit_cannot_replace_the_git_pointer`, `test_a_real_merge_refuses` | pre-merge |
+| O3 No client folder, no write or read outside | `test_a_client_cannot_choose_where_to_write`, `test_a_file_outside_the_task_is_not_committed`, `test_only_the_task_tests_folder_is_committed`, `test_a_symlink_on_the_branch_cannot_lead_the_write_out`, `test_a_symlink_to_dotgit_cannot_replace_the_git_pointer`, `test_a_symlink_loop_on_the_branch_is_refused`, `test_a_dry_run_refuses_a_dotgit_path`, `test_a_symlinked_tests_folder_is_not_followed`, `test_a_real_merge_refuses` | pre-merge |
 | A repeat merge, a missing branch, a killed merge and a drift error are clear | `test_a_second_merge_says_the_tests_are_already_there`, `test_a_task_that_records_no_branch_gets_one_answer`, `test_a_stale_merge_worktree_does_not_hold_the_branch`, `test_a_metadata_drift_error_names_the_project_not_the_temp_tree` | pre-merge |
-| O4 A method that cannot be done is refused | `test_worktree_merge_refuses_a_method_it_does_not_do`, `test_gitlab_sends_the_asked_method_or_nothing`, `test_pr_merge_route_refuses_what_it_cannot_do` | pre-merge |
+| O4 A method that cannot be done is refused | `test_worktree_merge_refuses_a_method_it_does_not_do`, `test_pr_merge_route_refuses_what_it_cannot_do` | pre-merge |
 | The portal says when nothing was pushed | `merge result` cases in `TFactoryTaskDetail.test.tsx` | pre-merge |
 | O5 Dry run is the default | `test_preview_finds_source_branch` | pre-merge |
 
@@ -101,15 +110,20 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
      temporary worktree. In `merge_accepted_tests` apply the decisions above
      and call `write_tests_to_branch(request, dry_run=..., push=push)` with
      `expected_origin=source.get("origin")`; dry run keeps `spec_dir`.
-   - `tools/git_writer.py`: in the write loop (about line 372) refuse a path
-     with a `.git` part, or whose `resolve()` is not
-     `repo_dir.resolve() / rel`. On commit failure, check
-     `diff --cached --quiet` for the `unchanged` case.
+   - `tools/git_writer.py`: `_validate_relative_path` refuses a `.git` part.
+     In the write loop (about line 372), before `mkdir`, refuse a path where
+     any component below `repo_dir` `is_symlink()`. Not `resolve()`: from
+     Python 3.13 it returns a symlink loop unchanged, and the image runs a
+     newer Python than CI. On commit failure, check `diff --cached --quiet` for the
+     `unchanged` case, and skip the push then. The route answers
+     `pushed: false` for it.
    - `TFactoryTaskDetail.tsx`: under the branch field, when Dry run is off,
      "Merge commits the tests to the task's branch and pushes it to origin,
      when the task has one. That branch can be the default branch." The result line shows `unchanged` / not `pushed`
      (fields in `lib/tfactory-api.ts`). `lib/webmcp.ts`: the tool text says
      "and push".
+   - `__tests__/TFactoryTaskDetail.test.tsx`: add the `merge result` cases
+     (not pushed, already on the branch).
    - `tests/test_git_writer.py`: the commit-failure test reports something
      staged.
    - `tests/test_tfactory_routes_tasks.py`: the real-run test expects 409 for
@@ -121,8 +135,7 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
    Skills: none
 2. `routes/tasks_worktree.py` (`WorktreeMergeOptions`, `merge_worktree`),
    `mcp_remote/tools.py` (`tfactory.merge_pr` text and enum),
-   `routes/github_pr.py` (`merge_pr`), `gitlab_provider.py` (`merge_pr`), as
-   decided. → verify by the Tests command.
+   `routes/github_pr.py` (`merge_pr`), as decided. No provider file changes. → verify by the Tests command.
    Deps: 1 (shared test file)
    Traps: none
    Skills: none
@@ -150,11 +163,20 @@ tests/test_git_writer.py tests/test_triager.py tests/test_mcp_remote.py
 tests/test_tasks_worktree_route.py tests/test_pr_endpoints.py
 tests/test_github_pr_route.py tests/test_ingested_task_actions.py` → all pass.
 
+Run `pytest tests/test_portal_merge_1913.py tests/test_git_writer.py` once on
+Python 3.13 or later too; CI's 3.12 does not show the loop difference.
+
 In `apps/frontend-web`: `tsc --noEmit` and `vitest run` on `webmcp.test.ts`,
 `TFactoryTaskDetail.test.tsx`, `TFactoryPortal.test.tsx`.
 
-`ruff` already reports an import-order note in `tfactory_tasks.py` and a format
-note in `gitlab_provider.py` on `dev`; leave both.
+`ruff` already reports an import-order note in `tfactory_tasks.py` on `dev`;
+leave it.
+
+## Follow-up
+
+Hub issue (Factory `shared/factory-github/`): `GitLabProvider.merge_pr` should
+send `squash: false` for `merge` and raise on methods other than `merge` and
+`squash`; then re-vendor here and drop the known limit from the docs.
 
 ## Rollback
 
@@ -166,20 +188,10 @@ None yet.
 
 ## Evidence
 
-On a trial copy, not on this branch:
-
-- The 11 test files above: 519 passed.
-- `tests/test_portal_merge_1913.py` on the old code: 23 failed, 4 passed.
-- `tsc --noEmit` clean; the three vitest files: 57 passed (node 22; the repo
-  asks for 24).
-- Not run: mypy, the code-quality ratchet, a browser, a live pod, real GitHub
-  or GitLab.
-
 ## Review triage
 
-Three read-only reviews of the draft (design, operations, proof). All findings
-were checked in the code and taken into the decisions above: symlink to `.git`,
-repeat merge, silent local-only commit, credentials, task with no branch, drift
-path, stale worktree, GitLab squash setting in the changelog, untested guards.
-A task with no identity record still commits locally; the answer now says it
-was not pushed.
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] plan edits the vendored GitLab provider without the hub => fixed (plan/2026-12-25-1913-portal-test-merge.md; the provider change is out of the patch, apps/web-server/server/routes/github_pr.py refuses rebase on GitLab, and techdocs/apis/rest-api.md states that a GitLab merge follows the merge request's squash setting)
+- agy-plan r1 F2 TFactoryTaskDetail.test.tsx missing from files: and Step 1 => fixed (plan/2026-12-25-1913-portal-test-merge.md)
+- agy-plan r1 F3 symlink check order, loop errors, .git on dry run, and return before push when unchanged => fixed (apps/backend/tools/git_writer.py, apps/web-server/server/routes/tfactory_tasks.py, tests/test_portal_merge_1913.py, plan/2026-12-25-1913-portal-test-merge.md, spec/2026-12-25-1913-portal-test-merge.md). The check runs before mkdir and now tests is_symlink() on each component below the clone, because resolve() does not report a loop from Python 3.13; a dry run refuses a .git path; unchanged skips the push and answers pushed: false
+- agy-plan r1 F4 allowed root must be spec_dir.resolve()/tests => fixed (plan/2026-12-25-1913-portal-test-merge.md, spec/2026-12-25-1913-portal-test-merge.md, tests/test_portal_merge_1913.py)

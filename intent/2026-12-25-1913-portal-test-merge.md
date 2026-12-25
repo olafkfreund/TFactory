@@ -29,7 +29,9 @@ rebase, and reports success.
 - **O3.** No client value chooses a folder, and nothing is written outside the
   temporary checkout or read from outside the task.
 - **O4.** A merge method that cannot be done is refused with a clear text and
-  nothing changes, on GitHub and GitLab.
+  nothing changes, on GitHub and GitLab. Known limit: a GitLab `merge` still
+  follows the merge request's own squash setting (the provider is vendored from
+  the Factory hub).
 - **O5.** Dry run stays the default.
 
 ## Affected users and systems

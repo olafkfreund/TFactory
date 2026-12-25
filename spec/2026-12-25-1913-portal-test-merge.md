@@ -22,7 +22,7 @@ In `merge_accepted_tests` (`routes/tfactory_tasks.py`):
 - `repo_dir` sent by a client is 400. The field stays in the model so the
   refusal can say why.
 - Only a `test_file` that resolves under the spec dir's `tests/` is committed,
-  at its resolved path.
+  at its resolved path. The root is `spec_dir.resolve() / "tests"`.
 - With an origin and no recorded branch: 400, "records no branch". No client
   value can supply it.
 - The answer has `pushed` and `unchanged`. An error naming the temporary
@@ -37,14 +37,17 @@ In `merge_accepted_tests` (`routes/tfactory_tasks.py`):
 - The write is `write_tests_to_branch(..., push=push)` with
   `expected_origin`, so the Triager's origin pin applies; a mismatch is 409.
 
-In `tools/git_writer.py`, symlinked and `.git` paths are refused. A failed commit with nothing staged is success,
-`unchanged: true`.
+In `tools/git_writer.py`, `.git` paths are refused at path validation (dry run
+too), and symlinked paths, loops included, before anything is created. A failed
+commit with nothing staged is success, `unchanged: true`, with no push and
+`pushed: false`.
 
 `merge_method`: `WorktreeMergeOptions` gets the field; anything but `merge` or
 none answers `success: false` before any git call. The MCP tool's enum is
 `["merge"]`. The PR merge route answers 400 for an unknown method and for
-`rebase` on GitLab. The GitLab provider raises for other methods and always
-sends `squash`.
+`rebase` on GitLab. The provider files are vendored from the Factory hub and
+are not edited, so `merge` on GitLab still follows the merge request's own
+squash setting. That is a known limit, with a hub follow-up.
 
 The portal shows one sentence under the branch field when Dry run is off.
 
@@ -61,6 +64,7 @@ The portal shows one sentence under the branch field when Dry run is off.
 
 ## Risks
 
+- GitLab: `merge` may squash when the merge request says so (known limit).
 - A real merge now pushes. Admin only, recorded origin and branch only. When
   the recorded branch is the default branch, the push goes straight to it.
 - On a default chart install the web pod has no GitHub token
@@ -89,9 +93,11 @@ The portal shows one sentence under the branch field when Dry run is off.
   `test_only_the_task_tests_folder_is_committed`,
   `test_a_symlink_on_the_branch_cannot_lead_the_write_out`,
   `test_a_symlink_to_dotgit_cannot_replace_the_git_pointer`,
+  `test_a_symlink_loop_on_the_branch_is_refused`,
+  `test_a_dry_run_refuses_a_dotgit_path`,
+  `test_a_symlinked_tests_folder_is_not_followed`,
   `test_a_real_merge_refuses`
 - Repeat, no branch, stale worktree, drift text: the four tests named for them
   in the plan
 - O4: `test_worktree_merge_refuses_a_method_it_does_not_do`,
-  `test_gitlab_sends_the_asked_method_or_nothing`,
   `test_pr_merge_route_refuses_what_it_cannot_do`
