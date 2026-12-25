@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1908
 spec: spec/2026-12-25-1908-quality-gate-status.md
 tiers:
