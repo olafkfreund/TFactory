@@ -250,3 +250,5 @@ replacements, also ones with committed tests.
 - agy-diff r1 F1 [blocker] new subtasks in an older phase push older ones past the cap, which loses tests and lowers the replan count => fixed (apps/backend/agents/planner.py; tests/test_replan_count.py::test_new_subtasks_never_push_out_an_older_one)
 - agy-diff r1 F2 a stuck or already completed replacement hides the lost test => fixed (apps/backend/agents/gen_functional.py; tests/test_replan_count.py::test_a_stuck_replacement_does_not_hide_the_lost_test)
 - agy-diff r1 F3 some new cases pass without the change => rejected: they guard the merge with #1911; 12 other cases fail without the change
+- agy-diff r2: 1 finding
+- agy-diff r2 F1 tests/test_lost_subtasks.py is not in the files list => rejected: it is recorded under Deviations, which covers a file the approved list does not name
