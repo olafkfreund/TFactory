@@ -128,3 +128,4 @@ None yet.
 - agy-plan r1 F1 step 1 does not name the tolerations test, and two cases would pass before the change => fixed (plan/2026-12-25-1932-regression-cronjob-node.md: the tests are named; all four cases do fail before the change, the ReadWriteMany one on its missing tolerations)
 - agy-plan r1 F2 the changelog entry does not name the refused values file => fixed (plan/2026-12-25-1932-regression-cronjob-node.md; the entry in the tried patch already names it)
 - agy-plan r1 F3 a required podAntiAffinity on the release label in the chart's affinity would keep the CronJob pod off the portal's node => rejected: with one portal replica nobody needs such a rule, and the pod then stays Pending with the reason shown, which the README describes
+- agy-diff r1: 0 findings
