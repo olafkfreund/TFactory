@@ -1011,11 +1011,11 @@ def test_merge_no_verdicts_is_404(workspace_root: Path) -> None:
     assert exc.value.status_code == 404
 
 
-def test_merge_real_run_requires_repo_dir(workspace_root: Path) -> None:
+def test_merge_real_run_needs_a_registered_project(workspace_root: Path) -> None:
     _make_evaluated_task(workspace_root)
     with pytest.raises(_HTTPException) as exc:
         merge_accepted_tests("001-x", MergeRequest(dry_run=False))
-    assert exc.value.status_code == 400
+    assert exc.value.status_code == 409
 
 
 def test_dismiss_marks_status(workspace_root: Path) -> None:
