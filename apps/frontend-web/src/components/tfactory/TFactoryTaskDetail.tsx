@@ -14,7 +14,7 @@
  * info) so it renders correctly in both light and dark mode.
  */
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 
 import { formatRelativeTime } from '../../lib/utils';
@@ -34,13 +34,12 @@ import {
   type MergeResult,
   type TFactoryTaskDetail as TaskDetail,
   type TFactoryVerdict,
-  type TFactoryVerdictsDocument,
 } from '../../lib/tfactory-api';
 import { LaneStatusGrid } from './LaneStatusGrid';
 import { TFactoryLogViewer } from './TFactoryLogViewer';
 import { VisualBaselines } from './VisualBaselines';
 import { RegressionPanel } from './RegressionPanel';
-import { useVisibilityAwarePolling } from '../../hooks/useVisibilityAwarePolling';
+import { usePageVisibility, useVisibilityAwarePolling } from '../../hooks/useVisibilityAwarePolling';
 
 type Tab =
   | 'status'
@@ -431,6 +430,11 @@ function MergeActionBar({ specId, projectId, verdicts, fetchFn }: {
         className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
         data-testid="target-branch"
       />
+      {!dryRun && (
+        <p className="text-xs text-muted-foreground">
+          Merge commits the tests to the task's branch and pushes it to origin, when the task has one. That branch can be the default branch.
+        </p>
+      )}
       {acceptCount === 0 && (
         <p className="text-xs text-muted-foreground">No accepted tests — nothing to merge. Dismiss the run or re-evaluate.</p>
       )}
@@ -440,6 +444,9 @@ function MergeActionBar({ specId, projectId, verdicts, fetchFn }: {
         <div className="space-y-1.5 rounded-md border border-border bg-muted/40 p-2 text-xs">
           <p className={result.ok ? 'text-success' : 'text-destructive'}>
             {result.dry_run ? 'Dry run' : 'Committed'} · {result.ok ? 'ok' : `failed: ${result.error}`}
+            {!result.dry_run && result.ok && (result.unchanged
+              ? ' · already on the branch, nothing new'
+              : !result.pushed && ' · local commit only, not pushed')}
             {result.commit_sha && <> · <span className="font-mono">{result.commit_sha.slice(0, 10)}</span></>}
           </p>
           <p className="text-muted-foreground">{result.files.length} file(s) → <span className="font-mono">{result.branch}</span></p>
@@ -559,7 +566,10 @@ function EvidenceTab({
   evidenceByTest,
   screenshots,
   videos,
+  loading,
 }: {
+  /** verdicts.json is on its way, so per-test rows may still appear. */
+  loading: boolean;
   specId: string;
   projectId?: string;
   evidenceByTest: Record<string, EvidenceUrls>;
@@ -571,6 +581,9 @@ function EvidenceTab({
   const hasBrowserMedia = screenshots.length > 0 || videos.length > 0;
   return (
     <div data-testid="evidence-panel" className="space-y-3 p-1">
+      {loading && (
+        <div role="status" className="p-4 text-sm text-muted-foreground">Loading evidence…</div>
+      )}
       {/* Browser-lane screenshots + recordings (the Nix Job's findings/), the
           same gallery the Acceptance tab shows — so the Evidence tab is the
           dedicated home for captured artifacts and isn't empty when they exist. */}
@@ -582,7 +595,7 @@ function EvidenceTab({
           <EvidenceTestRow key={testId} specId={specId} projectId={projectId} testId={testId} urls={urls} />
         ))
       ) : (
-        !hasBrowserMedia && (
+        !hasBrowserMedia && !loading && (
           <p data-testid="evidence-empty" className="p-4 text-sm text-muted-foreground">
             No per-test evidence captured yet — evidence is collected after tests run.
           </p>
@@ -674,6 +687,65 @@ function EvidenceGallery({
   );
 }
 
+// ── Following the run ────────────────────────────────────────────────
+
+// The server's final statuses (workspace_status, liveness_sweep).
+// ``evaluator_failed`` is left out: the Triager can still run after it.
+const ENDED_STATUSES = new Set([
+  'triaged', 'triaged_empty', 'triager_failed', 'failed', 'planner_failed',
+  'gen_functional_failed', 'generated_empty', 'stuck', 'reviewed', 'review_failed',
+  'source_checkout_failed',
+]);
+
+function runEnded(statusJson: Record<string, unknown>): boolean {
+  const handback = statusJson.handback_delivery as { state?: string } | null | undefined;
+  return ENDED_STATUSES.has(String(statusJson.status))
+    && !statusJson.verify_pending && handback?.state !== 'retrying';
+}
+
+/**
+ * One run artefact: fetched when wanted, and again once the run changed
+ * (``runKey``). ``keepCurrent`` also refetches a loaded one while unwanted, for
+ * badges and counts. An answer to a superseded request is dropped. A failure
+ * keeps the old data (not on 404) and is retried on the next tab click
+ * (``visit``).
+ */
+function useRunDoc<T>(
+  wanted: boolean, runKey: string, load: () => Promise<T>, missing: string,
+  visit: number, keepCurrent = false,
+) {
+  const [doc, setDoc] = useState<{ data: T | null; error: string | null; loading: boolean }>(
+    { data: null, error: null, loading: false },
+  );
+  const latest = useRef<{ runKey: string; load: () => Promise<T> } | null>(null);
+
+  const follow = keepCurrent && doc.data !== null;
+
+  useEffect(() => {
+    // The run moved on: an answer still on its way is for the old state.
+    if (latest.current && latest.current.runKey !== runKey) latest.current = null;
+    if (!wanted && !follow) return;
+    if (latest.current?.runKey === runKey && latest.current.load === load) return;
+    const request = { runKey, load };
+    latest.current = request;
+    setDoc((d) => ({ ...d, error: null, loading: true }));
+    load().then(
+      (data) => {
+        if (latest.current === request) setDoc({ data, error: null, loading: false });
+      },
+      (err: unknown) => {
+        if (latest.current !== request) return;
+        latest.current = null;
+        const gone = err instanceof TFactoryApiError && err.status === 404;
+        const error = gone ? missing : err instanceof Error ? err.message : String(err);
+        setDoc((d) => ({ data: gone ? null : d.data, error, loading: false }));
+      },
+    );
+  }, [wanted, follow, runKey, load, missing, visit]);
+
+  return doc;
+}
+
 // ── Main component ───────────────────────────────────────────────────
 
 export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, pollMs = 5000 }: Props) {
@@ -681,23 +753,7 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
   const [detailError, setDetailError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>('status');
-
-  const [verdicts, setVerdicts] = useState<TFactoryVerdictsDocument | null>(null);
-  const [verdictsError, setVerdictsError] = useState<string | null>(null);
-  const [loadingVerdicts, setLoadingVerdicts] = useState(false);
-  const [verdictsRequested, setVerdictsRequested] = useState(false);
-
-  const [reportMd, setReportMd] = useState<string | null>(null);
-  const [reportError, setReportError] = useState<string | null>(null);
-  const [loadingReport, setLoadingReport] = useState(false);
-  const [reportRequested, setReportRequested] = useState(false);
-
-  const [acFidelityMd, setAcFidelityMd] = useState<string | null>(null);
-  const [acError, setAcError] = useState<string | null>(null);
-  const [loadingAc, setLoadingAc] = useState(false);
-  const [acRequested, setAcRequested] = useState(false);
-
-  const [evidenceByTest, setEvidenceByTest] = useState<Record<string, EvidenceUrls>>({});
+  const [retries, setRetries] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -711,74 +767,77 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
         setLoadingDetail(false);
       });
     return () => { cancelled = true; };
-  }, [specId, projectId, fetchFn]);
+  }, [specId, projectId, fetchFn, retries]);
 
   // Background auto-refresh: re-fetch the detail on an interval so live
   // status/lane changes (e.g. a watchdog `stalled` flip, #95) surface without
   // a manual reload. Visibility-aware — pauses while the tab is hidden and
   // refetches the moment it returns to the foreground. Updates only on success:
   // a transient poll error keeps the last-good detail rather than erroring.
-  useVisibilityAwarePolling(() => {
+  // Polls and clicks can overlap: an answer older than the one shown is dropped.
+  const sent = useRef(0);
+  const applied = useRef(0);
+  const refreshDetail = () => {
+    const n = ++sent.current;
     getTaskDetail(specId, { fetchFn, projectId })
-      .then((d) => setDetail(d))
+      .then((d) => {
+        if (n <= applied.current) return;
+        applied.current = n;
+        setDetail(d);
+      })
       .catch(() => {
         /* keep last-good detail on a transient poll error */
       });
-  }, pollMs);
+  };
+  // A finished run has no timer. A tab click, or coming back to the page, looks
+  // again (a rerun or hand-back).
+  const ended = detail ? runEnded(detail.status_json) : false;
+  // Nothing to poll before the first load worked; a failed one has Retry.
+  useVisibilityAwarePolling(refreshDetail, !detail || ended ? 0 : pollMs);
 
-  const _extractEvidenceFromVerdicts = useCallback((doc: TFactoryVerdictsDocument) => {
+  const visible = usePageVisibility();
+  useEffect(() => {
+    if (visible && ended) refreshDetail();
+    // Only a change of visibility may run this, not a change of `ended`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
+
+  const [visit, setVisit] = useState(0);
+  const onSelectTab = (tab: Tab) => {
+    setActiveTab(tab);
+    setVisit((n) => n + 1);
+    if (ended) refreshDetail();
+  };
+
+  // The artefacts follow the detail: a new status or status time means refetch.
+  const runKey = `${String(detail?.status_json.status)}|${String(detail?.status_json.updated_at)}`;
+  const loadVerdicts = useCallback(
+    () => getVerdicts(specId, { fetchFn, projectId }), [specId, projectId, fetchFn]);
+  const loadReport = useCallback(
+    () => getTriageReportMarkdown(specId, { fetchFn, projectId }), [specId, projectId, fetchFn]);
+  const loadAc = useCallback(
+    () => getAcFidelityMarkdown(specId, { fetchFn, projectId }), [specId, projectId, fetchFn]);
+
+  // Evidence rows come from verdicts.json too.
+  const verdictsAvailable = detail?.artefacts.verdicts?.exists ?? false;
+  const verdictsDoc = useRunDoc(
+    verdictsAvailable && (activeTab === 'verdicts' || activeTab === 'evidence'),
+    runKey, loadVerdicts, 'No verdicts yet — task hasn\'t reached the Evaluator.', visit, true);
+  const reportDoc = useRunDoc(
+    activeTab === 'report', runKey, loadReport, 'No report yet — task hasn\'t reached the Triager.',
+    visit);
+  const acDoc = useRunDoc(
+    activeTab === 'acceptance', runKey, loadAc,
+    'No acceptance ledger yet — task hasn\'t reached the Triager.', visit);
+  const verdicts = verdictsDoc.data;
+
+  const evidenceByTest = useMemo(() => {
     const byTest: Record<string, EvidenceUrls> = {};
-    for (const v of doc.verdicts) {
+    for (const v of verdicts?.verdicts ?? []) {
       if (v.evidence_urls && Object.keys(v.evidence_urls).length > 0) byTest[v.test_id] = v.evidence_urls;
     }
-    setEvidenceByTest(byTest);
-  }, []);
-
-  const onSelectTab = useCallback((tab: Tab) => {
-    setActiveTab(tab);
-    if (tab === 'verdicts' && !verdictsRequested) {
-      setVerdictsRequested(true);
-      setLoadingVerdicts(true);
-      setVerdictsError(null);
-      getVerdicts(specId, { fetchFn, projectId })
-        .then((d) => { setVerdicts(d); setLoadingVerdicts(false); _extractEvidenceFromVerdicts(d); })
-        .catch((err: unknown) => {
-          setVerdictsError(err instanceof TFactoryApiError && err.status === 404
-            ? 'No verdicts yet — task hasn\'t reached the Evaluator.'
-            : err instanceof Error ? err.message : String(err));
-          setLoadingVerdicts(false);
-        });
-    }
-    if (tab === 'report' && !reportRequested) {
-      setReportRequested(true);
-      setLoadingReport(true);
-      setReportError(null);
-      getTriageReportMarkdown(specId, { fetchFn, projectId })
-        .then((md) => { setReportMd(md); setLoadingReport(false); })
-        .catch((err: unknown) => {
-          setReportError(err instanceof TFactoryApiError && err.status === 404
-            ? 'No report yet — task hasn\'t reached the Triager.'
-            : err instanceof Error ? err.message : String(err));
-          setLoadingReport(false);
-        });
-    }
-    if (tab === 'acceptance' && !acRequested) {
-      setAcRequested(true);
-      setLoadingAc(true);
-      setAcError(null);
-      getAcFidelityMarkdown(specId, { fetchFn, projectId })
-        .then((md) => { setAcFidelityMd(md); setLoadingAc(false); })
-        .catch((err: unknown) => {
-          setAcError(err instanceof TFactoryApiError && err.status === 404
-            ? 'No acceptance ledger yet — task hasn\'t reached the Triager.'
-            : err instanceof Error ? err.message : String(err));
-          setLoadingAc(false);
-        });
-    }
-    if (tab === 'evidence' && verdicts && Object.keys(evidenceByTest).length === 0) {
-      _extractEvidenceFromVerdicts(verdicts);
-    }
-  }, [specId, projectId, fetchFn, verdictsRequested, reportRequested, acRequested, verdicts, evidenceByTest, _extractEvidenceFromVerdicts]);
+    return byTest;
+  }, [verdicts]);
 
   if (loadingDetail) {
     return (
@@ -793,6 +852,9 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
       <div role="alert" className="flex items-center gap-2 p-6 text-destructive">
         <AlertTriangle className="h-4 w-4" aria-hidden />
         <span>{detailError}</span>
+        <button type="button" className="underline" onClick={() => setRetries((n) => n + 1)}>
+          Retry
+        </button>
       </div>
     );
   }
@@ -801,7 +863,6 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
   }
 
   const status = (detail.status_json.status as string | undefined) ?? null;
-  const verdictsAvailable = detail.artefacts.verdicts?.exists ?? false;
   const reportAvailable = detail.artefacts.triage_report_md?.exists ?? false;
   const acAvailable = detail.artefacts.ac_fidelity_md?.exists ?? false;
   const evidenceAvailable =
@@ -841,11 +902,11 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
         )}
         {activeTab === 'verdicts' && (
           <>
-            {loadingVerdicts && <div role="status" className="p-4 text-sm text-muted-foreground">Loading verdicts…</div>}
-            {verdictsError && <div role="alert" className="p-4 text-sm text-destructive">{verdictsError}</div>}
+            {verdictsDoc.loading && !verdicts && <div role="status" className="p-4 text-sm text-muted-foreground">Loading verdicts…</div>}
+            {verdictsDoc.error && <div role="alert" className="p-4 text-sm text-destructive">{verdictsDoc.error}</div>}
             {verdicts && (
               <div className="space-y-4">
-                <MergeActionBar specId={specId} projectId={projectId} verdicts={verdicts.verdicts} fetchFn={fetchFn} />
+                <MergeActionBar key={String(detail.status_json.completion_id)} specId={specId} projectId={projectId} verdicts={verdicts.verdicts} fetchFn={fetchFn} />
                 <VerdictBuckets verdicts={verdicts.verdicts} />
               </div>
             )}
@@ -853,22 +914,22 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
         )}
         {activeTab === 'report' && (
           <>
-            {loadingReport && <div role="status" className="p-4 text-sm text-muted-foreground">Loading report…</div>}
-            {reportError && <div role="alert" className="p-4 text-sm text-destructive">{reportError}</div>}
-            {reportMd && (
+            {reportDoc.loading && !reportDoc.data && <div role="status" className="p-4 text-sm text-muted-foreground">Loading report…</div>}
+            {reportDoc.error && <div role="alert" className="p-4 text-sm text-destructive">{reportDoc.error}</div>}
+            {reportDoc.data && (
               <div data-testid="report-md-content" className="rounded-lg border border-border bg-card p-4">
-                <MarkdownBody source={reportMd} rewriteUrl={(url) => scopedArtifactUrl(url, projectId)} />
+                <MarkdownBody source={reportDoc.data} rewriteUrl={(url) => scopedArtifactUrl(url, projectId)} />
               </div>
             )}
           </>
         )}
         {activeTab === 'acceptance' && (
           <>
-            {loadingAc && <div role="status" className="p-4 text-sm text-muted-foreground">Loading acceptance ledger…</div>}
-            {acError && <div role="alert" className="p-4 text-sm text-destructive">{acError}</div>}
-            {acFidelityMd && (
+            {acDoc.loading && !acDoc.data && <div role="status" className="p-4 text-sm text-muted-foreground">Loading acceptance ledger…</div>}
+            {acDoc.error && <div role="alert" className="p-4 text-sm text-destructive">{acDoc.error}</div>}
+            {acDoc.data && (
               <div data-testid="ac-fidelity-content" className="rounded-lg border border-border bg-card p-4">
-                <MarkdownBody source={acFidelityMd} />
+                <MarkdownBody source={acDoc.data} />
               </div>
             )}
             <EvidenceGallery
@@ -879,11 +940,23 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
             />
           </>
         )}
-        {activeTab === 'logs' && <TFactoryLogViewer specId={specId} projectId={projectId} wsFactory={wsFactory} />}
+        {activeTab === 'logs' && (
+          <TFactoryLogViewer
+            specId={specId}
+            projectId={projectId}
+            wsFactory={wsFactory}
+            refreshOn={ended ? runKey : detail}
+            ended={ended}
+          />
+        )}
+        {activeTab === 'evidence' && verdictsDoc.error && (
+          <div role="alert" className="p-4 text-sm text-destructive">{verdictsDoc.error}</div>
+        )}
         {activeTab === 'evidence' && (
           <EvidenceTab
             specId={specId}
             projectId={projectId}
+            loading={verdictsAvailable && !verdicts && !verdictsDoc.error}
             evidenceByTest={evidenceByTest}
             screenshots={detail.artefacts.screenshots?.files ?? []}
             videos={detail.artefacts.videos?.files ?? []}

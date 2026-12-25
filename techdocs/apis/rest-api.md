@@ -67,6 +67,34 @@ and any HTTP integration.
 | `POST /apply-correction` | 409: TFactory cannot send a task back to a fixer |
 | `POST /worktree/create-pr`, `POST /worktree/merge` | `success: false`; commit accepted tests with `POST /api/tfactory/tasks/{spec_id}/merge` |
 
+## Merging
+
+`POST /api/tfactory/tasks/{spec_id}/merge` commits the accepted tests (a dry-run unless
+`dry_run` is `false`). The branch and the folder come from the task: `repo_dir` is
+refused (400), and the commit is made in a temporary worktree of the registered
+project. When ingest recorded an origin, the commit is pushed there, and only to the
+recorded branch; otherwise it stays on the project's local branch. The answer says
+which in `pushed`, and `unchanged` is true when the branch already held the tests. A
+task with an origin but no recorded branch cannot be merged from here (400).
+
+Only files in the task's own `tests/` folder are committed. The recorded branch may be
+the default branch: the push then goes straight to it, with no pull request. Without an
+origin, the branch must not be checked out anywhere, the project included (a killed
+merge whose temporary folder still exists counts too); otherwise the answer is
+`ok: false` with git's text.
+
+The push runs in the web pod. A github.com HTTPS origin needs `GH_TOKEN` or
+`GITHUB_TOKEN` there (chart: `mcpCredentials.providers.github: true`, off by default);
+an SSH origin needs the pod's SSH key or agent. Other HTTPS hosts, GitLab included,
+get no credential helper. Per-connection git credentials are not used. Without access
+the answer is `ok: false` with `fetch origin '<branch>' failed: ...`.
+
+`POST /api/tasks/{task_id}/worktree/merge` takes `merge_method` `merge` only;
+`squash` and `rebase` answer `success: false` and change nothing.
+`POST /api/projects/{id}/github/prs/{n}/merge` answers 400 for an unknown method,
+and for `rebase` on a GitLab project. On GitLab, `merge` still follows the merge
+request's own squash setting.
+
 ## WebSocket endpoints
 
 Real-time channels under `apps/web-server/server/websockets/`:

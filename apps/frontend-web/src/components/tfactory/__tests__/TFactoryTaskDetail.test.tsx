@@ -257,7 +257,8 @@ describe('<TFactoryTaskDetail> verdicts tab', () => {
       ],
     };
     const fetchFn = makeUrlAwareFetch({
-      '/spec-x': { jsonBody: sampleDetail() },
+      // A running task: a tab click on a finished one also refetches the detail.
+      '/spec-x': { jsonBody: sampleDetail({ status: 'evaluating' }) },
       '/spec-x/verdicts.json': { jsonBody: verdictsBody },
     });
     render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
@@ -364,7 +365,8 @@ describe('<TFactoryTaskDetail> report tab', () => {
 
   it('does not refetch report on subsequent tab opens', async () => {
     const fetchFn = makeUrlAwareFetch({
-      '/spec-x': { jsonBody: sampleDetail() },
+      // A running task: a tab click on a finished one also refetches the detail.
+      '/spec-x': { jsonBody: sampleDetail({ status: 'evaluating' }) },
       '/spec-x/triage-report.md': { textBody: '# Report\n' },
     });
     render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
@@ -700,5 +702,28 @@ describe('<TFactoryTaskDetail> evidence tab (Task 16)', () => {
     fireEvent.click(screen.getByTestId('tab-evidence'));
     await waitFor(() => screen.getByTestId('evidence-empty'));
     expect(screen.getByTestId('evidence-empty')).toBeInTheDocument();
+  });
+});
+
+// #1913: the merge result says when nothing left the server.
+describe('<TFactoryTaskDetail> merge result', () => {
+  it.each([
+    [{ pushed: false, unchanged: false }, /local commit only, not pushed/],
+    [{ pushed: false, unchanged: true }, /already on the branch, nothing new/],
+  ])('shows %o', async (flags, text) => {
+    const fetchFn = makeUrlAwareFetch({
+      '/spec-x': { jsonBody: sampleDetail() },
+      '/spec-x/verdicts.json': { jsonBody: { verdicts: [{ test_id: 't1', verdict: 'accept' }] } },
+      '/spec-x/merge': {
+        jsonBody: {
+          ok: true, dry_run: false, branch: 'feat/x', files: ['tests/test_x.py'],
+          committed_paths: [], commit_sha: '', argv: [], error: '', ...flags,
+        },
+      },
+    });
+    render(<TFactoryTaskDetail specId="spec-x" fetchFn={fetchFn} />);
+    fireEvent.click(await screen.findByTestId('tab-verdicts'));
+    fireEvent.click(await screen.findByTestId('merge-btn'));
+    expect(await screen.findByText(text)).toBeInTheDocument();
   });
 });
