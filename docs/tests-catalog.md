@@ -316,7 +316,7 @@ does not exist.  Raises `CatalogError("file", ...)` on malformed JSON.
 ### `save_catalog(repo_root: Path, catalog: TestsCatalog) -> Path`
 
 Atomically writes the catalog to `<repo_root>/.tfactory/tests-catalog.json`
-(write to `.json.tmp`, then `os.replace`).  Creates the `.tfactory/` directory
+(write to a uniquely named temporary file in `.tfactory/`, then `os.replace`).  Creates the `.tfactory/` directory
 if absent.  Output is deterministic (`sort_keys=True`, `indent=2`) so
 byte-identical saves are guaranteed for the same input.
 
