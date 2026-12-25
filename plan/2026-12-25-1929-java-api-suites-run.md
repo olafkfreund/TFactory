@@ -204,6 +204,15 @@ Revert the commit.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_evaluator_java_api.py tests/test_handback_webhook.py` on dev → 13 failed, 56 passed
+- 1: `pytest tests/test_evaluator_java_api.py tests/test_handback_webhook.py` → 69 passed
+- 1: `pytest -n 4` on the related tests → 4951 passed, 8 skipped
+- 2: `pytest tests/test_handback_webhook.py` → passed within the 69
+- 3: CHANGELOG.md
+- O1: `pytest tests/test_evaluator_java_api.py` → passed within the 69
+- O2: `pytest tests/test_evaluator_java_api.py tests/test_handback_webhook.py` → passed within the 69
+- O3: `pytest tests/test_evaluator_java_api.py` → passed within the 69
+
 ## Review triage
 
 - agy-plan r1: 4 findings
