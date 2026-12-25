@@ -1420,7 +1420,10 @@ def test_a_token_ceiling_stop_is_named_in_the_restored_completion(
     def _spend(spec_dir: Path) -> None:
         run_guard.ceiling_exceeded(spec_dir)  # the Job's first check: the baseline
         usage = {"input_tokens": 500 if over else 5, "output_tokens": 0}
-        _write(spec_dir / "status.json", json.dumps({**_TERMINAL, "usage": usage}))
+        # An earlier restore's key must not speak for this run (#1927).
+        old = "token_ceiling: run used 9 tokens, ceiling 1"
+        doc = {**_TERMINAL, "usage": usage, "restored_ceiling": old}
+        _write(spec_dir / "status.json", json.dumps(doc))
 
     workdir = tmp_path / "emptydir"
     _run_pipeline_main(monkeypatch, uri=uri, workdir=workdir, on_run=_spend)
@@ -1443,6 +1446,10 @@ def test_a_token_ceiling_stop_is_named_in_the_restored_completion(
     else:
         assert entry.envelope["outcome"] == "success"
         assert "halt_reason" not in entry.envelope
+    # #1927: the task routes read the restored status, which has no marker.
+    restored = json.loads((data_root / _SPEC_REL / "status.json").read_text())
+    assert "completion_id" not in restored
+    assert vw.restored_ceiling(restored) == entry.envelope.get("halt_reason")
 
 
 @pytest.mark.parametrize(
