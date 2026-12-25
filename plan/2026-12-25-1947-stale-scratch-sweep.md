@@ -109,6 +109,19 @@ Revert the commit. Removed folders were throwaway copies and are not restored.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_nixrun_sweep.py` with dev's code → 9 failed
+- 1: `pytest tests/test_nixrun_sweep.py tests/test_nix_env.py` → 108 passed
+- 1: `pytest` over the related tests → 1060 passed, 27 skipped
+- 2: f96f500d
+- O1: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O2: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O3: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O4: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O5: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O6: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O7: `pytest tests/test_nixrun_sweep.py` → 9 passed
+- O8: `pytest tests/test_nixrun_sweep.py` → 9 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings
