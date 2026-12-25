@@ -108,7 +108,7 @@ Statuses already posted stay on GitHub.
 ## Evidence
 
 - 1 red: `pytest tests/test_triager_pr_status_ingest.py` on dev's code → 9 failed, 2 passed (no policy and GitLab: nothing is posted there today either)
-- 1: `pytest tests/test_triager_pr_status_ingest.py tests/test_triager_pr_status.py` → 20 passed
+- 1: `pytest tests/test_triager_pr_status_ingest.py tests/test_triager_pr_status.py` → 23 passed
 - 1: `pytest` on the 80 test files that name the triager, ingest, handover, status or gate code → 2161 passed, 1 skipped
 - 1: a fetch into the shared tracking ref while another process holds its lock → test_ingests_of_one_project_do_not_fight_over_the_policy fails
 - 1: 2088864b
@@ -116,10 +116,10 @@ Statuses already posted stay on GitHub.
 - 1: `pytest tests/test_triager*.py tests/test_reason_provenance.py` after the split → 147 passed
 - 2: guides/pr-gate.md
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_spec_ingest_posts_on_the_verified_commit
-- O2: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_handover_posts_on_the_handed_over_commit
-- O3: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_write_back_head_never_gets_success
-- O4: `pytest tests/test_triager_pr_status_ingest.py` → 11 passed, with test_no_policy_on_the_default_branch_posts_nothing
+- O1: `pytest tests/test_triager_pr_status_ingest.py` → 14 passed, with test_spec_ingest_posts_on_the_verified_commit
+- O2: `pytest tests/test_triager_pr_status_ingest.py` → 14 passed, with test_handover_posts_on_the_handed_over_commit
+- O3: `pytest tests/test_triager_pr_status_ingest.py` → 14 passed, with test_write_back_head_never_gets_success
+- O4: `pytest tests/test_triager_pr_status_ingest.py` → 14 passed, with test_no_policy_on_the_default_branch_posts_nothing
 - O5: guides/pr-gate.md
 
 ## Review triage
@@ -130,3 +130,6 @@ Statuses already posted stay on GitHub.
 - agy-plan r1 F3 empty file, None policy and a missing file against a git failure => fixed (tests/test_triager_pr_status_ingest.py)
 - agy-plan r1 F4 the written head guard needs a non-empty commit => fixed (plan/2026-12-25-1908-quality-gate-status.md)
 - agy-plan r1 F5 the handover path still reads the project root's working copy => rejected: existing behaviour, unchanged here (Rules in the plan and Risks in the spec name only spec ingest)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 a literal line-break mark in the guide => fixed (guides/pr-gate.md)
+- agy-diff r1 F2 an empty policy file warns, and a git failure had no test => fixed (tests/test_triager_pr_status_ingest.py)

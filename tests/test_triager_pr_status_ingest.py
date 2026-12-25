@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import tools.pr_status
 from agents import source_identity
+from agents.tools_pkg.tools import task_control
 from agents.tools_pkg.tools.task_control import create_spec_ingest_workspace
 from agents.triager import _load_quality_gate_policy, run_triager
 
@@ -38,6 +39,18 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+@pytest.fixture
+def ingest_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    warnings: list[str] = []
+    real = create_spec_ingest_workspace
+
+    def ingest(**kwargs: object) -> None:
+        warnings.extend(real(**kwargs).get("warnings") or [])
+
+    monkeypatch.setitem(globals(), "create_spec_ingest_workspace", ingest)
+    return warnings
+
+
 def _origin(tmp_path: Path, config: str | None) -> Path:
     origin = tmp_path / "origin"
     origin.mkdir()
@@ -45,7 +58,7 @@ def _origin(tmp_path: Path, config: str | None) -> Path:
     _git(origin, "config", "user.email", "t@t")
     _git(origin, "config", "user.name", "t")
     (origin / "README.md").write_text("base")
-    if config:
+    if config is not None:
         (origin / ".tfactory.yml").write_text(config)
     _git(origin, "add", ".")
     _git(origin, "commit", "-qm", "base")
@@ -224,11 +237,12 @@ async def test_a_repository_the_caller_only_named_gets_nothing(tmp_path, gh) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("config", [None, "version: 1\ntargets: []\n"])
+@pytest.mark.parametrize("config", [None, "", "# later\n", "version: 1\ntargets: []\n"])
 async def test_no_policy_on_the_default_branch_posts_nothing(
-    tmp_path, gh, config
+    tmp_path, gh, config, ingest_warnings
 ) -> None:
     spec, tree = _spec_ingest(tmp_path, config)
+    assert "quality gate" not in str(ingest_warnings)
 
     out = await _triage(spec, tree)
 
@@ -249,20 +263,23 @@ def test_ingests_of_one_project_do_not_fight_over_the_policy(tmp_path) -> None:
     assert _git(tmp_path / "clone", "for-each-ref", "refs/tfactory/gate") == ""
 
 
-def test_an_unreadable_policy_is_reported_and_leaves_the_gate_off(
-    tmp_path, monkeypatch
+def test_a_failed_fetch_is_reported_and_leaves_the_gate_off(
+    tmp_path, monkeypatch, ingest_warnings
 ) -> None:
-    results: list[dict] = []
-    real = create_spec_ingest_workspace
+    monkeypatch.setattr(task_control, "_default_branch", lambda *_a, **_k: ("", "gone"))
+    spec, _ = _spec_ingest(tmp_path, _GATE_ON)
 
-    def ingest(**kwargs: object) -> None:
-        results.append(real(**kwargs))
+    assert _load_quality_gate_policy(spec).enabled is False
+    assert "quality gate policy not read" in str(ingest_warnings)
 
-    monkeypatch.setitem(globals(), "create_spec_ingest_workspace", ingest)
+
+def test_an_unreadable_policy_is_reported_and_leaves_the_gate_off(
+    tmp_path, ingest_warnings
+) -> None:
     spec, _ = _spec_ingest(tmp_path, "quality_gate: [\n")
 
     assert _load_quality_gate_policy(spec).enabled is False
-    assert "quality gate policy not read" in str(results[0]["warnings"])
+    assert "quality gate policy not read" in str(ingest_warnings)
 
 
 @pytest.mark.asyncio

@@ -933,8 +933,11 @@ def _snapshot_quality_gate(
         blob = _git("cat-file", "blob", f"{ref}:.tfactory.yml")
         if blob.returncode != 0:
             return f"quality gate policy not read: {blob.stderr.strip()[:200]}"
+        import yaml  # noqa: PLC0415
         from tfactory_yml.parser import load_tfactory_yml_text  # noqa: PLC0415
 
+        if yaml.safe_load(blob.stdout) is None:
+            return None  # an empty file counts as no file, as for the file loader
         gate = load_tfactory_yml_text(blob.stdout).quality_gate
         if gate is not None:
             (context_dir / "quality_gate.json").write_text(

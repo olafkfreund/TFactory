@@ -53,7 +53,8 @@ Which copy of `.tfactory.yml` is read depends on how the task arrived:
 
 - `/api/specs/ingest`: `quality_gate` from origin's **default branch**, taken at
   ingest into `context/quality_gate.json`. A change on the branch under test
-  has no effect until it is merged into the default branch (merging it into\n  another base branch is not enough).
+  has no effect until it is merged into the default branch (merging it
+  into another base branch is not enough).
 - AIFactory handover (`task_create_and_run`): the project root's working copy.
 
 Tasks ingested through `/api/specs/ingest` before this policy file existed stay
