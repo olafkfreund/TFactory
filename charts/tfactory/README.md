@@ -37,6 +37,7 @@ migration job mode, customCABundle for TLS-intercepting proxies.
 | `serviceAccount` / `rbac` | Pod identity. |
 | `networkPolicy` | Default-deny + 443 egress allowlist. |
 | `migrations` | With `autoApply=false`, a pre-install/pre-upgrade hook Job runs `alembic upgrade head` before pods roll (no init container). The database Secret must exist before the first install: ExternalSecret- and bundled-managed Secrets are unavailable at pre-install, so pre-create it or install once with `autoApply=true`. |
+| `persistence.data` | Optional PVC for the app data directory (off; see below). |
 | `postgres` | External (default) or bundled CNPG sub-chart. |
 | `externalSecrets` | One of: vault / aws-sm / azure-kv / gcp-sm. |
 | `oidc` | OIDC SSO settings (Epic #26 P3). |
@@ -74,6 +75,83 @@ repo holds the release.
 to `""`, an unreachable KMS) the chart cannot see it — so the app refuses to
 start when a *non-default* backend was selected and cannot be constructed. The
 unconfigured default is unaffected and boots as before.
+
+## App data persistence (`persistence.data`)
+
+The portal writes to `/home/nonroot/.tfactory`. By default that is an
+`emptyDir`, so an upgrade, a rollout or an eviction deletes it:
+
+- `projects.json`, the project registry (unless `APP_PROJECTS_BACKEND=db`);
+- `workspaces/`, the specs, verdicts and reports of verification runs, and
+  `outbox/`, completion events not yet delivered;
+- `settings.json`, `api-profiles.json`, `claude-profiles.json` and the other
+  saved CLI and MCP credentials;
+- `.jwt_secret` and `.token`: every session is logged out and the API token
+  changes.
+
+The database (`DATABASE_URL`), Secrets the chart references and the
+`workspaces.enabled` volume (cloned repositories) are kept either way. That
+volume does **not** hold the files above. With `workspaces.enabled=false`,
+cloned repositories are in this folder too: size the claim for them.
+
+To keep the folder on a PVC (`<release fullname>-data`), add this to your
+values file. Put it in the file, not in `--set`: a later `helm upgrade -f
+<your values>` that does not carry it turns persistence off and **deletes the
+claim and its data**.
+
+```yaml
+persistence:
+  data:
+    enabled: true
+    # size: 10Gi, storageClass: "", or existingClaim: <your claim>
+```
+
+Enabling it replaces the pod, so copy the current contents out first and back
+in afterwards. Let runs finish first, and do not use the portal or start runs
+from the copy until the final restart: changes made then are lost. The new pod
+starts on the empty volume, so until then the portal shows no projects and has a
+new token and JWT secret; the copy back overwrites them. The archive
+holds secrets: keep it private and delete it when done. Add `-n <namespace>` to
+the commands if the release is not in your current namespace.
+
+```bash
+umask 077
+kubectl exec deploy/<name> -- sh -c 'cd /home/nonroot/.tfactory && find . -mindepth 1 -maxdepth 1 -exec tar -cf - {} +' > tfactory-data.tar
+tar -tf tfactory-data.tar > /dev/null
+```
+
+Stop if either command printed an error: the upgrade destroys the only other
+copy. Only when both succeeded:
+
+```bash
+helm upgrade <release> charts/tfactory -f <your values> &&
+  kubectl rollout status deploy/<name> &&
+  kubectl exec -i deploy/<name> -- sh -c 'umask 0 && tar -C /home/nonroot/.tfactory -xf -' < tfactory-data.tar &&
+  kubectl rollout restart deploy/<name>
+```
+
+If the copy back reports an error, keep `tfactory-data.tar`: it is the only
+copy. For `Permission denied` under a read-only folder, run
+`kubectl exec deploy/<name> -- chmod u+w /home/nonroot/.tfactory/<folder>`,
+then the last block's copy back and restart again.
+
+- The claim the chart creates is deleted by `helm uninstall`, by disabling
+  persistence (including an upgrade that omits the value) and by rolling back to
+  a release without it. Back it up first.
+- More than one replica (or autoscaling) needs `accessMode: ReadWriteMany`. That
+  only lets the volume attach: several replicas writing one data folder is not
+  supported or tested.
+- `podSecurityContext.fsGroup` (65532) makes the volume writable for the pod;
+  the root filesystem stays read-only. Some storage ignores `fsGroup` (NFS, for
+  example): there the claim root must already be writable by uid or gid 65532.
+  With persistence on the chart also sets
+  `fsGroupChangePolicy: OnRootMismatch` (unless you set one), so a restart does
+  not make saved `0600` files group-readable; the app then refuses
+  `mcp-credentials.json`. Where `fsGroup` applies, an `existingClaim` whose root
+  is not yet group 65532 and group-writable is changed recursively once on first
+  mount: afterwards run `chmod 600` on `mcp-credentials.json`,
+  `credentials.json`, `.jwt_secret` and `.token`.
+- The regression CronJob keeps its own `emptyDir`.
 
 ## Requirements
 
