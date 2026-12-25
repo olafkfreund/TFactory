@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- GitLab lists apply the label and branch filter on the server and read every page up to the limit, so labelled issues behind the first page are found. Azure DevOps work items count as closed in every process, custom states included (the hub's fix, Factory#4062).
 - A JUnit suite of a Java api-lane subtask now runs with `mvn test` (or `gradle test`); before, the evaluator handed the `.java` or `.feature` file to pytest and graded the failure. A Karate suite, or a JUnit suite with no test file, no Java sandbox or a run without test results (compile, sandbox or Job failure), is flagged `not run:` with the reason; a hand-back whose failing test then did not run is refused (409 `no_verdict`) instead of answering `passed`; and a JUnit class whose test cases were all skipped is no longer a pass (also in the Java and Kotlin unit lanes). A Maven/Gradle module with api suites gets 3 more Nix Jobs (up to 900 s each) inside the verify Job's 3600 s deadline. Not yet proven on a cluster. (#1929)
 - `docker compose up` now passes `.env` to the app, and a data folder that uid 65532
   cannot write (the first start on Linux) now stops the app with the one `chown`

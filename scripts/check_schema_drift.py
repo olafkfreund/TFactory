@@ -33,6 +33,8 @@ import os
 import socket
 import ssl
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -109,6 +111,27 @@ def _warn_skipped(exc: BaseException) -> None:
             fh.write(f"> [!WARNING]\n> {msg}\n")
 
 
+# GitHub answers these for a moment under load; curl --retry uses the same list.
+_RETRY_STATUS = (429, 500, 502, 503, 504)
+_RETRIES = 5
+_RETRY_PAUSE_SECONDS = 5
+
+
+def _read_url(source: str) -> str:
+    """Fetch ``source``, asking again when the host is busy (Factory#4064)."""
+    left = _RETRIES
+    while True:
+        try:
+            with urllib.request.urlopen(source, timeout=15) as resp:  # noqa: S310 - pinned host
+                return str(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRY_STATUS or not left:
+                raise
+            exc.close()
+            left -= 1
+            time.sleep(_RETRY_PAUSE_SECONDS)
+
+
 def fetch_canonical(source: str) -> dict | None:
     """Load the canonical schema from a local path or an http(s) URL.
 
@@ -117,8 +140,7 @@ def fetch_canonical(source: str) -> dict | None:
     """
     if source.startswith(("http://", "https://")):
         try:
-            with urllib.request.urlopen(source, timeout=15) as resp:  # noqa: S310 - pinned host
-                return json.loads(resp.read().decode("utf-8"))
+            return json.loads(_read_url(source))
         except (OSError, ValueError) as exc:  # URLError/SSLError/TimeoutError < OSError
             if not is_transient(exc):
                 raise
