@@ -42,7 +42,7 @@ def test_lane_run_sweeps_only_old_scratch_folders(tmp_path, monkeypatch):
     monkeypatch.setattr("agents.nix_env.time.time", lambda: later)
     # No nix runner: the lane bails out, but the sweep already ran on the way in.
     monkeypatch.setattr("agents.nix_env.has_nix_env", lambda *a: True)
-    monkeypatch.setattr("agents.nix_env.nix_runner_from_env", lambda: object())
+    monkeypatch.setattr("agents.nix_env.nix_runner_from_env", object)
     monkeypatch.setattr("agents.nix_env.materialize_flake", lambda *a, **k: None)
 
     test_file = project / "test_x.py"
