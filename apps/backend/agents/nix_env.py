@@ -2132,12 +2132,12 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         status = "passed" if code == 0 else "failed"
         reason = None if status == "passed" else f"exit {code}"
         if lost:
-            status, code, reason = "not_run", None, "lane not collected"
+            status, reason = "not_run", "lane not collected"
         precomputed[tuple(step.argv)] = StepResult(
             name=step.name,
             level=step.level,
             status=status,
-            returncode=code,
+            returncode=None if lost else code,
             reason=reason,
             output=seg,
         )
