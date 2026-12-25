@@ -107,7 +107,7 @@ Revert the commit. No data or config changes.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_ts_api_runner_1943.py` with dev's code → 23 failed (dev's functions take no framework argument; with a shim that drops it, 14 of the first 17 fail on behaviour)
+- 1 red: `pytest tests/test_ts_api_runner_1943.py` with dev's code → 23 failed (some of them only because dev's functions take no framework argument)
 - 1: `pytest` over the Jest, planner, evaluator, nix, stability and prompt tests → 897 passed
 - 1: `gates` → no changed file regressed
 - 2: 9125644b
@@ -122,3 +122,8 @@ Revert the commit. No data or config changes.
 - agy-plan r1 F3 second TypeScript-on-api site in planner.md; tests that pass today; untested log line => fixed (apps/backend/prompts/planner.md, both places asserted in tests/test_ts_api_runner_1943.py; the api-routing test and the planner.py log line are dropped)
 - agy-plan r1 F4 Docker fallback details underspecified (spec_dir None, image argument, subpackage cd and quoting, jest staging change) => fixed (apps/backend/agents/evaluator.py: spec_dir None is guarded, `image=` still applies to jest only, the path is quoted, jest staging and command are unchanged, the vitest command makes its node_modules removable; plan Design says so)
 - agy-plan r1 F5 tier line and files list omit touched files => fixed (plan/2026-12-25-1943-ts-suite-runner.md: planner.py is no longer changed; nix_env.py and stability_runner.py are listed)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 a Vitest suite whose beforeAll throws counts as not run => rejected: none of its tests ran, which is what the plan defines as not run; it is not accepted as passed either
+- agy-diff r1 F2 a Vitest import inside a string or a comment without a star moves a Jest suite => rejected: a generated suite that quotes such a line is not a real case, and a full parser is out of proportion
+- agy-diff r1 F3 three pass-through arguments have no test of their own => rejected: each is one argument handed on, checked by reading
+- agy-diff r1 F4 the red count of an earlier test version => fixed (plan/2026-12-25-1943-ts-suite-runner.md)
