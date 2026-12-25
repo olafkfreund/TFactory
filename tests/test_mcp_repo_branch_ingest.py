@@ -35,6 +35,7 @@ def _git(*args: object) -> str:
 @pytest.fixture
 def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
     """A git origin behind https://github.com/owner/name.git, and the real ingest."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     origin = tmp_path / "origin"
     origin.mkdir()
     _git("-C", origin, "init", "-q", "-b", "main")
@@ -165,17 +166,6 @@ async def test_gitlab_repo_is_still_recorded(cluster):
     assert (record["provider"], record["repo_slug"]) == ("gitlab", "group/project")
 
 
-@pytest.mark.parametrize("status", [504, 524])
-async def test_proxy_timeout_says_to_check_first(cluster, monkeypatch, status):
-    async def gateway(method, path, **kwargs):
-        raise RuntimeError(f"TFactory web-server returned HTTP {status}: ")
-
-    monkeypatch.setattr(task_control, "_api", gateway)
-    failed, text = await cluster[0]("create_from_spec", branch="feature")
-    assert failed, text
-    assert "task_status" in text
-
-
 async def test_other_ingest_errors_carry_no_timeout_advice(cluster):
     call = cluster[0]
     failed, text = await call("create_from_spec", branch="feature")
@@ -186,22 +176,35 @@ async def test_other_ingest_errors_carry_no_timeout_advice(cluster):
     assert "may still be cloning" not in text
 
 
-async def test_timeout_reports_the_wait_and_says_not_to_repeat(cluster, monkeypatch):
-    """The real HTTP client: the ingest POST waits 660s, not the 30s default."""
+def _answer_with(monkeypatch, handler) -> None:
+    """Send the tool's ingest call through the real HTTP client to ``handler``."""
     http_client = importlib.import_module("agents.tools_pkg.http_client")
+
+    async def client():
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://tfactory.example"
+        )
+
+    monkeypatch.setattr(task_control, "_api", http_client.request)
+    monkeypatch.setattr(http_client._state, "get_client", client)
+    monkeypatch.setenv("TFACTORY_MCP_KEY", "test-key")
+
+
+@pytest.mark.parametrize("status", [504, 524])
+async def test_proxy_timeout_says_to_check_first(cluster, monkeypatch, status):
+    _answer_with(monkeypatch, lambda _request: httpx.Response(status))
+    failed, text = await cluster[0]("create_from_spec", branch="feature")
+    assert failed, text
+    assert "task_status" in text
+
+
+async def test_timeout_reports_the_wait_and_says_not_to_repeat(cluster, monkeypatch):
+    """The ingest POST waits 660s, not the 30s default."""
 
     def stall(request):
         raise httpx.ReadTimeout("slow clone", request=request)
 
-    async def client():
-        return httpx.AsyncClient(
-            transport=httpx.MockTransport(stall), base_url="https://tfactory.example"
-        )
-
-    call = cluster[0]
-    monkeypatch.setattr(task_control, "_api", http_client.request)
-    monkeypatch.setattr(http_client._state, "get_client", client)
-    monkeypatch.setenv("TFACTORY_MCP_KEY", "test-key")
-    failed, text = await call("create_from_spec", branch="feature")
+    _answer_with(monkeypatch, stall)
+    failed, text = await cluster[0]("create_from_spec", branch="feature")
     assert failed, text
     assert "660.0s" in text and "task_status" in text and "001-x" in text

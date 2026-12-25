@@ -166,3 +166,6 @@ None yet.
 - agy-plan r1 F1 match the client's own error text, not any body with the words => fixed (apps/backend/agents/tools_pkg/tools/task_control.py)
 - agy-plan r1 F2 a None timeout would print "Nones" => fixed (apps/backend/agents/tools_pkg/http_client.py)
 - agy-plan r1 F3 a malformed gitlab: value is still recorded => rejected: never cloned, refused at merge request attach, and named under Known limits
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the user's git config can change the tests => fixed (tests/test_mcp_repo_branch_ingest.py)
+- agy-diff r1 F2 the proxy test skips the real HTTP client => fixed (tests/test_mcp_repo_branch_ingest.py)
