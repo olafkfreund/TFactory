@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1906
 intent: intent/2026-12-23-1906-handback-verify-jobs.md
 ---
