@@ -264,6 +264,30 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     "TFACTORY_CI_NATIVE_TIMEOUT_S",
     # #1896: sessions in the Job build the org context pack themselves.
     "TFACTORY_ORG_CONTEXT",
+    # #1909: evaluator and triager settings read in the Job. A new documented one
+    # belongs here or in tests/test_verify_job_settings.py with the reason.
+    "TFACTORY_BACKSTAGE_COMPONENT",
+    "TFACTORY_BACKSTAGE_TECHINSIGHTS_URL",
+    "TFACTORY_BACKSTAGE_TOKEN",
+    "TFACTORY_CI_PARITY",
+    "TFACTORY_COMPLETION_SENTINEL",
+    "TFACTORY_CONTAINER_BIN",
+    "TFACTORY_DEP_AGE_CHECK",
+    "TFACTORY_EGRESS_ENABLED",
+    "TFACTORY_EQUIVALENCE_BACKEND",
+    "TFACTORY_EQUIVALENCE_IMAGE",
+    "TFACTORY_EQUIVALENCE_LANE",
+    "TFACTORY_EVENT_SOURCE",
+    "TFACTORY_GEN_SESSION_TIMEOUT_S",
+    "TFACTORY_NIX_JOB_CONCURRENCY",
+    "TFACTORY_RED_PROOF",
+    "TFACTORY_RUNNER_MODE",
+    "TFACTORY_STAGE_EVENT_SENTINEL",
+    "TFACTORY_STAGE_EVENT_WEBHOOK",
+    "TFACTORY_STAGE_EVENT_WEBHOOK_TIMEOUT",
+    "TFACTORY_TRIAGER_HARVEST",
+    "TFACTORY_VERDICT_VOTES",
+    "TFACTORY_VERIFY_BACKEND",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
@@ -283,7 +307,14 @@ _PROVIDER_SECRET_ENV: frozenset[str] = frozenset(
         "GOOGLE_API_KEY",
         "OLLAMA_API_KEY",
         "GITHUB_TOKEN",
+        # #1909: a webhook URL may carry its own secret.
+        "TFACTORY_BACKSTAGE_TOKEN",
+        "TFACTORY_STAGE_EVENT_WEBHOOK",
     }
+)
+# Never a plain value in the manifest: without a provider Secret they are left out.
+_SECRET_REF_ONLY_ENV = frozenset(
+    {"TFACTORY_BACKSTAGE_TOKEN", "TFACTORY_STAGE_EVENT_WEBHOOK"}
 )
 # Optional env-source Secret for the provider secrets above. When set, each secret
 # env is sourced ``valueFrom.secretKeyRef`` (name = this value, key = the lower-
@@ -509,6 +540,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
                     },
                 }
             )
+            continue
+        if var in _SECRET_REF_ONLY_ENV:
             continue
         val = os.environ.get(var)
         if val:
