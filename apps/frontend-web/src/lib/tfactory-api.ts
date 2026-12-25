@@ -229,7 +229,6 @@ export async function ingestSpec(
 export interface MergeRequest {
   dry_run?: boolean;
   target_branch?: string | null;
-  repo_dir?: string | null;
   include_flagged?: boolean;
 }
 
@@ -242,6 +241,8 @@ export interface MergeResult {
   commit_sha: string;
   argv: string[][];
   error: string;
+  pushed: boolean;
+  unchanged: boolean;
 }
 
 /** POST /{spec_id}/merge — commit accepted tests (dry-run by default). */

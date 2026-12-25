@@ -404,6 +404,17 @@ def recorded_ceiling(status: dict[str, Any]) -> str | None:
     return _ceiling_sentence(record.get("reason"))
 
 
+def restored_ceiling(status: dict[str, Any]) -> str | None:
+    """The ceiling a restore kept after announcing the result itself (#1927).
+
+    Only for showing it. A later result owes a new ``completion_id``, so the key
+    speaks only while there is none.
+    """
+    if "completion_id" in status or str(status.get("status")) not in FINAL_STATUSES:
+        return None
+    return _ceiling_sentence(status.get("restored_ceiling"))
+
+
 def _ceiling_sentence(reason: object) -> str | None:
     # The archive comes from the sandbox and this text goes to the webhook, so
     # only the exact sentence of ``run_guard.ceiling_exceeded`` is taken.
@@ -564,18 +575,22 @@ def _leave_one_announcer(src: Path, stage_completion: object) -> None:
     """The restoring side announces this result, so the owed send must not.
 
     With no announcement the send stays owed. The marker is not restored, so its
-    ceiling reason moves into the status first (#1889).
+    ceiling reason moves into the status first (#1889): for the owed send, or
+    for the task routes once announced (#1927).
     """
     doc = _read_json(src / "status.json")
+    stale = doc.pop("restored_ceiling", None)  # an earlier restore's
+    reason = pushed_back_ceiling(src)
     if stage_completion is not None:
         dropped = (doc.pop("completion_id", None), doc.pop("completion_ceiling", None))
-        if not any(dropped):
+        if reason:
+            doc["restored_ceiling"] = reason
+        elif not any((stale, *dropped)):
             return
-    else:
-        reason = pushed_back_ceiling(src)
-        if not reason or recorded_ceiling(doc):
-            return
+    elif reason and not recorded_ceiling(doc):
         doc["completion_ceiling"] = {"id": doc.get("completion_id"), "reason": reason}
+    elif stale is None:
+        return
     write_json_atomic(src / "status.json", doc)
 
 
