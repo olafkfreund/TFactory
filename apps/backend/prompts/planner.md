@@ -134,7 +134,9 @@ changed files in the diff:
   UI behaviour → pick `(typescript, playwright, browser)`.
 - An `http` target (or `url:` without docker_compose) **and** the AC
   implies HTTP-level API testing → pick language from the stack (see Step 3
-  if ambiguous) with `lane: api`.
+  if ambiguous) with `lane: api`. Only pytest, junit and karate serve the api
+  lane. For a TypeScript stack, write an in-process test on `lane: unit`: it
+  gets no target URL, so it must not call the running target.
 - No target matched → continue to Step 3.
 
 ### Step 3 — Stack-sniff fallback
@@ -224,7 +226,8 @@ One pytest subtask for the Python backend, one Playwright subtask for the TS fro
 }
 ```
 
-A Jest/API subtask uses `"language": "typescript", "framework": "jest", "lane": "api"`.
+An in-process TypeScript HTTP test (supertest) uses `"language": "typescript",
+"framework": "jest"` (or `"vitest"`), `"lane": "unit"`.
 
 A self-served Python api-lane subtask (no `.tfactory.yml` target — #612):
 

@@ -91,6 +91,8 @@ from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
     _api_targets,
+    _require_vitest_ran,
+    _vitest_dir,
     api_services_fallback_env,
     detect_api_serve_command,
     detect_serve_command,
@@ -1338,7 +1340,7 @@ def _nix_batched_stability(
         # jest subtask fell through to the per-sample route -- three `nix develop`
         # entries at ~44s each (TFactory#1187).
         jres = run_jest_lane_via_nix(
-            test_file, project_dir, spec_dir, reruns=RERUN_COUNT
+            test_file, project_dir, spec_dir, reruns=RERUN_COUNT, framework="jest"
         )
         if jres is None:
             return None
@@ -1542,6 +1544,15 @@ def _stability_for_subtask(
             # Nix lane unavailable at run time → fall through to per-sample runs.
         return check_stability(test_file, project_dir, runner_fn)
     except Exception as exc:  # noqa: BLE001
+        if str(exc).startswith(NOT_RUN):
+            # #1943: the batched Jest path found a vitest suite it could not run.
+            return StabilityResult(
+                verdict=StabilityVerdict.ERROR,
+                runs=(),
+                seed=DEFAULT_SEED,
+                rerun_count=0,
+                error_message=str(exc),
+            )
         _eval_log.warning(
             "stability check failed for %s: %s",
             subtask["id"],
@@ -2113,6 +2124,7 @@ def _build_api_signal_bundle(
 # ─── Jest-lane signal computation (TypeScript unit tests) ───────────────
 
 _JEST_IMAGE = "tfactory-runner-jest:latest"
+_VITEST_IMAGE = "tfactory-runner-vitest:latest"
 
 
 def _completed_jest_subtasks(plan: dict) -> list[dict]:
@@ -2130,9 +2142,13 @@ def _completed_jest_subtasks(plan: dict) -> list[dict]:
     )
 
 
-def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = None):
+def _resolve_jest_runner_fn(
+    image: str = _JEST_IMAGE,
+    spec_dir: Path | None = None,
+    framework: str | None = None,
+):
     """Return a runner_fn(test_file, project_dir, seed) -> DockerRunResult that
-    runs ONE Jest/TypeScript spec in the runner image.
+    runs ONE Jest or Vitest TypeScript spec in the runner image.
 
     The SUT (.ts modules + jest.config + tsconfig) and the test are flattened
     into a writable scratch dir so the test's relative ``./module`` import
@@ -2142,7 +2158,11 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
     import shutil as _sh
     import tempfile as _tmp
 
-    from tools.runners.docker_runner import DockerRunner, DockerRunResult
+    from tools.runners.docker_runner import (
+        DockerRunner,
+        DockerRunnerError,
+        DockerRunResult,
+    )
 
     def _run(test_file: Path, project_dir_arg: Path, seed: int) -> DockerRunResult:
         # TFactory#1165: prefer the in-cluster Nix Job. TFactory pods have no
@@ -2150,7 +2170,9 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
         # all; it stays for hosts that do have docker. None means "sandbox not
         # configured", which is the only case that should reach the fallback.
         if spec_dir is not None:
-            nix_res = run_jest_lane_via_nix(test_file, project_dir_arg, spec_dir)
+            nix_res = run_jest_lane_via_nix(
+                test_file, project_dir_arg, spec_dir, framework=framework
+            )
             if nix_res is not None:
                 return nix_res
         scratch = Path(_tmp.mkdtemp(prefix="tf-jest-"))
@@ -2192,6 +2214,22 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
                 # name at least runs; a guessed prefix would resolve to the wrong
                 # module and produce a confident wrong verdict.
                 rel = Path(Path(test_file).name)
+            # #1943: a generated vitest suite sits under spec_dir; keep its
+            # authored path, as the Nix path does, so its package is found.
+            # A Jest suite stays where it was staged before.
+            authored = rel
+            resolved = Path(test_file).resolve()
+            if spec_dir is not None and resolved.is_relative_to(spec_dir.resolve()):
+                authored = resolved.relative_to(spec_dir.resolve())
+            vt_dir = _vitest_dir(
+                framework,
+                Path(project_dir_arg),
+                authored.as_posix(),
+                test_file,
+                jest_first=True,
+            )
+            if vt_dir is not None:
+                rel = authored
             dst_test = scratch / rel
             dst_test.parent.mkdir(parents=True, exist_ok=True)
             _sh.copy2(test_file, dst_test)
@@ -2204,7 +2242,6 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
                     p.chmod(0o777)
             scratch.chmod(0o777)
 
-            runner = DockerRunner(image=image, network="none", read_only_rootfs=False)
             node_path = (
                 "/usr/local/lib/node_modules:"
                 "/usr/local/lib/node_modules/jest/node_modules"
@@ -2215,14 +2252,40 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
                 f"npx jest --ci --forceExit {rel.as_posix()} 2>&1; "
                 "echo __JEST_EXIT=$?"
             )
-            res = runner.run(
-                repo_path=Path(project_dir_arg).resolve(),
-                scratch_path=scratch.resolve(),
-                command=["sh", "-c", cmd],
-                extra_env={"NODE_PATH": node_path},
-                timeout_sec=300,
+            run_image = image
+            if vt_dir is not None:
+                run_image = _VITEST_IMAGE
+                sub_path = shlex.quote(rel.relative_to(vt_dir).as_posix())
+                # A real node_modules dir: vite writes its cache inside it.
+                cmd = (
+                    "mkdir -p /scratch/node_modules && "
+                    "ln -sfn /usr/local/lib/node_modules/* /scratch/node_modules/ && "
+                    f"cd {shlex.quote(f'/scratch/{vt_dir}')} && "
+                    f"vitest run --no-color --reporter=default {sub_path} 2>&1; "
+                    # The container user owns what vite wrote; let the host
+                    # delete the scratch dir.
+                    "code=$?; chmod -R a+rwX /scratch/node_modules; "
+                    "echo __JEST_EXIT=$code"
+                )
+            runner = DockerRunner(
+                image=run_image, network="none", read_only_rootfs=False
             )
+            try:
+                res = runner.run(
+                    repo_path=Path(project_dir_arg).resolve(),
+                    scratch_path=scratch.resolve(),
+                    command=["sh", "-c", cmd],
+                    extra_env={"NODE_PATH": node_path},
+                    timeout_sec=300,
+                )
+            except DockerRunnerError as exc:
+                if vt_dir is None:
+                    raise
+                raise RuntimeError(f"{NOT_RUN}{exc}"[:500]) from exc
             code = _parse_marker_exit(res.stdout, "__JEST_EXIT=", res.returncode)
+            if vt_dir is not None:
+                # Also covers a missing image (docker exits 125, no output).
+                _require_vitest_ran(f"{res.stdout}\n{res.stderr}", code)
             return DockerRunResult(
                 returncode=code, stdout=res.stdout, stderr=res.stderr, argv=res.argv
             )
@@ -3483,9 +3546,15 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
             )
         )
     if jest:
-        jest_runner = _resolve_jest_runner_fn(spec_dir=spec_dir)
         bundles += [
-            _build_jest_signal_bundle(spec_dir, project_dir, st, jest_runner)
+            _build_jest_signal_bundle(
+                spec_dir,
+                project_dir,
+                st,
+                _resolve_jest_runner_fn(
+                    spec_dir=spec_dir, framework=st.get("framework")
+                ),
+            )
             for st in jest
         ]
     if go:
