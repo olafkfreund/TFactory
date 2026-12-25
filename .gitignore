@@ -50,6 +50,8 @@ Thumbs.db
 # .envrc is checked in (it's the entry point for `nix develop` via direnv);
 # .direnv/ is the local cache that must stay out of git.
 .direnv/
+# docker compose data folder (#1925)
+/data/
 .env
 .env.*
 !.env.example

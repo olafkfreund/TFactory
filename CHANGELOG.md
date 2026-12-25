@@ -12,6 +12,23 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- `docker compose up` now passes `.env` to the app, and a data folder that uid 65532
+  cannot write (the first start on Linux) now stops the app with the one `chown`
+  command to run, instead of a traceback (#1925). No file is re-owned for you. Values in
+  `.env` that were ignored before now apply, except `HOME`, `APP_HOST`, `APP_PORT`,
+  `APP_DEBUG`, `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`, `TFACTORY_WORKSPACE_ROOT`
+  and `PROJECT_WORKSPACE_ROOT`. Check `.env` before
+  upgrading: `APP_API_TOKEN` replaces the generated token, `APP_DISABLE_AUTH=true`
+  makes the server refuse to start unless `APP_ALLOW_INSECURE_AUTH=true` is set, an
+  incomplete KMS setting also stops it, and `DATABASE_URL` switches the database.
+  Under Docker Compose a line like `KEY=   # text`, as older `.env.example` files had,
+  now sets `KEY` to `# text`: remove such comments.
+  `./data` is no longer part of the
+  image build context. Needs Docker Compose 2.24.0 or newer, or podman-compose 1.2.0 or newer.
+  Provider API keys and base URLs in `.env` apply too, so agents may use and bill
+  them. A comma-separated or empty `APP_CORS_ORIGINS` no longer crashes the server
+  at start (an empty value allows no origin). `pydantic-settings` 2.7.0 or newer
+  is now required.
 - MCP creation tools: a `repo` that is not a GitHub `owner/name` or https URL, nor `gitlab:`/`azure_devops:` qualified, is refused (the registered project's clone was verified instead), and so is `pr_number` without `branch`/`ref` (the default branch was verified and the verdict posted on the pull request). A timed-out call reports the real wait, not 30s, and says to check `task_status` before repeating it, also on a proxy's 504/524 (#1574).
 - With `TFACTORY_VERIFY_EXEC=kubejob`, documented evaluator and triager settings now reach the verify Job (#1909): judge votes, dependency-age check, equivalence lane, red proof, egress, runner and verify backend, harvest, Backstage fact, stage events, completion sentinel and a few run knobs. **A value already set on the deployment starts to act.** More than 3 `TFACTORY_VERDICT_VOTES` costs more model calls. A verify Job has no container engine: leave `TFACTORY_VERIFY_BACKEND` unset or set `nixjob`, do not set `TFACTORY_RUNNER_MODE=docker`, and give the equivalence lane `TFACTORY_EQUIVALENCE_BACKEND=kube` (its default `docker` cannot run there; `kube` is not tried in a Job). `TFACTORY_BACKSTAGE_TOKEN` and `TFACTORY_STAGE_EVENT_WEBHOOK` reach the Job only from a provider Secret (keys `tfactory-backstage-token`, `tfactory-stage-event-webhook`); without a provider Secret, or without the token's key in it, a set `TFACTORY_BACKSTAGE_TECHINSIGHTS_URL` posts with no token. `TFACTORY_DEPLOY_DRYRUN_SA`, `TFACTORY_VAL3_*`, `TFACTORY_TRIAGER_GIT_SIGN`, `TFACTORY_TRIAGER_HARVEST_GLOBAL` and docs emission (`TFACTORY_DOCS_*`) still do not apply in Jobs.
 - A pytest api-lane test that passes its first stability run and keeps failing afterwards now says so in its verdict reasons, naming shared state as one possible cause. The verdict itself is unchanged. The karate and junit generator prompts now carry the shared-state guidance pytest already had; the evaluator does not yet run those two frameworks. (#1632)
