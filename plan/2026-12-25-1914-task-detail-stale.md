@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1914
 tiers:
   1: "standard - refetch logic in one component, with regression tests"
