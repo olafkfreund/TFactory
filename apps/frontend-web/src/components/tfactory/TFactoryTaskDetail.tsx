@@ -431,6 +431,11 @@ function MergeActionBar({ specId, projectId, verdicts, fetchFn }: {
         className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
         data-testid="target-branch"
       />
+      {!dryRun && (
+        <p className="text-xs text-muted-foreground">
+          Merge commits the tests to the task's branch and pushes it to origin, when the task has one. That branch can be the default branch.
+        </p>
+      )}
       {acceptCount === 0 && (
         <p className="text-xs text-muted-foreground">No accepted tests — nothing to merge. Dismiss the run or re-evaluate.</p>
       )}
@@ -440,6 +445,9 @@ function MergeActionBar({ specId, projectId, verdicts, fetchFn }: {
         <div className="space-y-1.5 rounded-md border border-border bg-muted/40 p-2 text-xs">
           <p className={result.ok ? 'text-success' : 'text-destructive'}>
             {result.dry_run ? 'Dry run' : 'Committed'} · {result.ok ? 'ok' : `failed: ${result.error}`}
+            {!result.dry_run && result.ok && (result.unchanged
+              ? ' · already on the branch, nothing new'
+              : !result.pushed && ' · local commit only, not pushed')}
             {result.commit_sha && <> · <span className="font-mono">{result.commit_sha.slice(0, 10)}</span></>}
           </p>
           <p className="text-muted-foreground">{result.files.length} file(s) → <span className="font-mono">{result.branch}</span></p>

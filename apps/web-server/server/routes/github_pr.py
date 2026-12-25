@@ -346,10 +346,29 @@ async def merge_pr(
             content={"success": False, "error": f"Project {projectId} not found"},
         )
 
+    merge_method = request.mergeMethod if request else "squash"
+    if merge_method not in ("merge", "squash", "rebase"):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "error": f"Invalid merge method: {merge_method}. "
+                "Must be one of: merge, squash, rebase",
+            },
+        )
+
     if github._use_provider_api(projectId):
         try:
             provider = github._get_project_provider(projectId)
-            merge_method = request.mergeMethod if request else "squash"
+            if merge_method == "rebase" and provider.provider_type.value == "gitlab":
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "success": False,
+                        "error": "GitLab cannot rebase-merge a merge request here; "
+                        "use merge or squash. Nothing was merged.",
+                    },
+                )
             success = await provider.merge_pr(prNumber, merge_method=merge_method)
             if success:
                 return {"success": True}
@@ -368,7 +387,6 @@ async def merge_pr(
     from ..services.pr_data_service import get_pr_data_service
 
     service = get_pr_data_service()
-    merge_method = request.mergeMethod if request else "squash"
     result = service.merge_pr(project_path, prNumber, method=merge_method)
 
     if not result["success"]:
