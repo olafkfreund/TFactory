@@ -169,3 +169,4 @@ empty files with no later use.
 - agy-plan r1 F3 list stays stale after a delete => fixed (apps/frontend-web/src/components/tfactory/TFactoryPortal.tsx re-keys the list; TFactoryPortal.delete.test.tsx checks the row is gone)
 - agy-plan r1 F4 link check must be exact path equality => fixed (plan/2026-12-25-1942-claim-cleanup-spec-delete.md step 1; the tried tasks.py already compared for equality, and test_a_spec_under_a_linked_folder_is_not_deleted covers a link that stays inside the root)
 - agy-plan r1 F5 confirm closes the dialog and could hide the 409 reason => fixed (plan/2026-12-25-1942-claim-cleanup-spec-delete.md step 2; the tried TFactoryTaskDetail.tsx already shows the reason outside the dialog, and the portal test checks it)
+- agy-diff r1: 0 findings
