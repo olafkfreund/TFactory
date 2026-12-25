@@ -90,6 +90,7 @@ from agents.mutate_probe import (
 from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
+    BROWSER_NOT_RUN,
     _api_targets,
     api_services_fallback_env,
     detect_api_serve_command,
@@ -2026,6 +2027,12 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         StabilityVerdict,
     )
 
+    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    if not_run.is_file():
+        lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR, runs=(lost,), seed=0, rerun_count=1
+        )
     ev_path = Path(spec_dir) / "findings" / "browser_evidence.json"
     if not ev_path.is_file():
         return None

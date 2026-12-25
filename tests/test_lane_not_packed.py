@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from agents import evaluator
+from agents import evaluator, nix_env
 from agents.confidence import apply_environment_override
 from agents.deploy_lane import _discover_deploy_files
 from agents.nix_env import run_deploy_lane_via_nix
@@ -262,3 +262,39 @@ def test_per_test_lane_with_lost_results_keeps_its_verdict(
     evaluator._enrich_evaluator_verdicts(spec_dir, doc, bundles)
 
     assert doc["verdicts"][0]["verdict"] in ("reject", "flag")
+
+
+def test_browser_lane_that_never_ran_is_not_run(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    shots = project / nix_env._SHOTS
+    shots.mkdir(parents=True)
+    (spec / "findings").mkdir(parents=True)
+    # Left by an earlier run: it says nothing about this one.
+    (shots / "junit.xml").write_text(
+        '<testsuites><testsuite name="a.spec.ts" failures="1" errors="0"/></testsuites>'
+    )
+    (spec / "findings" / "browser_evidence.json").write_text('{"a.spec.ts": false}')
+    plan = nix_env.NixPlan(project, [], [], "none", generated=False)
+    monkeypatch.setattr(nix_env, "materialize_flake", lambda *a, **k: plan)
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: KubeJobSandbox("img"))
+    monkeypatch.setattr(nix_env, "_stage_browser_specs", lambda *a: 1)
+
+    evidence = nix_env.run_browser_evidence(spec, project)
+
+    subtask = {"id": "t1", "files_to_create": ["tests/e2e/a.spec.ts"]}
+
+    def no_fallback(*_args: object) -> DockerRunResult:
+        raise AssertionError("the fallback runner cannot run a browser here")
+
+    bundle = evaluator._build_browser_signal_bundle(spec, project, subtask, no_fallback)
+    verdict = {"verdict": "reject"}
+    kind = bundle.stability.failure_kind if bundle.stability else None
+    apply_environment_override(verdict, {"failure_kind": kind})
+    assert evidence is not None and evidence["ok"] is False
+    assert verdict["verdict"] == "not_run"
+
+    # The next evaluation starts clean, also when no sandbox is configured.
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: None)
+    nix_env.run_browser_evidence(spec, project)
+    assert not (spec / "findings" / nix_env.BROWSER_NOT_RUN).exists()
