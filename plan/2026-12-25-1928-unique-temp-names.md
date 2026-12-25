@@ -157,3 +157,5 @@ Revert the commit. No data or schema changes.
 - agy-plan r1 F1 plan drops the repo.py publish mkdir that the page write needs => fixed (plan/2026-12-25-1928-unique-temp-names.md step 1 keeps self._root.mkdir; the patch code keeps it; guard test_publish_creates_a_missing_root in tests/test_atomic_temp_names.py)
 - agy-plan r1 F2 interrupt during os.fdopen leaks the temporary file => fixed (apps/backend/core/file_utils.py now uses open() with an opener inside one try that catches BaseException; open() closes its own descriptor; tests/test_atomic_temp_names.py test_failed_open_leaves_no_temp; spec and plan updated)
 - agy-plan r1 F3 default-mode test does not pin the umask => fixed (tests/test_atomic_temp_names.py test_atomic_write_stays_private_by_default sets umask 022)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 unused monkeypatch parameter => fixed (tests/test_atomic_temp_names.py)

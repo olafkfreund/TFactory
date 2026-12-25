@@ -165,7 +165,7 @@ def test_publish_creates_a_missing_root(tmp_path):
 
 
 @pytest.mark.parametrize("name", WRITERS)
-def test_file_mode_follows_umask(name, tmp_path, monkeypatch):
+def test_file_mode_follows_umask(name, tmp_path):
     write, rel = WRITERS[name]
     target = _seed(tmp_path, rel)
     old = os.umask(0o022)
