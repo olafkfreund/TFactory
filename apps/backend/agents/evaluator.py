@@ -2916,7 +2916,10 @@ def _jvm_bundles(
         )
         if require_report and (
             shared is None
-            or (shared.verdict != StabilityVerdict.ERROR and not all(reports))
+            or (
+                shared.verdict != StabilityVerdict.ERROR
+                and not (reports and all(reports))
+            )
         ):
             # #1929: a run that reported no test case did not run the suite, so
             # its exit code is neither a test failure nor a flake.

@@ -36,6 +36,7 @@ from agents.confidence import reason_lines
 from .request import blocker_category, round1_ledger
 
 __all__ = [
+    "NOT_RUN",
     "LoopDecision",
     "decide_loop",
     "failure_signature",
@@ -45,6 +46,7 @@ __all__ = [
     "read_loop_state",
     "read_round1_ledger",
     "record_cycle",
+    "unrun_failures",
 ]
 
 # Mirrors the Planner's replan cap. Override with TFACTORY_HANDBACK_MAX_CYCLES.
