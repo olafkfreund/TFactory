@@ -1806,7 +1806,6 @@ def run_jest_lane_via_nix(
     project_dir: Path,
     spec_dir: Path,
     *,
-    timeout: int = 300,
     reruns: int = 1,
     framework: str | None = None,
 ) -> DockerRunResult | None:
@@ -1941,7 +1940,7 @@ def run_jest_lane_via_nix(
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+        res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
         if vt_dir is not None:
             _require_vitest_ran(
                 res.stdout, _parse_exit_marker(res.stdout, "__PYTEST_EXIT=")

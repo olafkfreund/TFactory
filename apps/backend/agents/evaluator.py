@@ -2142,6 +2142,49 @@ def _completed_jest_subtasks(plan: dict) -> list[dict]:
     )
 
 
+def _place_jest_suite(
+    test_file: Path, project_dir: Path, spec_dir: Path | None, framework: str | None
+) -> tuple[Path, str | None]:
+    """Where the suite goes in the scratch copy, and its vitest dir if it has one."""
+    try:
+        rel = Path(test_file).resolve().relative_to(Path(project_dir).resolve())
+    except ValueError:
+        # Outside the project: no faithful placement exists. The bare
+        # name at least runs; a guessed prefix would resolve to the wrong
+        # module and produce a confident wrong verdict.
+        rel = Path(Path(test_file).name)
+    # #1943: a generated vitest suite sits under spec_dir; keep its
+    # authored path, as the Nix path does, so its package is found.
+    # A Jest suite stays where it was staged before.
+    authored = rel
+    resolved = Path(test_file).resolve()
+    if spec_dir is not None and resolved.is_relative_to(spec_dir.resolve()):
+        authored = resolved.relative_to(spec_dir.resolve())
+    vt_dir = _vitest_dir(
+        framework,
+        Path(project_dir),
+        authored.as_posix(),
+        test_file,
+        jest_first=True,
+    )
+    return (rel if vt_dir is None else authored), vt_dir
+
+
+def _vitest_docker_command(vt_dir: str, rel: Path) -> str:
+    sub_path = shlex.quote(rel.relative_to(vt_dir).as_posix())
+    # A real node_modules dir: vite writes its cache inside it.
+    return (
+        "mkdir -p /scratch/node_modules && "
+        "ln -sfn /usr/local/lib/node_modules/* /scratch/node_modules/ && "
+        f"cd {shlex.quote(f'/scratch/{vt_dir}')} && "
+        f"vitest run --no-color --reporter=default {sub_path} 2>&1; "
+        # The container user owns what vite wrote; let the host
+        # delete the scratch dir.
+        "code=$?; chmod -R a+rwX /scratch/node_modules; "
+        "echo __JEST_EXIT=$code"
+    )
+
+
 def _resolve_jest_runner_fn(
     image: str = _JEST_IMAGE,
     spec_dir: Path | None = None,
@@ -2203,33 +2246,9 @@ def _resolve_jest_runner_fn(
             # Same defect as the e2e staging flattening: a test moved away from
             # the layout it was authored against breaks its own fixtures, and
             # reports as a test failure rather than a staging failure.
-            try:
-                rel = (
-                    Path(test_file)
-                    .resolve()
-                    .relative_to(Path(project_dir_arg).resolve())
-                )
-            except ValueError:
-                # Outside the project: no faithful placement exists. The bare
-                # name at least runs; a guessed prefix would resolve to the wrong
-                # module and produce a confident wrong verdict.
-                rel = Path(Path(test_file).name)
-            # #1943: a generated vitest suite sits under spec_dir; keep its
-            # authored path, as the Nix path does, so its package is found.
-            # A Jest suite stays where it was staged before.
-            authored = rel
-            resolved = Path(test_file).resolve()
-            if spec_dir is not None and resolved.is_relative_to(spec_dir.resolve()):
-                authored = resolved.relative_to(spec_dir.resolve())
-            vt_dir = _vitest_dir(
-                framework,
-                Path(project_dir_arg),
-                authored.as_posix(),
-                test_file,
-                jest_first=True,
+            rel, vt_dir = _place_jest_suite(
+                test_file, project_dir_arg, spec_dir, framework
             )
-            if vt_dir is not None:
-                rel = authored
             dst_test = scratch / rel
             dst_test.parent.mkdir(parents=True, exist_ok=True)
             _sh.copy2(test_file, dst_test)
@@ -2255,18 +2274,7 @@ def _resolve_jest_runner_fn(
             run_image = image
             if vt_dir is not None:
                 run_image = _VITEST_IMAGE
-                sub_path = shlex.quote(rel.relative_to(vt_dir).as_posix())
-                # A real node_modules dir: vite writes its cache inside it.
-                cmd = (
-                    "mkdir -p /scratch/node_modules && "
-                    "ln -sfn /usr/local/lib/node_modules/* /scratch/node_modules/ && "
-                    f"cd {shlex.quote(f'/scratch/{vt_dir}')} && "
-                    f"vitest run --no-color --reporter=default {sub_path} 2>&1; "
-                    # The container user owns what vite wrote; let the host
-                    # delete the scratch dir.
-                    "code=$?; chmod -R a+rwX /scratch/node_modules; "
-                    "echo __JEST_EXIT=$code"
-                )
+                cmd = _vitest_docker_command(vt_dir, rel)
             runner = DockerRunner(
                 image=run_image, network="none", read_only_rootfs=False
             )
