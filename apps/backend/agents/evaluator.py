@@ -3750,6 +3750,47 @@ def _stamp_measured_signals(
                 f"no stable run recorded (stability={signals['stability']}): "
                 "accept lowered to flag",
             )
+        if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
+            add_system_reason(
+                v,
+                "passed run 1 and failed a later run against the same service. "
+                "Possible causes: data the earlier run left in shared state (test "
+                "not isolated), a product fault on a repeated call, a degraded "
+                "service, or timing",
+            )
+
+
+def _passed_then_failed(stability: Any) -> bool:
+    """Passed, then kept failing with no lost connection seen (#1632).
+
+    Left-over data does not go away, so a recovery is not this signature. A cut-off
+    run also has code 1, so each failing run must show a pytest result.
+    """
+    if getattr(stability, "verdict", None) != StabilityVerdict.FLAKY:
+        return False  # a runner error after two runs is not a measured pattern
+    runs = stability.runs
+    codes = [r.returncode for r in runs]
+    if codes != sorted(codes) or set(codes) != {0, 1}:
+        return False
+    failed = [f"{r.stdout_tail}\n{r.stderr_tail}" for r in runs if r.returncode]
+    return all(
+        _PYTEST_FAILED_RE.search(out)
+        and not any(marker in out for marker in _CONNECTION_LOST_MARKERS)
+        for out in failed
+    )
+
+
+_PYTEST_FAILED_RE = re.compile(r"\b[1-9]\d* (failed|errors?)\b")
+# httpx and requests exception names; a bare "Timeout" would also hide real failures.
+_CONNECTION_LOST_MARKERS = (
+    "ConnectError",
+    "ConnectionError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "Connection refused",
+    "Connection reset",
+)
 
 
 def _enrich_evaluator_verdicts(
