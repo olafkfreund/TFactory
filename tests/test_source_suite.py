@@ -120,11 +120,22 @@ def test_normalized_ingest_retains_nested_verification_suite(tmp_path, project):
     assert suite["path"] == REL
 
 
+@pytest.mark.parametrize(
+    "left, warning",
+    [
+        ({"status": SubtaskStatus.STUCK}, "remaining subtasks are stuck"),
+        # rejected by a replan, nothing replaced it (#1910): named as lost (#1911)
+        (
+            {"status": SubtaskStatus.FAILED, "replan_reason": "r"},
+            "subtask other produced no test",
+        ),
+    ],
+)
 async def test_stuck_generation_is_reported_with_a_source_suite(
-    tmp_path, project, monkeypatch
+    tmp_path, project, monkeypatch, left, warning
 ):
     root, git = project
-    stuck = Subtask(id="other", description="Other", status=SubtaskStatus.STUCK)
+    stuck = Subtask(id="other", description="Other", **left)
     spec = _prepare(tmp_path, git, phases=[Phase(1, "Other", subtasks=[stuck])])
     assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
     monkeypatch.setattr(gen_functional, "_advance_to_evaluator", AsyncMock())
@@ -132,7 +143,7 @@ async def test_stuck_generation_is_reported_with_a_source_suite(
     assert await gen_functional.run_gen_functional(spec, root)
     status = json.loads((spec / "status.json").read_text())
     assert status["phase"] == "gen_functional_partial_verify"
-    assert "remaining subtasks are stuck" in status["gen_functional_warnings"][0]
+    assert warning in status["gen_functional_warnings"][0]
 
 
 @pytest.mark.parametrize(

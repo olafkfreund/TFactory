@@ -9,7 +9,8 @@ that the planner produces useful plans against a non-fixture spec.
 > **Cost:** one full Planner session uses ~5-15K input tokens (system
 > prompt + spec + diff) and ~1-4K output tokens (the emitted plan).
 > At Claude Sonnet 4 prices, that's roughly **$0.01-0.05 per smoke
-> run**. The token budget is bounded by the 30-subtask cap.
+> run**. The token budget is bounded by the 30-subtask cap (replans can add
+> up to 11 replacement subtasks).
 
 ## Prerequisites
 
@@ -154,9 +155,11 @@ To exercise the replan path manually:
    - The original subtask's `replan_count` bumped from 0 → 1
    - `status.json` now has `last_replan_for: "s0"`, `last_replan_count: 1`,
      `last_replan_stuck: false`
+   - The original subtask's `status` is `failed` (the new one replaces it)
 
-5. Repeat once more on the same subtask. After the second replan,
-   `replan_count` should be 2 and `last_replan_stuck` should be `true`.
+5. Repeat once more on the new subtask. Its `replan_count` goes 0 → 1 and
+   `s0` stays at 1. The new subtask's `status` is `failed` and
+   `last_replan_stuck` is `false`.
 
 ## Cleanup
 

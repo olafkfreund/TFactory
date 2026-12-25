@@ -34,7 +34,7 @@ import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from test_plan import ImplementationPlan, Subtask
@@ -660,8 +660,19 @@ def _find_subtask_by_id(plan, subtask_id: str):
     return None, None
 
 
-def _bump_replan_count_and_maybe_stuck(plan, subtask_id: str) -> tuple[int, bool]:
-    """Bump replan_count on the original subtask; mark stuck at ≥ 2.
+def _bump_replan_count_and_maybe_stuck(
+    plan,
+    subtask_id: str,
+    seen_count: int | None = None,
+    reason: str | None = None,
+    replaced: bool = True,
+) -> tuple[int, bool]:
+    """Count the rejection and retire the original subtask (stuck at ≥ 2).
+
+    ``seen_count`` is the count when the rejection was recorded, so a model edit
+    or a second run of the same replan cannot count one rejection twice.
+    Without a replacement (``replaced`` false) the original is not retired, so
+    its criterion is not lost; the count still bounds the loop.
 
     Returns ``(new_count, became_stuck)``. Caller is responsible for
     saving the plan back.
@@ -674,12 +685,19 @@ def _bump_replan_count_and_maybe_stuck(plan, subtask_id: str) -> tuple[int, bool
     if subtask is None:
         # The original subtask no longer exists — defensive no-op.
         return 0, False
-    subtask.replan_count = (subtask.replan_count or 0) + 1
+    if seen_count is None:  # request written before #1910
+        seen_count = subtask.replan_count or 0
+    subtask.replan_count = seen_count + 1
+    # The model rewrites the plan and may drop the reason.
+    subtask.replan_reason = subtask.replan_reason or reason
     became_stuck = subtask.replan_count >= _STUCK_AFTER_REPLANS
     if became_stuck:
         # STUCK is a first-class SubtaskStatus member; it serialises as
         # "stuck" via to_dict and round-trips through from_dict.
         subtask.status = SubtaskStatus.STUCK
+    elif replaced:
+        # A replan replaces this one, or the budget ends the run; never retry it.
+        subtask.fail(f"rejected, not generated again: {subtask.replan_reason}")
     return subtask.replan_count, became_stuck
 
 
@@ -710,6 +728,29 @@ def _check_existing_phases_preserved(
     if len(new_phases) > 1:
         return False, f"agent added {len(new_phases)} new phases; expected 1 replan-N"
     return True, ""
+
+
+def _restore_existing_subtasks(plan_before, plan_after) -> None:
+    """Keep the pre-session subtasks; take only the new ones from the model.
+
+    The model rewrites the whole plan and can drop an earlier rejection's count
+    or status, which would generate a retired subtask again (#1910). New ones go
+    last, so the cap never cuts an older one, and start uncounted and pending.
+    """
+    from test_plan import SubtaskStatus  # noqa: PLC0415 - keeps the module light
+
+    seen = {s.id for p in plan_before.phases for s in p.subtasks}
+    old = _existing_phase_ids(plan_before)
+    new = [s for p in plan_after.phases for s in p.subtasks if s.id not in seen]
+    for subtask in new:
+        subtask.replan_count = 0
+        subtask.status = SubtaskStatus.PENDING
+    added = [p for p in plan_after.phases if p.phase not in old]
+    for phase in added:
+        phase.subtasks = []
+    plan_after.phases = plan_before.phases + added
+    if plan_after.phases:
+        plan_after.phases[-1].subtasks += new
 
 
 def _session_error_text(error_info: object, when: str) -> str:
@@ -962,21 +1003,38 @@ def _apply_auth_and_truncate(
     return warnings, subtask_count
 
 
+def _total_replans(plan: "ImplementationPlan") -> int:
+    return sum(s.replan_count or 0 for p in plan.phases for s in p.subtasks)
+
+
 async def _finalize_replan(
-    spec_dir: Path, project_dir: Path, plan_after, replan_request: dict
+    spec_dir: Path,
+    project_dir: Path,
+    plan_after: "ImplementationPlan",
+    replan_request: dict,
+    *,
+    replaced: bool = True,
 ) -> None:
-    """Bump replan_count, truncate if over budget, persist, and chain forward.
+    """Bump replan_count, truncate if over the cap, persist, and chain forward.
 
     Covers replan steps 6-8: replan-count bookkeeping (incl. stuck detection),
-    over-budget truncation, plan persistence, the terminal status patch, and
+    over-cap truncation, plan persistence, the terminal status patch, and
     scheduling Gen-Functional to pick up the new replan-N subtask.
     """
     original_subtask_id = replan_request["subtask_id"]
     new_count, became_stuck = _bump_replan_count_and_maybe_stuck(
-        plan_after, original_subtask_id
+        plan_after,
+        original_subtask_id,
+        replan_request.get("replan_count"),
+        replan_request.get("reason"),
+        replaced,
     )
 
     warnings: list[str] = []
+    if not replaced:
+        warnings.append(
+            f"replan added no replacement for subtask {original_subtask_id!r}"
+        )
     if new_count == 0:
         warnings.append(
             f"replan_request.subtask_id={original_subtask_id!r} not found "
@@ -988,12 +1046,16 @@ async def _finalize_replan(
             f"{new_count} — Triager will omit from commit phase"
         )
 
+    total_replans = _total_replans(plan_after)
+    # Each counted rejection adds one replacement, which must not be cut off a
+    # full plan (#1910). The replan budget bounds the extra room.
+    cap = _HARD_SUBTASK_CAP + min(total_replans, _GLOBAL_REPLAN_BUDGET)
     subtask_count = _count_subtasks(plan_after)
-    if subtask_count > _HARD_SUBTASK_CAP:
-        dropped = _truncate_subtasks(plan_after, _HARD_SUBTASK_CAP)
+    if subtask_count > cap:
+        dropped = _truncate_subtasks(plan_after, cap)
         warnings.append(
             f"plan grew to {subtask_count} subtasks post-replan; truncated "
-            f"to {_HARD_SUBTASK_CAP} (dropped {dropped})"
+            f"to {cap} (dropped {dropped})"
         )
         subtask_count = _count_subtasks(plan_after)
 
@@ -1002,16 +1064,11 @@ async def _finalize_replan(
     # Global replan budget: bound the plan<->generate loop so a run can't
     # oscillate forever (it would otherwise sit "running" until something else
     # kills it). Fail loudly with the budget in the status so it's diagnosable.
-    total_replans = sum(
-        (getattr(s, "replan_count", 0) or 0)
-        for p in plan_after.phases
-        for s in p.subtasks
-    )
     if total_replans >= _GLOBAL_REPLAN_BUDGET:
         # (B) #707: the plan<->generate loop is exhausted, but earlier runs may
         # have committed real test files for subtasks that are now COMPLETED.
         # Verify what we CAN rather than failing the whole spec with nothing —
-        # a couple of stuck subtasks must not zero out the spec's verify.
+        # a couple of rejected subtasks must not zero out the spec's verify.
         committed = _committed_test_subtasks_for_verify(spec_dir, plan_after)
         base_warnings = [
             *warnings,
@@ -1034,7 +1091,7 @@ async def _finalize_replan(
                 planner_warnings=[
                     *base_warnings,
                     f"verifying {len(committed)} committed test(s) despite the "
-                    "exhausted budget; remaining subtasks are stuck",
+                    "exhausted budget; remaining subtasks were rejected or not generated",
                 ],
                 # #1023: record the count, like the equivalent partial-verify
                 # path in gen_functional does. Without it the field keeps
@@ -1290,6 +1347,43 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
         return False
 
 
+async def _run_replan_session(
+    spec_dir: Path,
+    project_dir: Path,
+    verbose: bool,
+    plan_before: "ImplementationPlan",
+) -> "ImplementationPlan | None":
+    """Amend the plan in one replan session; None once the failure is recorded."""
+    # 3. Build the replan prompt, invoke the session, validate, retry once.
+    from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
+
+    prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
+    ok_after, plan_after = await _run_session_with_retry(
+        spec_dir,
+        project_dir,
+        prompt,
+        verbose,
+        session_error_phase="planner_replan_session_error",
+        invalid_after_retry_prefix="planner_replan_invalid_",
+    )
+    if not ok_after or plan_after is None:
+        return None
+
+    # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
+    preserve_ok, preserve_err = _check_existing_phases_preserved(
+        plan_before, plan_after
+    )
+    if not preserve_ok:
+        _write_status_patch(
+            spec_dir,
+            status="planner_failed",
+            phase="planner_replan_phases_lost",
+            planner_error=preserve_err,
+        )
+        return None
+    return cast("ImplementationPlan", plan_after)
+
+
 async def _run_planner_replan(
     spec_dir: Path,
     project_dir: Path,
@@ -1301,7 +1395,7 @@ async def _run_planner_replan(
       - Reads context/replan_request.json for the rejection details
       - Verifies the existing test_plan.json before the session
       - Verifies the agent preserved existing phases after the session
-      - Bumps replan_count on the original (rejected) subtask
+      - Bumps replan_count (once per rejection) on the original (rejected) subtask
       - Marks the original subtask stuck if replan_count >= 2
 
     Returns True on success, False on hard failure. Failures leave
@@ -1316,7 +1410,7 @@ async def _run_planner_replan(
 
         # 1. Load + validate replan_request.json
         rr_ok, rr_err, replan_request = _load_replan_request(spec_dir)
-        if not rr_ok:
+        if not rr_ok or replan_request is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1328,10 +1422,10 @@ async def _run_planner_replan(
         # 2. Load the existing test_plan.json — replan MUST have an
         #    existing plan to amend; if it's missing, the caller should
         #    invoke initial mode instead.
-        ok_before, kind_before, plan_before = _validate_emitted_plan(
+        ok_before, kind_before, validated = _validate_emitted_plan(
             spec_dir, project_dir
         )
-        if not ok_before:
+        if not ok_before or validated is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1342,36 +1436,41 @@ async def _run_planner_replan(
             )
             return False
 
-        # 3. Build the replan prompt, invoke the session, validate, retry once.
-        from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
+        plan_before = cast("ImplementationPlan", validated)
 
-        prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
-        ok_after, plan_after = await _run_session_with_retry(
-            spec_dir,
-            project_dir,
-            prompt,
-            verbose,
-            session_error_phase="planner_replan_session_error",
-            invalid_after_retry_prefix="planner_replan_invalid_",
-        )
-        if not ok_after:
-            return False
+        # A rejection that spends the budget gets no session: its replacement
+        # could never be generated. Retire the original and stop (#1910).
+        total = _total_replans(plan_before)
+        _, original = _find_subtask_by_id(plan_before, replan_request["subtask_id"])
+        if original is not None:
+            seen = replan_request.get("replan_count")
+            if seen is not None:
+                total += seen + 1 - original.replan_count
+            else:
+                total += 1
+        if total >= _GLOBAL_REPLAN_BUDGET:
+            await _finalize_replan(spec_dir, project_dir, plan_before, replan_request)
+            return True
 
-        # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
-        preserve_ok, preserve_err = _check_existing_phases_preserved(
-            plan_before, plan_after
+        # 3 + 4. Run the session and check it kept the existing phases.
+        plan_after = await _run_replan_session(
+            spec_dir, project_dir, verbose, plan_before
         )
-        if not preserve_ok:
-            _write_status_patch(
-                spec_dir,
-                status="planner_failed",
-                phase="planner_replan_phases_lost",
-                planner_error=preserve_err,
-            )
+        if plan_after is None:
             return False
 
         # 5. Bump replan-count, truncate if over budget, persist, chain forward.
-        await _finalize_replan(spec_dir, project_dir, plan_after, replan_request)
+        before_ids = {s.id for p in plan_before.phases for s in p.subtasks}
+        _restore_existing_subtasks(plan_before, plan_after)
+        await _finalize_replan(
+            spec_dir,
+            project_dir,
+            plan_after,
+            replan_request,
+            replaced=any(
+                s.id not in before_ids for p in plan_after.phases for s in p.subtasks
+            ),
+        )
         return True
 
     except Exception as exc:

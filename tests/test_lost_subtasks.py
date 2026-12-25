@@ -305,3 +305,44 @@ def test_zero_verified_warning_stays_when_tests_were_lost() -> None:
     assert _triaged_empty_warnings("triaged", 1, 0, 1, summary) == [
         "0/3 acceptance criteria verified; 1 planned test(s) were never generated."
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_rejection_is_not_lost(
+    spec_dir: Path, project_dir: Path, mock_sdk
+) -> None:
+    """#1910: the replacement answers for the test a replan retired."""
+    _make_plan(spec_dir, subtask_count=2)
+    path = spec_dir / "test_plan.json"
+    plan = _json(path)
+    first, second = plan["phases"][0]["subtasks"]
+    first["status"] = "failed"
+    first["actual_output"] = "FAILED: rejected, not generated again: weak"
+    second["id"] = "s0-r1"
+    path.write_text(json.dumps(plan))
+    mock_sdk(source_for=lambda sid: _valid_test_source())
+
+    assert await run_gen_functional(spec_dir, project_dir) is True
+
+    status = _json(spec_dir / "status.json")
+    assert status["phase"] == "gen_functional_complete"
+    assert "gen_functional_warnings" not in status
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_nothing_replaced_is_lost(
+    spec_dir: Path, project_dir: Path, mock_sdk
+) -> None:
+    _make_plan(spec_dir, subtask_count=2)
+    path = spec_dir / "test_plan.json"
+    plan = _json(path)
+    first = plan["phases"][0]["subtasks"][0]
+    first["status"] = "failed"
+    first["actual_output"] = "FAILED: rejected, not generated again: weak"
+    path.write_text(json.dumps(plan))
+    mock_sdk(source_for=lambda sid: _valid_test_source())
+
+    assert await run_gen_functional(spec_dir, project_dir) is True
+
+    [line] = _json(spec_dir / "status.json")["gen_functional_warnings"]
+    assert line.startswith("subtask s0 produced no test: FAILED: rejected")
