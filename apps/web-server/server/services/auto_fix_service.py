@@ -37,6 +37,7 @@ from typing import Any
 
 from factory_common.logsafe import sanitize_log
 
+from server.config import get_settings
 from server.services.git_base_url import safe_git_base_url
 
 logger = logging.getLogger(__name__)
@@ -626,7 +627,7 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
     if not cfg:
         raise ValueError(f"Project {project_id} not found")
 
-    from ..routes.projects import load_projects
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
 
     # One round per project at a time (#1948): two tabs, or replicas on one data
     # volume, would list the same issues and start each of them twice.
@@ -649,8 +650,6 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
 
 async def _run_round(project_id: str) -> dict[str, Any]:
     """One poll; the caller holds the project's round lock."""
-    from ..config import get_settings
-
     # Fast-forward portal-managed clones before we look for new issues.
     await _pull_clone_if_any(project_id)
 
