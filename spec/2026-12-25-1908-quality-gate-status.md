@@ -24,7 +24,7 @@ intent: intent/2026-12-25-1908-quality-gate-status.md
 3. **Policy for spec ingest** (`task_control.py`, new
    `_snapshot_quality_gate`). After the checkout: ask origin for its default
    branch (`_default_branch`), fetch it, read `.tfactory.yml` from
-   `refs/remotes/origin/<name>`, validate with `load_tfactory_yml_text`, and
+   a ref of its own per spec, validate with `load_tfactory_yml_text`, and
    write only the `quality_gate` block to `context/quality_gate.json`. A
    failure adds a warning and never fails the ingest.
    `_load_quality_gate_policy` reads this file first, then `tfactory_yml.json`,

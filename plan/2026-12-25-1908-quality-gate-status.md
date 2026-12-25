@@ -56,8 +56,10 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
    - `apps/backend/agents/tools_pkg/tools/task_control.py`:
      - New `_snapshot_quality_gate(base_clone, context_dir, *, git_env) -> str | None`
        before `_correlation_from_contract`. `_default_branch`; then
-       `git fetch --no-tags origin +refs/heads/<name>:refs/remotes/origin/<name>`;
-       then `git cat-file blob <ref>:.tfactory.yml` (missing: return None);
+       `git fetch --no-tags --no-write-fetch-head --refmap= origin +refs/heads/<name>:refs/tfactory/gate/<spec_id>`
+       (one ref per spec, deleted afterwards, so two ingests of a project do not
+       fight over one ref); then `git ls-tree` (no `.tfactory.yml`: return None)
+       and `git cat-file blob <ref>:.tfactory.yml`;
        `load_tfactory_yml_text(...).quality_gate`; write
        `{"quality_gate": ...}` to `quality_gate.json`. Same `GIT_*` stripping as
        `_default_branch`, plus `git_env`. Every failure returns a warning string.
@@ -71,7 +73,7 @@ Rules, Decided by the manager on the owner's pre-approval of 2026-12-23:
        skip a non-GitHub `provider`; `sha = source_sha`; repo is
        `source_identity.event_repo` only; skip when `project_of(repo_slug or
        repo)` names another one; skip when `tree_sha != sha`. When `written_sha`
-       differs from `sha`, post `pending` (passed) or `failure` on it, described
+       is set and differs from `sha`, post `pending` (passed) or `failure` on it, described
        "Not verified. ..." with `sha[:7]`; record `written_head`. Import
        `replace` from `dataclasses`, `project_of` from `repo_ref`, `_git_head`
        from `agents.handback.rerun`.
@@ -101,3 +103,10 @@ Statuses already posted stay on GitHub.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 concurrent ingests race on the shared tracking ref => fixed (apps/backend/agents/tools_pkg/tools/task_control.py)
+- agy-plan r1 F2 no test puts a conflicting policy on the branch under test => rejected: the test origin always puts a looser policy with the gate on, on the branch under test, in every ingest test
+- agy-plan r1 F3 empty file, None policy and a missing file against a git failure => fixed (tests/test_triager_pr_status_ingest.py)
+- agy-plan r1 F4 the written head guard needs a non-empty commit => fixed (plan/2026-12-25-1908-quality-gate-status.md)
+- agy-plan r1 F5 the handover path still reads the project root's working copy => rejected: existing behaviour, unchanged here and stated in the spec
