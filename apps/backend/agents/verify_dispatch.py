@@ -65,6 +65,7 @@ import asyncio
 import json
 import logging
 import os
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -1568,6 +1569,8 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
 SPEC_WORKER_REF_FILE = "worker_ref.json"
 _PACKED_COMPLETIONS = ".packed-verify-completions"
 _HANDBACK_CLAIMS = ".handback-claims"
+# A claim only guards one send, seconds after the run ended; a week is past any use.
+_CLAIM_KEEP_SECONDS = 7 * 24 * 3600
 
 
 def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
@@ -2033,6 +2036,8 @@ async def restore_packed_workspaces_once(
         if webhook
         else 0
     )
+    # Not tied to the webhook: the restore pass below makes claims without one (#1942).
+    await asyncio.to_thread(_prune_handback_claims, Path(data_root))
     # The walk is filesystem I/O; keep it off the event loop, like the restore.
     for spec_dir, ref in await asyncio.to_thread(_undecided_packed_specs, data_root):
         job_id = ref["job_id"]
@@ -2214,7 +2219,7 @@ def _hand_back(spec_dir: Path, ref: dict[str, Any], data_root: str) -> None:
     """Hand a just-restored result back to AIFactory, if sending is on (#1906).
 
     shortcut: one POST at a time inside the tick (30 s timeout each); run it
-    apart if reaping lags. One empty claim file stays per dispatch.
+    apart if reaping lags.
     """
     try:
         from agents.handback.trigger import (  # noqa: PLC0415 - heavy imports
@@ -2228,6 +2233,21 @@ def _hand_back(spec_dir: Path, ref: dict[str, Any], data_root: str) -> None:
         _log.warning(
             "[verify-dispatch] hand-back skipped for %s", spec_dir, exc_info=True
         )
+
+
+def _prune_handback_claims(data_root: Path) -> None:
+    """Remove hand-back claims older than the keep time (#1942). No link is followed."""
+    root = data_root / _HANDBACK_CLAIMS
+    if root.is_symlink():
+        return
+    cutoff = _wall_time() - _CLAIM_KEEP_SECONDS
+    for path in root.glob("*"):
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+        except OSError:  # gone, or its age cannot be read: it stays
+            continue
 
 
 def _retry_packed_completions(data_root: Path) -> int:
