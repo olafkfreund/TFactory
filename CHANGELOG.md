@@ -12,6 +12,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- Helm chart: the regression CronJob pod could start on a node that cannot attach a ReadWriteOnce workspaces volume, so the nightly run did nothing. It now runs on the portal pod's node unless `workspaces.accessMode` is `ReadWriteMany`, gets the chart's `tolerations`, and `ReadWriteOncePod` is refused at render time. The default render is unchanged. After upgrading, delete any unfinished `<fullname>-regression-*` Job: one stuck attaching the volume blocks every later run. (#1932)
 - A JUnit suite of a Java api-lane subtask now runs with `mvn test` (or `gradle test`); before, the evaluator handed the `.java` or `.feature` file to pytest and graded the failure. A Karate suite, or a JUnit suite with no test file, no Java sandbox or a run without test results (compile, sandbox or Job failure), is flagged `not run:` with the reason; a hand-back whose failing test then did not run is refused (409 `no_verdict`) instead of answering `passed`; and a JUnit class whose test cases were all skipped is no longer a pass (also in the Java and Kotlin unit lanes). A Maven/Gradle module with api suites gets 3 more Nix Jobs (up to 900 s each) inside the verify Job's 3600 s deadline. Not yet proven on a cluster. (#1929)
 - `docker compose up` now passes `.env` to the app, and a data folder that uid 65532
   cannot write (the first start on Linux) now stops the app with the one `chown`
