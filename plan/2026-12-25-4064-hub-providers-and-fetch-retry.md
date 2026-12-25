@@ -133,3 +133,5 @@ None yet.
 - agy-plan r1 F4 steps 1 and 2 change the same file => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, step 2 Deps)
 - agy-plan r1 F5 the design names the wrong callers => fixed (plan/2026-12-25-4064-hub-providers-and-fetch-retry.md, Design)
 - agy-plan r1 F6 the tree already holds the changes => rejected: they were uncommitted trials; the code is committed after this approval
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the comment says curl uses the same list, but curl also repeats 408 => fixed (scripts/check_schema_drift.py)

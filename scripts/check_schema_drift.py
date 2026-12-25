@@ -111,7 +111,7 @@ def _warn_skipped(exc: BaseException) -> None:
             fh.write(f"> [!WARNING]\n> {msg}\n")
 
 
-# GitHub answers these for a moment under load; curl --retry uses the same list.
+# GitHub answers these for a moment under load; curl --retry asks again on these too.
 _RETRY_STATUS = (429, 500, 502, 503, 504)
 _RETRIES = 5
 _RETRY_PAUSE_SECONDS = 5
