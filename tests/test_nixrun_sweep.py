@@ -158,6 +158,22 @@ def test_a_missing_folder_and_a_failed_removal_do_not_raise(
     assert stuck.is_dir() and "could not fully remove" in caplog.text
 
 
+def test_an_unreadable_root_does_not_stop_the_next_one(tmp_path, monkeypatch, caplog):
+    from agents import nix_env  # noqa: PLC0415
+
+    swept = []
+
+    def sweep(parent):
+        if parent.name == "bad":
+            raise PermissionError("no access")
+        swept.append(parent.name)
+
+    monkeypatch.setattr(nix_env, "_sweep_stale_scratches", sweep)
+    nix_env.sweep_leftover_scratches(tmp_path / "bad", tmp_path / "good")
+
+    assert swept == ["good"] and "could not sweep" in caplog.text
+
+
 def test_web_server_sweeps_at_start_and_daily(monkeypatch):
     from server import main  # noqa: PLC0415
 

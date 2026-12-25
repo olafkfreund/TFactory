@@ -101,14 +101,16 @@ _STARTUP_BUGS = (NameError, AttributeError)
 async def _sweep_scratches_daily() -> None:
     """Remove stale ``_nixrun-*`` copies from the volumes, at start and daily (#1947)."""
     _add_backend_to_path()
-    # Late imports: apps/backend is on sys.path only after the call above.
-    from agents.liveness_sweep import default_workspace_root  # noqa: PLC0415
-    from agents.nix_env import sweep_leftover_scratches  # noqa: PLC0415
-
-    from .services.project_workspace_service import workspace_root  # noqa: PLC0415
-
     while True:
         try:
+            # Late imports: apps/backend is on sys.path only after the call above.
+            from agents.liveness_sweep import default_workspace_root  # noqa: PLC0415
+            from agents.nix_env import sweep_leftover_scratches  # noqa: PLC0415
+
+            from .services.project_workspace_service import (  # noqa: PLC0415
+                workspace_root,
+            )
+
             await asyncio.to_thread(
                 sweep_leftover_scratches, workspace_root(), default_workspace_root()
             )

@@ -882,10 +882,15 @@ def sweep_leftover_scratches(*roots: Path) -> None:
     folder is skipped; links above the root are followed.
     """
     for root in roots:
-        _sweep_stale_scratches(root)
-        for spec in root.glob("workspaces/*/specs/*"):
-            if not any(p.is_symlink() for p in (spec, *spec.parents[:4])):
-                _sweep_stale_scratches(spec)
+        try:
+            if root.is_symlink():
+                continue
+            _sweep_stale_scratches(root)
+            for spec in root.glob("workspaces/*/specs/*"):
+                if not any(p.is_symlink() for p in (spec, *spec.parents[:4])):
+                    _sweep_stale_scratches(spec)
+        except OSError as exc:  # the other root is still swept
+            _log.warning("could not sweep %s: %s", root, exc)
 
 
 def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest isolation and staging
