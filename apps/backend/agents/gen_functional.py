@@ -1530,7 +1530,7 @@ async def _finish_without_pending(
     suites: dict[str, dict[str, str]],
 ) -> bool:
     """Nothing left to generate: verify what earlier passes committed, or say why not."""
-    from test_plan import SubtaskStatus  # noqa: PLC0415
+    from test_plan import SubtaskStatus
 
     lost = _lost_subtask_warnings(plan)
     # (B) #707: no pending subtasks left, but earlier runs may have

@@ -124,7 +124,7 @@ def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
 
 def _lost_tests(
     test_plan: dict[str, Any],
-    vby: dict[str, Any],
+    vby: dict[Any, dict[str, Any]],
     regen: dict[str, Any],
 ) -> dict[str, list[dict[str, str]]]:
     """Planned tests that were never generated, by base id."""
