@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1912
 tiers:
   1: "standard: local new logic in the regression orchestrator, with new regression tests"
