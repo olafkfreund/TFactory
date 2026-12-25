@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1913
 spec: spec/2026-12-25-1913-portal-test-merge.md
 tiers:
