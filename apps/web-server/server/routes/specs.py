@@ -98,6 +98,16 @@ class SpecIngestRequest(BaseModel):
             "omitted, `ref` (or the remote's default branch) is verified instead."
         ),
     )
+    source_sha: str | None = Field(
+        default=None,
+        description=(
+            "Full commit SHA the sender hands over. When the task id is already "
+            "known, its run has ended and this commit differs, the run is "
+            "replaced and the earlier result is kept as the previous run "
+            "(#1952). Otherwise a known task id answers `409`. The code verified "
+            "is still the tip of `source_branch` / `ref`."
+        ),
+    )
     ref: str | None = Field(
         default=None,
         description=(
@@ -464,6 +474,35 @@ def _pod_git_auth(
     return _git_askpass_env(*cred, host=_bound_prompt_host(url, cred[0]))
 
 
+async def _live_work(
+    spec_dir: Path, project_root: str, git_env: dict[str, str]
+) -> str | None:
+    """Why the existing run may still be working, or None. Call under the task lock.
+
+    The check is the delete route's (#1942), so there is one list of live work.
+    """
+    from agents.tools_pkg.tools.task_control import _recover  # noqa: PLC0415
+
+    from .tasks import _refuse_delete_of_live_task  # noqa: PLC0415
+
+    # An interrupted replacement holds the old worker_ref aside: put it back first.
+    _recover(spec_dir, project_root, git_env)
+    if not spec_dir.exists():
+        return None
+    try:
+        await _refuse_delete_of_live_task(
+            spec_dir, f"{spec_dir.parents[1].name}:{spec_dir.name}"
+        )
+    except HTTPException:
+        # The create decides: a repeat of a known commit is still "exists".
+        return (
+            "the named commit was not tested: the earlier run may still be "
+            "working, or cannot be checked; nothing was changed, send the commit "
+            "again later"
+        )
+    return None
+
+
 @router.post(
     "/ingest", summary="Create a TFactory task from a raw spec (no AIFactory branch)"
 )
@@ -475,7 +514,10 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
 ) -> dict:
     # Imported lazily so the route module loads even in environments where the
     # backend package isn't importable until runtime path setup.
-    from agents.tools_pkg.tools.task_control import create_spec_ingest_workspace
+    from agents.tools_pkg.tools.task_control import (
+        HandoverNotTestedError,
+        create_spec_ingest_workspace,
+    )
 
     # Resolve the project from the web-server's project store (the same source
     # /api/projects uses), by id OR name. The agent-tools file store
@@ -602,8 +644,22 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     safe_project_id = safe_component(resolved_id)
     safe_spec_id = safe_component(req.spec_id)
 
+    # Only a request that names a commit can replace a run (#1952). The lock is
+    # held from the live-work check to the end of the create, so no dispatch or
+    # rerun starts in between.
+    spec_dir = None
+    spec_lock: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+    if req.source_sha:
+        from agents.handback.rerun import spec_dir_for  # noqa: PLC0415
+
+        spec_dir = spec_dir_for(safe_project_id, safe_spec_id)
+        spec_lock = task_lock.task_lock(spec_dir)
+
     try:
-        with git_auth as git_env:
+        with git_auth as git_env, spec_lock:
+            live_work = None
+            if spec_dir:
+                live_work = await _live_work(spec_dir, project_root, git_env)
             result = create_spec_ingest_workspace(
                 project_id=safe_project_id,
                 spec_id=safe_spec_id,
@@ -625,7 +681,12 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 pr_number=req.pr_number,
                 correlation_key=req.correlation_key,
                 git_env=git_env,
+                requested_sha=req.source_sha,
+                live_work=live_work,
+                locked=spec_dir is not None,
             )
+    except HandoverNotTestedError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except task_lock.TaskBusyError as exc:
         # Its message holds the caller's spec id and no server path.
         raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
