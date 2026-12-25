@@ -198,7 +198,9 @@ async def test_suite_does_not_hide_that_nothing_was_generated(
     mock_sdk(source_for=lambda sid: None, status_for=lambda sid: "error")
 
     assert await run_gen_functional(spec_dir, project_dir) is False
-    assert _json(spec_dir / "status.json")["status"] == "gen_functional_failed"
+    status = _json(spec_dir / "status.json")
+    assert status["status"] == "gen_functional_failed"
+    assert status["gen_functional_warnings"] == [_LINE, _LINE.replace("s0", "s1")]
 
 
 @pytest.mark.asyncio
@@ -221,6 +223,24 @@ async def test_no_pending_pass_names_the_lost_subtask(
     # nothing is stuck here, so no "stuck (see replan_reasons)" line
     earlier, line = status["gen_functional_warnings"]
     assert earlier == "earlier line"
+    assert line.startswith("subtask s0 produced")
+
+
+@pytest.mark.asyncio
+async def test_an_empty_pass_names_the_lost_subtask(
+    spec_dir: Path, project_dir: Path
+) -> None:
+    _make_plan(spec_dir, subtask_count=1)
+    plan = _json(spec_dir / "test_plan.json")
+    plan["phases"][0]["subtasks"][0]["status"] = "failed"
+    (spec_dir / "test_plan.json").write_text(json.dumps(plan))
+
+    assert await run_gen_functional(spec_dir, project_dir) is True
+
+    status = _json(spec_dir / "status.json")
+    assert status["status"] == "generated_empty"
+    own, line = status["gen_functional_warnings"]
+    assert own == "no pending subtasks to generate"
     assert line.startswith("subtask s0 produced")
 
 

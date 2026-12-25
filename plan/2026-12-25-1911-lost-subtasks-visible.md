@@ -190,15 +190,15 @@ Revert the commits. No stored data changes shape except the optional
 ## Evidence
 
 - 1 red: `pytest tests/test_lost_subtasks.py` on dev → 10 failed, 5 passed
-- 1: `pytest tests/test_lost_subtasks.py` → 15 passed
+- 1: `pytest tests/test_lost_subtasks.py` → 16 passed
 - 1: `pytest` on every root test that names the generator, ledger, triager, planner or evaluator → 3797 passed, 5 skipped
 - 2: `pytest tests/test_lost_subtasks.py tests/test_ac_fidelity.py tests/test_gen_functional*.py` → 203 passed
 - 2: `ratchet_lint.py --base origin/dev` → no changed file regressed
 - 3: CHANGELOG.md
-- O1: `pytest tests/test_lost_subtasks.py` → 15 passed
-- O2: `pytest tests/test_lost_subtasks.py` → 15 passed
-- O3: `pytest tests/test_lost_subtasks.py` → 15 passed
-- O4: `pytest tests/test_lost_subtasks.py` → 15 passed
+- O1: `pytest tests/test_lost_subtasks.py` → 16 passed
+- O2: `pytest tests/test_lost_subtasks.py` → 16 passed
+- O3: `pytest tests/test_lost_subtasks.py` → 16 passed
+- O4: `pytest tests/test_lost_subtasks.py` → 16 passed
 
 ## Review triage
 
@@ -207,3 +207,5 @@ Revert the commits. No stored data changes shape except the optional
 - agy-plan r1 F2 no-pending branch drops earlier warning lines; drift patch lacks lost lines => fixed (apps/backend/agents/gen_functional.py). The drift patch already wrote the committed count, so only the lost lines were missing there
 - agy-plan r1 F3 rejection writes status a second time after the replan is scheduled => fixed (apps/backend/agents/gen_functional.py: lost lines are now in the replan_needed write)
 - agy-plan r1 F4 lost-only criterion also prints 'no test covers this criterion' => fixed (apps/backend/agents/ac_fidelity.py)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 two places that write the warning have no test => fixed (tests/test_lost_subtasks.py)
