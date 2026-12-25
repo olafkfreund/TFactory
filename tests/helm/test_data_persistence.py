@@ -104,7 +104,7 @@ def test_readme_does_not_upgrade_in_the_same_block_as_the_copy_out() -> None:
 def test_readme_copy_commands_keep_dotfiles_and_modes(tmp_path: Path) -> None:
     """Run the README's copy-out and copy-in with busybox, as the image has it."""
     readme = (CHART_DIR / "README.md").read_text()
-    out, back = re.findall(r"^kubectl exec .*?-- sh -c '([^']+)'", readme, re.M)
+    out, back = re.findall(r"^ *kubectl exec .*?-- sh -c '([^']+)'", readme, re.M)
     bin_dir, src, dst = tmp_path / "bin", tmp_path / "src", tmp_path / "dst"
     for folder in (bin_dir, src / ".d", dst):
         folder.mkdir(parents=True)

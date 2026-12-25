@@ -182,3 +182,6 @@ None yet.
 - agy-plan r1 F2 copy commands unpinned and the empty-volume window not stated => fixed (charts/tfactory/README.md: find-based copy-out, 'umask 0' copy-in and the window, with the upgrade in a separate block from the copy-out and a note on a failed copy-back; tests/helm/test_data_persistence.py runs both commands with real BusyBox and checks the block split; plan and spec D7 agree)
 - agy-plan r1 F3 replicaCount=2 with maxReplicas=1 allows RWO; no existingClaim failure test => fixed (charts/tfactory/templates/deployment.yaml takes the larger pod count; tests/helm/test_data_persistence.py covers both cases; spec D4 and plan updated)
 - agy-plan r1 F4 'commented block' wording and nil-safe form unproven => fixed (plan/2026-12-25-1915-chart-data-volume.md says live keys with comments; the nil-safe expression is kept, since the persistence=null render passes on helm 4.3.3 and 3.20.2)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 a failed upgrade does not stop the copy back => fixed (charts/tfactory/README.md)
+- agy-diff r1 F2 the rmux case checks nothing about the volume => fixed (tests/helm/test_data_persistence.py)
