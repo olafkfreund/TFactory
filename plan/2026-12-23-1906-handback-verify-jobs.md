@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1906
 spec: spec/2026-12-23-1906-handback-verify-jobs.md
 tiers:
