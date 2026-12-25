@@ -1530,7 +1530,7 @@ async def _finish_without_pending(
     suites: dict[str, dict[str, str]],
 ) -> bool:
     """Nothing left to generate: verify what earlier passes committed, or say why not."""
-    from test_plan import SubtaskStatus
+    from test_plan import SubtaskStatus  # noqa: PLC0415
 
     lost = _lost_subtask_warnings(plan)
     # (B) #707: no pending subtasks left, but earlier runs may have
@@ -1592,7 +1592,7 @@ async def _finish_without_pending(
     return True
 
 
-async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
+async def run_gen_functional(  # noqa: PLR0911 - early-exit gates
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
