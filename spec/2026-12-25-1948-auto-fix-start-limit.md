@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1948
 intent: intent/2026-12-25-1948-auto-fix-start-limit.md
 ---
