@@ -191,3 +191,4 @@ None yet.
 - agy-plan r1 F1 restored_ceiling lacks the FINAL_STATUSES guard of its sibling => fixed (apps/backend/agents/verify_workspace.py)
 - agy-plan r1 F2 the ceiling cases do not cover a passed base status => fixed (tests/test_tfactory_routes_tasks.py)
 - agy-plan r1 F3 no automated check that no extra file is read => rejected: the function takes only the already loaded status, as the review says itself
+- agy-diff r1: 0 findings
