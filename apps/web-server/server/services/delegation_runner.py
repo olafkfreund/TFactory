@@ -75,8 +75,8 @@ async def run_delegation(
     Copilot was assigned). Raises :class:`PlannerFailedError` when the planner
     failed, timed out or produced an empty plan.
     """
-    from ..services.agent_service import get_agent_service
-    from ..websockets.events import broadcast_event, emit_task_status
+    from server.services.agent_service import get_agent_service  # noqa: PLC0415
+    from server.websockets.events import broadcast_event, emit_task_status  # noqa: PLC0415
     from .delegation_formatter import render_plan_as_comment
 
     task_id = f"{project_id}:{spec_id}"
@@ -277,8 +277,12 @@ async def _record_failure(
 ) -> None:
     """Say on the task why it was not delegated."""
     # Lazy, as in run_delegation: agent_service would be an import cycle.
-    from ..services.agent_service import TaskLogWriter, TaskPhase, get_agent_service
-    from ..websockets.events import emit_task_status
+    from server.services.agent_service import (
+        TaskLogWriter,
+        TaskPhase,
+        get_agent_service,
+    )  # noqa: PLC0415
+    from server.websockets.events import emit_task_status  # noqa: PLC0415
 
     task_id = f"{project_id}:{spec_id}"
     logger.warning(

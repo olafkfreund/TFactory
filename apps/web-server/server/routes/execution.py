@@ -636,7 +636,10 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
         and isinstance(issue_number, int)
     ):
         from ..services.auto_fix_service import _provider_for
-        from ..services.delegation_runner import PlannerFailedError, run_delegation
+        from server.services.delegation_runner import (
+            PlannerFailedError,
+            run_delegation,
+        )
 
         try:
             provider = _provider_for(project_id)
@@ -651,7 +654,7 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Not delegated: {e.reason}. Start the task to retry.",
-            )
+            ) from e
         except Exception as e:
             logger.exception(
                 f"[StartTask] Delegation failed for {sanitize_log(task_id)}"
