@@ -77,8 +77,8 @@ context_block: |
   Shared state (API lane: a database behind the service outlives each test and run):
     - Each test creates its own data with unique ids (UUID.randomUUID()) and
       asserts on that data only, never on global counts, order or stats.
-    - Delete it through the API afterwards when there is an endpoint. Never
-      connect to the database directly.
+    - Delete it through the API afterwards when there is an endpoint, also after a
+      failure (@AfterEach). Never connect to the database directly.
 
   Coverage:
     - JaCoCo runs automatically; write tests that exercise branches.

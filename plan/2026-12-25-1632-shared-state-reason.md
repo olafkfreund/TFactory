@@ -143,3 +143,9 @@ Revert the commits. No stored format changes.
 - agy-plan r1 F3 test that the verdict stays and the text also names a product fault => fixed (tests/test_shared_state_reason.py)
 - agy-plan r1 F4 the JUnit text should be limited to the api lane => fixed (frameworks/junit/descriptor.yaml)
 - agy-plan r1 F5 the prompt test comes before the prompt edit => rejected: both steps go in one commit, so no commit is left failing
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 "0 failed" counts as a failure, and the two outputs are joined without a break => fixed (apps/backend/agents/evaluator.py)
+- agy-diff r1 F2 no test that the reason is tagged as measured => fixed (tests/test_shared_state_reason.py)
+- agy-diff r1 F3 the prompt test checks only the heading => rejected: it guards that a new framework gets the block; its wording is for review
+- agy-diff r1 F4 cleanup after a failure is not mentioned in the new blocks => fixed (frameworks/karate/descriptor.yaml)
+- agy-diff r1 F5 the plan's Tests text has the trial's counts => rejected: it describes the trial; Evidence has the counts of the branch

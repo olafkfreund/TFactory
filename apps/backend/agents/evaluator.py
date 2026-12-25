@@ -3772,7 +3772,7 @@ def _passed_then_failed(stability: Any) -> bool:
     codes = [r.returncode for r in runs]
     if codes != sorted(codes) or set(codes) != {0, 1}:
         return False
-    failed = [f"{r.stdout_tail}{r.stderr_tail}" for r in runs if r.returncode]
+    failed = [f"{r.stdout_tail}\n{r.stderr_tail}" for r in runs if r.returncode]
     return all(
         _PYTEST_FAILED_RE.search(out)
         and not any(marker in out for marker in _CONNECTION_LOST_MARKERS)
@@ -3780,7 +3780,7 @@ def _passed_then_failed(stability: Any) -> bool:
     )
 
 
-_PYTEST_FAILED_RE = re.compile(r"\b\d+ (failed|errors?)\b")
+_PYTEST_FAILED_RE = re.compile(r"\b[1-9]\d* (failed|errors?)\b")
 # httpx and requests exception names; a bare "Timeout" would also hide real failures.
 _CONNECTION_LOST_MARKERS = (
     "ConnectError",

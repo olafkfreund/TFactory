@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from agents import evaluator, regeneration
+from agents.confidence import reason_lines
 from agents.evaluator import _enrich_evaluator_verdicts
 from agents.stability_runner import (
     StabilityRun,
@@ -38,6 +39,8 @@ def _reasons(
     doc = {"verdicts": [{"test_id": "t1", "verdict": "reject", "reasons": ["m"]}]}
     _enrich_evaluator_verdicts(tmp_path, doc, [bundle])
     assert doc["verdicts"][0]["verdict"] == "reject"
+    system = [x for x in reason_lines(doc["verdicts"][0]) if x[1] == "system"]
+    assert len(system) == len([r for r in doc["verdicts"][0]["reasons"] if r != "m"])
     return [r for r in doc["verdicts"][0]["reasons"] if r.startswith(PREFIX)]
 
 
