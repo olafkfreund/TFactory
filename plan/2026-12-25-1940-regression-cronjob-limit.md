@@ -109,6 +109,15 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/helm/test_regression_cronjob_limits.py tests/test_regression_orchestrator.py` with dev's chart → 6 failed, 6 passed (the cut-off test is a guard and passes there)
+- 1: `pytest tests/helm tests/test_regression*.py` → 228 passed, 2 skipped
+- 1: `helm lint charts/tfactory` → 0 failed
+- 1: `helm template rel charts/tfactory` before and after → only generated secrets differ
+- 2: c441c1be
+- O1: `pytest tests/helm/test_regression_cronjob_limits.py` → passed
+- O2: `pytest tests/helm/test_regression_cronjob_limits.py` → passed
+- O3: `pytest tests/test_regression_orchestrator.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
