@@ -15,7 +15,9 @@ pre-approval of 2026-12-23.
   Compose 2.24.0 or podman-compose 1.2.0.
 - `environment` wins over `env_file`. It pins what must match the port mapping,
   volume and image: `HOME`, `APP_HOST`, `APP_PORT=3102`, `APP_DEBUG=false`,
-  `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`.
+  `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`, `TFACTORY_WORKSPACE_ROOT` and
+  `PROJECT_WORKSPACE_ROOT` (both at their defaults under the volume, so a host
+  path left in `.env` cannot move workspaces off it).
 - `command`: a short `sh` script. If `/home/nonroot/.tfactory` is not writable,
   print the one `docker run ... chown` command and exit 1. Else `exec` the
   Dockerfile's `CMD`. The host path in the printed command is filled in by compose.
@@ -24,13 +26,12 @@ pre-approval of 2026-12-23.
   validator. `config.py` marks the field `NoDecode` and the validator parses both
   forms (AIFactory's shape). `pydantic-settings>=2.7.0`. Empty means no
   cross-origin, the closed choice.
+- `.env.example` puts no comment after an empty value: Docker Compose passes
+  `KEY=  # text` on as the value `# text`. The comments move to the line above.
 - `data/` is added to `.dockerignore` and `/data/` to `.gitignore`, because the
   folder holds the token and the database.
 - Docs say that `.env` now applies, and `ContainerAPP.md` loses its false
   statements (base image, user, venv, data folder, `down -v`).
-
-`TFACTORY_WORKSPACE_ROOT` is not pinned: setting it changes where
-`routes/coverage.py` looks, even when set to the default. The docs warn instead.
 
 ## Alternatives rejected
 
@@ -44,9 +45,12 @@ pre-approval of 2026-12-23.
 ## Risks
 
 - Lines in an old `.env` start to apply on upgrade: a new token, a refused start
-  (`APP_DISABLE_AUTH`, incomplete KMS), another database (`DATABASE_URL`) or
-  workspaces outside the volume (`TFACTORY_WORKSPACE_ROOT`). Named in the
-  changelog and `ContainerAPP.md`.
+  (`APP_DISABLE_AUTH`, incomplete KMS) or another database (`DATABASE_URL`).
+  Named in the changelog and `ContainerAPP.md`.
+- An old `.env` copied from `.env.example` may hold `KEY=  # text` lines. Docker
+  Compose now sets `KEY` to the text, so an empty `APP_JWT_SECRET` line would sign
+  tokens with public text. The changelog and `ContainerAPP.md` say to remove the
+  comments; no code check.
 - Secrets in `.env` are now in the container environment, where agent processes
   may see them, subject to the backend's existing environment stripping. This is
   what the file always claimed to do.
@@ -62,7 +66,9 @@ pre-approval of 2026-12-23.
 
 ## Verification
 
-- O1: `tests/test_compose_file.py`, including the CORS forms; `docker compose config` with and without `.env`; post-merge start.
+- O1: `tests/test_compose_file.py`, including the CORS forms and the
+  `.env.example` comment check; `docker compose config --quiet` with and without `.env` (without `--quiet` it prints
+  the secrets); post-merge start.
 - O2: `tests/test_compose_file.py` runs the script on an unwritable folder.
 - O3: the same file: one service, no `entrypoint`, uid 65532,
   no `chown` outside the printed text.
