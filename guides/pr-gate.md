@@ -8,7 +8,8 @@
 
 When the Triager reaches a terminal status, it evaluates
 `findings/verdicts.json` against a policy and publishes a GitHub **commit
-status** named **`TFactory / tests`** on the PR's head commit:
+status** named **`TFactory / tests`** on the commit it verified
+(`source_sha` in `context/source.json`):
 
 - ✅ **success** — the generated suite cleared the bar.
 - ❌ **failure** — it didn't; the status description says why (e.g.
@@ -48,6 +49,16 @@ the three per-accepted-test guardrails (no survived mutant, no mocked subject,
 stable only) — those should never trip if the Evaluator did its job, so they're
 a safety net against a contradictory verdict slipping through.
 
+Which copy of `.tfactory.yml` is read depends on how the task arrived:
+
+- `/api/specs/ingest`: `quality_gate` from origin's **default branch**, taken at
+  ingest into `context/quality_gate.json`. A change on the branch under test
+  has no effect until it is merged into the default branch (merging it into\n  another base branch is not enough).
+- AIFactory handover (`task_create_and_run`): the project root's working copy.
+
+Tasks ingested through `/api/specs/ingest` before this policy file existed stay
+gate-off; ingest them again.
+
 ### 2. Publishing — the `TFACTORY_PR_STATUS` env flag
 
 | `TFACTORY_PR_STATUS` | Behaviour |
@@ -55,8 +66,30 @@ a safety net against a contradictory verdict slipping through.
 | unset / `0` (default) | **Dry-run** — the gate is computed and recorded in `status.json.pr_status`, but no status is posted. |
 | `1` | **Publish** the commit status to GitHub. |
 
+With verify Jobs, `TFACTORY_PR_STATUS`, `TFACTORY_TRIAGER_GIT_WRITE` and
+`GITHUB_TOKEN` are forwarded to the Job.
+
 So you can roll it out safely: enable the policy first, watch the computed
 verdicts in `status.json`, then flip `TFACTORY_PR_STATUS=1` once you trust it.
+
+## With test write-back (`TFACTORY_TRIAGER_GIT_WRITE=1`)
+
+TFactory pushes the tests as a new commit on the branch tip, which becomes the PR
+head. The gate result stays on the verified commit. The new head was not
+verified (it can also hold commits pushed during the run), so it never gets
+`success`:
+
+| Gate on the verified commit | Status on the new head |
+|---|---|
+| success | `pending`: "Not verified. Tests passed on `<sha>`" |
+| failure | `failure`, naming the verified commit |
+
+So a **required** `TFactory / tests` check stays unmet on a head that TFactory
+wrote. To gate merges, leave `TFACTORY_TRIAGER_GIT_WRITE` unset, or let someone
+allowed to bypass the check merge after reviewing the added commits.
+
+A head with no status at all (a run stopped between the push and the status) is
+unverified too.
 
 ## What the gate reads
 
@@ -77,7 +110,9 @@ The commit status is published with `gh api` against
 **`repo:status`** scope (a fine-grained token with *Commit statuses: write* also
 works). No GitHub App required — the commit-status API is deliberately the
 lowest-friction path for self-hosted installs. `gh` runs from the project repo
-dir; `repo_slug` + `sha` come from `context/source.json`.
+dir. The status goes only to the GitHub repository that was checked out (the
+`origin` in `context/source.json`), on `source_sha`. A `repo` that names another
+repository posts nothing. Nothing is posted for a GitLab project.
 
 `POST /api/specs/{project}/{spec}/pr` records the PR number after the task was
 ingested. `repo_slug` is `owner/name` for GitHub or `gitlab:group/project` for
@@ -109,8 +144,14 @@ live:
 ```
 
 `skipped: true` with a `reason` means the gate didn't run — typically
-`quality_gate not enabled`, `no sha/repo in source.json`, or
-`gate not evaluated` (missing/invalid verdicts).
+`quality_gate not enabled`, `no sha/repo in source.json`, `provider 'gitlab' is
+not GitHub`, `repo ... is not
+the checked-out repository`, `the checkout was not at source_sha` (a rerun after
+a write-back: ingest again), or `gate not evaluated` (missing/invalid
+verdicts).
+
+When the tests were written back, `pr_status.written_head` holds the second
+status (`sha`, `ok`, `argv`, `error`).
 
 ## Recommended rollout
 
