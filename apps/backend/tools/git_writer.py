@@ -312,6 +312,48 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
 # ─── Public entrypoint ──────────────────────────────────────────────────
 
 
+def _commit_argv(request: GitWriteRequest) -> list[str]:
+    """The ``git commit`` argv for this request."""
+    argv = [
+        "git",
+        "-C",
+        str(request.repo_dir),
+        "commit",
+        "-m",
+        request.commit_msg or "tfactory: add generated tests",
+    ]
+    # Optional GPG-signed commits (#242). Opt-in: the signing key must be
+    # configured in the repo/global git config (user.signingkey + gpg.program).
+    if _sign_enabled():
+        argv.append("-S")
+    if request.author_name and request.author_email:
+        argv += [
+            "--author",
+            f"{request.author_name} <{request.author_email}>",
+        ]
+    return argv
+
+
+def _write_files(
+    repo_dir: Path, validated: list[tuple[Path, str]], written: list[str]
+) -> str:
+    """Write each file below ``repo_dir``, naming it in ``written``.
+
+    Returns the refusal for the first unsafe path, or "" when all were written.
+    """
+    for rel, contents in validated:
+        abs_path = repo_dir / rel
+        # A symlink on the branch can lead the write out, or into .git.
+        # Not resolve(): from 3.13 it returns a symlink loop unchanged.
+        below_repo = (abs_path, *abs_path.parents)[: len(rel.parts)]
+        if any(part.is_symlink() for part in below_repo):
+            return f"path is a symlink or inside .git: {str(rel)!r}"
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_text(contents, encoding="utf-8")
+        written.append(str(rel))
+    return ""
+
+
 def write_tests_to_branch(
     request: GitWriteRequest,
     *,
@@ -377,21 +419,11 @@ def write_tests_to_branch(
     committed_paths: list[str] = []
     unchanged = False
     if not dry_run:
-        for rel, contents in validated:
-            abs_path = request.repo_dir / rel
-            # A symlink on the branch can lead the write out, or into .git.
-            # Not resolve(): from 3.13 it returns a symlink loop unchanged.
-            below_repo = (abs_path, *abs_path.parents)[: len(rel.parts)]
-            if any(part.is_symlink() for part in below_repo):
-                return GitWriteResult(
-                    ok=False,
-                    dry_run=False,
-                    argv_log=tuple(argv_log),
-                    error=f"path is a symlink or inside .git: {str(rel)!r}",
-                )
-            abs_path.parent.mkdir(parents=True, exist_ok=True)
-            abs_path.write_text(contents, encoding="utf-8")
-            committed_paths.append(str(rel))
+        error = _write_files(request.repo_dir, validated, committed_paths)
+        if error:
+            return GitWriteResult(
+                ok=False, dry_run=False, argv_log=tuple(argv_log), error=error
+            )
     else:
         committed_paths = [str(rel) for rel, _ in validated]
 
@@ -425,23 +457,7 @@ def write_tests_to_branch(
             )
 
     # 6. git commit.
-    commit_argv = [
-        "git",
-        "-C",
-        str(request.repo_dir),
-        "commit",
-        "-m",
-        request.commit_msg or "tfactory: add generated tests",
-    ]
-    # Optional GPG-signed commits (#242). Opt-in: the signing key must be
-    # configured in the repo/global git config (user.signingkey + gpg.program).
-    if _sign_enabled():
-        commit_argv.append("-S")
-    if request.author_name and request.author_email:
-        commit_argv += [
-            "--author",
-            f"{request.author_name} <{request.author_email}>",
-        ]
+    commit_argv = _commit_argv(request)
     argv_log.append(tuple(commit_argv))
     if not dry_run:
         res = _run(

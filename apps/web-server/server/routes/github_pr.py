@@ -329,6 +329,37 @@ async def approve_pr(
     return result
 
 
+async def _merge_pr_via_provider(
+    project_id: str, pr_number: int, merge_method: str
+) -> JSONResponse | dict[str, bool]:
+    """Merge through the project's git provider (the non-gh path)."""
+    try:
+        provider = github._get_project_provider(project_id)
+        if merge_method == "rebase" and provider.provider_type.value == "gitlab":
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": "GitLab cannot rebase-merge a merge request here; "
+                    "use merge or squash. Nothing was merged.",
+                },
+            )
+        success = await provider.merge_pr(pr_number, merge_method=merge_method)
+        if success:
+            return {"success": True}
+        else:
+            return JSONResponse(
+                status_code=500,
+                content={"success": False, "error": "Failed to merge PR"},
+            )
+    except Exception:
+        logger.exception("Failed to merge PR #%s", sanitize_log(pr_number))
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": "Failed to merge PR"},
+        )
+
+
 @router.post(
     "/prs/{prNumber}/merge",
     dependencies=[Depends(ProjectAccessChecker("admin"))],
@@ -358,31 +389,7 @@ async def merge_pr(
         )
 
     if github._use_provider_api(projectId):
-        try:
-            provider = github._get_project_provider(projectId)
-            if merge_method == "rebase" and provider.provider_type.value == "gitlab":
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "success": False,
-                        "error": "GitLab cannot rebase-merge a merge request here; "
-                        "use merge or squash. Nothing was merged.",
-                    },
-                )
-            success = await provider.merge_pr(prNumber, merge_method=merge_method)
-            if success:
-                return {"success": True}
-            else:
-                return JSONResponse(
-                    status_code=500,
-                    content={"success": False, "error": "Failed to merge PR"},
-                )
-        except Exception:
-            logger.exception("Failed to merge PR #%s", sanitize_log(prNumber))
-            return JSONResponse(
-                status_code=500,
-                content={"success": False, "error": "Failed to merge PR"},
-            )
+        return await _merge_pr_via_provider(projectId, prNumber, merge_method)
 
     from ..services.pr_data_service import get_pr_data_service
 
