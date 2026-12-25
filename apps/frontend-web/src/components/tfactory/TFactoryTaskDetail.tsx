@@ -20,7 +20,13 @@ import { AlertTriangle, Loader2 } from 'lucide-react';
 import { formatRelativeTime } from '../../lib/utils';
 import { MarkdownBody } from '../ui/MarkdownBody';
 import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+  AlertDialogTrigger,
+} from '../ui/alert-dialog';
+import {
   TFactoryApiError,
+  deleteSpec,
   dismissRun,
   evidenceArtifactUrl,
   getAcFidelityMarkdown,
@@ -62,6 +68,8 @@ interface Props {
    * Set to 0 to disable. Default 5000.
    */
   pollMs?: number;
+  /** Called after the spec was deleted; without it no Delete button is shown. */
+  onDeleted?: () => void;
 }
 
 // ── Status severity → theme token ───────────────────────────────────
@@ -746,9 +754,45 @@ function useRunDoc<T>(
   return doc;
 }
 
+// ── Delete ───────────────────────────────────────────────────────────
+
+function DeleteSpecButton({ projectId, specId, fetchFn, onDeleted }: {
+  projectId: string; specId: string; fetchFn?: typeof fetch; onDeleted: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const onDelete = async () => {
+    setBusy(true); setError(null);
+    try { await deleteSpec(projectId, specId, { fetchFn }); onDeleted(); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); }
+  };
+  return (
+    <>
+      <AlertDialog>
+        <AlertDialogTrigger data-testid="delete-spec-btn" disabled={busy} className="text-xs text-destructive hover:underline disabled:opacity-50">
+          Delete
+        </AlertDialogTrigger>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {specId}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Its workspace, tests, verdicts and evidence are removed. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction data-testid="delete-spec-confirm" onClick={onDelete}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {error && <span role="alert" className="text-xs text-destructive">{error}</span>}
+    </>
+  );
+}
+
 // ── Main component ───────────────────────────────────────────────────
 
-export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, pollMs = 5000 }: Props) {
+export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, pollMs = 5000, onDeleted }: Props) {
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(true);
@@ -880,6 +924,7 @@ export function TFactoryTaskDetail({ specId, projectId, fetchFn, wsFactory, poll
         <h2 className="text-lg font-semibold text-foreground">{detail.spec_id}</h2>
         <span className="text-xs text-muted-foreground">project {detail.project_id}</span>
         <span className="ml-auto"><StatusPill value={status} outcome={detail.outcome} /></span>
+        {onDeleted && <DeleteSpecButton projectId={detail.project_id} specId={specId} fetchFn={fetchFn} onDeleted={onDeleted} />}
       </header>
 
       <div role="tablist" className="flex flex-wrap border-b border-border">
