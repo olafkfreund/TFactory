@@ -151,6 +151,16 @@ empty files with no later use.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_workspace_cleanup.py` with dev's code → 42 failed, 12 passed
+- 1: `pytest` over the 71 test files that delete, hand back, verify or lock a task → 2140 passed
+- 1: `gates (ruff ratchet, constructs)` → no changed file regressed
+- 2 red: `npx vitest run TFactoryPortal.delete.test.tsx` with dev's page → 2 failed
+- 2: `npm test` → 590 passed; typecheck, lint (0 errors) and build pass
+- 3: 82abcb52
+- O1: `pytest tests/test_workspace_cleanup.py` → passed
+- O2: `npx vitest run TFactoryPortal.delete.test.tsx` and `pytest tests/test_workspace_cleanup.py` → passed
+- O3: `pytest tests/test_workspace_cleanup.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings
