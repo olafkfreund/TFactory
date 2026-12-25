@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1574
 tiers:
   1: "standard - new argument checks on both creation tools, with regression tests"
