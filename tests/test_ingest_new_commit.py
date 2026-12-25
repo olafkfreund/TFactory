@@ -408,6 +408,22 @@ async def test_the_live_work_check_runs_under_the_task_lock(env, monkeypatch):
     assert seen == [True]
 
 
+async def test_a_failed_first_ingest_is_announced_after_the_lock(env, monkeypatch):
+    origin, first, _ = env
+    free = []
+
+    def announce(spec_dir):
+        with task_lock.task_lock(spec_dir):
+            free.append(_json(spec_dir / "status.json")["status"])
+
+    monkeypatch.setattr("agents.workspace_status.notify_terminal", announce)
+    origin.rename(origin.with_name("away"))
+
+    await _ingest(first)
+
+    assert free == ["failed"]
+
+
 async def test_a_rewritten_source_file_does_not_forget_the_named_commit(env):
     origin, first, spec_dir = env
     _commit(origin, "two")

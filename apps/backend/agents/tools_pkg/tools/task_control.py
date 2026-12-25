@@ -1193,12 +1193,15 @@ def restore_interrupted(spec_dir: Path) -> None:
 def _announces_failure(
     create: Callable[..., dict[str, Any]],
 ) -> Callable[..., dict[str, Any]]:
-    """Announce a failed ingest once the task lock is released (#1846)."""
+    """Announce a failed ingest once the task lock is released (#1846).
+
+    A caller that holds the lock itself (``locked``) announces it (#1952).
+    """
 
     @functools.wraps(create)
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = create(*args, **kwargs)
-        if result["status"] == "failed":
+        if result["status"] == "failed" and not kwargs.get("locked"):
             from agents.workspace_status import notify_terminal  # noqa: PLC0415
 
             notify_terminal(Path(result["spec_dir"]))

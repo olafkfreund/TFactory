@@ -686,6 +686,10 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 live_work=live_work,
                 locked=spec_dir is not None,
             )
+        if spec_dir and result["status"] == "failed":
+            from agents.workspace_status import notify_terminal  # noqa: PLC0415
+
+            notify_terminal(spec_dir)  # the lock is released
     except HandoverNotTestedError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except task_lock.TaskBusyError as exc:

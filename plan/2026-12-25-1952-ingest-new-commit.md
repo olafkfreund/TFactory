@@ -188,23 +188,24 @@ is an extra key that old code ignores.
 
 ## Deviations
 
-None yet.
+- The route sends the notice of a failed ingest itself, after its lock is released (diff
+  review).
 
 ## Evidence
 
-- 1 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
-- 1: `pytest tests/test_ingest_new_commit.py` → 32 passed
-- 2 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
+- 1 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
+- 1: `pytest tests/test_ingest_new_commit.py` → 33 passed
+- 2 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
 - 2: `pytest` over the ingest, identity, lock, route and hand-back tests → 2293 passed
-- 3 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 27 failed, 5 passed
+- 3 red: `pytest tests/test_ingest_new_commit.py` with dev's code → 28 failed, 5 passed
 - 3: `pytest apps/web-server/tests` for the ingest, delete and source commit routes → 21 passed
 - 3: `python scripts/ratchet_lint.py --base origin/dev` → passed
 - 4: 523ef206
-- O1: `pytest tests/test_ingest_new_commit.py` → 32 passed
-- O2: `pytest tests/test_ingest_new_commit.py` → 32 passed
-- O3: `pytest tests/test_ingest_new_commit.py` → 32 passed
-- O4: `pytest tests/test_ingest_new_commit.py` → 32 passed
-- O5: `pytest tests/test_ingest_new_commit.py` → 32 passed
+- O1: `pytest tests/test_ingest_new_commit.py` → 33 passed
+- O2: `pytest tests/test_ingest_new_commit.py` → 33 passed
+- O3: `pytest tests/test_ingest_new_commit.py` → 33 passed
+- O4: `pytest tests/test_ingest_new_commit.py` → 33 passed
+- O5: `pytest tests/test_ingest_new_commit.py` → 33 passed
 
 ## Review triage
 
@@ -232,3 +233,6 @@ Review findings, all checked in the code and fixed:
 - agy-plan r1 F3 reports of a run with no verdicts are lost => rejected: they are not deleted. `_keep_previous_run` sets them aside as findings/<name>.superseded in the new workspace, and an empty result does not replace an older kept verdict (#1852). The documents overstated this and now say so, including that no endpoint serves those files (guides/spec-sources.md, spec, plan). test_the_reports_of_a_run_with_no_verdict_are_set_aside.
 - agy-plan r1 F4 a run ended as `stuck` is never tested again => fixed (apps/backend/agents/tools_pkg/tools/task_control.py): `stuck` is written to status.json by the hand-back route's `_mark_stuck` and is now replaceable. The correction-loop counters are carried over. test_a_run_the_evaluator_ended_is_replaced[stuck].
 - agy-plan r1 F5 requested_sha can be rewritten; a stopped attempt's rerun_count resets; wrong import path in the plan => fixed (apps/backend/agents/source_identity.py, task_control.py, plan): `requested_sha` is now an identity key, a stopped attempt keeps its count, and the plan names `agents.handback.rerun`. test_a_rewritten_source_file_does_not_forget_the_named_commit, test_a_stopped_attempt_keeps_its_rerun_count.
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the notice of a failed ingest is sent while the route holds the lock => fixed (tests/test_ingest_new_commit.py::test_a_failed_first_ingest_is_announced_after_the_lock)
+- agy-diff r1 F2 the test fixture does not set HOME => rejected: the runner sets a temporary HOME for the whole suite, here and in CI there is no user configuration to read
