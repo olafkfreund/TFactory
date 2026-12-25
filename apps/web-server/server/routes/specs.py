@@ -487,7 +487,7 @@ async def _live_work(
 
     # An interrupted replacement holds the old worker_ref aside: put it back first.
     _recover(spec_dir, project_root, git_env)
-    if not spec_dir.exists():
+    if not await asyncio.to_thread(spec_dir.exists):
         return None
     try:
         await _refuse_delete_of_live_task(
