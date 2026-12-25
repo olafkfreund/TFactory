@@ -52,8 +52,15 @@ The claim holds, and the effect is worse than "no verdict".
 The routing is in `apps/backend/agents/evaluator.py`.
 Decided by the manager on the owner's pre-approval of 2026-12-23.
 
-- `_build_all_bundles` takes `language == "java"` subtasks out of the api list.
-  The rerun path calls the same function, so it is covered too.
+- `_build_all_bundles` takes Java subtasks out of the api list: `language` is
+  `java` in any case, or is empty and `framework` is `junit` or `karate`. The
+  rerun path calls the same function, so it is covered too.
+- Karate is identified by `framework == "karate"` (any case). Any other Java api
+  suite takes the JUnit path; if Maven or Gradle reports no case for it, it is
+  not run.
+- `_stability_for_subtask` never batches a `junit` subtask into the pytest Nix
+  Job. Without this, a JUnit subtask with no language is still run by pytest in
+  Nix verify mode.
 - JUnit api suites use the unit Java code (stage, per-module 3x run, per-class
   grade), in a second pass after the unit one. On a first run in a clean
   checkout, a suite that does not compile then cannot break the unit results.
@@ -61,10 +68,12 @@ Decided by the manager on the owner's pre-approval of 2026-12-23.
   checkout compiles them in the unit pass too.
 - Not run, with the reason: Karate (TFactory does not run Karate features yet:
   it generates no runner class and cannot grade one per file); a missing test
-  file; no sandbox (`TFACTORY_NIX_RUNNER_IMAGE` unset); no test case in any
-  report (compile, sandbox or Job failure, or a flake that cannot be built); no
-  results for the class. The "no test case at all" and "stability check raised"
-  rules apply to the api pass only (`require_report`); the unit lane is unchanged.
+  file; no sandbox (`TFACTORY_NIX_RUNNER_IMAGE` unset); any of the 3 runs with
+  no test case in its report (compile, sandbox or Job failure, or a flake that
+  cannot be built); no results for the class. A run without a report is never
+  counted as a test failure or a flake. The "run without a test case" and
+  "stability check raised" rules apply to the api pass only (`require_report`);
+  the unit lane is unchanged.
 - A not-run suite gets no flaky-history entry. The judge's verdict for it is
   replaced by `flag`, so it is not handed back as a product fault.
 - Hand-back: when there is no blocking reject but a test that failed before is
@@ -84,6 +93,9 @@ Alternatives rejected:
 
 Risks:
 
+- One lost Job out of 3 makes an api suite `not run`, even when the other two
+  runs failed. It is flagged, not rejected. A JVM that crashes in one run reads
+  the same way. A hand-back still does not pass a test that failed before.
 - The signature holds ids only. A test that first failed after round 1, is then
   renamed and does not run, is not matched, and the hand-back can pass it.
   Read from the code, not run.
@@ -116,9 +128,9 @@ from the code, not run. It needs its own issue.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 JUnit api suites run | `test_junit_api_suite_runs_with_maven` | pre-merge |
-| O2 not run is said, never passed | `test_unrunnable_suite_is_flagged_with_the_reason`, `test_build_with_no_test_results_did_not_run`, `test_missing_first_file_does_not_hide_a_skipped_second_suite` | pre-merge |
-| O2 hand-back does not pass it | `test_failed_test_that_did_not_run_is_not_passed` | pre-merge |
+| O1 JUnit api suites run | `test_junit_api_suite_runs_with_the_build_tool` (Maven, Gradle, no language; all in Nix verify mode) | pre-merge |
+| O2 not run is said, never passed | `test_unrunnable_suite_is_flagged_with_the_reason`, `test_build_with_no_test_results_did_not_run`, `test_one_run_without_a_report_did_not_run`, `test_missing_first_file_does_not_hide_a_skipped_second_suite` | pre-merge |
+| O2 hand-back does not pass it | `test_failed_test_that_did_not_run_is_not_passed`; guard: `test_not_run_that_blocks_nothing_still_passes` | pre-merge |
 | Unit pass first, staged files recorded | `test_api_suite_is_staged_after_the_unit_run` | pre-merge |
 | A real Java api suite runs in a Nix Job; record the verify Job's duration | one Java api task on a deployment with `TFACTORY_NIX_RUNNER_IMAGE` set, after the owner agrees | post-merge |
 | O3 skipped is not passed | `test_skipped_suite_did_not_run`, `test_one_skipped_case_does_not_hide_a_passing_one` | pre-merge |
@@ -128,10 +140,12 @@ from the code, not run. It needs its own issue.
 1. `apps/backend/agents/evaluator.py`, with `tests/test_evaluator_java_api.py`:
    - import `replace` from `dataclasses` and `NOT_RUN` from
      `agents.handback.loop`, adding the constant there;
-   - `_class_outcome`: `continue` past a test case that contains `<skipped`;
+   - `_stability_for_subtask` (shared by all lanes): `batchable` is false for
+     `framework == "junit"` even when `language` is empty;
+   - `_class_outcome`: `continue` past a test case where `<skipped\b` matches;
    - `_jvm_bundles`: `require_report=False`; when set, a `None` shared result,
-     or one with no report holding a test case, becomes `ERROR` "the build
-     produced no test results" plus the output tail;
+     or one where any run has no report holding a test case, becomes `ERROR`
+     "the build produced no test results" plus that run's output tail;
    - move the `if java:` block of `_build_all_bundles` into
      `_java_bundles(spec_dir, project_dir, subtasks, staged_tests, require_report)`;
    - add `_java_api_bundles(...)`: Karate, a missing test file, or
@@ -140,10 +154,11 @@ from the code, not run. It needs its own issue.
      through `_java_bundles` with `require_report=True`, and an `error` result
      gets the `NOT_RUN` prefix; every bundle gets
      `coverage_na_reason="api lane — no line coverage"`;
-   - `_build_all_bundles`: split `api` by language; call `_java_api_bundles`
-     after the unit Java pass;
+   - add `_is_java_api(subtask)` (the rule in Design) and split `api` with it
+     in `_build_all_bundles`; call `_java_api_bundles` after the unit Java pass;
    - `_stamp_measured_signals`: a stability error that starts with `NOT_RUN`
-     sets `verdict = "flag"` and adds it with `add_system_reason`.
+     sets `verdict = "flag"` over any judge verdict, `accept` or `reject`, and
+     adds it with `add_system_reason`.
 
    Verify: `pytest tests/test_evaluator_java_api.py tests/test_evaluator_java_lane.py tests/test_evaluator.py -q`.
    Deps: none. #1910 and #1911 merge first; rebase before starting.
@@ -152,11 +167,14 @@ from the code, not run. It needs its own issue.
    Skills: none.
 2. `apps/backend/agents/handback/loop.py`: add
    `unrun_failures(verdicts, ledger, previous)` (system reasons only, so model
-   text cannot block; round 1 matched with `blocker_category`).
+   text cannot block; round 1 counts only when
+   `blocker_category(entry, ledger) == "a"`, so an acceptance criterion or the
+   security lane alone blocks nothing).
    `apps/web-server/server/routes/handback.py`: before answering `passed`,
    raise `no_verdict` when it returns any id. Test in
    `tests/test_handback_webhook.py`, with the same id and with a renamed id in
-   the same file.
+   the same file, and that a never-failed suite or a model-written `not run:`
+   still passes.
    Verify: `pytest tests/test_handback_webhook.py -q`.
    Deps: 1. Traps: none. Skills: none.
 3. `CHANGELOG.md` (Unreleased, Fixed): add the #1929 entry, with the extra Job
@@ -175,8 +193,8 @@ from the code, not run. It needs its own issue.
 `_build_all_bundles`, `_stamp_measured_signals`, `_class_outcome`,
 `_jvm_bundles`, `run_evaluator` or `handback`. `ruff check` and
 `ruff format --check` on the touched Python files (`handback.py` already has one
-import-order finding on `dev`; leave it). In the trial: fixed code 1515 passed
-in 49 related files; old code 10 failed, 54 passed in the two changed test files.
+import-order finding on `dev`; leave it). In the trial: fixed code 1625 passed in 51 related
+files; old code 13 failed, 56 passed in the two changed test files.
 
 ## Rollback
 
@@ -187,3 +205,9 @@ Revert the commit.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] a run with no report in a partial 3x pass is graded as pass, flake or fail => fixed (apps/backend/agents/evaluator.py, `_jvm_bundles` now uses `not all(reports)`; tests/test_evaluator_java_api.py::test_one_run_without_a_report_did_not_run). The pass case is not reachable with the real Maven or Gradle lanes, because a zero exit without a report is turned into exit 1; the flake case was real.
+- agy-plan r1 F2 hand-back must count only blocker category a => fixed (plan/2026-12-25-1929-java-api-suites-run.md step 2; tests/test_handback_webhook.py::test_not_run_that_blocks_nothing_still_passes). apps/backend/agents/handback/loop.py already compared with "a"; only the plan was ambiguous.
+- agy-plan r1 F3 language matching is exact and Karate identification is not stated => fixed (apps/backend/agents/evaluator.py `_is_java_api`: any case, framework junit/karate when language is empty; `_stability_for_subtask` no longer batches a junit subtask with no language into the pytest Nix Job; plan Design and step 1; tests/test_evaluator_java_api.py::test_junit_api_suite_runs_with_the_build_tool[mvn-None] in Nix verify mode). Karate is `framework == "karate"`. No `.feature` suffix rule: a Java suite that reaches the JUnit path with no report case is reported as not run.
+- agy-plan r1 F4 Gradle api run and judge reject are not named in the plan; skipped regex => fixed (tests/test_evaluator_java_api.py::test_junit_api_suite_runs_with_the_build_tool has a gradle case; plan steps and Done-when). The reject case was already tested, and the code already used the `<skipped\b` regex.
