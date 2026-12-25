@@ -52,12 +52,13 @@ import subprocess
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
+from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
 from agents.verdict_vote import majority_vote
@@ -1520,7 +1521,10 @@ def _stability_for_subtask(
     # else. A Go or Kotlin subtask must use its own runner_fn (gotest / gradle
     # lane); batching it would grade a non-Python test file with pytest
     # (Factory#1712 review).
-    batchable = framework == "jest" or language in ("", "python")
+    # A junit subtask with no language is Java too (#1929, _is_java_api).
+    batchable = framework == "jest" or (
+        language in ("", "python") and framework != "junit"
+    )
     try:
         if batchable and _nix_verify_mode(
             spec_dir, project_dir, str(subtask.get("lane") or "unit")
@@ -2818,7 +2822,8 @@ def _class_outcome(report: str, stem: str) -> bool | None:
         re.DOTALL,
     ):
         attr = re.search(r"\bclassname\s*=\s*(['\"])(.*?)\1", match[1])
-        if not attr:
+        # #1929: a skipped test case did not run, so it can never count as a pass.
+        if not attr or re.search(r"<skipped\b", match[2] or ""):
             continue
         classname = attr[2]
         if not (
@@ -2868,17 +2873,23 @@ def _per_class_stability(
     )
 
 
-def _jvm_bundles(
-    spec_dir: Path,
-    project_dir: Path,
+def _by_root(
     subtasks: Iterable[dict[str, Any]],
-    runner_fn: Callable[[Path, Path, int], DockerRunResult],
     root_of: Callable[[dict[str, Any]], Path],
-) -> list[EvaluatorSignals]:
+) -> dict[Path, list[dict[str, Any]]]:
     groups: dict[Path, list[dict[str, Any]]] = {}
     for subtask in subtasks:
         groups.setdefault(root_of(subtask), []).append(subtask)
+    return groups
 
+
+def _jvm_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    groups: dict[Path, list[dict[str, Any]]],
+    runner_fn: Callable[[Path, Path, int], DockerRunResult],
+    require_report: bool = False,
+) -> list[EvaluatorSignals]:
     bundles = []
     for group in groups.values():
         reports: list[str | None] = []
@@ -2903,6 +2914,36 @@ def _jvm_bundles(
         shared = _stability_for_subtask(
             spec_dir, project_dir, group[0], recording_runner
         )
+        if require_report and (
+            shared is None
+            or (
+                shared.verdict != StabilityVerdict.ERROR
+                and not (reports and all(reports))
+            )
+        ):
+            # #1929: a run that reported no test case did not run the suite, so
+            # its exit code is neither a test failure nor a flake.
+            last = (
+                next(
+                    (
+                        r
+                        for r, t in zip(shared.runs, reports, strict=False)
+                        if t is None
+                    ),
+                    None,
+                )
+                if shared
+                else None
+            )
+            tail = (last.stderr_tail or last.stdout_tail) if last else ""
+            shared = StabilityResult(
+                verdict=StabilityVerdict.ERROR,
+                runs=(),
+                seed=DEFAULT_SEED,
+                rerun_count=0,
+                error_message="the build produced no test results (compile, "
+                f"sandbox or Job failure) {tail[-500:]}".rstrip(),
+            )
         for subtask in group:
             stability = _per_class_stability(shared, reports, subtask)
             bundles.append(
@@ -3273,6 +3314,103 @@ def _build_source_suite_bundle(
     )
 
 
+def _java_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path] | None,
+    require_report: bool = False,
+) -> list[EvaluatorSignals]:
+    # Same as Kotlin: one pass per Maven module / Gradle build (#1356).
+    from agents import nix_env  # noqa: PLC0415 - loaded only for Java suites
+
+    for st in subtasks:
+        _stage_go_test(spec_dir, project_dir, st, staged_tests)
+    java_runner = _resolve_java_runner_fn(spec_dir, project_dir)
+    resolver = (
+        nix_env._maven_module_dir
+        if _java_build_tool(project_dir) == "maven"
+        else nix_env._gradle_module_dir
+    )
+    return _jvm_bundles(
+        spec_dir,
+        project_dir,
+        _by_root(
+            subtasks,
+            lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
+        ),
+        java_runner,
+        require_report,
+    )
+
+
+def _java_api_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path] | None,
+) -> list[EvaluatorSignals]:
+    """api-lane JUnit suites run like unit ones; what cannot run says why (#1929)."""
+    from agents import nix_env  # noqa: PLC0415 - loaded only for Java suites
+
+    sandbox = nix_env.nix_runner_from_env()
+    runnable: list[dict[str, Any]] = []
+    bundles: list[EvaluatorSignals] = []
+    for st in subtasks:
+        if str(st.get("framework") or "").strip().lower() == "karate":
+            reason = (
+                "TFactory does not run Karate features yet (it generates no runner "
+                "class and cannot grade one per file)"
+            )
+        elif not (spec_dir / st["files_to_create"][0]).exists():
+            reason = "the generated test file is missing"
+        elif sandbox is None:
+            reason = "no Java sandbox (TFACTORY_NIX_RUNNER_IMAGE unset)"
+        else:
+            runnable.append(st)
+            continue
+        bundles.append(
+            EvaluatorSignals(
+                test_id=st["id"],
+                test_file=spec_dir / st["files_to_create"][0],
+                target=st.get("target") or "?",
+                rationale=st.get("rationale") or "?",
+                coverage_delta=None,
+                stability=StabilityResult(
+                    verdict=StabilityVerdict.ERROR,
+                    runs=(),
+                    seed=DEFAULT_SEED,
+                    rerun_count=0,
+                    error_message=NOT_RUN + reason,
+                ),
+                mutation=None,
+                lint_promotion=_lint_promotion_for_subtask(spec_dir, st),
+                # no history: a suite that never ran is not a failure of the test
+                flaky_history=None,
+            )
+        )
+    if runnable:
+        for bundle in _java_bundles(
+            spec_dir, project_dir, runnable, staged_tests, require_report=True
+        ):
+            st_result = bundle.stability
+            if st_result is not None and st_result.verdict == StabilityVerdict.ERROR:
+                bundle.stability = replace(
+                    st_result, error_message=f"{NOT_RUN}{st_result.error_message}"
+                )
+            bundles.append(bundle)
+    return [
+        replace(b, coverage_na_reason="api lane — no line coverage") for b in bundles
+    ]
+
+
+def _is_java_api(subtask: dict[str, Any]) -> bool:
+    """A Java api subtask; the framework decides when the plan names no language."""
+    language = str(subtask.get("language") or "").strip().lower()
+    framework = str(subtask.get("framework") or "").strip().lower()
+    return language == "java" or (not language and framework in ("junit", "karate"))
+
+
 def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     spec_dir,
     project_dir,
@@ -3295,6 +3433,9 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     Go runs the whole module in the per-task Nix dev shell (gotestsum ./...).
     """
     bundles = []
+    # #1929: a Java suite is not a pytest file, whatever its lane.
+    java_api = [st for st in api if _is_java_api(st)]
+    api = [st for st in api if not _is_java_api(st)]
     generated_unit = [st for st in unit if "source_suite" not in st]
     if generated_unit:
         unit_runner = _resolve_runner_fn(spec_dir, project_dir)
@@ -3381,31 +3522,20 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         bundles += _jvm_bundles(
             spec_dir,
             project_dir,
-            kotlin,
-            kotlin_runner,
-            lambda st: nix_env._gradle_module_dir(
-                project_dir, Path(st["files_to_create"][0])
+            _by_root(
+                kotlin,
+                lambda st: nix_env._gradle_module_dir(
+                    project_dir, Path(st["files_to_create"][0])
+                ),
             ),
+            kotlin_runner,
         )
     if java:
-        # Same as Kotlin: one pass per Maven module / Gradle build (#1356).
-        from agents import nix_env  # noqa: PLC0415
-
-        for st in java:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        java_runner = _resolve_java_runner_fn(spec_dir, project_dir)
-        resolver = (
-            nix_env._maven_module_dir
-            if _java_build_tool(project_dir) == "maven"
-            else nix_env._gradle_module_dir
-        )
-        bundles += _jvm_bundles(
-            spec_dir,
-            project_dir,
-            java,
-            java_runner,
-            lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
-        )
+        bundles += _java_bundles(spec_dir, project_dir, java, staged_tests)
+    if java_api:
+        # After the unit pass: on a first run in a clean checkout, an api suite
+        # that does not compile cannot break the unit results.
+        bundles += _java_api_bundles(spec_dir, project_dir, java_api, staged_tests)
     if shell:
         # bats and shellcheck cover a whole project: stage every generated
         # .bats first, then one shared 3x pass per project root (#1581).
@@ -3750,6 +3880,11 @@ def _stamp_measured_signals(
                 f"no stable run recorded (stability={signals['stability']}): "
                 "accept lowered to flag",
             )
+        error = str(getattr(bundle.stability, "error_message", None) or "")
+        if error.startswith(NOT_RUN):
+            # #1929: neither a pass nor a product fault; say why it did not run.
+            v["verdict"] = "flag"
+            add_system_reason(v, error)
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
             add_system_reason(
                 v,

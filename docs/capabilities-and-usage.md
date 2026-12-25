@@ -47,7 +47,8 @@ are evidence, not blind commits.
 | jest, vitest | TypeScript | unit | Implemented |
 | playwright | TypeScript | browser (screenshots, video, trace) | Implemented |
 | cypress | TypeScript | browser | Implemented |
-| junit (Maven, or `gradle test`) | Java | unit in-cluster, api; mutation with PIT | Implemented for unit; other lanes partial |
+| junit (Maven, or `gradle test`) | Java | unit and api, in a per-task Nix Job; mutation not measured in the Job | Implemented, not yet proven on a cluster; for an api suite no service is booted and no target URL is passed, so a suite that needs one fails |
+| karate | Java | api | Generated, not run: the verdict is `flag` with a `not run:` reason |
 | Gradle | Kotlin | unit, in a per-task Nix Job | Implemented |
 | bats (+ shellcheck) | shell | unit, in a per-task Nix Job (mutation not measured) | Implemented |
 | cloud-discover, cloud-prowler | cloud | integration | Implemented (CSPM, read-only) |

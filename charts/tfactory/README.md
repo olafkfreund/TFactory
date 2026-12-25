@@ -212,7 +212,23 @@ then the last block's copy back and restart again.
   is not yet group 65532 and group-writable is changed recursively once on first
   mount: afterwards run `chmod 600` on `mcp-credentials.json`,
   `credentials.json`, `.jwt_secret` and `.token`.
-- The regression CronJob keeps its own `emptyDir`.
+- The regression CronJob keeps its own `emptyDir` for the app data folder. Its
+  runs and baseline are written to the workspaces volume, under
+  `<mountPath>/<project>/regression/`, and are kept.
+- Unless `workspaces.accessMode` is `ReadWriteMany`, the CronJob pod is required
+  to run on the portal pod's node, because that is where the volume is attached.
+  It stays `Pending` while no portal pod is scheduled or that node has no room
+  for `regressionSchedule.resources`, and no later run starts until that Job
+  finishes or is deleted. `ReadWriteOncePod` cannot be shared, so the render
+  fails.
+- Taints on that node must be covered by the `tolerations` value: tolerations a
+  RuntimeClass adds to the portal pod do not reach the CronJob pod.
+- A portal upgrade during a run may wait for the volume until the run ends.
+  Delete the regression Job to release it.
+- After upgrading from a chart without this node rule, look in `kubectl get jobs`
+  for an unfinished `<fullname>-regression-*` Job (for release `tfactory`,
+  `tfactory-regression-*`) whose pod cannot attach the volume, and delete it: it
+  keeps its Job active, and no new run starts.
 
 ## Requirements
 
