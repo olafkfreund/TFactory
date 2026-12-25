@@ -124,6 +124,17 @@ Revert the merge commit. No data or schema change; the lock file and the
 
 ## Evidence
 
+- 1 red: `pytest tests/test_auto_fix_round_limit.py` with dev's code → 13 failed
+- 1: `pytest` over the Auto-Fix, setting and delegation tests → 580 passed
+- 1: `python scripts/ratchet_lint.py --base origin/dev` → passed
+- 2 red: `npx vitest run useAutoFix.test.ts` with dev's page → 1 failed
+- 2: `npx vitest run` → 591 passed
+- 3: a1894072
+- O1: `pytest tests/test_auto_fix_round_limit.py` → passed
+- O2: `pytest tests/test_auto_fix_round_limit.py` → passed
+- O3: `pytest tests/test_auto_fix_round_limit.py` → passed
+- O4: `npx vitest run useAutoFix.test.ts` → passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
