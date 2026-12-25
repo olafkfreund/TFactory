@@ -100,7 +100,7 @@ ingest, so the advice is to wait and check `task_status`.
    Skills: none
 2. `apps/backend/agents/tools_pkg/http_client.py` (the `TimeoutException`
    branch of `request`): report `kwargs.get("timeout", DEFAULT_TIMEOUT)`. In
-   `_cluster_create`, when the error says "timed out", "HTTP 504" or "HTTP 524",
+   `_cluster_create`, when the client's own error text says "timed out after", "returned HTTP 504:" or "returned HTTP 524:",
    append the advice to wait, check `task_status` for the spec id, and call
    again only if it is still unknown after several minutes -> verify by the
    timeout tests.
@@ -145,15 +145,14 @@ None yet.
 
 ## Evidence
 
-Trial run before approval (patch on a scratch copy, temporary `HOME`):
-
-- The Tests list below: 125 passed, 1 skipped.
-- The new test file on unchanged `apps/`: 7 failed (the refusals, the gitlab preview, 504/524 and
-  timeout tests), 11 passed (behaviour that must not change).
-
 ## Review triage
 
 - A second check (two reviewers, both READY, minor findings): reworded the Why,
   added the route to Known limits, corrected the `pr_number` error text and risk
   line for a non-git local project, added the gitlab preview test and the
   route-pattern assertion, and tidied the new test's imports and annotations.
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 match the client's own error text, not any body with the words => fixed (apps/backend/agents/tools_pkg/tools/task_control.py)
+- agy-plan r1 F2 a None timeout would print "Nones" => fixed (apps/backend/agents/tools_pkg/http_client.py)
+- agy-plan r1 F3 a malformed gitlab: value is still recorded => rejected: never cloned, refused at merge request attach, and named under Known limits
