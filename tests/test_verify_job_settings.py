@@ -51,8 +51,8 @@ NOT_FORWARDED = {
     "TFACTORY_HANDBACK_MAX_CYCLES": _CONTROL_PLANE,
     "TFACTORY_HANDBACK_SEND": "the control plane sends after restore (#1906)",
     "TFACTORY_IMAGE": _BUILDS_JOB,
-    "TFACTORY_MODEL_GATEWAY_TOKEN": "reaches the Job as ANTHROPIC_AUTH_TOKEN",
-    "TFACTORY_MODEL_GATEWAY_URL": "reaches the Job as ANTHROPIC_BASE_URL",
+    "TFACTORY_MODEL_GATEWAY_TOKEN": "reaches the Job as OPENAI_COMPATIBLE_API_KEY",
+    "TFACTORY_MODEL_GATEWAY_URL": "reaches the Job as OPENAI_COMPATIBLE_BASE_URL",
     "TFACTORY_PORTAL_PORT": _CONTROL_PLANE,
     "TFACTORY_REVIEW_LANE": _CONTROL_PLANE,
     "TFACTORY_SELF_API_URL": _CONTROL_PLANE,
@@ -139,7 +139,13 @@ def test_documented_job_settings_are_forwarded_or_explained(
 ) -> None:
     settings = _documented() & _names_read_in_job()
     assert "TFACTORY_VERDICT_VOTES" in settings  # guards the two scans
-    forwarded = settings & set(_job_env(monkeypatch, settings))
+    for name in settings:
+        monkeypatch.delenv(name, raising=False)
+    assert not (settings - set(NOT_FORWARDED)) & set(_job_env(monkeypatch, ()))
+    env = _job_env(monkeypatch, settings)
+    forwarded = settings & set(env)
+    plain = forwarded - set(_SECRETS)
+    assert {env[name]["value"] for name in plain} == {"1"}
 
     missing = sorted(settings - forwarded - set(NOT_FORWARDED))
     assert not missing, f"forward these or add a reason: {missing}"
