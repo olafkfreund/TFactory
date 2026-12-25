@@ -112,7 +112,7 @@ async def _sweep_scratches_daily() -> None:
             await asyncio.to_thread(
                 sweep_leftover_scratches, workspace_root(), default_workspace_root()
             )
-        except Exception:  # noqa: BLE001 — housekeeping must not stop the loop
+        except Exception:  # housekeeping must not stop the loop
             logger.exception("#1947 scratch sweep failed (continuing)")
         await asyncio.sleep(24 * 3600)
 

@@ -837,13 +837,13 @@ def _make_folders_removable(top: str) -> None:
     def fix(path: str) -> None:
         with contextlib.suppress(OSError):
             mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
-                os.chmod(path, stat.S_IMODE(mode) | 0o700)
+            if stat.S_ISDIR(mode) and mode & stat.S_IRWXU != stat.S_IRWXU:
+                Path(path).chmod(stat.S_IMODE(mode) | stat.S_IRWXU)
 
     fix(top)
     for folder, subfolders, _ in os.walk(top):  # each is fixed before walk enters it
         for name in subfolders:
-            fix(os.path.join(folder, name))
+            fix(f"{folder}/{name}")
 
 
 def _sweep_stale_scratches(parent: Path) -> None:
