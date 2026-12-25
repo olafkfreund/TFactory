@@ -188,7 +188,7 @@ _OUTCOME_COUNT_KEYS = (
 
 
 def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
-    """``{"outcome": ...}`` for a finished task, or ``{}`` when unknown."""
+    """``outcome`` (and ``halt_reason``) of a finished task; ``{}`` when unknown."""
     # The portal must colour by the envelope's rule, not by raw status (#1706).
     # Non-terminal statuses are skipped: `_status_verdict` maps them to failure.
     if "verdicts_count" not in status_doc:
@@ -205,18 +205,28 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
             _completion_evidence,
             _status_verdict,
         )
+        from agents.verify_workspace import (  # noqa: PLC0415 - backend path
+            recorded_ceiling,
+            restored_ceiling,
+        )
     except ImportError:
         return {}
     status_value = status_doc.get("status")
     if not (isinstance(status_value, str) and status_value in _TERMINAL_STATUSES):
         return {}
     try:
-        outcome, _ = _status_verdict(
+        outcome, halt_reason = _status_verdict(
             status_value, _completion_evidence(status_doc), status_doc
         )
     except (TypeError, ValueError, OverflowError):
         return {}
-    return {"outcome": outcome}
+    # A run stopped at the token ceiling (#1510) says so, whatever it judged.
+    if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
+        outcome, halt_reason = "failure", ceiling
+    derived = {"outcome": outcome}
+    if halt_reason is not None:
+        derived["halt_reason"] = halt_reason
+    return derived
 
 
 def _summary_row(status_path: Path) -> dict[str, Any]:
@@ -360,6 +370,9 @@ def list_tasks(
 
     ``repo`` is the completion event's ``repo`` (from the ingest record), or
     null when unknown.
+
+    A finished task also has ``outcome`` and, when the run has one,
+    ``halt_reason``, as in the detail response.
 
     Sorted by ``updated_at`` descending (most recent first). Empty list
     if the workspace root doesn't exist yet.
