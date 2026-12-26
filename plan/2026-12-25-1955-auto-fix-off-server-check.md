@@ -123,3 +123,5 @@ Revert the merge commit. No data, schema or setting change.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 the dependencies field does not name #1951 => rejected: that field lists files that add a dependency; the order is in the step, and #1951 is merged
 - agy-plan r1 F2 the test covers only a switch set to off => fixed (tests/test_auto_fix_round_limit.py::test_a_poll_with_auto_fix_off_starts_none)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the changelog holds a cut copy of the #1948 text and leaves the old one => fixed (CHANGELOG.md)

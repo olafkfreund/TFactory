@@ -21,18 +21,15 @@ Merged to `dev` since 0.14.8.
   before, so their status does not move until Auto-Fix is on again or
   `check-new` is called. A script that calls `check-new` on a project that never
   had Auto-Fix switched on now starts nothing; the one-issue start still works.
-  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
-  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
-  or on a direct `check-new` call. A poll lists only the newest 100 open
 - Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
   a project starts at most 3, oldest first; the rest wait for a later poll and the
   log and the `check-new` answer (`waiting`) say how many. Change the limit with
   `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` (0 starts none). Overlapping polls of one
   project no longer start an issue twice, and the page no longer sends a second
   start for each issue the server had just started, which with delegation planned
-  the issue twice. Waiting issues start only on a later poll: every 5 minutes or
-  on Refresh, while Auto-Fix New is on and the project's GitHub Issues page is
-  open, or on a direct `check-new` call. A poll lists only the newest 100 open
+  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
+  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
+  or on a direct `check-new` call. A poll lists only the newest 100 open
   issues, so an older waiting issue can drop out and then never starts on its own;
   start it with its button. An issue that fails to import is retried first and
   keeps a slot, so if nothing new starts, check the server log. A poll also skips
