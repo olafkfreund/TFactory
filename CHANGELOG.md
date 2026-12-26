@@ -13,6 +13,14 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
+  project with Auto-Fix New off lists and starts no issue, also from a page that
+  was opened before it was switched off, and a poll that is running stops before
+  its next start (`waiting` counts the issues left). A `check-new` call still
+  advances delegated tasks; a page loaded with Auto-Fix off does not poll, as
+  before, so their status does not move until Auto-Fix is on again or
+  `check-new` is called. A script that calls `check-new` on a project that never
+  had Auto-Fix switched on now starts nothing; the one-issue start still works.
 - A `gh` call that runs out of time now ends in time, also when something it started
   still holds its output (Factory#4068).
 - A new commit of a task that was already handed over is now tested. `POST /api/specs/ingest` answered `409` for every known task id. When the earlier run has ended and the body names another `source_sha`, the run is replaced and its verdicts and reports stay readable as the previous run. The same commit still answers `409 spec already exists`. A new one that cannot be taken (the run has not ended, it may still be working, or the branch checkout does not contain it) answers `409` with a text that says it was not tested, and the earlier run is left as it was. A stopped attempt that is replaced keeps its previous verdicts the same way. The attached pull request number is kept. (#1952)
@@ -22,9 +30,9 @@ Merged to `dev` since 0.14.8.
   `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` (0 starts none). Overlapping polls of one
   project no longer start an issue twice, and the page no longer sends a second
   start for each issue the server had just started, which with delegation planned
-  the issue twice. Waiting issues start only on a later poll: every 5 minutes or
-  on Refresh, while Auto-Fix New is on and the project's GitHub Issues page is
-  open, or on a direct `check-new` call. A poll lists only the newest 100 open
+  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
+  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
+  or on a direct `check-new` call. A poll lists only the newest 100 open
   issues, so an older waiting issue can drop out and then never starts on its own;
   start it with its button. An issue that fails to import is retried first and
   keeps a slot, so if nothing new starts, check the server log. A poll also skips
