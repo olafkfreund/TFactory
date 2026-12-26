@@ -13,6 +13,8 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A `gh` call that runs out of time now ends in time, also when something it started
+  still holds its output (Factory#4068).
 - A new commit of a task that was already handed over is now tested. `POST /api/specs/ingest` answered `409` for every known task id. When the earlier run has ended and the body names another `source_sha`, the run is replaced and its verdicts and reports stay readable as the previous run. The same commit still answers `409 spec already exists`. A new one that cannot be taken (the run has not ended, it may still be working, or the branch checkout does not contain it) answers `409` with a text that says it was not tested, and the earlier run is left as it was. A stopped attempt that is replaced keeps its previous verdicts the same way. The attached pull request number is kept. (#1952)
 - Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
   a project starts at most 3, oldest first; the rest wait for a later poll and the
