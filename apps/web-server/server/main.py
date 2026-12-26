@@ -274,6 +274,13 @@ async def lifespan(app: FastAPI):
         except Exception:  # a reconcile error must not block boot
             logger.exception("#1368 startup reconcile failed (continuing)")
 
+    # A run that died with the last server still holds its admission place
+    # (#1956). In the background: on a rolling update the old pod still beats.
+    if settings.INLINE_ORPHAN_RECONCILE_ENABLED:
+        app.state.dead_places_task = asyncio.create_task(
+            _release_dead_places(settings.INSTANCE_HEARTBEAT_SECONDS)
+        )
+
     # Worktree GC (#742): reclaim the per-spec git worktree of terminal specs so
     # they don't accumulate on the workspaces PVC (#781). ON by default; disable
     # with APP_WORKTREE_GC_ENABLED=0.
@@ -357,6 +364,10 @@ async def lifespan(app: FastAPI):
     yield
 
     # Shutdown
+    if (places := getattr(app.state, "dead_places_task", None)) is not None:
+        places.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await places
     # #1599: let this process's own inline stages finish (bounded by
     # SHUTDOWN_DRAIN_SECONDS, below the pod's grace period); the heartbeat task
     # keeps running meanwhile. Leftovers are failed with an accurate reason.
@@ -416,6 +427,31 @@ async def lifespan(app: FastAPI):
             pass
 
     logger.info("Shutting down Magestic AI Web Server...")
+
+
+async def _release_dead_places(retry_seconds: float) -> None:
+    """Once no peer replica is alive, release places held by dead runs (#1956)."""
+    try:
+        if _other_replica_alive():
+            logger.warning(
+                "#1956 another replica looks alive; dead runs keep their places "
+                "until it is gone"
+            )
+            while _other_replica_alive():
+                await asyncio.sleep(retry_seconds)
+        # Lazy imports, as in lifespan.
+        from .services.agent_service import get_agent_service  # noqa: PLC0415
+        from .services.job_state_store import release_dead_runs  # noqa: PLC0415
+
+        released = await release_dead_runs(keep=get_agent_service().ran_here)
+        if released:
+            logger.warning(
+                "#1956 startup reconcile: released the place of %d dead run(s): %s",
+                len(released),
+                released,
+            )
+    except Exception:  # a background task: log, never take the server down
+        logger.exception("#1956 startup reconcile failed")
 
 
 def _other_replica_alive() -> bool:
