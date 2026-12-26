@@ -194,3 +194,7 @@ release, could lose its place, and that a late `record_started` could take one
 back. All three were reproduced as failing tests and fixed. Also taken: the
 CHANGELOG and guide now name the Kubernetes Job exception; the lazy imports
 say why.
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 the refusal paths of end_run do not say that they release the row lock => fixed (apps/web-server/server/services/job_state_store.py commits before it returns False)
+- agy-plan r1 F2 a start that is cancelled while it waits keeps its place until a later start or a restart => rejected: the plan's risks already say so; it is not made worse here
