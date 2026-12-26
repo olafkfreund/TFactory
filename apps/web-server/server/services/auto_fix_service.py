@@ -521,16 +521,27 @@ async def start_auto_fix(project_id: str, issue_number: int | str) -> dict[str, 
         # take the exact same code path. The runner awaits the planner
         # subprocess (fix for gap #3 from #144) before reading the plan
         # and posting the enrichment comment.
-        from .delegation_runner import run_delegation
+        from .delegation_runner import PlannerFailedError, run_delegation
 
         provider = _provider_for(project_id)
-        result = await run_delegation(
-            project_id=project_id,
-            project_path=project_path,
-            spec_id=spec_id,
-            issue_number=issue_number,
-            provider=provider,
-        )
+        try:
+            result = await run_delegation(
+                project_id=project_id,
+                project_path=project_path,
+                spec_id=spec_id,
+                issue_number=issue_number,
+                provider=provider,
+            )
+        except PlannerFailedError as e:
+            _upsert_queue_item(
+                project_id,
+                {
+                    **queue_item,
+                    "status": "failed",
+                    "error": e.reason,
+                },
+            )
+            raise
 
         # Mirror the delegation outcome onto the queue so the tracker has
         # a delegatedAt timestamp to start its 24h decline clock.
