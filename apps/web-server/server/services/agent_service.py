@@ -2269,7 +2269,15 @@ class AgentService:
 
             # Auto-continuation: if process exited successfully but subtasks remain,
             # restart execution instead of marking as completed (max 10 continuation rounds)
-            if return_code == 0 and spec_id and project_path and cmd and env:
+            # A planner-only run is not continued: run.py cannot build (#1114).
+            if (
+                return_code == 0
+                and spec_id
+                and project_path
+                and cmd
+                and env
+                and "--stop-after-planning" not in cmd
+            ):
                 plan_file = (
                     project_path / ".tfactory" / "specs" / spec_id / "test_plan.json"
                 )
@@ -3312,6 +3320,10 @@ class AgentService:
         # terminal row under the SAME id the reconcile loop polls — never a
         # spec-id row the control plane doesn't track.
         env["JOB_ID"] = task_id
+        if stop_after_planning:
+            # The task is being handed to Copilot: no Gen-Functional after the
+            # plan. It would also overwrite status.json's "planned" (#1951).
+            env["TFACTORY_AUTO_GENERATE"] = "0"
 
         # Quick Mode: Use simplified prompts (~70% fewer tokens)
         if mode == "quick":
