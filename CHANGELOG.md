@@ -13,6 +13,17 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
+  project with Auto-Fix New off lists and starts no issue, also from a page that
+  was opened before it was switched off, and a poll that is running stops before
+  its next start (`waiting` counts the issues left). A `check-new` call still
+  advances delegated tasks; a page loaded with Auto-Fix off does not poll, as
+  before, so their status does not move until Auto-Fix is on again or
+  `check-new` is called. A script that calls `check-new` on a project that never
+  had Auto-Fix switched on now starts nothing; the one-issue start still works.
+  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
+  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
+  or on a direct `check-new` call. A poll lists only the newest 100 open
 - Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
   a project starts at most 3, oldest first; the rest wait for a later poll and the
   log and the `check-new` answer (`waiting`) say how many. Change the limit with
