@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1955
 intent: intent/2026-12-25-1955-auto-fix-off-server-check.md
 ---
