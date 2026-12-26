@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1956
 spec: spec/2026-12-25-1956-run-end-frees-place.md
 tiers:
