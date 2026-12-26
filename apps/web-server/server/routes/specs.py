@@ -691,7 +691,7 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
 
             notify_terminal(spec_dir)  # the lock is released
     except HandoverNotTestedError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except task_lock.TaskBusyError as exc:
         # Its message holds the caller's spec id and no server path.
         raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc

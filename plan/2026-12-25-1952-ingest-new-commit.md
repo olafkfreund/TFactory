@@ -190,6 +190,8 @@ is an extra key that old code ignores.
 
 - The route sends the notice of a failed ingest itself, after its lock is released (diff
   review).
+- The refusal's text reaches the sender through the exception's `detail` field, as for
+  `TaskBusyError`: the check for exception texts in answers asked for it.
 
 ## Evidence
 

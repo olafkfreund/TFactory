@@ -1212,7 +1212,13 @@ def _announces_failure(
 
 class HandoverNotTestedError(RuntimeError):
     """A known task's new commit was not taken. Its message goes to the sender and
-    must not start with "spec already exists", which reads as delivered (#1952)."""
+    must not start with "spec already exists", which reads as delivered (#1952).
+
+    ``detail`` is one of the fixed messages of its callers: safe to show a sender."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
 
 
 def _contains(clone: Path, sha: str, head: str) -> bool:
