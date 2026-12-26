@@ -110,6 +110,14 @@ Revert the merge commit. No data, schema or setting change.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_auto_fix_round_limit.py` with dev's code → 3 failed, 13 passed
+- 1: `pytest` over the Auto-Fix and delegation tests → 177 passed
+- 1: `gates (ruff and mypy ratchets, constructs)` → no changed file regressed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_auto_fix_round_limit.py` → passed
+- O2: `pytest tests/test_auto_fix_round_limit.py` → passed
+- O3: `pytest tests/test_auto_fix_round_limit.py` → passed
+
 ## Review triage
 
 - agy-plan r1: 2 findings
