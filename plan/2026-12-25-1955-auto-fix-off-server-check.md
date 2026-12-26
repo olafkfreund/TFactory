@@ -111,3 +111,7 @@ Revert the merge commit. No data, schema or setting change.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 the dependencies field does not name #1951 => rejected: that field lists files that add a dependency; the order is in the step, and #1951 is merged
+- agy-plan r1 F2 the test covers only a switch set to off => fixed (tests/test_auto_fix_round_limit.py::test_a_poll_with_auto_fix_off_starts_none)
