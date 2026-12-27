@@ -7,18 +7,20 @@ enabling task execution with real-time streaming of logs and progress.
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
+from typing import Any, ParamSpec, TypeVar
 
 from factory_common.logsafe import sanitize_log
 
@@ -500,11 +502,21 @@ class TaskBusyError(ValueError):
     """A second start of a task that is already starting or running (#1958)."""
 
 
-def _one_start_per_task(start):
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_start_per_task(
+    start: Callable[_P, Coroutine[Any, Any, _R]],
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
     """Claim the task before the start's first await (#1958)."""
+    signature = inspect.signature(start)
 
     @functools.wraps(start)
-    async def wrapper(self, task_id: str, *args, **kwargs):
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        arguments = signature.bind(*args, **kwargs).arguments
+        self: AgentService = arguments["self"]
+        task_id: str = arguments["task_id"]
         if task_id in self.running_tasks or task_id in self._starting:
             raise TaskBusyError(f"Task {task_id} is already running or starting")
         self._starting.add(task_id)
@@ -512,7 +524,7 @@ def _one_start_per_task(start):
         # newer start may hold it when this one ends: drop only our own.
         self._claims[task_id] = claim = object()
         try:
-            return await start(self, task_id, *args, **kwargs)
+            return await start(*args, **kwargs)
         finally:
             if self._claims.get(task_id) is claim:
                 del self._claims[task_id]
@@ -3547,7 +3559,7 @@ class AgentService:
             # also when the start was cancelled (#1958).
             self._starting.discard(task_id)
             # Lazy, as the other job-state hooks here.
-            from . import job_state_store as _jss
+            from . import job_state_store as _jss  # noqa: PLC0415
 
             await _jss.release_run(task_id, keep=self._place_kept)
             raise

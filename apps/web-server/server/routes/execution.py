@@ -18,8 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
 from server.error_ref import client_error
+from server.services.agent_service import TaskBusyError, get_agent_service
 
-from ..services.agent_service import TaskBusyError, get_agent_service
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
 from .project_authz import (
@@ -544,8 +544,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
     # Sync runtime options to task_metadata.json for backend to read
     # This ensures model/thinking/baseBranch overrides are available to run.py
-    import json
-
     task_metadata_file = spec_dir / "task_metadata.json"
     task_metadata = {}
     if task_metadata_file.exists():
@@ -577,18 +575,17 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             effective_mode = "quick"
             logger.info("[StartTask] Auto-derived quick mode from simple complexity")
 
-    if agent_service.is_running(task_id):
-        if force_execution:
-            # Plan was approved — clean up stale spec creation process before starting execution
-            logger.info(
-                "[StartTask] Cleaning up stale spec creation process for approved task %s",
-                sanitize_log(task_id),
-            )
-            try:
-                await agent_service.stop_task(task_id)
-            except Exception as stop_err:
-                logger.warning(f"[StartTask] Failed to stop stale process: {stop_err}")
-                agent_service.running_tasks.pop(task_id, None)
+    if agent_service.is_running(task_id) and force_execution:
+        # Plan was approved — clean up stale spec creation process before starting execution
+        logger.info(
+            "[StartTask] Cleaning up stale spec creation process for approved task %s",
+            sanitize_log(task_id),
+        )
+        try:
+            await agent_service.stop_task(task_id)
+        except Exception as stop_err:
+            logger.warning(f"[StartTask] Failed to stop stale process: {stop_err}")
+            agent_service.running_tasks.pop(task_id, None)
 
     # If review is required but not yet approved, set human_review status
     # and return early WITHOUT starting the subprocess (which would just exit)
