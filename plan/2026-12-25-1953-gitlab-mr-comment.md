@@ -207,3 +207,6 @@ Not checked: a real GitLab server.
 - agy-plan r1 F3 weak GITLAB_INSTANCE_URL check and IPv6 mismatch => fixed (apps/backend/tools/mr_comment.py: only http/https, no path, user, query or fragment; a trailing slash was already dropped). The IPv6 part is rejected: it fails closed, and ingest already refuses an IPv6 host for a gitlab: slug (_PLAIN_HOST_RE in apps/web-server/server/routes/specs.py); noted in the spec's risks
 - agy-plan r1 F4 empty username match and unchecked comment_id => fixed (apps/backend/tools/mr_comment.py refuses a nameless token user; hub patch wave4/tf1953-tests/hub-gitlab_provider.patch passes comment_id through as_issue_int and tests it in tests/test_provider_comments.py, including a 403 on the update)
 - agy-plan r1 F5 OpenAPI description change and stale SpecIngestRequest.repo wording => fixed (apps/web-server/server/routes/specs.py: SpecIngestRequest.repo description corrected). The snapshot part is rejected: techdocs/specs/tfactory-web-api.openapi.json holds neither PrAttachRequest nor SpecIngestRequest, and no workflow mentions openapi
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 two refusal tests would pass without the change => fixed (tests/test_gitlab_mr_comment.py checks the reason)
+- agy-diff r1 F2 a misplaced comment in triager.py => fixed (apps/backend/agents/triager.py)

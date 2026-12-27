@@ -1062,7 +1062,6 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     if _gate is not None:
         envelope["deploy_gate"] = _gate
     try:
-        # PLC0415: lazy import, like the GitHub branch.
         from agents.dependency_review import (  # noqa: PLC0415
             read_dependency_review,
         )

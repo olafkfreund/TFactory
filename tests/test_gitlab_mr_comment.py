@@ -173,7 +173,7 @@ def test_no_post_unless_the_recorded_repository_is_on_this_instance(
     tmp_path, gitlab, changes
 ):
     result = _post(tmp_path, **changes)
-    assert result["skipped"] is True
+    assert "recorded repository" in result["reason"]
     assert not gitlab.writes
 
 
@@ -199,7 +199,7 @@ def test_an_unusable_instance_url_is_named_not_raised(
 
 def test_no_token_sends_nothing(tmp_path, gitlab, monkeypatch):
     monkeypatch.delenv("GITLAB_TOKEN")
-    assert _post(tmp_path)["skipped"] is True
+    assert _post(tmp_path)["reason"] == "GITLAB_TOKEN is not set"
     assert not gitlab.writes
 
 
