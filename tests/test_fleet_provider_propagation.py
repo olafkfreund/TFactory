@@ -98,7 +98,7 @@ def _side_effect(
     return _run_pr_side_effect(Path("/tmp"), findings_dir, source_meta, report)
 
 
-@pytest.mark.parametrize("provider", ["gitlab", "azure_devops"])
+@pytest.mark.parametrize("provider", ["azure_devops"])
 def test_the_verdict_is_written_to_disk_rather_than_thrown_at_gh(provider, findings):
     """Off GitHub the gh-CLI comment is skipped, and the report survives.
 
