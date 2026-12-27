@@ -193,6 +193,20 @@ failed entry.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_auto_fix_without_delegation.py` with the new test on dev's code → 21 failed, 3 passed
+- 1: `pytest tests/test_auto_fix_without_delegation.py` → 24 passed
+- 1: `pytest` on the tests/ files that name delegat or auto_fix → 201 passed
+- 2: `pytest` on the tests/ files that name delegat or auto_fix → 201 passed
+- 3: CHANGELOG.md
+- 3: techdocs/specs/tfactory-web-api.openapi.json
+- 4 red: `vitest run IssueDetail.test.tsx` with the new test on dev's code → 8 failed
+- 4: `vitest run` → 599 passed; typecheck and build clean, lint 0 errors
+- O1: `pytest tests/test_auto_fix_without_delegation.py` → 24 passed
+- O2: `pytest tests/test_auto_fix_without_delegation.py` → 24 passed
+- O3: `pytest tests/test_auto_fix_without_delegation.py` → 24 passed
+- O4: `pytest tests/test_auto_fix_without_delegation.py` → 24 passed
+- O5: `vitest run IssueDetail.test.tsx` → 8 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings
