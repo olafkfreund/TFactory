@@ -13,6 +13,11 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- Auto-Fix refuses a start it cannot carry out, and starts one run per issue
+  (#1960). Without delegation nothing is written and the start answers why (409).
+  A second start of a running or delegated issue is refused. A failed start,
+  also one that could not import the issue, is reported to the button. A retried
+  spec that does not say takes `delegateByDefault`, so it can assign Copilot.
 - A GitLab project's triage report is now posted on its merge request, and a later run updates the same note. It uses the GitHub switch, `TFACTORY_TRIAGER_PR_COMMENT`, with `GITLAB_TOKEN` (scope `api`) and `GITLAB_INSTANCE_URL`. With the switch already on and these set, posting to GitLab starts on upgrade, and the verify Job of a GitLab task receives both (with a provider Secret, key `gitlab-token`). Under the chart's default NetworkPolicy an instance on a private address or a port other than 443 needs a `networkPolicy.egress.extraRules` entry (in kubejob mode also `networkPolicy.jobPods.extraEgressRules`). (#1953)
 - A run that had ended could keep its place under `TFACTORY_MAX_CONCURRENT_VERIFIES` for good: after a planner-only run, a Stop, or a wait for plan review, new tasks queued and never started (#1956). The place is now freed when the run's process ends. A released row reads `stuck`. A run that dispatched a Kubernetes Job is left to the verify reaper, and a row held before this change that already names a Job keeps its place. After startup, places still held by runs of the previous server are freed too, as soon as no other replica is alive (never with two or more replicas), unless `APP_INLINE_ORPHAN_RECONCILE_ENABLED=0`. A start that had to wait for a free place crashed; it now waits.
 - The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
