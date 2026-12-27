@@ -129,3 +129,8 @@ Revert the commit. No data or schema changes.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 second /start wrote task files or answered 200 before the refusal => fixed (apps/web-server/server/routes/execution.py)
+- agy-plan r1 F2 no test for a plain Auto-Fix start while starting => fixed (tests/test_one_start_per_task.py)
+- agy-plan r1 F3 cancel test did not restart or check claims; 409 tests did not check detail => fixed (tests/test_one_start_per_task.py)
