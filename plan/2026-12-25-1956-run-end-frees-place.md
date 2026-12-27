@@ -174,14 +174,17 @@ the startup release.
 
 ## Evidence
 
-Trial copy, not this branch. New tests: 20 pass; on dev code 17 fail, 3 pass
-(the "waiting for a place" case fails there only because dev has no
-`_starting`). Related files and the new tests: 1099 passed, 26 skipped.
-`apps/web-server/tests`: 625 passed, 1 xfailed. With #1951 applied first: patch
-applies; delegation, job-state and web-server tests 700 passed, 1 xfailed,
-1 failed (the husky check, which needs `.git` and the copy has none). Ruff:
-only the four findings dev already has. Postgres tests, mypy and the full suite
-were not run.
+- 1 red: `pytest tests/test_job_state_held_places.py` with this branch's test file on dev's code → 18 failed, 3 passed
+- 1: `pytest tests/test_job_state_held_places.py` → 21 passed
+- 1: `pytest` on the 6-worker set of tests that name agent_service, job_state, admission, agent_kubejob or server.main → 1059 passed, 26 skipped
+- 1: `pytest apps/web-server/tests` → 625 passed, 1 xfailed
+- 1: `python scripts/ratchet_lint.py`, banned constructs and security lint → no regression
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_job_state_held_places.py` → 21 passed (ended, stopped, review pause and failed spawn cases)
+- O2: `pytest tests/test_job_state_held_places.py` → 21 passed (live run, newer run and Kubernetes Job cases)
+- O3: `pytest tests/test_job_state_held_places.py` → 21 passed (startup release cases)
+
+Not run: the PostgreSQL tests, which CI runs.
 
 ## Review triage
 
