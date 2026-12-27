@@ -32,6 +32,7 @@ _KEYS = (
     "branch",
     "source_branch",
     "source_sha",
+    "requested_sha",
     "source_ref",
     "sha",
     "origin",

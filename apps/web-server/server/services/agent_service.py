@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from factory_common.logsafe import sanitize_log
@@ -32,6 +33,8 @@ from ..websockets.events import (
     emit_task_status,
     emit_task_update,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TaskPhase(str, Enum):
@@ -498,6 +501,10 @@ class AgentService:
         self.settings = get_settings()
         self.running_tasks: dict[str, asyncio.subprocess.Process] = {}
         self._awaiting_admission: set[str] = set()
+        # Waiting for a place or spawning: not yet in running_tasks (#1956).
+        self._starting: set[str] = set()
+        # Every id this process has asked a place for (#1956).
+        self._admitted_ids: set[str] = set()
         self._log_callbacks: dict[str, list[Callable]] = {}
         self._progress_callbacks: dict[str, list[Callable]] = {}
         self._task_log_writers: dict[str, tuple[TaskLogWriter, TaskLogWriter]] = {}
@@ -2269,7 +2276,15 @@ class AgentService:
 
             # Auto-continuation: if process exited successfully but subtasks remain,
             # restart execution instead of marking as completed (max 10 continuation rounds)
-            if return_code == 0 and spec_id and project_path and cmd and env:
+            # A planner-only run is not continued: run.py cannot build (#1114).
+            if (
+                return_code == 0
+                and spec_id
+                and project_path
+                and cmd
+                and env
+                and "--stop-after-planning" not in cmd
+            ):
                 plan_file = (
                     project_path / ".tfactory" / "specs" / spec_id / "test_plan.json"
                 )
@@ -2399,7 +2414,7 @@ class AgentService:
                 # a "triaged" with zero verdicts maps to `stuck` (#464), a
                 # `review_failed` to `failed`, etc. Best-effort; never raises.
                 try:
-                    from . import job_state_store as _jss
+                    from . import job_state_store as _jss  # noqa: PLC0415
 
                     _native_status: str | None = None
                     _phase: str | None = None
@@ -2449,15 +2464,15 @@ class AgentService:
                         logger.debug(
                             "[AgentService] artifact emission failed", exc_info=True
                         )
-                    asyncio.create_task(
-                        _jss.record_terminal(
-                            task_id,
-                            service_status=_native_status,
-                            phase=_phase,
-                            has_verdict=_has_verdict,
-                            error=_err,
-                            artifacts=_artifacts,
-                        )
+                    # Awaited: a late write would take the place back after
+                    # the release below (#1956).
+                    await _jss.record_terminal(
+                        task_id,
+                        service_status=_native_status,
+                        phase=_phase,
+                        has_verdict=_has_verdict,
+                        error=_err,
+                        artifacts=_artifacts,
                     )
                 except Exception:
                     logger.debug(
@@ -2579,6 +2594,16 @@ class AgentService:
                     message=f"Task monitoring error: {e}",
                 )
             )
+        finally:
+            # However the run ended (#1956). A live process, a newer run of the
+            # task or one waiting for a place keeps it.
+            if proc.returncode is not None:
+                # Lazy, as the other job-state hooks here.
+                from . import job_state_store as _jss  # noqa: PLC0415
+
+                await _jss.release_run(
+                    task_id, keep=partial(self._place_kept, ended=proc)
+                )
 
     async def _update_plan_status(
         self,
@@ -3312,6 +3337,10 @@ class AgentService:
         # terminal row under the SAME id the reconcile loop polls — never a
         # spec-id row the control plane doesn't track.
         env["JOB_ID"] = task_id
+        if stop_after_planning:
+            # The task is being handed to Copilot: no Gen-Functional after the
+            # plan. It would also overwrite status.json's "planned" (#1951).
+            env["TFACTORY_AUTO_GENERATE"] = "0"
 
         # Quick Mode: Use simplified prompts (~70% fewer tokens)
         if mode == "quick":
@@ -3463,8 +3492,6 @@ class AgentService:
         # Claude Code CLI expects a TTY for permission handling
         import pty
 
-        master_fd, slave_fd = pty.openpty()
-
         # Tee stderr to a per-spec file so failures that happen before
         # the agent writes task_logs.json are still debuggable (#146).
         # _process_output still drains the PIPE; this is an additional
@@ -3478,14 +3505,27 @@ class AgentService:
         except OSError as _e:
             logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=slave_fd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(project_path),
-            env=env,
-        )
+        pty_fds: tuple[int, ...] = ()
+        try:
+            pty_fds = master_fd, slave_fd = pty.openpty()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=slave_fd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(project_path),
+                env=env,
+            )
+        except Exception:
+            for fd in pty_fds:
+                os.close(fd)
+            # Nothing was spawned, so no monitor will free the place (#1956).
+            self._starting.discard(task_id)
+            # Lazy, as the other job-state hooks here.
+            from . import job_state_store as _jss
+
+            await _jss.release_run(task_id, keep=self._place_kept)
+            raise
 
         # Close slave fd in parent process
         os.close(slave_fd)
@@ -3495,17 +3535,18 @@ class AgentService:
         self._spec_stderr_logs[task_id] = spec_stderr_log
 
         self.running_tasks[task_id] = proc
+        self._starting.discard(task_id)
 
         # RFC-0016 (#465): re-assert the running row in the durable Postgres
         # job-state store. Admission (_await_verify_admission, above) has already
         # granted the slot (queued → running); this is an idempotent
         # belt-and-suspenders that also covers the fail-open path where the
-        # admission store was briefly unreachable. Best-effort + fire-and-forget
-        # so it never delays or breaks the live verify.
+        # admission store was briefly unreachable. Best-effort, and awaited: a
+        # write that lands after the run ended would take its place back (#1956).
         try:
             from . import job_state_store as _jss
 
-            asyncio.create_task(_jss.record_started(task_id, service_status="running"))
+            await _jss.record_started(task_id, service_status="running")
         except Exception:
             logger.debug("[AgentService] job-state start hook failed", exc_info=True)
 
@@ -3756,9 +3797,24 @@ class AgentService:
     # class attribute so tests can shrink it.
     _ADMISSION_POLL_SECONDS: float = 2.0
 
+    def ran_here(self, task_id: str) -> bool:
+        """True when this process has run, or is about to run, the task (#1956)."""
+        return task_id in self._admitted_ids or task_id in self.running_tasks
+
+    def _place_kept(
+        self, task_id: str, ended: asyncio.subprocess.Process | None = None
+    ) -> bool:
+        """Is a run of the task other than the ``ended`` one starting or live?"""
+        return task_id in self._starting or self.running_tasks.get(task_id) not in (
+            None,
+            ended,
+        )
+
     async def _await_verify_admission(self, task_id: str) -> None:
         """Wait for a slot; ``is_queued`` is true meanwhile (#1942)."""
+        self._admitted_ids.add(task_id)
         self._awaiting_admission.add(task_id)
+        self._starting.add(task_id)  # until the start registers or fails
         try:
             await self._poll_verify_admission(task_id)
         finally:

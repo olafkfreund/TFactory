@@ -19,6 +19,7 @@ class DummyProcess:
 
     def __init__(self, return_code: int = 1):
         self.return_code = return_code
+        self.returncode = return_code
 
     async def wait(
         self, timeout: float | None = None

@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from types import EllipsisType
 from typing import Any
@@ -135,6 +136,10 @@ def _loads(raw: str | None) -> Any:
 
 def row_to_record(row: JobState) -> dict[str, Any]:
     """Project a ``JobState`` row to the ``job-state.schema.json`` record shape."""
+    admission = _loads(row.admission_json)
+    if isinstance(admission, dict):
+        # Internal (#1956); the hub schema closes ``admission``.
+        admission.pop("stale_ref", None)
     return {
         "schema_version": row.schema_version,
         "job_id": row.job_id,
@@ -145,7 +150,7 @@ def row_to_record(row: JobState) -> dict[str, Any]:
         "service_status": row.service_status,
         "phase": row.phase,
         "attempt": row.attempt,
-        "admission": _loads(row.admission_json),
+        "admission": admission,
         "worker_ref": _loads(row.worker_ref_json),
         "artifacts": _loads(row.artifacts_json) or [],
         "result": _loads(row.result_json),
@@ -155,6 +160,23 @@ def row_to_record(row: JobState) -> dict[str, Any]:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "ended_at": row.ended_at.isoformat() if row.ended_at else None,
     }
+
+
+def _grant(row: JobState) -> None:
+    """Move ``row`` to ``running``.
+
+    An ended row starts a new attempt: the last outcome is dropped and its Job
+    ref is noted as old, so :meth:`DbJobStateStore.end_run` can tell it from a
+    Job this attempt dispatches (#1956).
+    """
+    adm = _loads(row.admission_json) or {}
+    if row.lifecycle_state not in _ACTIVE_STATES:
+        row.result_json = row.error = row.ended_at = None
+        adm["stale_ref"] = _loads(row.worker_ref_json)
+    row.lifecycle_state = st.RUNNING
+    adm["started_at"] = _now().isoformat()
+    adm["queue_position"] = None
+    row.admission_json = _dumps(adm)
 
 
 class DbJobStateStore:
@@ -265,11 +287,7 @@ class DbJobStateStore:
         # Count running EXCLUDING this row (it's queued). Under the cap → grant.
         running = await self.running_count()
         if cap <= 0 or running < cap:
-            row.lifecycle_state = st.RUNNING
-            adm = _loads(row.admission_json) or {}
-            adm["started_at"] = _now().isoformat()
-            adm["queue_position"] = None
-            row.admission_json = _dumps(adm)
+            _grant(row)
         await self._session.commit()
         await self._session.refresh(row)
         return row_to_record(row)
@@ -370,10 +388,7 @@ class DbJobStateStore:
         if row is None:
             raise KeyError(f"job_id {job_id!r} not found")
         if row.lifecycle_state != st.RUNNING:
-            row.lifecycle_state = st.RUNNING
-            adm = _loads(row.admission_json) or {}
-            adm["started_at"] = _now().isoformat()
-            row.admission_json = _dumps(adm)
+            _grant(row)
         await self._session.commit()
         await self._session.refresh(row)
         return row_to_record(row)
@@ -465,6 +480,37 @@ class DbJobStateStore:
         await self._session.commit()
         await self._session.refresh(row)
         return row_to_record(row)
+
+    async def end_run(
+        self, job_id: str, *, keep: Callable[[str], bool] | None = None
+    ) -> bool:
+        """Mark ``stuck`` an active row whose run has ended, freeing its place (#1956).
+
+        No verdict is known here, hence ``stuck`` (#464); ``service_status`` is
+        kept. A ``worker_ref`` set during this attempt is a Kubernetes Job and is
+        left to the verify reaper. ``keep`` is asked under the row lock.
+        """
+        row = await self._locked_row(job_id)
+        ref = _loads(row.worker_ref_json) if row else None
+        if (
+            row is None
+            or row.lifecycle_state not in _ACTIVE_STATES
+            or (keep is not None and keep(job_id))
+            or (
+                ref is not None
+                and ref != (_loads(row.admission_json) or {}).get("stale_ref")
+            )
+        ):
+            await self._session.commit()
+            return False
+        row.lifecycle_state = st.STUCK
+        row.ended_at = _now_naive()
+        row.error = f"{st.STUCK}: the run ended without a final status"
+        row.result_json = _dumps(
+            {"lifecycle_state": st.STUCK, "service_status": row.service_status}
+        )
+        await self._session.commit()
+        return True
 
     async def mark_stuck(
         self,
@@ -606,6 +652,38 @@ async def record_started(
             sanitize_log(job_id),
             exc_info=True,
         )
+
+
+async def release_run(
+    job_id: str, *, keep: Callable[[str], bool] | None = None
+) -> None:
+    """Best-effort :meth:`DbJobStateStore.end_run` for a finished subprocess."""
+    try:
+        async with async_session_factory() as session:
+            await get_job_state_store(session).end_run(job_id, keep=keep)
+    except Exception:  # noqa: BLE001 - durable tracking must never break a verify
+        logger.warning(
+            "[job-state] failed to release the place of job_id=%s (continuing)",
+            sanitize_log(job_id),
+            exc_info=True,
+        )
+
+
+async def release_dead_runs(keep: Callable[[str], bool] | None = None) -> list[str]:
+    """Release the places of web runs that died with an earlier server (#1956).
+
+    Such a row is active and has the web server's ``project:spec`` id. ``keep``
+    names the ids this process has run. Call only while no other replica is alive.
+    """
+    async with async_session_factory() as session:
+        store = get_job_state_store(session)
+        released = []
+        for job_id in sorted(r["job_id"] for r in await store.recover_in_flight()):
+            if ":" not in job_id or job_id.startswith("spec-ingest:"):
+                continue
+            if await store.end_run(job_id, keep=keep):
+                released.append(job_id)
+        return released
 
 
 async def record_terminal(
