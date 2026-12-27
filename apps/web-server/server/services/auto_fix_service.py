@@ -555,7 +555,7 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
     Without delegation there is nothing to do the work (#1114), so the start
     raises :class:`NoDelegationError` before it writes anything (#1960).
     """
-    from ..routes.projects import load_projects
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
     from ..websockets.events import broadcast_event
 
     projects = load_projects()
