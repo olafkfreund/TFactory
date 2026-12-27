@@ -564,7 +564,7 @@ mcpCredentials:
     gcp: false           # mounts ``gcp-service-account.json`` -> /etc/tfactory/gcp-sa.json (0400)
     kubernetes: false    # mounts ``kubeconfig`` -> ~/.kube/config (0400)
     github: false        # injects GITHUB_TOKEN env from ``github-token`` string key
-    gitlab: false        # injects GITLAB_TOKEN + GITLAB_INSTANCE_URL env
+    gitlab: false        # injects GITLAB_TOKEN + GITLAB_INSTANCE_URL env (scope ``api`` for the merge request comment; a private or non-443 instance also needs networkPolicy.egress.extraRules, and in kubejob mode networkPolicy.jobPods.extraEgressRules)
     azureDevOps: false   # injects AZURE_DEVOPS_PERSONAL_ACCESS_TOKEN + AZURE_DEVOPS_ORG_SERVICE_URL env
 
 # Cross-cutting platform-team settings.

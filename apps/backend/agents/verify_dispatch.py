@@ -79,6 +79,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from agents import completion_outbox, source_identity
 from agents.workspace_status import (
     TERMINAL_STATUSES,
+    truthy,
     worker_ref_lock,
     write_status_patch,
 )
@@ -258,6 +259,9 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     # listens inside the Job pod.
     "OLLAMA_CLOUD_BASE_URL",
     "GITHUB_TOKEN",
+    # #1953: the merge request comment; only a GitLab task, with posting on.
+    "GITLAB_TOKEN",
+    "GITLAB_INSTANCE_URL",
     "GITHUB_MODELS_DEFAULT",
     "QA_LLM_PROVIDER",
     # #1649 — CI-native lane opt-in and poll timeout; not secrets.
@@ -308,6 +312,7 @@ _PROVIDER_SECRET_ENV: frozenset[str] = frozenset(
         "GOOGLE_API_KEY",
         "OLLAMA_API_KEY",
         "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
         # #1909: a webhook URL may carry its own secret.
         "TFACTORY_BACKSTAGE_TOKEN",
         "TFACTORY_STAGE_EVENT_WEBHOOK",
@@ -504,7 +509,15 @@ def _gateway_env_entries(gateway_url: str, secret_name: str) -> list[dict[str, A
     return out
 
 
-def _provider_env_entries() -> list[dict[str, Any]]:
+def _posts_to_gitlab(identity_env: str) -> bool:
+    """Whether this task's Job may post a merge request note (#1953)."""
+    if not truthy(os.environ.get("TFACTORY_TRIAGER_PR_COMMENT")):
+        return False
+    record = (json.loads(identity_env) or {}).get("record") or {}
+    return (record.get("values") or {}).get("provider") == "gitlab"
+
+
+def _provider_env_entries(*, gitlab: bool = False) -> list[dict[str, Any]]:
     """Provider/runtime env entries to forward to the verify Job, when set.
 
     Forwards the full provider/runtime set (Claude SDK custom endpoint + model
@@ -523,6 +536,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
     gateway_url = os.environ.get(_ENV_GATEWAY_URL, "").strip().rstrip("/")
     out: list[dict[str, Any]] = []
     for var in _SDK_PASSTHROUGH_ENV:
+        if var.startswith("GITLAB_") and not gitlab:
+            continue
         if gateway_url and var in _GATEWAY_REPLACED:
             continue
         is_secret = var in _PROVIDER_SECRET_ENV
@@ -937,7 +952,7 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
     oauth_env = _oauth_env_entry()
     if oauth_env is not None:
         env.append(oauth_env)
-    env.extend(_provider_env_entries())
+    env.extend(_provider_env_entries(gitlab=_posts_to_gitlab(cfg.source_identity)))
     # Trace context + OTLP config, so the verify Job's spans are children of the
     # span that dispatched it instead of a trace ending here (Factory#638). This
     # builder does not go through the hub's ``build_job_manifest`` — it wraps
