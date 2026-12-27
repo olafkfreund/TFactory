@@ -324,8 +324,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             detail="Task/spec not found",
         )
 
-    import json
-
     # Check if plan was manually approved - if so, use --force to bypass review check
     force_execution = False
     review_state_file = spec_dir / "review_state.json"
@@ -339,7 +337,7 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                     sanitize_log(task_id),
                 )
         except (json.JSONDecodeError, OSError):
-            pass
+            pass  # unreadable: treated as not approved, run.py checks it again
 
     # One check before anything is written: a second start changes no file (#1958).
     # A running task with an approved plan still stops and starts again below.
@@ -363,8 +361,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     plan_is_valid = False
     if test_plan.exists():
         try:
-            import json
-
             plan_data = json.loads(test_plan.read_text())
             # Valid plan must have "phases" key (even if empty array)
             plan_is_valid = "phases" in plan_data and isinstance(
@@ -386,7 +382,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
     if not test_plan.exists() or not plan_is_valid:
         # Need to run spec creation first - read title/description from requirements.json
-        import json
         from datetime import datetime
 
         logger.info(
