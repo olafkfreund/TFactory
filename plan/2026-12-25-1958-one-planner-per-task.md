@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1958
 spec: spec/2026-12-25-1958-one-planner-per-task.md
 tiers:
