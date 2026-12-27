@@ -131,7 +131,7 @@ Revert the commit. No data or schema changes.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_one_start_per_task.py` with the new test on dev's code → 18 failed, 1 passed
+- 1 red: `pytest tests/test_one_start_per_task.py` with the new test on dev's code → 19 failed
 - 1: `pytest tests/test_one_start_per_task.py` → 19 passed
 - 1: `pytest` on the tests/ files that name agent_service, job_state, admission, delegat, auto_fix or routes.execution → 1104 passed
 - 1: `pytest apps/web-server/tests` → 625 passed, 1 xfailed
