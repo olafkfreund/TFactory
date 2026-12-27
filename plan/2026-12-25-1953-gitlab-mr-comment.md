@@ -182,6 +182,19 @@ without a revert, unset `TFACTORY_TRIAGER_PR_COMMENT` (this also stops GitHub).
 
 ## Evidence
 
+- 1 red: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` with the new tests on dev's code → 26 failed, 43 passed
+- 1: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` → 69 passed
+- 1: `pytest` on the tests/ files that name gitlab, pr_comment, source_identity, attach, git_report or post_comment → 1943 passed, 46 skipped
+- 1: `python scripts/ratchet_lint.py`, banned constructs and security lint → no regression
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (create)
+- O2: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (POST then PUT)
+- O3: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (refusals)
+- O4: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (302, 403, 404, 500)
+- O5: `pytest tests/test_specs_attach_pr_gitlab.py tests/test_gitlab_mr_comment.py` → passed in the run above
+
+Not checked: a real GitLab server.
+
 ## Review triage
 
 - agy-plan r1: 5 findings
