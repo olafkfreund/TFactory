@@ -221,3 +221,5 @@ failed entry.
 - agy-plan r2 F3 missing GitLab and concurrent-poll tests => fixed (tests/test_auto_fix_without_delegation.py)
 - agy-plan r2 F4 a progress event during a retry brings back the Retry button => fixed (apps/frontend-web/src/components/github-issues/components/AutoFixButton.tsx)
 - agy-plan r2 F5 silent no-assignment question open, follow-up not filed => deferred: #1966
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 the GitLab case does not check that the start is refused => fixed (tests/test_auto_fix_without_delegation.py)

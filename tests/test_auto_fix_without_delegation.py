@@ -252,7 +252,8 @@ async def test_gitlab_delegates_only_when_the_spec_says_so(board, flag, delegate
         spec.mkdir(parents=True)
         (spec / "requirements.json").write_text('{"title": "x"}')
         (spec / "task_metadata.json").write_text(f'{{"enableDelegation": {flag}}}')
-    with contextlib.suppress(board.service.NoDelegationError):
+    refused = pytest.raises(board.service.NoDelegationError)
+    with contextlib.nullcontext() if delegates else refused:
         await board.service.start_auto_fix("p1", 7)
     assert board.run.await_count == int(delegates)
 
