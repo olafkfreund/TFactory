@@ -194,3 +194,16 @@ failed entry.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] a paid delegation can start twice (retry, reload, second call) => fixed (apps/web-server/server/services/auto_fix_service.py: per-issue flock claim plus refusal of delegated/in_review/declined/completed, 409; apps/frontend-web/src/components/github-issues/components/AutoFixButton.tsx: a running retry shows progress; tests/test_auto_fix_without_delegation.py)
+- agy-plan r1 F2 spinner stuck after a failed delegation and an issue switch => fixed (apps/frontend-web/src/components/github-issues/hooks/useAutoFix.ts reloads the queue on auto_fix:error; IssueDetail.test.tsx)
+- agy-plan r1 F3 delegated issue shows Processing forever on revisit => fixed (apps/frontend-web/src/components/github-issues/components/AutoFixButton.tsx: handed-over statuses show the done line; apps/frontend-web/src/shared/types/github-api.ts)
+- agy-plan r1 F4 plan must say the try wraps everything after the upsert, _provider_for included => fixed (plan/2026-12-25-1960-auto-fix-needs-delegation.md, Design; the tried code already did this)
+- agy-plan r1 F5 dependencies [] against 'start after #1951/#1955', and Done when misses tests => fixed (plan/2026-12-25-1960-auto-fix-needs-delegation.md: Done when covers all cases, including the text issueNumber; dependencies stays [] as in the other plans, and the merge order is in the plan's opening text)
+- agy-plan r2: 5 findings
+- agy-plan r2 F1 failure before the queue entry leaves a spinner => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-plan r2 F2 gitRepo filled in later allows a second paid run => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-plan r2 F3 missing GitLab and concurrent-poll tests => fixed (tests/test_auto_fix_without_delegation.py)
+- agy-plan r2 F4 a progress event during a retry brings back the Retry button => fixed (apps/frontend-web/src/components/github-issues/components/AutoFixButton.tsx)
+- agy-plan r2 F5 silent no-assignment question open, follow-up not filed => deferred: #1966
