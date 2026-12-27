@@ -33,6 +33,8 @@ from ..websockets.events import (
     emit_task_update,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class TaskPhase(str, Enum):
     """Task execution phases."""
@@ -2411,7 +2413,7 @@ class AgentService:
                 # a "triaged" with zero verdicts maps to `stuck` (#464), a
                 # `review_failed` to `failed`, etc. Best-effort; never raises.
                 try:
-                    from . import job_state_store as _jss
+                    from . import job_state_store as _jss  # noqa: PLC0415
 
                     _native_status: str | None = None
                     _phase: str | None = None
@@ -2596,7 +2598,7 @@ class AgentService:
             # task or one waiting for a place keeps it.
             if proc.returncode is not None:
                 # Lazy, as the other job-state hooks here.
-                from . import job_state_store as _jss
+                from . import job_state_store as _jss  # noqa: PLC0415
 
                 await _jss.release_run(
                     task_id, keep=lambda i: self._place_kept(i, proc)

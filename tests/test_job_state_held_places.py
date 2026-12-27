@@ -175,6 +175,21 @@ async def test_a_spawn_that_fails_gives_its_place_back(db, tmp_path, monkeypatch
     assert (await _row(db, "proj:001-x"))["lifecycle_state"] == "stuck"
 
 
+async def test_a_start_that_waits_for_a_place_gets_one(db, monkeypatch):
+    """The wait itself crashed on an undefined name before the fix."""
+    answers = [False, False, True]
+
+    async def admit(*_a, **_k):
+        return answers.pop(0)
+
+    monkeypatch.setattr(jss, "try_admit_verify", admit)
+    monkeypatch.setattr(AgentService, "_ADMISSION_POLL_SECONDS", 0)
+    service = AgentService()
+    await service._await_verify_admission("proj:001-x")
+    assert not answers
+    assert not service.is_queued("proj:001-x")
+
+
 async def test_a_run_inside_its_spawn_keeps_its_place(db, tmp_path, monkeypatch):
     """The previous run's monitor ends before the new process is registered."""
     task_id = "proj:001-x"

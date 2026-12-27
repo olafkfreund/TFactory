@@ -432,13 +432,15 @@ async def lifespan(app: FastAPI):
 async def _release_dead_places(retry_seconds: float) -> None:
     """Once no peer replica is alive, release places held by dead runs (#1956)."""
     try:
-        if _other_replica_alive():
-            logger.warning(
-                "#1956 another replica looks alive; dead runs keep their places "
-                "until it is gone"
-            )
-            while _other_replica_alive():
-                await asyncio.sleep(retry_seconds)
+        warned = False
+        while _other_replica_alive():
+            if not warned:
+                logger.warning(
+                    "#1956 another replica looks alive; dead runs keep their places "
+                    "until it is gone"
+                )
+                warned = True
+            await asyncio.sleep(retry_seconds)
         # Lazy imports, as in lifespan.
         from .services.agent_service import get_agent_service  # noqa: PLC0415
         from .services.job_state_store import release_dead_runs  # noqa: PLC0415

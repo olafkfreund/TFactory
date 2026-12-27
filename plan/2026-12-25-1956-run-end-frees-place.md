@@ -170,6 +170,8 @@ the startup release.
 
 ## Deviations
 
+- Step 1: a start that has to wait for a free place crashed on dev and in 0.14.17, because the waiting code logged through a name that does not exist. `agent_service.py` now has a module logger; test: `test_a_start_that_waits_for_a_place_gets_one`.
+
 ## Evidence
 
 Trial copy, not this branch. New tests: 20 pass; on dev code 17 fail, 3 pass
