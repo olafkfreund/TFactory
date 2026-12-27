@@ -18,6 +18,7 @@ describe('useAutoFix', () => {
           getAutoFixQueue: vi.fn().mockResolvedValue([]),
           getBatches: vi.fn().mockResolvedValue([]),
           onAutoFixComplete: off,
+          onAutoFixError: off,
           onBatchProgress: off,
           onBatchComplete: off,
           onBatchError: off,

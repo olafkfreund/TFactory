@@ -13104,7 +13104,7 @@
           "Auto-Fix"
         ],
         "summary": "Start Auto Fix One",
-        "description": "Import + start the agent on a single issue.",
+        "description": "Import a single issue and delegate it; 409 if delegation is off or it has started.",
         "operationId": "start_auto_fix_one_api_projects__projectId__auto_fix__issueNumber__start_post",
         "parameters": [
           {

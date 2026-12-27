@@ -63,8 +63,9 @@ export function AutoFixButton({ issue, projectId, config, queueItem }: AutoFixBu
     };
   }, [projectId, issue.number]);
 
-  // Check if already in queue
-  const isInQueue = queueItem && queueItem.status !== 'completed' && queueItem.status !== 'failed';
+  // Delegated work is done here; the server refuses to start it again.
+  const handedOver = ['delegated', 'in_review', 'declined', 'completed'].includes(queueItem?.status ?? '');
+  const isInQueue = queueItem && !handedOver && queueItem.status !== 'failed';
   const isProcessing = isStarting || progress !== null || isInQueue;
 
   const handleStartAutoFix = useCallback(() => {
@@ -80,7 +81,7 @@ export function AutoFixButton({ issue, projectId, config, queueItem }: AutoFixBu
   }
 
   // Show completed state
-  if (completed || queueItem?.status === 'completed') {
+  if (completed || handedOver) {
     return (
       <div className="flex items-center gap-2 text-success text-sm">
         <CheckCircle2 className="h-4 w-4" />
@@ -90,7 +91,8 @@ export function AutoFixButton({ issue, projectId, config, queueItem }: AutoFixBu
   }
 
   // Show error state
-  if (error || queueItem?.status === 'failed') {
+  // The queue still says "failed" while a retry runs.
+  if (error || (queueItem?.status === 'failed' && !isStarting && progress === null)) {
     return (
       <div className="space-y-2">
         <div className="flex items-center gap-2 text-destructive text-sm">
