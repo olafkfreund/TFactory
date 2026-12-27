@@ -126,6 +126,9 @@ Revert the commit. No data or schema changes.
 
 ## Deviations
 
+- The module `logger` came with #1956, which merged first, so this change no longer adds it.
+- The two terminal handles #1956 closes on a failed spawn are also closed when the start is cancelled.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_one_start_per_task.py` with the new test on dev's code → 18 failed, 1 passed
@@ -146,3 +149,6 @@ Revert the commit. No data or schema changes.
 - agy-plan r1 F1 second /start wrote task files or answered 200 before the refusal => fixed (apps/web-server/server/routes/execution.py)
 - agy-plan r1 F2 no test for a plain Auto-Fix start while starting => fixed (tests/test_one_start_per_task.py)
 - agy-plan r1 F3 cancel test did not restart or check claims; 409 tests did not check detail => fixed (tests/test_one_start_per_task.py)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 the test of a dropped claim passes without the change => fixed (tests/test_one_start_per_task.py)
+- agy-diff r1 F2 the changelog claims a logger fix that #1956 already made => fixed (CHANGELOG.md)

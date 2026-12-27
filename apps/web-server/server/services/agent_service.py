@@ -37,7 +37,6 @@ from ..websockets.events import (
     emit_task_update,
 )
 
-# Methods with no local logger need it, such as the wait for a place (#1958).
 logger = logging.getLogger(__name__)
 
 

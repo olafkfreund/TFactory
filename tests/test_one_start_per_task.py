@@ -251,14 +251,20 @@ async def test_a_running_task_is_refused(tmp_path, monkeypatch, start):
 
 async def test_a_successful_start_drops_its_claim(tmp_path, monkeypatch):
     """A kept claim would make the monitor's start after spec creation fail."""
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(return_value=MagicMock(pid=1))
-    )
     service = AgentService()
+    held: list[bool] = []
+
+    async def spawn(*_args: object, **_kwargs: object) -> MagicMock:
+        held.append(TASK in service._starting)
+        return MagicMock(pid=1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(service, "_monitor_process", AsyncMock())
     await service.start_spec_creation(TASK, tmp_path, "title", "description")
+    assert held == [True]
     assert TASK in service.running_tasks
     assert TASK not in service._starting
+    assert not service._claims
 
 
 async def test_a_late_end_keeps_a_newer_claim(db, tmp_path, monkeypatch):
