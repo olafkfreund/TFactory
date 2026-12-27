@@ -119,8 +119,11 @@ repository posts nothing. Nothing is posted for a GitLab project.
 ingested. `repo_slug` is `owner/name` for GitHub or `gitlab:group/project` for
 a GitLab merge request. For GitLab, the project must have been cloned from that
 path, and the task ingested from the same host and path; otherwise the answer is
-404 or 409. Comments are posted on GitHub only: for GitLab, post
-`findings/pr_comment_body.md` yourself. Any other prefix gets 422.
+404 or 409. Any other prefix gets 422.
+
+With `TFACTORY_TRIAGER_PR_COMMENT=1`, a GitLab merge request gets the report as
+one note that a later run updates. This needs `GITLAB_TOKEN` (scope `api`) and,
+for a self-managed instance, `GITLAB_INSTANCE_URL`.
 
 > The richer **Checks API** (annotations, re-run button) is a future
 > enhancement; commit statuses are enough to gate merge today.

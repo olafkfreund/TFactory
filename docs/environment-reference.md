@@ -71,7 +71,7 @@ The Triager can write back to git and to GitHub. All write paths default to
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
 | `TFACTORY_TRIAGER_GIT_WRITE` | off (dry-run) | No | Default OFF `[write]` | Commit accepted tests to the feature branch. Set `1` to actually commit. | `agents/triager.py`, `tools/git_writer.py`, `integrations/pfactory/run.py` |
-| `TFACTORY_TRIAGER_PR_COMMENT` | off (dry-run) | No | Default OFF `[write]` | Post the triage report via `gh pr comment`. Set `1` to actually post. | `agents/triager.py`, `integrations/pfactory/run.py` |
+| `TFACTORY_TRIAGER_PR_COMMENT` | off (dry-run) | No | Default OFF `[write]` | Post the triage report: GitHub via `gh pr comment`; GitLab as one merge request note, updated on a later run, with `GITLAB_TOKEN` (scope `api`) and `GITLAB_INSTANCE_URL` (default `https://gitlab.com`). With `TFACTORY_VERIFY_PROVIDER_SECRET_NAME`, that Secret needs the key `gitlab-token`. A GitLab on a private address or a port other than 443 also needs a `networkPolicy.egress.extraRules` entry (in kubejob mode also `networkPolicy.jobPods.extraEgressRules`). Set `1` to actually post. | `agents/triager.py`, `integrations/pfactory/run.py` |
 | `TFACTORY_PR_STATUS` | off (dry-run) | No | Default OFF `[write]` | Publish the quality-gate commit status on the PR. Set `1` to actually publish. | `agents/triager.py` |
 | `TFACTORY_TRIAGER_GIT_SIGN` | off | No | Default OFF | GPG-sign the commits made by the git-writer. Opt in with `1`. | `tools/git_writer.py` |
 | `TFACTORY_TRIAGER_HARVEST` | on | No | Default ON `[write]` | Promote high-confidence accepts into the project template library at `<project>/.tfactory/templates/`. Set `0` to skip. | `agents/triager.py` |

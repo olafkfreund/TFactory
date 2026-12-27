@@ -483,7 +483,7 @@ def _git_writer_dry_run() -> bool:
 
 def _pr_comment_dry_run() -> bool:
     """Default ON (dry). Operator sets TFACTORY_TRIAGER_PR_COMMENT=1 to
-    actually post via gh pr comment."""
+    actually post (GitHub comment or GitLab merge request note)."""
     return not _truthy(os.environ.get("TFACTORY_TRIAGER_PR_COMMENT"))
 
 
@@ -1062,7 +1062,8 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     if _gate is not None:
         envelope["deploy_gate"] = _gate
     try:
-        from agents.dependency_review import (  # noqa: PLC0415 - lazy by design
+        # PLC0415: lazy import, like the GitHub branch.
+        from agents.dependency_review import (  # noqa: PLC0415
             read_dependency_review,
         )
 
@@ -1082,7 +1083,7 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     # subtask. Nothing the coder can do fixes this — the spec must change — so
     # it routes to human_review exactly as a failed dependency review does.
     try:
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.criterion_conflict import (  # noqa: PLC0415
             read_criterion_conflicts,
         )
 
@@ -1110,8 +1111,8 @@ def _attach_traceability(spec_dir: Path, verification_block: dict[str, Any]) -> 
     :func:`agents.traceability.build_traceability`).
     """
     try:
-        from agents.ac_fidelity import build_ac_ledger  # noqa: PLC0415 - lazy by design
-        from agents.traceability import (  # noqa: PLC0415 - lazy by design
+        from agents.ac_fidelity import build_ac_ledger  # noqa: PLC0415
+        from agents.traceability import (  # noqa: PLC0415
             build_traceability,
         )
 
@@ -1125,7 +1126,7 @@ def _attach_traceability(spec_dir: Path, verification_block: dict[str, Any]) -> 
         # Same conflicts the fidelity ledger used (#896) — read back from the
         # finding rather than re-detected, so the matrix and the ledger can
         # never disagree about which criteria are unverifiable.
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.criterion_conflict import (  # noqa: PLC0415
             read_criterion_conflicts,
         )
 
@@ -1149,10 +1150,10 @@ def _deploy_gate_annotation(spec_dir: Path) -> dict | None:
     handback then enforce it. Production apply stays human-gated.
     """
     try:
-        from agents.deploy_policy import (  # noqa: PLC0415 - lazy by design
+        from agents.deploy_policy import (  # noqa: PLC0415
             deploy_gate_for_spec,
         )
-        from agents.task_contract import (  # noqa: PLC0415 - lazy by design
+        from agents.task_contract import (  # noqa: PLC0415
             read_task_contract,
         )
 
@@ -1581,8 +1582,8 @@ def _detect_criterion_conflicts(
     Returns the finding records, or ``[]``.
     """
     try:
-        from agents.ac_fidelity import _split_ac  # noqa: PLC0415 - lazy by design
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.ac_fidelity import _split_ac  # noqa: PLC0415
+        from agents.criterion_conflict import (  # noqa: PLC0415
             detect_criterion_conflicts,
             write_criterion_conflicts,
         )
@@ -1743,6 +1744,18 @@ def _run_pr_side_effect(project_dir, findings_dir, source_meta, report_md) -> di
     # project at `gh` either errors after the fact or, worse, comments on a
     # same-named GitHub repo that happens to exist.
     provider = source_meta.get("provider") or "github"
+    if pr_number > 0 and report_md and provider == "gitlab":
+        # #1953: same switch as GitHub, posted through the provider layer.
+        from tools.mr_comment import post_mr_comment  # noqa: PLC0415
+
+        body_path = findings_dir / "pr_comment_body.md"
+        body_path.write_text(report_md)
+        summary = asyncio.run(
+            post_mr_comment(
+                source_meta, pr_number, report_md, dry_run=_pr_comment_dry_run()
+            )
+        )
+        return {**summary, "body_written_to": str(body_path)}
     if pr_number > 0 and report_md and not is_github(provider):
         (findings_dir / "pr_comment_body.md").write_text(report_md)
         return {
@@ -2024,7 +2037,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
     # git_writer commits the accepted tests back through ``project_dir``; if the
     # linked worktree's absolute gitdir pointer names another mount root, every
     # git command there fails (#868). Repair toward this process's view first.
-    from agents.utils import repair_linked_worktree  # noqa: PLC0415 - lazy by design
+    from agents.utils import repair_linked_worktree  # noqa: PLC0415
 
     repair_linked_worktree(project_dir)
     try:
@@ -2132,8 +2145,9 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
         # policy).
-        pr_comment_summary = _run_pr_side_effect(
-            project_dir, findings_dir, source_meta, report_md
+        # Off the loop: the GitLab post runs its own.
+        pr_comment_summary = await asyncio.to_thread(
+            _run_pr_side_effect, project_dir, findings_dir, source_meta, report_md
         )
         # WS1: publish the quality-gate commit status (no-op unless the
         # .tfactory.yml quality_gate block is enabled; dry-run unless
@@ -2249,8 +2263,8 @@ def _record_val3_side_effect(spec_dir: Path) -> None:
     breaks triage; default keeps VAL-3 honestly not_run. Verbatim move out of
     ``run_triager`` (#650)."""
     try:
-        from agents.disposable_target import record_val3  # noqa: PLC0415 - lazy
-        from agents.task_contract import read_tfactory_profile  # noqa: PLC0415 - lazy
+        from agents.disposable_target import record_val3  # noqa: PLC0415
+        from agents.task_contract import read_tfactory_profile  # noqa: PLC0415
 
         _prof = read_tfactory_profile(spec_dir)
         _src = _load_source_meta(spec_dir)
@@ -2273,7 +2287,7 @@ def _run_dependency_review_side_effect(spec_dir: Path, project_dir: Path) -> Non
     reads. A no-manifest-change task short-circuits after one git diff.
     Best-effort: the review must never break triage."""
     try:
-        from agents.dependency_review import (  # noqa: PLC0415 - lazy by design
+        from agents.dependency_review import (  # noqa: PLC0415
             run_dependency_review,
         )
 

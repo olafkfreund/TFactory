@@ -13,6 +13,7 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A GitLab project's triage report is now posted on its merge request, and a later run updates the same note. It uses the GitHub switch, `TFACTORY_TRIAGER_PR_COMMENT`, with `GITLAB_TOKEN` (scope `api`) and `GITLAB_INSTANCE_URL`. With the switch already on and these set, posting to GitLab starts on upgrade, and the verify Job of a GitLab task receives both (with a provider Secret, key `gitlab-token`). Under the chart's default NetworkPolicy an instance on a private address or a port other than 443 needs a `networkPolicy.egress.extraRules` entry (in kubejob mode also `networkPolicy.jobPods.extraEgressRules`). (#1953)
 - The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
   project with Auto-Fix New off lists and starts no issue, also from a page that
   was opened before it was switched off, and a poll that is running stops before
