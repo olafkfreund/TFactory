@@ -161,9 +161,9 @@ class SpecIngestRequest(BaseModel):
             "The task contract's repo reference, optionally provider-qualified "
             "(RFC-0020 3.5): 'owner/repo' | 'gitlab:group/project' | "
             "'azure_devops:org/project/repo'. Recorded on the spec so the Triager's "
-            "verdict goes to the right host — the PR-comment step is gh-CLI-driven "
-            "and is skipped, with the report written to disk, off GitHub. Absent "
-            "means GitHub, which is what it always meant."
+            "verdict goes to the right host: a GitHub PR comment or a GitLab merge "
+            "request note. For Azure DevOps the report is only written to disk. "
+            "Absent means GitHub, which is what it always meant."
         ),
     )
     pr_number: int | None = Field(
@@ -242,7 +242,7 @@ class PrAttachRequest(BaseModel):
         default=None,
         description=(
             "owner/name of a GitHub PR's repo, or 'gitlab:group/project' of a merge "
-            "request. TFactory posts comments on GitHub only."
+            "request."
         ),
     )
 
@@ -821,7 +821,8 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     """
     import json
 
-    from agents import source_identity  # noqa: PLC0415 - like its neighbours
+    # PLC0415: lazy imports, like the GitHub branch.
+    from agents import source_identity  # noqa: PLC0415
     from agents.tools_pkg.tools.task_control import _spec_dir
     from repo_ref import is_github  # noqa: PLC0415
 
@@ -901,25 +902,24 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
     # Post it now rather than waiting for a re-run.
-    posted: dict[str, object] | None = (
-        {
-            "ok": False,
-            "reason": "TFactory posts comments on GitHub only; post "
-            "findings/pr_comment_body.md on the merge request",
-        }
-        if gitlab
-        else None
-    )
+    posted: dict[str, object] | None = None
     try:
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
         body_path = spec_dir / "findings" / "pr_comment_body.md"
-        if (
-            st.get("status") in {"triaged", "triaged_empty"}
-            and body_path.exists()
-            and target
-            and is_github(source.get("provider"))
-        ):
+        ready = st.get("status") in {"triaged", "triaged_empty"} and body_path.exists()
+        if ready and source.get("provider") == "gitlab":
+            from agents.triager import _pr_comment_dry_run  # noqa: PLC0415
+            from tools.mr_comment import post_mr_comment  # noqa: PLC0415
+
+            summary = await post_mr_comment(
+                source,
+                req.pr_number,
+                body_path.read_text(),
+                dry_run=_pr_comment_dry_run(),
+            )
+            posted = {"ok": False, **summary}
+        elif ready and target and is_github(source.get("provider")):
             from agents.triager import _pr_comment_dry_run
             from tools.pr_comment import PRCommentRequest, post_pr_comment
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 _WEB = Path(__file__).parent.parent / "apps" / "web-server"
@@ -18,6 +19,7 @@ pytest.importorskip("fastapi")
 
 from agents import source_identity  # noqa: E402
 from fastapi import HTTPException, Request  # noqa: E402
+from runners.github.providers.gitlab_provider import GitLabProvider  # noqa: E402
 from server.routes.specs import PrAttachRequest, attach_pr  # noqa: E402
 
 _URL = "https://oauth2:s3cret@git.example.com/Group/sub/project.git"
@@ -72,6 +74,45 @@ async def _attach(slug: str | None) -> dict:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["triaged", "evaluating"])
+async def test_a_finished_verify_is_posted_on_the_merge_request(
+    tmp_path, monkeypatch, state
+) -> None:
+    sent: list[tuple[str, str]] = []
+
+    def gitlab(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode().split("?")[0]
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "bot"})
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        sent.append((request.method, path))
+        return httpx.Response(201, json={"id": 5})
+
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_client",
+        lambda self: httpx.AsyncClient(
+            base_url=self._base_url, transport=httpx.MockTransport(gitlab)
+        ),
+    )
+    monkeypatch.setenv("GITLAB_TOKEN", "tok")
+    monkeypatch.setenv("GITLAB_INSTANCE_URL", "https://git.example.com")
+    monkeypatch.setenv("TFACTORY_TRIAGER_PR_COMMENT", "1")
+    _setup(tmp_path, monkeypatch, status=state)
+
+    out = await _attach(f"gitlab:{_PATH}")
+
+    if state != "triaged":  # the triager posts later; two posts would race
+        assert not out.get("posted")
+        assert not sent
+        return
+    assert out["posted"]["ok"] is True
+    notes = "/api/v4/projects/Group%2Fsub%2Fproject/merge_requests/7/notes"
+    assert sent == [("POST", notes)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [
@@ -85,13 +126,14 @@ async def test_own_merge_request_is_recorded(
     tmp_path, monkeypatch, caplog, url
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("GITLAB_INSTANCE_URL", "https://git.example.com")
+    monkeypatch.delenv("TFACTORY_TRIAGER_PR_COMMENT", raising=False)
     spec_dir = _setup(tmp_path, monkeypatch, cloned=url, origin=url, status="triaged")
     out = await _attach(f"gitlab:{_PATH}")
     src = json.loads((spec_dir / "context" / "source.json").read_text())
     assert (src["pr_number"], src["repo_slug"]) == (7, _PATH)
     assert out["attached"] is True
-    assert out["posted"]["ok"] is False
-    assert "GitHub only" in out["posted"]["reason"]
+    assert (out["posted"]["ok"], out["posted"]["dry_run"]) == (True, True)
     assert "s3cret" not in json.dumps(out)
     assert "s3cret" not in caplog.text
 
