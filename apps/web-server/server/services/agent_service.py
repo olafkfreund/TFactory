@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from factory_common.logsafe import sanitize_log
@@ -2601,7 +2602,7 @@ class AgentService:
                 from . import job_state_store as _jss  # noqa: PLC0415
 
                 await _jss.release_run(
-                    task_id, keep=lambda i: self._place_kept(i, proc)
+                    task_id, keep=partial(self._place_kept, ended=proc)
                 )
 
     async def _update_plan_status(
