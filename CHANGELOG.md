@@ -7,15 +7,42 @@ Merged to `dev` since 0.14.8.
 ### Fixed
 
 - Verify Job names end in a 12-hex hash of the full job id, and the verify reaper leaves a row alone when the Job under its name belongs to another job id. (Factory#3922, #1699)
+- A pytest lane run that was killed (pod eviction, restart, out of memory) left its `_nixrun-*` copy of the project on the workspaces volume for good. The web server now removes copies older than 48 hours at start and once a day, and a lane run removes those beside its checkout. Root-owned files that versions before #1391 may have left stay; the log warns and they need a one-off manual delete (#1947).
 
 ## Unreleased
 
 ### Fixed
 
+- The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
+  project with Auto-Fix New off lists and starts no issue, also from a page that
+  was opened before it was switched off, and a poll that is running stops before
+  its next start (`waiting` counts the issues left). A `check-new` call still
+  advances delegated tasks; a page loaded with Auto-Fix off does not poll, as
+  before, so their status does not move until Auto-Fix is on again or
+  `check-new` is called. A script that calls `check-new` on a project that never
+  had Auto-Fix switched on now starts nothing; the one-issue start still works.
+- A `gh` call that runs out of time now ends in time, also when something it started
+  still holds its output (Factory#4068).
+- A new commit of a task that was already handed over is now tested. `POST /api/specs/ingest` answered `409` for every known task id. When the earlier run has ended and the body names another `source_sha`, the run is replaced and its verdicts and reports stay readable as the previous run. The same commit still answers `409 spec already exists`. A new one that cannot be taken (the run has not ended, it may still be working, or the branch checkout does not contain it) answers `409` with a text that says it was not tested, and the earlier run is left as it was. A stopped attempt that is replaced keeps its previous verdicts the same way. The attached pull request number is kept. (#1952)
+- Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
+  a project starts at most 3, oldest first; the rest wait for a later poll and the
+  log and the `check-new` answer (`waiting`) say how many. Change the limit with
+  `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` (0 starts none). Overlapping polls of one
+  project no longer start an issue twice, and the page no longer sends a second
+  start for each issue the server had just started, which with delegation planned
+  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
+  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
+  or on a direct `check-new` call. A poll lists only the newest 100 open
+  issues, so an older waiting issue can drop out and then never starts on its own;
+  start it with its button. An issue that fails to import is retried first and
+  keeps a slot, so if nothing new starts, check the server log. A poll also skips
+  issues already made into a task or imported by hand. Reload open portal tabs
+  after upgrading: an old tab still sends the second start.
 - A spec that was handed over can be deleted from its page in the portal (#1942). Deleting is refused (409, with the reason) while the spec runs, is queued or waits for its verify Job or that Job's result, when its `status.json` cannot be read and when its folder is, or is under, a link. A spec resting between stages (`pending`, `planned`, `evaluated` and the like, or a review that died) can be deleted once its `status.json` is older than the stall deadline (15 minutes by default). The same rule now applies to `DELETE /api/tasks/{task_id}`, which used to delete a running spec.
 - Hand-back claim files (`.handback-claims/` in the data folder) are removed once they are a week old, while Job verify is on (#1942). They used to stay for good.
 - GitLab lists apply the label and branch filter on the server and read every page up to the limit, so labelled issues behind the first page are found. Azure DevOps work items count as closed in every process, custom states included (the hub's fix, Factory#4062).
 - Two writers of one file no longer share a temporary file, so one can no longer move the other's half-written data into place: regression runs and quarantine, flaky history, coverage trend, tests catalog, docs registry and red-proof verdicts. A failed write now leaves no temporary file (#1928).
+- Delegation to a coding agent stops when the planner fails, times out or returns an empty plan: no plan comment is posted and no agent is assigned. The task shows why. Retry with Start (wizard tasks) or the issue's Auto-Fix button, whose queue item is marked `failed` with the reason. A plan written in the planner's worktree is now copied back before the comment is built. A planner that cannot be started counts as failed, and a retry started by rate-limit failover is waited for. A delegation run no longer starts Gen-Functional or a build run after the plan. (#1951)
 - A replan counts a rejection once. The model and the code both raised `replan_count`, so a subtask was stuck after one rejection and the replan budget of 12 ran out after 6. On a full 30-subtask plan the replacement subtask is now kept: the cap grows by one per counted rejection, to 41 at most. The rejection that spends the budget starts no Planner session. The rejected subtask is marked `failed` and only its replacement is generated; a replan that adds no replacement leaves it pending. Counts already stored in a plan are not changed. (#1910)
 - Helm chart: the regression CronJob pod could start on a node that cannot attach a ReadWriteOnce workspaces volume, so the nightly run did nothing. It now runs on the portal pod's node unless `workspaces.accessMode` is `ReadWriteMany`, gets the chart's `tolerations`, and `ReadWriteOncePod` is refused at render time. The default render is unchanged. After upgrading, delete any unfinished `<fullname>-regression-*` Job: one stuck attaching the volume blocks every later run. (#1932)
 - A JUnit suite of a Java api-lane subtask now runs with `mvn test` (or `gradle test`); before, the evaluator handed the `.java` or `.feature` file to pytest and graded the failure. A Karate suite, or a JUnit suite with no test file, no Java sandbox or a run without test results (compile, sandbox or Job failure), is flagged `not run:` with the reason; a hand-back whose failing test then did not run is refused (409 `no_verdict`) instead of answering `passed`; and a JUnit class whose test cases were all skipped is no longer a pass (also in the Java and Kotlin unit lanes). A Maven/Gradle module with api suites gets 3 more Nix Jobs (up to 900 s each) inside the verify Job's 3600 s deadline. Not yet proven on a cluster. (#1929)

@@ -520,6 +520,7 @@ provider config.
 | `APP_LIVENESS_SWEEP_DEADLINE_SECONDS` | `600` | No | — | Idle budget before the sweep marks a stage stalled. | `server/config.py` |
 | `APP_INLINE_ORPHAN_RECONCILE_ENABLED` | on | No | Default ON | One-shot boot reconcile: fail specs stranded at `planning`/`generating` by a control-plane roll (#774). Set `0` under `--reload` dev servers. | `server/config.py` |
 | `APP_WORKTREE_GC_ENABLED` | on | No | Default ON | One-shot boot GC of per-spec git worktrees for terminal specs, reclaiming PVC disk (#742/#781). | `server/config.py` |
+| `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` | `3` | No | — | Most new issues one Auto-Fix poll of a project starts; `0` starts none, a negative value stops startup. An issue that fails to import keeps its slot; check the server log. | `server/config.py` |
 | `APP_COMPLETION_RELAY_ENABLED` | off | No | Default OFF `[write]` | Drain the durable completion-event outbox to CFactory (#281). Enqueue also needs `TFACTORY_COMPLETION_OUTBOX`. The loop itself always runs, for hand-back retries. | `server/config.py` |
 | `APP_COMPLETION_RELAY_INTERVAL_SECONDS` | `30` | No | — | How often the completion relay drains the outbox. | `server/config.py` |
 | `APP_INBOUND_HANDBACK_ENABLED` | off | No | Default OFF | Accept AIFactory's inbound completion webhook to close the fail→handback→re-test loop (#182). | `server/config.py` |

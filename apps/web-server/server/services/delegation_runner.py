@@ -9,11 +9,13 @@ there's exactly one place that knows how to:
    original V1-B inline path returned immediately after spawn, which meant
    the enrichment comment was rendered before ``test_plan.json``
    was written).
-3. Render the TFactory enrichment comment.
-4. Skip if a previous run already posted an enrichment comment on the same
+3. Stop with :class:`PlannerFailedError` unless that run produced a plan:
+   nothing is posted or assigned (#1951).
+4. Render the TFactory enrichment comment.
+5. Skip if a previous run already posted an enrichment comment on the same
    issue (bonus dedupe from #144).
-5. Post the comment + assign Copilot.
-6. Persist the queue/task state + emit a ``task:status`` event.
+6. Post the comment + assign Copilot.
+7. Persist the queue/task state + emit a ``task:status`` event.
 
 Caller is responsible for having already verified that the project's
 ``gitProvider == "github"`` and that the task wants delegation. This
@@ -23,6 +25,8 @@ helper does not gate on either — it assumes the policy decision is done.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,10 +42,22 @@ logger = logging.getLogger(__name__)
 ENRICHMENT_MARKER = "## ✨ TFactory enrichment"
 
 # How long to wait for the planner subprocess to write
-# test_plan.json before giving up and posting whatever we have.
-# 5 min covers the 95p planner runtime; longer is rare enough that we
-# accept a degraded comment over an indefinite hang.
+# test_plan.json before killing it and failing the delegation.
+# 5 min covers the 95p planner runtime.
 PLANNER_TIMEOUT_SECONDS = 300
+# How long to wait, after the planner exited, for the process monitor to finish.
+MONITOR_TIMEOUT_SECONDS = 60
+
+
+class PlannerFailedError(Exception):
+    """The planner made no plan, so nothing was posted or assigned.
+
+    ``reason`` is our own fixed text, safe to show to the caller.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 async def run_delegation(
@@ -57,10 +73,12 @@ async def run_delegation(
     Returns a dict describing the outcome: ``{"status": "delegated", ...}``
     on success; ``{"status": "delegated", "warning": "..."}`` if a step
     degraded but the flow still completed (e.g. comment failed to post but
-    Copilot was assigned).
+    Copilot was assigned). Raises :class:`PlannerFailedError` when the planner
+    failed, timed out or produced an empty plan.
     """
-    from ..services.agent_service import get_agent_service
-    from ..websockets.events import broadcast_event, emit_task_status
+    from server.services.agent_service import get_agent_service  # noqa: PLC0415
+    from server.websockets.events import broadcast_event, emit_task_status  # noqa: PLC0415
+
     from .delegation_formatter import render_plan_as_comment
 
     task_id = f"{project_id}:{spec_id}"
@@ -72,36 +90,19 @@ async def run_delegation(
     await emit_task_status(task_id, "planning")
     agent_service = get_agent_service()
     try:
-        proc = await agent_service.start_task_execution(
-            task_id=task_id,
-            project_path=project_path,
-            spec_id=spec_id,
-            auto_continue=True,
-            force=True,
-            stop_after_planning=True,
+        proc, timed_out = await _run_planner(
+            agent_service, task_id, project_path, spec_id
         )
-    except ValueError as e:
-        # "Already running" → another caller is already planning. Wait for
-        # the running process to finish before reading the plan file.
-        if "already running" in str(e):
-            proc = agent_service.running_tasks.get(task_id)
-        else:
-            raise
+    except Exception as exc:
+        reason = "the planner could not be run"
+        await _record_failure(project_path, project_id, spec_id, reason, str(exc))
+        raise PlannerFailedError(reason) from exc
 
-    if proc is not None:
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=PLANNER_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "[delegation_runner] planner timed out after %ss task=%s — "
-                "posting comment with whatever was written so far",
-                sanitize_log(PLANNER_TIMEOUT_SECONDS),
-                sanitize_log(task_id),
-            )
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+    failure = _planner_failure(spec_dir, proc, timed_out)
+    if failure:
+        reason, detail = failure
+        await _record_failure(project_path, project_id, spec_id, reason, detail)
+        raise PlannerFailedError(reason)
 
     # ------------------------------------------------------------------
     # 2. Render the enrichment comment.
@@ -175,6 +176,134 @@ async def run_delegation(
         "commentSkippedAsDuplicate": skipped_dup,
         "copilotAssigned": assigned,
     }
+
+
+async def _run_planner(
+    agent_service: Any, task_id: str, project_path: Path, spec_id: str
+) -> tuple[Any, bool]:
+    """Start or join the planner and wait for it: ``(last process, timed_out)``."""
+    # A second click while the planner runs waits for that run. Its "planned"
+    # is left alone.
+    proc = agent_service.running_tasks.get(task_id)
+    if proc is None:
+        inner = Path(".tfactory") / "specs" / spec_id
+        _forget_planned(project_path / inner)
+        # The monitor copies the worktree's status back, so clear that one too.
+        worktree = project_path / ".tfactory" / "worktrees" / "tasks" / spec_id
+        _forget_planned(worktree / inner)
+        proc = await agent_service.start_task_execution(
+            task_id=task_id,
+            project_path=project_path,
+            spec_id=spec_id,
+            auto_continue=True,
+            force=True,
+            stop_after_planning=True,
+        )
+
+    timed_out = False
+    while True:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=PLANNER_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[delegation_runner] planner timed out after %ss task=%s",
+                sanitize_log(PLANNER_TIMEOUT_SECONDS),
+                sanitize_log(task_id),
+            )
+            timed_out = True
+            # The monitor retries a failed run only on attempt 1. Our kill must
+            # not start a paid run that nothing judges.
+            agent_service._task_profiles.setdefault(task_id, {})["attempt"] = 2
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        await _wait_for_monitor(agent_service, task_id, proc)
+        # The monitor may start a retry (profile failover, model fallback), also
+        # when the stopped run answers 0. That run is the one to judge.
+        retry = agent_service.running_tasks.get(task_id)
+        if timed_out or retry in (None, proc):
+            break
+        proc = retry
+    return proc, timed_out
+
+
+def _forget_planned(spec_dir: Path) -> None:
+    """Drop an earlier run's ``planned``: only this run's counts (#1951)."""
+    path = spec_dir / "status.json"
+    try:
+        status = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return
+    if isinstance(status, dict) and status.get("status") == "planned":
+        del status["status"]
+        path.write_text(json.dumps(status, indent=2))
+
+
+async def _wait_for_monitor(agent_service: Any, task_id: str, proc: Any) -> None:
+    """Wait until the process monitor is done with ``proc``.
+
+    The planner works in a worktree. The monitor copies its files into the spec
+    dir and then writes the task's end state, after ``proc.wait()`` returns.
+    """
+    for _ in range(int(MONITOR_TIMEOUT_SECONDS / 0.1)):
+        if agent_service.running_tasks.get(task_id) is not proc:
+            return
+        await asyncio.sleep(0.1)
+
+
+def _planner_failure(
+    spec_dir: Path, proc: Any, timed_out: bool
+) -> tuple[str, str] | None:
+    """``(reason, detail)`` unless this run produced a plan.
+
+    The exit code is not enough: ``run.py`` exits 0 when the planner session
+    fails or emits no subtasks. ``status.json`` says which.
+    """
+    if timed_out:
+        return f"the planner did not finish within {PLANNER_TIMEOUT_SECONDS} s", ""
+    if proc.returncode != 0:
+        return f"the planner process exited with code {proc.returncode}", ""
+    try:
+        status = json.loads((spec_dir / "status.json").read_text())
+        state = status.get("status")
+        # A services project ends before the model runs, with verify_skip_reason.
+        error = status.get("planner_error") or status.get("verify_skip_reason") or ""
+    except (OSError, ValueError, AttributeError):
+        state, error = None, ""
+    if state == "planned":
+        return None
+    if state == "planned_empty":
+        return "the planner produced an empty plan", ""
+    return "the planner did not produce a plan", str(error)
+
+
+async def _record_failure(
+    project_path: Path, project_id: str, spec_id: str, reason: str, detail: str
+) -> None:
+    """Say on the task why it was not delegated."""
+    # Lazy, as in run_delegation: agent_service would be an import cycle.
+    from server.services.agent_service import (  # noqa: PLC0415
+        TaskLogWriter,
+        TaskPhase,
+        get_agent_service,
+    )
+    from server.websockets.events import emit_task_status  # noqa: PLC0415
+
+    task_id = f"{project_id}:{spec_id}"
+    logger.warning(
+        "[delegation_runner] not delegated task=%s: %s",
+        sanitize_log(task_id),
+        sanitize_log(reason),
+    )
+    writer = TaskLogWriter(
+        project_path / ".tfactory" / "specs" / spec_id, project_id=project_id
+    )
+    note = f"Not delegated: {reason}. Nothing was posted or assigned."
+    writer.add_entry(spec_id, TaskPhase.PLANNING, "error", f"{note}\n{detail}".strip())
+    writer.set_phase_status(spec_id, TaskPhase.PLANNING, "failed")
+    await get_agent_service()._update_plan_status(
+        project_path, spec_id, "failed", task_id, emit_events=False
+    )
+    await emit_task_status(task_id, "human_review", "errors")
 
 
 async def _existing_enrichment_comment(provider: Any, issue_number: int) -> int | None:

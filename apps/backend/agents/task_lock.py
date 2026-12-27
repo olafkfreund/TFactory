@@ -138,11 +138,14 @@ def holds_task_lock(
     spec_dir_of: Callable[..., Path],
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Run the decorated creator (keyword ``project_id``, ``spec_id``, ``root``)
-    under the lock of ``spec_dir_of(project_id, spec_id, root)``."""
+    under the lock of ``spec_dir_of(project_id, spec_id, root)``, unless
+    ``locked`` says the caller holds it."""
 
     def decorate(create: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(create)
         def locked(**kwargs: Any) -> Any:
+            if kwargs.pop("locked", False):
+                return create(**kwargs)
             spec_dir = spec_dir_of(
                 kwargs["project_id"], kwargs["spec_id"], kwargs.get("root")
             )
