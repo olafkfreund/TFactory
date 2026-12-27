@@ -182,11 +182,15 @@ without a revert, unset `TFACTORY_TRIAGER_PR_COMMENT` (this also stops GitHub).
 
 ## Evidence
 
-- 1 red: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` with the new tests on dev's code → 26 failed, 43 passed
-- 1: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` → 69 passed
-- 1: `pytest` on the tests/ files that name gitlab, pr_comment, source_identity, attach, git_report or post_comment → 1943 passed, 46 skipped
-- 1: `python scripts/ratchet_lint.py`, banned constructs and security lint → no regression
-- 2: CHANGELOG.md
+- 1: `gh pr view 4071 -R olafkfreund/Factory --json state` → MERGED (the hub's comment update)
+- 2: `git diff origin/dev --stat -- apps/backend/runners/github` → empty; dev already holds the merged hub file (#1962)
+- 3 red: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` with the new tests on dev's code → 26 failed, 43 passed
+- 3: `pytest tests/test_gitlab_mr_comment.py tests/test_specs_attach_pr_gitlab.py tests/test_fleet_provider_propagation.py` → 69 passed
+- 3: `pytest` on the tests/ files that name gitlab, pr_comment, source_identity, attach, git_report or post_comment → 1943 passed, 46 skipped
+- 4 red: `pytest tests/test_gitlab_mr_comment.py` with the new tests on dev's code, as in 3 red → 26 failed, 43 passed
+- 4: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (Job manifest cases)
+- 5: CHANGELOG.md
+- 5: guides/pr-gate.md
 - O1: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (create)
 - O2: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (POST then PUT)
 - O3: `pytest tests/test_gitlab_mr_comment.py` → passed in the run above (refusals)
