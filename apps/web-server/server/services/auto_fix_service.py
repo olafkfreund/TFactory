@@ -556,6 +556,7 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
     raises :class:`NoDelegationError` before it writes anything (#1960).
     """
     from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
     from ..websockets.events import broadcast_event
 
     projects = load_projects()
