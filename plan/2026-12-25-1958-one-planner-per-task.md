@@ -128,6 +128,18 @@ Revert the commit. No data or schema changes.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_one_start_per_task.py` with the new test on dev's code → 18 failed, 1 passed
+- 1: `pytest tests/test_one_start_per_task.py` → 19 passed
+- 1: `pytest` on the tests/ files that name agent_service, job_state, admission, delegat, auto_fix or routes.execution → 1104 passed
+- 1: `pytest apps/web-server/tests` → 625 passed, 1 xfailed
+- 1: `python scripts/ratchet_lint.py`, banned constructs and security lint → no regression
+- 2: CHANGELOG.md
+- 2: apps/web-server/README.md
+- O1: `pytest tests/test_one_start_per_task.py` → 19 passed
+- O2: `pytest tests/test_one_start_per_task.py` → 19 passed
+- O3: `pytest tests/test_one_start_per_task.py` → 19 passed
+- O4: `pytest tests/test_one_start_per_task.py` → 19 passed; also test_a_start_that_waits_for_a_place_gets_one of #1956
+
 ## Review triage
 
 - agy-plan r1: 3 findings
