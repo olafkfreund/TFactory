@@ -134,11 +134,17 @@ async def check_new_issues(projectId: str) -> dict[str, Any]:
     dependencies=[Depends(ProjectAccessChecker("member"))],
 )
 async def start_auto_fix_one(projectId: str, issueNumber: int) -> dict[str, Any]:
-    """Import + start the agent on a single issue."""
+    """Import a single issue and delegate it; 409 if delegation is off or it has started."""
     try:
         return await auto_fix_service.start_auto_fix(projectId, issueNumber)
     except TaskBusyError as e:
         raise HTTPException(status_code=409, detail="Task is already starting") from e
+    except auto_fix_service.NoDelegationError as e:
+        raise HTTPException(
+            status_code=409, detail=auto_fix_service.NO_DELEGATION
+        ) from e
+    except auto_fix_service.AlreadyStartedError as e:
+        raise HTTPException(status_code=409, detail=e.reason) from e
     except ValueError:
         logger.exception(
             "[auto_fix] start_auto_fix failed project=%s", sanitize_log(projectId)

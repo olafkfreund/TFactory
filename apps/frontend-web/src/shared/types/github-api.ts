@@ -33,7 +33,7 @@ export interface AutoFixConfig {
 export interface AutoFixQueueItem {
   issueNumber: number;
   repo: string;
-  status: 'pending' | 'analyzing' | 'creating_spec' | 'building' | 'qa_review' | 'pr_created' | 'completed' | 'failed';
+  status: 'pending' | 'analyzing' | 'creating_spec' | 'building' | 'qa_review' | 'pr_created' | 'completed' | 'failed' | 'planning' | 'delegated' | 'in_review' | 'declined';
   specId?: string;
   prNumber?: number;
   error?: string;

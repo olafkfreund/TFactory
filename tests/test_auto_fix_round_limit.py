@@ -49,7 +49,15 @@ def board(tmp_path, monkeypatch):
         started.append(kwargs["spec_id"].split("-")[1])
 
     svc = MagicMock()
+    svc.is_running.return_value = svc.is_starting.return_value = False
     svc.start_task_execution = start
+
+    async def delegate(**kwargs):  # every start delegates (#1960)
+        await svc.start_task_execution(**kwargs)
+        return {"delegatedAt": "2026-01-01T00:00:00+00:00"}
+
+    projects["p1"]["settings"]["delegateByDefault"] = True
+    monkeypatch.setattr("server.services.delegation_runner.run_delegation", delegate)
     monkeypatch.setattr("server.routes.projects.load_projects", lambda: projects)
     monkeypatch.setattr("server.routes.projects.save_projects", lambda _p: None)
     monkeypatch.setattr("server.services.agent_service.get_agent_service", lambda: svc)
@@ -140,12 +148,13 @@ async def test_a_bad_requirements_file_hides_no_issue(board, tmp_path):
 async def test_a_marker_inside_a_slug_is_not_the_issue(board, tmp_path):
     from server.routes import projects as project_routes
 
-    service, started, _ = board
+    service, _, _ = board
     project_routes.load_projects()["p1"]["settings"]["gitProvider"] = "gitlab"
     for name in ("001-mr5-gh2-actions", "002-mr4-like-mr1-crash", "003-mr2fa-login"):
         (tmp_path / ".tfactory" / "specs" / name).mkdir(parents=True)
-    await service.check_new_and_start_all("p1")
-    assert started == ["mr1", "mr2", "mr3"]
+    # GitLab has no delegateByDefault (#1960), so read the list, not the starts.
+    new = await service.check_new_issues("p1")
+    assert sorted(i["number"] for i in new) == ["1", "2", "3"]
 
 
 @pytest.mark.asyncio

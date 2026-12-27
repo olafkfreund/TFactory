@@ -202,36 +202,14 @@ async def test_delegating_auto_fix_start_answers_409_while_starting(
         patch("server.services.agent_service.get_agent_service", return_value=service),
         patch("server.websockets.events.emit_task_status", AsyncMock()),
         patch.object(auto_fix_service, "_provider_for", return_value=MagicMock()),
-        patch.object(auto_fix_service, "_upsert_queue_item", MagicMock()),
+        patch.object(auto_fix_service, "_upsert_queue_item") as queued,
         pytest.raises(HTTPException) as raised,
     ):
         await auto_fix_routes.start_auto_fix_one("proj", 42)
 
     assert raised.value.status_code == 409
-    assert raised.value.detail == "Task is already starting"
-    assert not calls
-
-
-async def test_plain_auto_fix_start_answers_started_while_starting(
-    tmp_path, monkeypatch
-):
-    """``start_auto_fix`` swallows the refusal by its words: "already running"."""
-    calls, release = _parked_spawn(monkeypatch)
-    release.set()  # never a real planner
-    (tmp_path / ".tfactory" / "specs" / "001-gh42-x").mkdir(parents=True)
-    service = AgentService()
-    service._starting.add("proj:001-gh42-x")
-    projects = {"proj": {"path": str(tmp_path), "settings": {}}}
-
-    with (
-        patch("server.routes.projects.load_projects", return_value=projects),
-        patch("server.services.agent_service.get_agent_service", return_value=service),
-        patch.object(auto_fix_service, "_provider_for", return_value=MagicMock()),
-        patch.object(auto_fix_service, "_upsert_queue_item", MagicMock()),
-    ):
-        answer = await auto_fix_routes.start_auto_fix_one("proj", 42)
-
-    assert answer["status"] == "started"
+    assert raised.value.detail == auto_fix_service.TASK_BUSY
+    queued.assert_not_called()
     assert not calls
 
 

@@ -9,6 +9,9 @@ reviewers:
   - agy (plan)  # the claim, the cancel path and the order with #1956 and #1960
   - agy (diff)  # provider other than the implementer
 files:
+  - apps/web-server/server/services/auto_fix_service.py
+  - tests/test_auto_fix_without_delegation.py
+  - tests/test_auto_fix_round_limit.py
   - intent/2026-12-25-1958-one-planner-per-task.md
   - spec/2026-12-25-1958-one-planner-per-task.md
   - plan/2026-12-25-1958-one-planner-per-task.md
@@ -52,8 +55,8 @@ Decisions:
   claimed task before `_forget_planned`, and `run_delegation` re-raises.
 - `/start` checks once before its first write (`is_starting`, or running
   without an approved plan) and answers 409.
-- `/start` and a delegating Auto-Fix start answer 409. A plain Auto-Fix start
-  keeps answering `started` (it starts nothing).
+- `/start` and an Auto-Fix start answer 409. #1960 refuses a plain Auto-Fix
+  start, so that case is gone.
 - A failed or cancelled start frees its place: #1956's handler covers the
   admission wait too and catches `BaseException`.
 - Border with #1960: it makes Auto-Fix mark the queue item `failed` on any
@@ -71,7 +74,7 @@ Decisions:
 |---|---|---|
 | O1 one process for two starts | `test_two_starts_make_one_planner` | pre-merge |
 | O2 no failure, no file change, 409 | `test_a_second_delegation_is_refused_without_a_mark`, `test_a_refused_start_changes_no_file`, the `..._409_while_starting` tests | pre-merge |
-| O2 plain Auto-Fix answers `started` | `test_plain_auto_fix_start_answers_started_while_starting` | pre-merge |
+| O2 Auto-Fix leaves its queue alone when the task is busy | `test_delegating_auto_fix_start_answers_409_while_starting` | pre-merge |
 | O3 failed or cancelled start leaves nothing | `test_two_starts_make_one_planner`, `test_a_cancelled_start_leaves_no_mark` (also starts again) | pre-merge |
 | O4 a start waits for a place | `test_a_cancelled_start_leaves_no_mark` | pre-merge |
 | Only its own claim; a running task refused | `test_a_late_end_keeps_a_newer_claim`, `test_a_successful_start_drops_its_claim`, `test_a_running_task_is_refused` | pre-merge |
@@ -128,6 +131,7 @@ Revert the commit. No data or schema changes.
 
 - The module `logger` came with #1956, which merged first, so this change no longer adds it.
 - The two terminal handles #1956 closes on a failed spawn are also closed when the start is cancelled.
+- #1960 merged first and refuses a plain Auto-Fix start, so O2's plain case and its test are gone. Auto-Fix now checks for a busy task before it touches its queue (`auto_fix_service.py`, `tests/test_auto_fix_without_delegation.py`), sends the button an event and answers 409.
 
 ## Evidence
 

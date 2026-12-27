@@ -47,19 +47,22 @@ export function useAutoFix(projectId: string | undefined) {
     loadData();
   }, [loadData]);
 
-  // Listen for completion events to refresh queue
+  // Listen for completion and failure events to refresh queue
   useEffect(() => {
     if (!projectId) return;
 
-    const cleanupComplete = window.API.github.onAutoFixComplete(
-      (eventProjectId: string) => {
-        if (eventProjectId === projectId) {
-          window.API.github.getAutoFixQueue(projectId).then(setQueue);
-        }
+    const reload = (eventProjectId: string) => {
+      if (eventProjectId === projectId) {
+        window.API.github.getAutoFixQueue(projectId).then(setQueue);
       }
-    );
+    };
+    const cleanupComplete = window.API.github.onAutoFixComplete(reload);
+    const cleanupError = window.API.github.onAutoFixError(reload);
 
-    return cleanupComplete;
+    return () => {
+      cleanupComplete();
+      cleanupError();
+    };
   }, [projectId]);
 
   // Listen for batch events
