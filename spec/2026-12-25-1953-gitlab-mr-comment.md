@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1953
 intent: intent/2026-12-25-1953-gitlab-mr-comment.md
 ---
