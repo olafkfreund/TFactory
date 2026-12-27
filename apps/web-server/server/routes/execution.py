@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.database.engine import get_db
 from server.error_ref import client_error
 
-from ..services.agent_service import get_agent_service
+from ..services.agent_service import TaskBusyError, get_agent_service
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
 from .project_authz import (
@@ -276,6 +276,14 @@ async def is_task_running(task_id: str):
     }
 
 
+def _task_busy() -> HTTPException:
+    """409 for a second start while the first is starting or running (#1958)."""
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Task is already starting or running",
+    )
+
+
 @router.post("/{task_id}/start", dependencies=[Depends(require_task_access("member"))])
 async def start_task(task_id: str, request: StartTaskRequest, raw_request: Request):
     """Start execution of a task.
@@ -315,6 +323,31 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task/spec not found",
         )
+
+    import json
+
+    # Check if plan was manually approved - if so, use --force to bypass review check
+    force_execution = False
+    review_state_file = spec_dir / "review_state.json"
+    if review_state_file.exists():
+        try:
+            review_data = json.loads(review_state_file.read_text())
+            if review_data.get("approved", False):
+                force_execution = True
+                logger.info(
+                    "[StartTask] Plan was manually approved for %s, using --force",
+                    sanitize_log(task_id),
+                )
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    # One check before anything is written: a second start changes no file (#1958).
+    # A running task with an approved plan still stops and starts again below.
+    agent_service = get_agent_service()
+    if agent_service.is_starting(task_id) or (
+        agent_service.is_running(task_id) and not force_execution
+    ):
+        raise _task_busy()
 
     # Fix 3: Check if a VALID test_plan.json exists - if not, run spec creation first
     # This handles the case where projects.py created the spec directory but spec_runner.py hasn't run yet
@@ -501,6 +534,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                     "task_id": task_id,
                     "message": "Spec creation started (no implementation plan found)",
                 }
+            except TaskBusyError as e:
+                raise _task_busy() from e
             except Exception as e:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -542,23 +577,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             effective_mode = "quick"
             logger.info("[StartTask] Auto-derived quick mode from simple complexity")
 
-    agent_service = get_agent_service()
-
-    # Check if plan was manually approved - if so, use --force to bypass review check
-    force_execution = False
-    review_state_file = spec_dir / "review_state.json"
-    if review_state_file.exists():
-        try:
-            review_data = json.loads(review_state_file.read_text())
-            if review_data.get("approved", False):
-                force_execution = True
-                logger.info(
-                    "[StartTask] Plan was manually approved for %s, using --force",
-                    sanitize_log(task_id),
-                )
-        except (json.JSONDecodeError, OSError):
-            pass
-
     if agent_service.is_running(task_id):
         if force_execution:
             # Plan was approved — clean up stale spec creation process before starting execution
@@ -571,11 +589,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             except Exception as stop_err:
                 logger.warning(f"[StartTask] Failed to stop stale process: {stop_err}")
                 agent_service.running_tasks.pop(task_id, None)
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Task is already running",
-            )
 
     # If review is required but not yet approved, set human_review status
     # and return early WITHOUT starting the subprocess (which would just exit)
@@ -651,6 +664,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                 issue_number=int(issue_number),
                 provider=provider,
             )
+        except TaskBusyError as e:
+            raise _task_busy() from e
         except PlannerFailedError as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -709,6 +724,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
         # Emit status change for real-time frontend update
         await emit_task_status(task_id, "in_progress")
+    except TaskBusyError as e:
+        raise _task_busy() from e
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -13,6 +13,15 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- Two quick clicks on Start no longer start two planners (#1958). The task is
+  claimed before the start waits for anything, so a second start of a task that
+  is starting or queued is refused and nothing is recorded as failed:
+  `POST /api/tasks/{id}/start` and a delegating Auto-Fix start answer 409 (a
+  plain Auto-Fix start answers `started` as before and starts nothing more). A
+  running task is refused the same way, except that `/start` on a manually
+  approved plan still stops the run and starts again. A cancelled start gives
+  its place back. A start that had to wait for a free place no longer fails with
+  `NameError: logger`.
 - A run that had ended could keep its place under `TFACTORY_MAX_CONCURRENT_VERIFIES` for good: after a planner-only run, a Stop, or a wait for plan review, new tasks queued and never started (#1956). The place is now freed when the run's process ends. A released row reads `stuck`. A run that dispatched a Kubernetes Job is left to the verify reaper, and a row held before this change that already names a Job keeps its place. After startup, places still held by runs of the previous server are freed too, as soon as no other replica is alive (never with two or more replicas), unless `APP_INLINE_ORPHAN_RECONCILE_ENABLED=0`. A start that had to wait for a free place crashed; it now waits.
 - The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
   project with Auto-Fix New off lists and starts no issue, also from a page that

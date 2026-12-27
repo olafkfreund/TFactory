@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 from server.routes.project_authz import ProjectAccessChecker
 
 from ..services import auto_fix_service
+from ..services.agent_service import TaskBusyError
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,8 @@ async def start_auto_fix_one(projectId: str, issueNumber: int) -> dict[str, Any]
     """Import + start the agent on a single issue."""
     try:
         return await auto_fix_service.start_auto_fix(projectId, issueNumber)
+    except TaskBusyError:
+        raise HTTPException(status_code=409, detail="Task is already starting")
     except ValueError:
         logger.exception(
             "[auto_fix] start_auto_fix failed project=%s", sanitize_log(projectId)

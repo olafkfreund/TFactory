@@ -403,6 +403,7 @@ async def test_start_task_answers_why(tmp_path):
     )
     agent = MagicMock()
     agent.is_running.return_value = False
+    agent.is_starting.return_value = False
 
     with (
         patch.object(execution, "load_projects", return_value=_projects(tmp_path)),
