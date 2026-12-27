@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1960
 spec: spec/2026-12-25-1960-auto-fix-needs-delegation.md
 tiers:
