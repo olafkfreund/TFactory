@@ -175,14 +175,14 @@ the startup release.
 ## Evidence
 
 - 1 red: `pytest tests/test_job_state_held_places.py` with this branch's test file on dev's code → 18 failed, 3 passed
-- 1: `pytest tests/test_job_state_held_places.py` → 21 passed
-- 1: `pytest` on the 6-worker set of tests that name agent_service, job_state, admission, agent_kubejob or server.main → 1059 passed, 26 skipped
+- 1: `pytest tests/test_job_state_held_places.py` → 24 passed
+- 1: `pytest` on the 6-worker set of tests that name agent_service, job_state, admission, agent_kubejob or server.main → 1059 passed, 26 skipped, before the diff review; the 847 closest tests again after it
 - 1: `pytest apps/web-server/tests` → 625 passed, 1 xfailed
 - 1: `python scripts/ratchet_lint.py`, banned constructs and security lint → no regression
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_job_state_held_places.py` → 21 passed (ended, stopped, review pause and failed spawn cases)
-- O2: `pytest tests/test_job_state_held_places.py` → 21 passed (live run, newer run and Kubernetes Job cases)
-- O3: `pytest tests/test_job_state_held_places.py` → 21 passed (startup release cases)
+- O1: `pytest tests/test_job_state_held_places.py` → 24 passed (ended, stopped, review pause and failed spawn cases)
+- O2: `pytest tests/test_job_state_held_places.py` → 24 passed (live run, newer run and Kubernetes Job cases)
+- O3: `pytest tests/test_job_state_held_places.py` → 24 passed (startup release cases)
 
 Not run: the PostgreSQL tests, which CI runs.
 
@@ -203,3 +203,6 @@ say why.
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 the refusal paths of end_run do not say that they release the row lock => fixed (apps/web-server/server/services/job_state_store.py commits before it returns False)
 - agy-plan r1 F2 a start that is cancelled while it waits keeps its place until a later start or a restart => rejected: the plan's risks already say so; it is not made worse here
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 a stored admission value that is not an object breaks the record => fixed (apps/web-server/server/services/job_state_store.py)
+- agy-diff r1 F2 a failed spawn leaves two terminal handles open => fixed (apps/web-server/server/services/agent_service.py)

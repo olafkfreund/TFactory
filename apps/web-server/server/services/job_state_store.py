@@ -136,6 +136,10 @@ def _loads(raw: str | None) -> Any:
 
 def row_to_record(row: JobState) -> dict[str, Any]:
     """Project a ``JobState`` row to the ``job-state.schema.json`` record shape."""
+    admission = _loads(row.admission_json)
+    if isinstance(admission, dict):
+        # Internal (#1956); the hub schema closes ``admission``.
+        admission.pop("stale_ref", None)
     return {
         "schema_version": row.schema_version,
         "job_id": row.job_id,
@@ -146,12 +150,7 @@ def row_to_record(row: JobState) -> dict[str, Any]:
         "service_status": row.service_status,
         "phase": row.phase,
         "attempt": row.attempt,
-        # ``stale_ref`` is internal (#1956); the hub schema closes ``admission``.
-        "admission": {
-            k: v for k, v in _loads(row.admission_json).items() if k != "stale_ref"
-        }
-        if row.admission_json
-        else None,
+        "admission": admission,
         "worker_ref": _loads(row.worker_ref_json),
         "artifacts": _loads(row.artifacts_json) or [],
         "result": _loads(row.result_json),

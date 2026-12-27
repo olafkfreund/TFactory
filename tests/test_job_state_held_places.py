@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import pty
 import sys
 from pathlib import Path
 
@@ -168,10 +170,22 @@ async def test_a_spawn_that_fails_gives_its_place_back(db, tmp_path, monkeypatch
     async def no_spawn(*_a, **_k):
         raise OSError("no spawn")
 
+    fds = []
+    real = pty.openpty
+
+    def openpty():
+        fds.extend(real())
+        return tuple(fds)
+
     (tmp_path / ".tfactory" / "specs" / "001-x").mkdir(parents=True)
+    monkeypatch.setattr(pty, "openpty", openpty)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", no_spawn)
+    closed = []
+    close = os.close
+    monkeypatch.setattr(os, "close", lambda fd: (closed.append(fd), close(fd)))
     with pytest.raises(OSError, match="no spawn"):
         await AgentService().start_task_execution("proj:001-x", tmp_path, "001-x")
+    assert set(fds) <= set(closed)
     assert (await _row(db, "proj:001-x"))["lifecycle_state"] == "stuck"
 
 
@@ -319,3 +333,9 @@ async def test_server_start_releases_unless_switched_off(
         state = (await _row(db, "proj:held"))["lifecycle_state"]
     assert state == ("stuck" if enabled else "running")
     main.app.state.dead_places_task = None
+
+
+@pytest.mark.parametrize("stored", ["not json", "null", "[1]"])
+def test_an_unreadable_admission_value_does_not_break_the_record(stored):
+    row = jss.JobState(admission_json=stored)
+    assert jss.row_to_record(row)["admission"] in (None, [1])

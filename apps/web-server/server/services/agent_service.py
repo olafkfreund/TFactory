@@ -3504,8 +3504,9 @@ class AgentService:
         except OSError as _e:
             logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
 
+        pty_fds: tuple[int, ...] = ()
         try:
-            master_fd, slave_fd = pty.openpty()
+            pty_fds = master_fd, slave_fd = pty.openpty()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=slave_fd,
@@ -3515,6 +3516,8 @@ class AgentService:
                 env=env,
             )
         except Exception:
+            for fd in pty_fds:
+                os.close(fd)
             # Nothing was spawned, so no monitor will free the place (#1956).
             self._starting.discard(task_id)
             # Lazy, as the other job-state hooks here.
