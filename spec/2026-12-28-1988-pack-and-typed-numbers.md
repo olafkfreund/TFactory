@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1988
 intent: intent/2026-12-28-1988-pack-and-typed-numbers.md
 ---
