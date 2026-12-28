@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1974
 tiers:
   1: "standard - local new logic in the sandbox lifecycle, with a regression check"
