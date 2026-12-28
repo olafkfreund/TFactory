@@ -7,6 +7,7 @@ later stages are replaced.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 from collections.abc import Awaitable, Callable, Iterator
@@ -245,7 +246,9 @@ async def test_slow_generator_gets_202_and_holds_off_rerun(
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            await release.wait()
+            while not release.is_set():  # deaf to a second cancel too
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release.wait()
         _write_test(spec_dir, 0)
         return "complete"
 
@@ -258,6 +261,8 @@ async def test_slow_generator_gets_202_and_holds_off_rerun(
         assert answer.status_code == 202
         assert _stopped(spec_dir)
         assert _status(spec_dir)["stop_state"] == "cancel_pending"
+        again = await execution.stop_task("proj:spec1", _REQUEST)
+        assert again.status_code == 202
         with pytest.raises(PlannerBusyError):
             rerun_pipeline("proj", "spec1", root=tmp_path)
         with pytest.raises(FileExistsError):
@@ -356,6 +361,27 @@ async def test_generator_that_hands_over_is_not_overwritten(
         assert _status(spec_dir) == before
     finally:
         await _end(task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned", ["planned", "planned_empty"])
+async def test_generator_that_has_not_begun_is_stopped(
+    workspace: Callable[[], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    later: list[str],
+    planned: str,
+) -> None:
+    paid = _sessions(monkeypatch, _sleeps)
+    spec_dir = workspace()
+    _write_plan(spec_dir)
+    planner._write_status_patch(spec_dir, status=planned)
+    task = gen_functional.schedule_gen_functional(spec_dir, _PROJECT)
+    assert task is not None
+    assert await planner.stop_planner(spec_dir) == "stopped"
+    assert task.done()
+    assert _stopped(spec_dir)
+    assert paid == []
+    assert later == []
 
 
 @pytest.mark.asyncio

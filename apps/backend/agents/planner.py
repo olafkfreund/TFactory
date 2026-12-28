@@ -1647,7 +1647,9 @@ _STOP_TIMEOUT_S = 30.0
 # Statuses a planner that did not produce a plan leaves behind.
 _UNFINISHED = frozenset({"pending", "planning", "planner_failed", "failed"})
 # Statuses under which a running generator still has tests to write.
-_BEFORE_TESTS = frozenset({"pending", "planning", "planned", "generating"})
+_BEFORE_TESTS = frozenset(
+    {"pending", "planning", "planned", "planned_empty", "generating"}
+)
 
 
 def _running_tasks(spec_dir: Path) -> list[asyncio.Task[Any]]:
@@ -1720,7 +1722,11 @@ async def stop_planner(spec_dir: Path) -> str | None:
     # A generator that has written its outcome only hands over to the next stage
     # (or has done so): nothing is left to stop, and its outcome stands.
     finished = _read_status(spec_dir).get("status") not in _BEFORE_TESTS
-    tasks = [t for t in _running_tasks(spec_dir) if not (finished and _is_generator(t))]
+    tasks = [
+        t
+        for t in _running_tasks(spec_dir)
+        if not (finished and _is_generator(t)) or t in STOP_ACCEPTED
+    ]
     if not tasks:
         return None
     generating = any(_is_generator(t) for t in tasks)
