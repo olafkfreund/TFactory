@@ -16,8 +16,10 @@ if str(_WEB_SERVER) not in sys.path:
 from agents import (  # noqa: E402
     evaluator,
     planner,
-    verify_dispatch as vd,
     workspace_status,
+)
+from agents import (
+    verify_dispatch as vd,
 )
 from agents.gen_functional import _advance_to_evaluator  # noqa: E402
 from agents.handback import trigger  # noqa: E402
