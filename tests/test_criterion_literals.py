@@ -352,3 +352,36 @@ def test_enabled_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     assert enabled() is True
     monkeypatch.setenv("TFACTORY_CRITERION_LITERAL_CHECK", "0")
     assert enabled() is False
+
+
+@pytest.mark.parametrize(
+    ("language", "written"),
+    [
+        ("java", "assertEquals(1300L, sum.minorUnits());"),
+        ("java", "assertEquals(1_300L, sum.minorUnits());"),
+        ("java", "assertEquals(1300l, sum.minorUnits());"),
+        ("java", "assertEquals(1300.0f, sum.value());"),
+        ("kotlin", "assertEquals(1_300, sum)"),
+        ("csharp", "Assert.Equal(1300m, sum);"),
+        ("rust", "assert_eq!(sum, 1300u32);"),
+        ("rust", "assert_eq!(sum, 1_300_i64);"),
+        ("javascript", "expect(sum).toBe(1300n);"),
+    ],
+)
+def test_a_typed_number_counts_as_its_value(language, written):
+    """#1989: correct Java tests were rejected because 1300L was not seen."""
+    assert check_criterion_literals("the sum is 1300", written, language=language).ok
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "assertEquals(1301L, sum);",
+        "money1300L(sum);",
+        "// 1300L",
+        "f(0x1300L);",
+        "v1.1300L",
+    ],
+)
+def test_another_number_or_name_does_not_count(written):
+    assert not check_criterion_literals("the sum is 1300", written, language="java").ok

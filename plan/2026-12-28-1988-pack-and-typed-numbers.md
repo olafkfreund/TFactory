@@ -65,7 +65,14 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `pytest tests/test_verify_workspace.py` on the guard of 0.15.0 → 1 failed, 168 passed
+- 1: `pytest tests/test_verify_workspace.py` → 169 passed
+- 2 red: `pytest tests/test_criterion_literals.py tests/test_literal_gate_waiver.py` on dev's code → 9 failed, 61 passed
+- 2: `pytest tests/test_criterion_literals.py tests/test_literal_gate_waiver.py` → 70 passed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_verify_workspace.py` → 169 passed
+- O2: `pytest tests/test_verify_workspace.py` → 169 passed
+- O3: `pytest tests/test_criterion_literals.py` → pass, part of the 70 above
 
 ## Review triage
 
