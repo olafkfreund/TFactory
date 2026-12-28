@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The warning that the shared token was used (`authz.legacy_token_bypass`) is logged at most once an hour
+  per project. It came on every request and filled the log. Access does not change (#2007).
 - The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
   only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
 
