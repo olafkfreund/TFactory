@@ -1,0 +1,77 @@
+---
+status: draft
+issue: 1973
+spec: spec/2026-12-28-1973-start-delegated.md
+tiers:
+  1: "heavy - money and concurrency: decides whether a second paid run can start"
+  2: "light - changelog"
+reviewers:
+  - agy (plan)  # what counts as handed over
+  - agy (diff)  # provider other than the implementer
+files:
+  - intent/2026-12-28-1973-start-delegated.md
+  - spec/2026-12-28-1973-start-delegated.md
+  - plan/2026-12-28-1973-start-delegated.md
+  - apps/web-server/server/services/delegation_runner.py
+  - apps/web-server/server/services/auto_fix_service.py
+  - apps/web-server/server/services/agent_service.py
+  - apps/web-server/server/routes/execution.py
+  - tests/test_start_delegated_1973.py
+  - tests/test_delegation_planner_failure.py
+  - tests/test_delegation_v1_gaps.py
+  - tests/test_auto_fix_without_delegation.py
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: Start leaves a handed-over task alone (#1973)
+
+Decided by the manager on the owner's pre-approval of 2026-12-23.
+
+Start runs locally on a task Copilot already has, and a planner-only run is
+recorded as completed.
+
+## Design
+
+As in the spec: one `flock` claim for the whole hand-over; a marker that says an
+assignment was attempted; Recover as the way back from an unconfirmed one;
+`declined` unlocks Start; `run_delegation` updates the queue item; the monitor
+leaves a planner-only exit 0, retried or not, to `run_delegation`.
+
+## Done when
+
+| Outcome | Proven by (`tests/test_start_delegated_1973.py`) | When |
+|---|---|---|
+| O1 a handed-over or unknown task is refused, also during the hand-over | `test_start_refuses_a_handed_over_task`, `test_an_unconfirmed_hand_over_is_not_repeated`, `test_two_clicks_at_once_pay_once`, `test_a_second_hand_over_is_refused`, `test_start_and_auto_fix_at_once_leave_the_winner_in_the_queue` | pre-merge |
+| O2 a failed, declined or unconfirmed hand-over starts again | `test_start_delegates_again_after_a_failure`, `test_a_declined_task_starts_again`, `test_recover_releases_an_unconfirmed_hand_over`, `test_a_dead_claim_before_the_assignment_is_released` | pre-merge |
+| O2 Recover releases nothing that was accepted | `test_recover_does_not_release_a_hand_over` | pre-merge |
+| O3 planner-only is not completed, retried runs too | `test_a_planner_only_run_is_not_completed` | pre-merge |
+| The queue item follows Start, and a lost race does not fail it | `test_a_failed_start_says_so_in_the_queue`, `test_a_lost_race_does_not_mark_the_item_failed` | pre-merge |
+
+## Steps
+
+1. Red tests, then the four source files as in the spec → verify by the new file
+   and every test file that names a changed module.
+   Deps: none
+   Traps: the claim is taken before the planner and held until the answer; only a
+   refusal or Recover removes the marker. No exception text to the caller. A
+   planner that exits non-zero must still end as failed.
+   Skills: none
+2. `CHANGELOG.md` (Unreleased, Fixed) → verify by `git diff`.
+   Deps: 1
+   Traps: none.
+   Skills: none
+
+## Tests
+
+`tests/test_start_delegated_1973.py`, and every test file that names a changed module.
+
+## Rollback
+
+Revert the PR. A leftover `delegation.json` or lock file is ignored by the old code.
+
+## Deviations
+
+## Evidence
+
+## Review triage
