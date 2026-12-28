@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import uuid
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -39,12 +40,14 @@ _log = logging.getLogger(__name__)
 __all__ = [
     "INLINE_STATUSES",
     "INSTANCE_ID",
+    "STOP_ACCEPTED",
     "TERMINAL_STATUSES",
     "anchor_stage_task",
     "mark_instance_registered",
     "notify_terminal",
     "now_iso",
     "read_status",
+    "stop_accepted",
     "truthy",
     "write_status_patch",
 ]
@@ -82,6 +85,19 @@ def mark_instance_registered() -> None:
 def now_iso() -> str:
     """Tz-aware ISO-8601 timestamp at seconds resolution."""
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# Planner and generator tasks whose stop stands: nothing they produce later is
+# recorded or starts a stage (#1785, #1995).
+STOP_ACCEPTED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
+
+def stop_accepted() -> bool:
+    """Whether the caller is a task that outlived an accepted stop."""
+    try:
+        return asyncio.current_task() in STOP_ACCEPTED
+    except RuntimeError:  # no running loop, so not such a task
+        return False
 
 
 def truthy(env_val: str | None) -> bool:
