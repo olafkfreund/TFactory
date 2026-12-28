@@ -79,3 +79,8 @@ None yet.
 - 1 red: `pytest tests/test_reconcile_verify_restart_1972.py` with the new tests on HEAD's code → 2 failed, 6 passed
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 No-paid-run outcome only partly verified: receiver unchecked, notice and hand-back untested => fixed (spec/2026-12-28-1972-restart-in-triage.md)
+- agy-plan r1 F2 Same-boot clean-up deletes the interrupted task's worktree before rerun => fixed (apps/backend/agents/liveness_sweep.py)
+- agy-plan r1 F3 Guide calls the reconcile one-shot, but it also repeats => fixed (docs/environment-reference.md)
