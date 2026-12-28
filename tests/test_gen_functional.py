@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,8 @@ from agents.gen_functional import (
     _BG_GEN_FUNCTIONAL_TASKS,
     _resolve_framework_descriptor,
     _resolve_runner_fn,
+    _stamp,
+    _take_from_checkout,
     run_gen_functional,
     schedule_gen_functional,
 )
@@ -333,6 +336,110 @@ async def test_agent_didnt_write_triggers_replan(
     assert rr["subtask_id"] == "s0"
     assert "did not Write" in rr["reason"]
     assert rr["failed_target"] == "app/auth/login.py::login_user"
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    """A checkout of its own, so that a test may write into it."""
+    return Path(shutil.copytree(FIXTURE_PROJECT, tmp_path / "checkout"))
+
+
+@pytest.mark.asyncio
+async def test_a_test_written_into_the_checkout_is_taken(
+    spec_dir: Path, checkout: Path, mock_sdk
+) -> None:
+    """#1993: the agent wrote the right path, below its working folder."""
+    _make_plan(spec_dir, subtask_count=1)
+    stray = checkout / "tests" / "test_s0.py"
+
+    def write_stray(_sid: str) -> None:
+        stray.parent.mkdir(exist_ok=True)
+        stray.write_text(_valid_test_source())
+
+    mock_sdk(source_for=write_stray)
+
+    assert await run_gen_functional(spec_dir, checkout) is True
+    assert (spec_dir / "tests" / "test_s0.py").read_text() == _valid_test_source()
+    assert not stray.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind", ["existing", "link", "inner-link", "folder-link", "file-link"]
+)
+async def test_a_file_the_agent_did_not_write_stays_in_the_checkout(
+    spec_dir: Path, checkout: Path, mock_sdk, tmp_path: Path, kind: str
+) -> None:
+    _make_plan(spec_dir, subtask_count=1)
+    stray = checkout / "tests" / "test_s0.py"
+    stray.parent.mkdir(exist_ok=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text(_valid_test_source())
+    if kind == "existing":
+        stray.write_text(_valid_test_source())
+
+    def session(_sid: str) -> None:
+        if kind == "link":
+            stray.symlink_to(outside)
+        elif kind == "inner-link":
+            (checkout / "inner.py").write_text(_valid_test_source())
+            stray.symlink_to(checkout / "inner.py")
+        elif kind != "existing":  # a link where the test belongs
+            stray.write_text(_valid_test_source())
+            target = tmp_path / "elsewhere"
+            if kind == "folder-link":
+                target.mkdir()
+                (spec_dir / "tests").rmdir()
+                (spec_dir / "tests").symlink_to(target)
+            else:
+                (spec_dir / "tests" / "test_s0.py").symlink_to(target)
+
+    mock_sdk(source_for=session)
+
+    assert await run_gen_functional(spec_dir, checkout) is False
+    assert stray.exists()
+    assert not (spec_dir / "tests" / "test_s0.py").exists()
+    assert "no_write" in json.loads((spec_dir / "status.json").read_text())["phase"]
+
+
+def test_the_last_good_draft_is_replaced_only_by_a_newer_one(tmp_path: Path) -> None:
+    """Two-step mode and the import repair write again; several files move too."""
+    spec, code = tmp_path / "spec", tmp_path / "code"
+    for folder in (spec, code):
+        folder.mkdir()
+    (spec / "a.py").write_text("draft")
+    names = ("a.py", "b/c.py")
+    before = {n: (_stamp(spec / n), _stamp(code / n)) for n in names}
+    (code / "b").mkdir()
+    (code / "a.py").write_text("wired")
+    (code / "b" / "c.py").write_text("second")
+
+    _take_from_checkout(spec, code, before)
+
+    assert (spec / "a.py").read_text() == "wired"
+    assert (spec / "b" / "c.py").read_text() == "second"
+
+    before = {"a.py": (0, None)}  # this session changed the one in the spec dir
+    (code / "a.py").write_text("copy")
+    _take_from_checkout(spec, code, before)
+    assert (spec / "a.py").read_text() == "wired"
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_broke_off_leaves_no_test(
+    spec_dir: Path, checkout: Path, mock_sdk
+) -> None:
+    _make_plan(spec_dir, subtask_count=1)
+    stray = checkout / "tests" / "test_s0.py"
+
+    def half(_sid: str) -> None:
+        stray.parent.mkdir(exist_ok=True)
+        stray.write_text("def test_x(")
+
+    mock_sdk(source_for=half, status_for=lambda _sid: "error")
+
+    await run_gen_functional(spec_dir, checkout)
+    assert not (spec_dir / "tests" / "test_s0.py").exists()
 
 
 @pytest.mark.asyncio

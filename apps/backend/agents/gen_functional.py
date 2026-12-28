@@ -39,6 +39,7 @@ import json
 import logging as _logging
 import os
 import re
+import shutil
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -1352,6 +1353,36 @@ async def regenerate_test(
                 cleanup_path.unlink(missing_ok=True)
 
 
+def _stamp(path: Path) -> int | None:
+    return path.stat().st_mtime_ns if path.is_file() else None
+
+
+def _take_from_checkout(
+    spec_dir: Path,
+    project_dir: Path,
+    before: dict[str, tuple[int | None, int | None]],
+) -> None:
+    """Move a test the agent wrote below its working folder to the spec dir (#1993).
+
+    Only a file that is new in the checkout, and only when this session left the
+    one in the spec dir alone.
+    """
+    for name, (in_spec, in_checkout) in before.items():
+        stray, wanted = project_dir / name, spec_dir / name
+        if (
+            in_checkout is None
+            and _stamp(wanted) == in_spec
+            and stray.is_file()
+            and not stray.is_symlink()
+            and stray.resolve().is_relative_to(project_dir.resolve())
+            and not wanted.is_symlink()
+            and wanted.parent.resolve().is_relative_to(spec_dir.resolve())
+        ):
+            wanted.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(stray, wanted)
+            _gen_log.info("gen_functional: took %s from the code checkout", name)
+
+
 async def _generate_and_guard(
     spec_dir: Path,
     project_dir: Path,
@@ -1373,7 +1404,12 @@ async def _generate_and_guard(
         if brief:
             prompt += "\n\n" + brief
         client = await _resolve_client(spec_dir, project_dir)
+        before = {
+            f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files
+        }
         status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+        if status != "error":  # a session that broke off may leave half a file
+            _take_from_checkout(spec_dir, Path(project_dir), before)
         if replacement_path is not None and (
             test_path.is_symlink() or test_path.resolve() != replacement_path
         ):
