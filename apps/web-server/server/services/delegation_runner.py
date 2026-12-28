@@ -89,7 +89,7 @@ async def run_delegation(
     over before, and ``TaskBusyError`` while another call is handing it over
     (#1973).
     """
-    from agents import task_lock  # type: ignore[import-not-found]  # noqa: PLC0415
+    from agents import task_lock  # noqa: PLC0415 - backend path
 
     from server.services.agent_service import TaskBusyError  # noqa: PLC0415
 

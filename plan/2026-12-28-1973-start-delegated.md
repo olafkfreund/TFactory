@@ -43,10 +43,8 @@ leaves a planner-only exit 0, retried or not, to `run_delegation`.
 | Outcome | Proven by (`tests/test_start_delegated_1973.py`) | When |
 |---|---|---|
 | O1 a handed-over or unknown task is refused, also during the hand-over | `test_start_refuses_a_handed_over_task`, `test_an_unconfirmed_hand_over_is_not_repeated`, `test_two_clicks_at_once_pay_once`, `test_a_second_hand_over_is_refused`, `test_start_and_auto_fix_at_once_leave_the_winner_in_the_queue` | pre-merge |
-| O2 a failed, declined or unconfirmed hand-over starts again | `test_start_delegates_again_after_a_failure`, `test_a_declined_task_starts_again`, `test_recover_releases_an_unconfirmed_hand_over`, `test_a_dead_claim_before_the_assignment_is_released` | pre-merge |
-| O2 Recover releases nothing that was accepted | `test_recover_does_not_release_a_hand_over` | pre-merge |
+| O2 a failed, declined or unconfirmed hand-over starts again, an accepted one is not released | `test_start_delegates_again_after_a_failure`, `test_a_declined_task_starts_again`, `test_recover_releases_an_unconfirmed_hand_over`, `test_a_dead_claim_before_the_assignment_is_released`, `test_recover_does_not_release_a_hand_over`, `test_a_failed_start_says_so_in_the_queue`, `test_a_lost_race_does_not_mark_the_item_failed` | pre-merge |
 | O3 planner-only is not completed, retried runs too | `test_a_planner_only_run_is_not_completed` | pre-merge |
-| The queue item follows Start, and a lost race does not fail it | `test_a_failed_start_says_so_in_the_queue`, `test_a_lost_race_does_not_mark_the_item_failed` | pre-merge |
 
 ## Steps
 
