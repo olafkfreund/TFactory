@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The verdict sentence names every level that did not pass, also one below the level that was reached.
+  Before, a run whose unit tests did not run read as if they had (Factory#4082).
 - A generated test has to assert only the numbers that the spec states. Numbers from the planner's own
   words, such as "JUnit 5", no longer reject a correct test (#1994).
 
