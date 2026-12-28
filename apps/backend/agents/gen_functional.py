@@ -1375,6 +1375,8 @@ def _take_from_checkout(
             and stray.is_file()
             and not stray.is_symlink()
             and stray.resolve().is_relative_to(project_dir.resolve())
+            and not wanted.is_symlink()
+            and wanted.parent.resolve().is_relative_to(spec_dir.resolve())
         ):
             wanted.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(stray, wanted)
@@ -1406,7 +1408,8 @@ async def _generate_and_guard(
             f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files
         }
         status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
-        _take_from_checkout(spec_dir, Path(project_dir), before)
+        if status != "error":  # a session that broke off may leave half a file
+            _take_from_checkout(spec_dir, Path(project_dir), before)
         if replacement_path is not None and (
             test_path.is_symlink() or test_path.resolve() != replacement_path
         ):

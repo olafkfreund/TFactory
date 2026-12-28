@@ -66,15 +66,19 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- After the diff review: nothing is moved after a session that broke off, and nothing is moved through a link in the run folder.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_gen_functional.py tests/test_regenerate_test.py` on dev's code → 1 failed, 58 passed
-- 1: `pytest tests/test_gen_functional.py tests/test_regenerate_test.py` → 59 passed
-- O1: `pytest tests/test_gen_functional.py` → pass, part of the 59 above
-- O2: `pytest tests/test_gen_functional.py` → pass, part of the 59 above
+- 1: `pytest tests/test_gen_functional.py tests/test_regenerate_test.py` → 64 passed
+- O1: `pytest tests/test_gen_functional.py` → pass, part of the 64 above
+- O2: `pytest tests/test_gen_functional.py` → pass, part of the 64 above
 
 ## Review triage
 
-None yet.
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] A link in the run folder is followed by the move => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F2 Half a file of a broken-off session replaces the last good one => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F3 Second step, several files and an inner link are not tested => fixed (tests/test_gen_functional.py)
+- agy-diff r1 F4 Two writes within one clock tick look like none => rejected: a session takes seconds
