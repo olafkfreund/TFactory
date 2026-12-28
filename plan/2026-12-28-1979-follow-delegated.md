@@ -81,6 +81,19 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_delegation_follow_1979.py` with the new tests on dev's code → 26 failed, 3 passed
+- 1: `pytest tests/test_delegation_follow_1979.py tests/test_hub_client_copy.py` → 40 passed
+- 1: `pytest` on the tests/ files that name delegation, auto_fix, the providers or the settings → 878 passed, 26 skipped
+- 1: `pytest` on apps/web-server/tests → 625 passed, 1 xfailed
+- 2: CHANGELOG.md
+- 2: docs/environment-reference.md
+- O1: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+- O2: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+- O3: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+- O4: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+- O5: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+- O6: `pytest tests/test_delegation_follow_1979.py` → 29 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
