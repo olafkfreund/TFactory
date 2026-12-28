@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1981
 spec: spec/2026-12-28-1981-wizard-delegate.md
 tiers:
