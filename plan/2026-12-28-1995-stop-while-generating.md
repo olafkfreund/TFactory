@@ -59,3 +59,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] A stop between the dispatch and the end of the generator overwrites a finished run => fixed (apps/backend/agents/planner.py)
+- agy-plan r1 F2 No test that a re-ingest waits while the generator unwinds => fixed (tests/test_stop_during_generation.py)
+- agy-plan r1 F3 An import note written by a worker thread can land after the stop => rejected: it changes neither status nor phase and starts nothing
