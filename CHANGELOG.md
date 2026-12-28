@@ -14,6 +14,16 @@ Merged to `dev` since 0.14.8.
 ### Fixed
 
 - Start on a task that Copilot or GitLab Duo already has no longer begins a local run that fails and marks the task as failed: it is refused with a reason. When it cannot be told whether the hand-over went through, it counts as handed over, so nothing is paid for twice; check the issue, then use Recover on the task. A second click during a hand-over is refused. A failed or declined hand-over can be started again, and a delegated task no longer shows as completed after planning. (#1973)
+- A server restart during evaluation or triage no longer leaves the task stuck. The task is
+  marked as failed, says that the restart interrupted it, and can be run again. Runs in
+  Kubernetes Jobs are not affected, and nothing is run again by itself (#1972).
+- A test run whose pod never started (it could not be scheduled, or its image
+  could not be pulled) is now reported as "could not run", with the pod's state
+  as the reason. Before, a regression run recorded it as a failed test (#1974).
+- With `TFACTORY_TRIAGER_PR_COMMENT` on, verifying the same GitHub pull request again now updates
+  the earlier comment instead of adding another one. Only a comment written by the same GitHub
+  account is changed; if that cannot be told, a new one is added. Comments posted before this
+  change stay as they are (#1975).
 - When Copilot or GitLab Duo refuses an assignment, the task no longer shows as delegated with
   nobody working on it. The task and the Auto-Fix queue say why, and Start works again without
   posting the plan comment a second time (#1966).
