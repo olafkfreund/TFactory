@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1973
 intent: intent/2026-12-28-1973-start-delegated.md
 ---
