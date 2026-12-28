@@ -6,6 +6,11 @@
 
 - The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
   only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
+
+## 0.15.3 - 2026-12-28
+
+### Fixed
+
 - `docker compose up -d --build` over an existing installation no longer stops with `permission denied`
   on a private folder in `data/`, such as `data/gh` (#2006).
 - A criterion is no longer reported as verified when one of its tests ran and failed an assertion in
