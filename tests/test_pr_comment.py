@@ -234,7 +234,7 @@ def test_real_run_gh_failure_captures_stderr(tmp_path: Path) -> None:
     req = PRCommentRequest(repo_dir=repo, pr_number=9, body="x")
     result = post_pr_comment(req, dry_run=False, runner_fn=runner)
     assert result.ok is False
-    assert "gh pr comment failed" in result.error
+    assert "posting the pull request comment failed" in result.error
     assert "unauthorized" in result.error
 
 
@@ -350,6 +350,8 @@ def test_second_run_rewrites_the_own_comment(tmp_path: Path) -> None:
         _listing(_comment(body=f"> {_EARLIER}")),
         _listing({"body": _EARLIER, "url": _URL}),
         _listing(_comment(url="https://github.com/o/r/pull/7")),
+        _listing(_comment(url="#issuecomment-99")),
+        _listing(_comment(url="https://github.com/o#issuecomment-99")),
         _FakeProc(returncode=1, stderr="HTTP 502"),
         _FakeProc(returncode=0, stdout="not json"),
         _FakeProc(returncode=0, stdout="[]"),

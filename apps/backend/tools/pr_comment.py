@@ -151,11 +151,11 @@ def _own_comment_argv(
                 continue
             url = urlsplit(comment["url"])
             found = re.fullmatch(r"issuecomment-(\d+)", url.fragment)
-            if found:
-                repo = "/".join(url.path.split("/")[1:3])
+            path = re.fullmatch(r"/([^/]+/[^/]+)/(?:pull|issues)/\d+", url.path)
+            if found and path and url.netloc:
                 return (
                     *("gh", "api", "--hostname", url.netloc, "-X", "PATCH"),
-                    f"repos/{repo}/issues/comments/{found[1]}",
+                    f"repos/{path[1]}/issues/comments/{found[1]}",
                     *("-F", "body=@-", "--jq", ".html_url"),
                 )
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -225,7 +225,7 @@ def post_pr_comment(
             dry_run=False,
             argv=argv,
             body_bytes=body_bytes,
-            error=f"gh pr comment failed: {(res.stderr or '').strip()[:300]}",
+            error=f"posting the pull request comment failed: {(res.stderr or '').strip()[:300]}",
         )
 
     # gh prints the comment URL on stdout — single line.

@@ -89,6 +89,16 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_pr_comment.py` with the new tests on dev's code → 18 failed, 10 passed
+- 1: `pytest tests/test_pr_comment.py` → 28 passed
+- 1: `pytest` on the tests/ files that name pr_comment or triager → 1649 passed
+- 2: CHANGELOG.md
+- 2: skills/testing/triage-and-handback.md
+- 2: techdocs/architecture/pipeline.md
+- O1: `pytest tests/test_pr_comment.py` → 28 passed
+- O2: `pytest tests/test_pr_comment.py` → 28 passed
+- O3: `pytest tests/test_pr_comment.py` → 28 passed
+
 ## Review triage
 
 - agy-plan r1: 3 findings
