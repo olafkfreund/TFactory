@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The warning that the shared token was used (`authz.legacy_token_bypass`) is logged at most once an hour
+  per project. It came on every request and filled the log. Access does not change (#2007).
 - A criterion is no longer reported as verified when one of its tests ran and failed an assertion in
   every run. It is listed as unverified and the table names the test. Tests that did not run, or were
   rejected for another reason, change nothing (#2004).

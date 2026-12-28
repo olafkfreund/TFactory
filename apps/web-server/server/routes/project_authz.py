@@ -7,7 +7,9 @@ import importlib
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -147,6 +149,12 @@ async def require_admin_principal(
 ADMIN_ONLY = [Depends(require_deployment_admin)]
 
 
+@lru_cache(maxsize=1024)
+def _warn_shared_token(project_id: str, _hour: int) -> None:
+    """Log the bypass once per project and clock hour; the cache does the counting."""
+    logger.warning("authz.legacy_token_bypass project=%s", sanitize_log(project_id))
+
+
 def check_project_access(  # noqa: PLR0912
     user: dict[str, Any] | None,
     project: dict[str, Any] | None,
@@ -170,7 +178,7 @@ def check_project_access(  # noqa: PLR0912
         user.get("is_legacy_token") is True
         and get_settings().LEGACY_SHARED_TOKEN_FULL_ACCESS
     ):
-        logger.warning("authz.legacy_token_bypass project=%s", sanitize_log(project_id))
+        _warn_shared_token(project_id, int(time.time() // 3600))
         return EffectiveProjectAccess(
             project_id, str(project.get("org_id") or "default"), "owner"
         )

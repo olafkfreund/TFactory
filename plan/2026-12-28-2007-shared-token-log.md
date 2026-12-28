@@ -63,4 +63,11 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_mcp_stdio_authz.py` without the hourly limit → 1 failed, 70 passed
+- 1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
+- 1: `pytest -n 6` over every root test that names `project_authz` → 742 passed, 2 warnings
+- 1: `pytest -n 6 tests` in apps/web-server, the files that name it → 228 passed, 34 warnings, 1 error
+- O1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
+- O2: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
+
 ## Review triage
