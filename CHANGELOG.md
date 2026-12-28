@@ -1,5 +1,133 @@
 # Changelog
 
+## 0.14.17 - 2026-12-23
+
+Merged to `dev` since 0.14.16.
+
+### Fixed
+
+- A saved final result is always announced. The event stays owed until a receiver accepts it, keeps one id, and is never sent for an attempt that was replaced. (#1846, #1863)
+- Starting a verify Job no longer blocks the server or its health check. A stop that arrives while the Job is being created is refused with 409. (#1856, #1862)
+- A bare task id never reaches another project's task. (#1844, #1860)
+- A failed re-ingest keeps the stopped task's worktree and its uncommitted files. (#1845, #1858)
+
+### Changed
+
+- Base images refreshed. (#1695, #1859)
+
+## 0.14.16 - 2026-12-23
+
+Merged to `dev` since 0.14.15.
+
+### Fixed
+
+- A rerun started within five minutes of the last one no longer restarts TFactory: the finished verify Job is replaced, and in Job mode a verification never falls back to the server container. A task whose Job cannot be created fails and can be rerun. (#1850, #1854)
+- A rerun that cannot succeed, because the source revision was never recorded, is refused before any model call. (#1849, #1851)
+
+## 0.14.15 - 2026-12-23
+
+Merged to `dev` since 0.14.14.
+
+### Added
+
+- Generated tests need a red proof, and a correction that weakens a test is refused. (#1784, #1647)
+- A legacy project can be renamed and keeps its old name as an alias; ambiguous project references are refused instead of guessed. (#1831, #1660)
+- A first slice of the CI-native verify lane, off by default. (#1824, #1649)
+- An organisation context pack in the agent prompt, off unless `TFACTORY_ORG_CONTEXT` is set, and an optional `APP_PROJECT_ROOTS` allowlist for project paths. (#1791, #1787, #1781, #1652)
+
+### Changed
+
+- The runtime moves to Python 3.15, and a changed base image is built in the required job. (#1801, Factory#4000)
+- The generator is asked for computed values as literals, and criterion literals are compared exactly at any length. (#1827, #1619, #1786, #1780)
+- Baked agent CLI pins: claude-code 2.1.353, gemini-cli 0.74.1, codex 0.179.0. (#1812)
+
+### Fixed
+
+- A rerun restores its own results and sends its own completion. (#1829, #1823)
+- One writer per task folder: a re-ingest during a run answers 409, and an interrupted one can be retried without losing the old attempt. (#1847, #1843, #1800, #1785)
+- A handback fetches the fix commit with the right credentials, rebuilds a missing worktree and keeps the old one when it fails. (#1806, #1797, #1803, #1798, #1799, #1795, #1792, #1788)
+- Worktree clean-up no longer blocks on files, links or partly deleted trees. (#1796, #1793, #1805, #1802, #1807, #1804, #1809, #1808)
+- Private GitHub repositories are cloned with the pod's token, which is sent only to github.com. (#1779, #1777, #1782, #1778)
+- Raw HTML in Markdown no longer crashes the page. (#1833, #1832)
+
+### Security
+
+- Only the repository identity recorded at ingest is trusted, and stored Git credentials are used only for https clone URLs. (#1836, #1825, #1815, #1810)
+- The credential policy for verify Jobs also covers the agent environment. (#1830, #1826)
+- Redaction and repository targeting re-vendored from the hub; dependency alerts cleared. (#1834, #1840, #1821, #1838)
+
+## 0.14.14 - 2026-12-11
+
+### Added
+
+- An opt-in, isolated acceptance designer writes independent pytest tests from an approved spec and its base snapshot. (#1729, Factory#3882)
+- The review lane prepends the Factory reviewer contract and records the verdict, what was checked, what was left unchecked and the cause of each finding. (#1727, #1721)
+- After the first AIFactory review round, only existing failures, regressions from the fix, findings tied to an acceptance criterion and security findings trigger another repair; the rest become notes. (#1752, #1648)
+
+### Changed
+
+- Portal captions and body text are larger, and the pipeline strip wraps on narrow screens. (#1762, Factory#4015)
+- The welcome screen and onboarding describe generating, running and triaging tests. (#1745, #1759, #1660)
+- i18next 26, react-i18next 16.6.6 and newer baked Claude Code, Gemini CLI and Codex versions. (#1756, #1655)
+
+### Fixed
+
+- A failed spec worktree removes the Git ref it wrote. (#1773, #1768)
+- Concurrent database initialisation no longer fails on the default user. (#1772, #1770)
+- A rerun after an AIFactory fix tests the fixed commit, and verification tests the exact commit AIFactory handed over. (#1771, #1767, #1769, #1766)
+- A repair request sent back to AIFactory names the commit the failing run tested. (#1765, #1744)
+- The QA reviewer and fixer prompts are restored. (#1764, #1728)
+- Onboarding progress announces each step to screen readers. (#1761, #1760)
+- The runtime base builds again on Python 3.14, and the root Dockerfile may not touch the package index. (#1753, #1754, #1757, Factory#3880)
+- The evaluator quotes the failing run output beside the judge's rationale. (#1751, #1610)
+- An all-reject triage is shown and scored as failed. (#1750, #1706)
+- Regenerated tests count toward their original acceptance criterion. (#1747, #1707)
+- Reconciliation preserves a terminal verdict. (#1743)
+- Kubernetes Jobs no longer inherit service-link environment variables. (#1740, Factory#3855)
+
+### Security
+
+- The metered acceptance designer requires an explicit Claude Console API key and refuses missing or mixed credentials. (#1737, #1736, #1732, #1731)
+- Updated React Router, cross-spawn, minimatch, npm's tar and OpenSSL for security advisories. (#1734, #1733, #1755, #1739)
+
+## 0.14.13 - 2026-11-29
+
+### Fixed
+
+- Direct-ingest verify Jobs use project-scoped IDs. Packed restore checks that the durable Job owns the workspace before publishing a completion receipt. (#1722)
+- Verification runs an explicitly required checked-in pytest suite from the pinned revision. A generated test with grounded evidence of a spec contradiction can get bounded regeneration, with fresh execution and independent acceptance required for replacement. (#1716)
+
+## 0.14.12 - 2026-11-27
+
+Merged to `dev` since 0.14.11.
+
+### Added
+
+- Spec ingest (`POST /api/specs/ingest` and the mcp-stdio proxy) accepts an optional `correlation_key`. The key must be at most 128 characters from a safe set and never all digits; a blank value means no key. It is stored in `context/source.json`, so a `factory test` verify can join the run's CFactory work item. A handoff contract's own key still wins. (#1713, #1714, Factory#3939)
+
+## 0.14.11 - 2026-11-27
+
+Merged to `dev` since 0.14.10.
+
+### Fixed
+
+- A generated test that contradicts the spec no longer fails a correct build.
+  - **Regeneration:** the regeneration brief names the contradiction. The replacement is judged independently of the first pass, and it may drop the expectation that contradicts the spec.
+  - **Discard:** if the replacement is again unanimously rejected for contradicting the same acceptance criterion, the test is discarded as a test defect and does not count as a code failure. This needs at least 3 votes per pass and a consistent assertion failure, and the test's plan phase and the run must each keep a passing test. Each discard is listed in the triage report. (#1710, #1711)
+
+## 0.14.10 - 2026-11-27
+
+Merged to `dev` since 0.14.9.
+
+### Fixed
+
+- A test TFactory generated badly no longer fails a correct build.
+  - **Which rejects are regenerated:** test-quality rejects (the test passed, was flaky or was judged weak or not relevant) get one regeneration inside the evaluator, on the same build. A consistently failing assertion qualifies only when every judge quotes the acceptance criterion it contradicts.
+  - **When a replacement counts:** it must be stable, kill its mutation and be accepted. Otherwise the original stays `reject`.
+  - **All-reject runs:** these now end `triaged`, with completion `failure`/`product_failed`, not `triaged_empty` or success. (#1701, #1708)
+- At OIDC login the organization's recorded owner keeps `owner`, whatever the IdP groups claim says. A failed project-settings save now shows the server's reason. (#1702, #1703)
+- An SSO login is bound to an existing account by email only when the ID token says `email_verified: true` and the account isn't linked to another identity. Binding clears the local password. A refused bind returns 403. (#1704, #1705)
+
 ## 0.14.9 - 2026-11-26
 
 Merged to `dev` since 0.14.8.
