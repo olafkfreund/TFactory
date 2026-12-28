@@ -59,15 +59,20 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+The web tests ran as a whole folder. In a selection of only the files that name `project_authz`,
+`test_codeql_1428_barriers.py` cannot import `core`; dev gives the same error.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_mcp_stdio_authz.py` without the hourly limit → 1 failed, 70 passed
 - 1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
 - 1: `pytest -n 6` over every root test that names `project_authz` → 742 passed, 2 warnings
-- 1: `pytest -n 6 tests` in apps/web-server, the files that name it → 228 passed, 34 warnings, 1 error
+- 1: `pytest -n 6 tests` in apps/web-server, the whole folder → 625 passed, 1 xfailed
 - O1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
 - O2: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
 
 ## Review triage
+
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 An error in the web tests is not explained => fixed (plan/2026-12-28-2007-shared-token-log.md)
+- agy-diff r1 F2 The test does not clear the cache afterwards => rejected: its keys are hours of 1970, which no real clock gives, and every later test of this log clears it first
