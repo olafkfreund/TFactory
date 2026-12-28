@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.3 - 2026-12-28
+
 ### Fixed
 
 - `docker compose up -d --build` over an existing installation no longer stops with `permission denied`
