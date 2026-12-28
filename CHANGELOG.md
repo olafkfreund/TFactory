@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
+  only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
+
 ## 0.15.3 - 2026-12-28
 
 ### Fixed
