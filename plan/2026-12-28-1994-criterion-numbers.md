@@ -70,16 +70,23 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- After the diff review the rule is stricter: only a criterion whose number and text match the parsed list
+  is left out; indented sub-items, tables and every other line count, however the spec writes the number.
+  Any error while reading the spec leaves the check as it was.
 
 ## Evidence
 
 - 1 red: `pytest tests/test_criterion_numbers_1994.py` on the code before → 13 failed (it cannot take the spec folder)
-- 1: `pytest` on the six files under Tests → 156 passed
-- O1: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
-- O2: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
-- O3: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
+- 1: `pytest` on the six files under Tests → 168 passed
+- O1: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 168 above
+- O2: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 168 above
+- O3: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 168 above
 
 ## Review triage
 
-None yet.
+- agy-diff r1: 5 findings
+- agy-diff r1 F1 [blocker] Sub-items and renumbered criteria drop numbers of the cited criterion => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F2 [blocker] `1300L`, `1_300`, `500ms` or `-5` in the spec are not seen as stated => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F3 An unexpected error switches the check off => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F4 Half of a time or version can become a number => fixed (apps/backend/agents/gen_functional.py)
+- agy-diff r1 F5 The guardrail that calls the check is not tested => fixed (tests/test_criterion_numbers_1994.py)

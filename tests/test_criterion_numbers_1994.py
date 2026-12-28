@@ -6,7 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agents.gen_functional import _criterion_literal_check
+from agents.gen_functional import (
+    _criterion_literal_check,
+    _source_guardrail_rejection,
+)
 from spec_sources import parse_markdown
 
 _SPEC = """# Money value class (Java 21, Maven, JUnit 5)
@@ -34,8 +37,7 @@ def spec_dir(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
 def _missing(spec_dir: Path, words: str, cites: str, code: str) -> list[str]:
     subtask = SimpleNamespace(description=words, rationale=cites, language="java")
     result = _criterion_literal_check(subtask, code, spec_dir)
-    assert result is not None
-    return list(result.missing)
+    return list(result.missing) if result else []
 
 
 @pytest.mark.parametrize(
@@ -78,3 +80,48 @@ def test_a_number_of_the_spec_is_still_demanded(
 
 def test_without_a_spec_nothing_changes(tmp_path: Path) -> None:
     assert _missing(tmp_path, "gives 2", "AC#4: allocate", "f();") == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("spec", "words"),
+    [
+        ("1. `allocate` splits:\n   - 7 cents by [3,7] gives 2, 5\n", "gives 2, 5"),
+        ("1. The sum is `1300L`.\n", "the sum is 1300"),
+        ("1. The sum is 1_300.\n", "the sum is 1300"),
+        ("1. The sum is 1,300.\n", "the sum is 1300"),
+        ("1. It takes 500ms.\n", "it takes 500 ms"),
+        ("1. The result is -5.\n", "the result is 5 below zero"),
+        ("- The result is 5.\n- Another 7.\n", "the result is 5"),
+        ("1. As in the table.\n\n| in | out |\n|---|---|\n| 4 | 16 |\n", "4 gives 16"),
+    ],
+)
+def test_however_the_spec_writes_a_number_it_is_demanded(
+    tmp_path: Path, spec: str, words: str
+) -> None:
+    (tmp_path / "context").mkdir()
+    (tmp_path / "context" / "aifactory_spec.md").write_text(
+        f"# X\n\n## Acceptance Criteria\n{spec}"
+    )
+    assert _missing(tmp_path, words, "AC#1: it works", "f();")
+
+
+def test_a_version_or_time_in_the_words_leaves_no_number(spec_dir: Path) -> None:
+    words = "at 14:07 with version 1.2.3, seven cents by [3,7]"
+    assert sorted(_missing(spec_dir, words, "AC#4: allocate", "f();")) == ["3", "7"]
+
+
+def test_the_guardrail_reads_the_spec(spec_dir: Path) -> None:
+    subtask = SimpleNamespace(
+        description="JUnit 5: gives 2", rationale="AC#4: x", language="java"
+    )
+    rejected = _source_guardrail_rejection(
+        subtask, "assertEquals(9, x);", spec_dir, spec_dir=spec_dir
+    )
+    assert rejected is not None
+    assert "states 5, 2" in rejected[0]
+    subtask.rationale = "AC#3: x"
+    source = "assertEquals(9, x);"
+    assert (
+        _source_guardrail_rejection(subtask, source, spec_dir, spec_dir=spec_dir)
+        is None
+    )

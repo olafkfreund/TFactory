@@ -899,17 +899,16 @@ def _waive_repeated_literal_rejection(
 
 
 _CITED_AC = re.compile(r"\bAC\s*[#-]?\s*(\d+)", re.IGNORECASE)
-_NOT_STATED = re.compile(r"^\s*(?:#.*|\d+[.)]\s)", re.MULTILINE)
-_ANY_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_LIST_ITEM = re.compile(r"(\d+)[.)]\s+(.*)")
+_DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
 
 def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None:
-    """Numbers the approved spec states for this subtask; ``None`` when unknown.
+    """Every number the approved spec holds for this subtask; ``None`` when unknown.
 
-    The spec without its headings, its list numbers and the criteria the subtask
-    does not cite.
+    Left out are headings, list numbers and the numbered criteria the subtask does
+    not cite. In doubt a line counts: a number too many only demands more.
     """
-    from agents.criterion_literals import criterion_literals  # noqa: PLC0415 - lazy
     from agents.source_suite import approved_criteria  # noqa: PLC0415 - lazy
     from spec_sources import verbatim_body  # noqa: PLC0415 - lazy
 
@@ -922,15 +921,25 @@ def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None
     try:
         criteria = dict(approved_criteria(spec_dir))
         spec = (spec_dir / "context" / "aifactory_spec.md").read_text()
-    except (OSError, ValueError):
+        body = verbatim_body(spec) or spec
+    except Exception as exc:  # noqa: BLE001 - then the check works on the words alone
+        _gen_log.debug("criterion numbers: spec not readable (%s)", exc)
         return None
     if not cited or not cited <= criteria.keys():
         return None
-    rest = verbatim_body(spec) or spec
-    for text in criteria.values():
-        rest = rest.replace(text, " ")
-    own = " ".join(criteria[ac] for ac in cited)
-    return set(criterion_literals(f"{_NOT_STATED.sub(' ', rest)} {own}"))
+    kept = [criteria[ac] for ac in cited]
+    for line in body.splitlines():
+        item = _LIST_ITEM.match(line)
+        if item is None:
+            kept.append("" if line.startswith("#") else line)
+        elif (
+            f"AC#{item[1]}" in cited or criteria.get(f"AC#{item[1]}") != item[2].strip()
+        ):
+            kept.append(item[2])
+    text = "\n".join(kept)
+    # 1_300 and 1,000 as one number, and [3,7] as two.
+    joined = re.sub(r"(?<=\d)[_,](?=\d)", "", text)
+    return {Decimal(n) for n in _DIGITS.findall(text) + _DIGITS.findall(joined)}
 
 
 def _criterion_text(subtask: object, spec_dir: Path | None = None) -> str:
@@ -941,16 +950,22 @@ def _criterion_text(subtask: object, spec_dir: Path | None = None) -> str:
     line) is the fallback for plans that put the values only there — union'ing
     both would widen the literal set for no gain on the common shape.
 
-    With ``spec_dir``, numbers only the Planner wrote are left out (#1994):
-    "JUnit 5" or "3 fraction digits" is no value to assert.
+    With ``spec_dir`` only the numbers are returned, without those that only the
+    Planner wrote (#1994): "JUnit 5" is no value to assert.
     """
+    from agents.criterion_literals import criterion_literals  # noqa: PLC0415 - lazy
+
     text = (getattr(subtask, "description", None) or "").strip()
     if not text:
         text = (getattr(subtask, "rationale", None) or "").strip()
     stated = _numbers_of_the_spec(subtask, spec_dir) if spec_dir else None
     if stated is None:
         return text
-    return _ANY_NUMBER.sub(lambda m: m[0] if Decimal(m[0]) in stated else " ", text)
+    return " ".join(
+        spelled
+        for value, spelled in criterion_literals(text).items()
+        if value in stated
+    )
 
 
 def _criterion_literal_check(
@@ -969,10 +984,10 @@ def _criterion_literal_check(
 
     if not enabled():
         return None
+    text = _criterion_text(subtask, spec_dir)
+    if not text:
+        return None
     try:
-        text = _criterion_text(subtask, spec_dir)
-        if not text:
-            return None
         return check_criterion_literals(
             text, source, language=getattr(subtask, "language", None)
         )
