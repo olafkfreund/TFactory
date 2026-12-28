@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.1 - 2026-12-28
+
 ### Fixed
 
 - A verify started from the portal or over MCP is packed for its Job again. Since 0.15.0 it ended with
