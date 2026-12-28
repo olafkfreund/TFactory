@@ -470,6 +470,40 @@ async def _cluster_get(args: dict[str, Any], report: str | None) -> dict[str, An
     return _format_json({**body, "tree": "cluster"})
 
 
+def _rerun_note(planner_scheduled: object) -> str:
+    if planner_scheduled:
+        return "Rerun recorded; Planner re-fired (auto-chains the pipeline)."
+    return (
+        "Rerun recorded. Planner not auto-fired "
+        "(TFACTORY_AUTO_PLAN=0 or planner unavailable)."
+    )
+
+
+async def _cluster_rerun(args: dict[str, Any], lane: str) -> dict[str, Any]:
+    """Cluster branch of task_rerun; the server's rerun always resets ``unit``."""
+    task_id = args["task_id"]
+    if lane != "unit":
+        return _format_error(
+            "a lane cannot be chosen through TFACTORY_API_URL: the server rerun "
+            "takes none, so leave lane out"
+        )
+    try:
+        located, err = await _remote_locate(args)
+        if located is None:
+            return _format_error(err or f"unknown task_id: {task_id!r}")
+        res = await _api("POST", _spec_task_path(located) + "/rerun")
+    except Exception as exc:  # noqa: BLE001 - MCPHTTPError et al: one line
+        return _format_error(str(exc))
+    return _format_json(
+        {
+            **res,
+            "task_id": task_id,
+            "note": _rerun_note(res["planner_scheduled"]),
+            "tree": "cluster",
+        }
+    )
+
+
 async def _cluster_task_list(
     project_id: str | None, status: str | None, limit: int
 ) -> dict[str, Any]:
@@ -2609,7 +2643,10 @@ def create_task_control_tools() -> list:
                 "lane": {
                     "type": "string",
                     "default": "unit",
-                    "description": "Lane to reset before the rerun (v0.2 lit lanes)",
+                    "description": (
+                        "Lane to reset before the rerun (v0.2 lit lanes). "
+                        "With TFACTORY_API_URL leave it out."
+                    ),
                 },
             },
             "required": ["task_id"],
@@ -2626,10 +2663,7 @@ def create_task_control_tools() -> list:
                 f"SAST/DAST/Fuzz are out of scope (see Decision 2)."
             )
         if _cluster_mode():
-            return _format_error(
-                "task_rerun is not available through TFACTORY_API_URL yet; "
-                "create a new task instead"
-            )
+            return await _cluster_rerun(args, lane)
         located, err = _locate_local(args)
         if located is None:
             return _format_error(err or "unknown task_id")
@@ -2655,12 +2689,7 @@ def create_task_control_tools() -> list:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract
-        result["note"] = (
-            "Rerun recorded; Planner re-fired (auto-chains the pipeline)."
-            if result["planner_scheduled"]
-            else "Rerun recorded. Planner not auto-fired "
-            "(TFACTORY_AUTO_PLAN=0 or planner unavailable)."
-        )
+        result["note"] = _rerun_note(result["planner_scheduled"])
         return _format_json(result)
 
     tools.append(task_rerun)

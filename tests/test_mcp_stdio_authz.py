@@ -1356,3 +1356,34 @@ def test_recover_resolves_a_bare_id_of_an_ingested_task(env, tmp_path, monkeypat
     assert response.status_code == 200, response.text
     assert response.json()["data"]["task_id"] == "p1:ing1"
     assert '"pending"' in (spec_dir / "status.json").read_text()
+
+
+@pytest.mark.parametrize(
+    ("user_id", "org_id", "scopes", "expected"),
+    [
+        ("member-a", "A", {"task:write"}, 200),
+        ("member-a", "A", {"mcp:read"}, 403),
+        ("viewer-a", "A", {"task:write"}, 403),
+        ("member-a", "B", {"task:write"}, 404),
+    ],
+)
+def test_rerun_needs_the_rights_of_the_portal_route(
+    env, tmp_path, monkeypatch, user_id, org_id, scopes, expected
+):
+    from server.routes import tfactory_tasks
+
+    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "status.json").write_text('{"status": "failed"}')
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    rerun = AsyncMock(return_value={"task_id": "p1:s1"})
+    monkeypatch.setattr(tfactory_tasks, "rerun_spec", rerun)
+    env.set_key(user_id=user_id, org_id=org_id, scopes=scopes)
+
+    response = env.client.post(
+        "/api/mcp-stdio/spec-tasks/p1/s1/rerun",
+        headers={"Authorization": "Bearer acw_test"},
+    )
+
+    assert response.status_code == expected, response.json()
+    assert rerun.await_count == (expected == 200)

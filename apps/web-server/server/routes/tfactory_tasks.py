@@ -1444,13 +1444,23 @@ async def rerun_spec(spec_dir: Path) -> dict[str, Any]:
                         "dismissed",
                     }
                 )
+                busy = (
+                    isinstance(run_status, str) and run_status in active
+                ) or planner_running(spec_dir)
+                dismissed = current.get("dismissed")
+                # Finished, but a result is only replaced once dismissed (#1706).
                 if (
-                    (isinstance(run_status, str) and run_status in active)
-                    or not (
-                        terminal
-                        or (current.get("dismissed") and isinstance(run_status, str))
+                    not busy
+                    and not dismissed
+                    and run_status in ("triaged", "triaged_empty")
+                ):
+                    raise HTTPException(
+                        409,
+                        "The result is finished and not dismissed: dismiss it in "
+                        "the portal, then rerun the task",
                     )
-                    or planner_running(spec_dir)
+                if busy or not (
+                    terminal or (dismissed and isinstance(run_status, str))
                 ):
                     raise HTTPException(409, "Task is already active")
                 try:
