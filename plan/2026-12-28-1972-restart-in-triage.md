@@ -76,7 +76,14 @@ None yet.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_reconcile_verify_restart_1972.py` with the new tests on HEAD's code → 2 failed, 6 passed
+- 1 red: `pytest tests/test_reconcile_verify_restart_1972.py` with the new tests on dev's code → 2 failed, 6 passed
+- 1: `pytest tests/test_reconcile_verify_restart_1972.py` → 8 passed
+- 1: `pytest` on the tests/ files that name liveness, workspace_status, reconcile, gc_terminal or rerun → 2018 passed
+- 2: CHANGELOG.md
+- 2: docs/environment-reference.md
+- O1: `pytest tests/test_reconcile_verify_restart_1972.py` → 8 passed
+- O2: `pytest tests/test_reconcile_verify_restart_1972.py` → 8 passed
+- O3: `pytest tests/test_reconcile_verify_restart_1972.py` → 8 passed
 
 ## Review triage
 
