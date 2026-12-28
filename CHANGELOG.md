@@ -13,6 +13,9 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A server restart during evaluation or triage no longer leaves the task stuck. The task is
+  marked as failed, says that the restart interrupted it, and can be run again. Runs in
+  Kubernetes Jobs are not affected, and nothing is run again by itself (#1972).
 - A test run whose pod never started (it could not be scheduled, or its image
   could not be pulled) is now reported as "could not run", with the pod's state
   as the reason. Before, a regression run recorded it as a failed test (#1974).
