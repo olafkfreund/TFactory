@@ -105,3 +105,5 @@ None yet.
 - agy-plan r1 F1 A comment address without host, owner or repository led to a broken call => fixed (apps/backend/tools/pr_comment.py)
 - agy-plan r1 F2 Whether an app token counts as the author is not tried => rejected: the worst case is a new comment, as before
 - agy-plan r1 F3 The error text named the wrong command => fixed (apps/backend/tools/pr_comment.py)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 The failed-edit test did not name the call that failed => fixed (tests/test_pr_comment.py)

@@ -378,5 +378,6 @@ def test_failed_edit_is_not_followed_by_another_write(tmp_path: Path) -> None:
     result = _post(tmp_path, runner)
 
     assert len(runner.calls) == 2
+    assert "PATCH" in runner.calls[1][0]
     assert result.ok is False
     assert "timeout" in result.error
