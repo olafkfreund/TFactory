@@ -233,6 +233,28 @@ def test_dispatch_deploy_lane_returns_steps_and_verification():
     assert result.deploy_result.verification["achieved_level"] == "VAL-2"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "k8s/deploy.yaml",
+        "k8s/deploy.yml",
+        "k8s/base/deploy.yaml",
+        "k8s/a/b/deploy.yaml",
+        "app/k8s/deploy.yaml",
+    ],
+)
+def test_manifest_below_k8s_gets_the_dry_run(path):
+    """At any depth, as ``_discover_deploy_files`` finds them (#2011)."""
+    steps = plan_deploy_steps([path])
+    kubectl = [s.argv for s in steps if s.name == "kubectl-create-dry-run"]
+    assert kubectl == [("kubectl", "create", "--dry-run=server", "-f", path)]
+
+
+@pytest.mark.parametrize("path", ["mkdocs.yml", "docs/k8s.yaml", "myk8s/a.yaml"])
+def test_other_yaml_gets_no_dry_run(path):
+    assert not [s for s in plan_deploy_steps([path]) if s.tool == "kubectl"]
+
+
 def test_kubectl_step_targets_detected_manifests_not_dot():
     """kubectl create --dry-run=server points at the DETECTED k8s files, not `-f .`
     (which reads only the worktree root and errors on nested manifests, #603)."""

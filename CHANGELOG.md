@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
+  only for `.yaml` files in a folder below it (#2011).
 - `docker compose up -d --build` over an existing installation no longer stops with `permission denied`
   on a private folder in `data/`, such as `data/gh` (#2006).
 - A criterion is no longer reported as verified when one of its tests ran and failed an assertion in

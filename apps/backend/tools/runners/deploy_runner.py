@@ -228,7 +228,14 @@ SCAN_DESCRIPTORS: dict[str, dict] = {
 # that are dry-run by construction (checked again by assert_dry_run before run).
 _TERRAFORM_GLOBS = ("*.tf", "*.tf.json", "**/*.tf")
 _HELM_GLOBS = ("**/Chart.yaml", "**/values.yaml")
-_K8S_GLOBS = ("k8s/**/*.yaml", "**/kustomization.yaml", "**/*.k8s.yaml")
+# fnmatch: ``*`` crosses "/" and ``**`` is not special. Same rule as
+# ``deploy_lane._discover_deploy_files`` (#2011).
+_K8S_GLOBS = (
+    "*/k8s/*.yaml",
+    "*/k8s/*.yml",
+    "**/kustomization.yaml",
+    "**/*.k8s.yaml",
+)
 
 
 def _matches(files: Iterable[str], globs: Iterable[str]) -> bool:

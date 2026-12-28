@@ -64,3 +64,11 @@ Revert the commit.
 ## Deviations
 
 None yet.
+
+## Evidence
+
+- 1 red: `pytest tests/test_deploy_runner.py` without the fix → 3 failed, 22 passed
+- 1: `pytest tests/test_deploy_runner.py` → 25 passed
+- 1: `pytest` over the eight root test files that name the deploy lane or its dispatch → 235 passed
+- O1: `test_manifest_below_k8s_gets_the_dry_run` → 5 passed
+- O2: `test_other_yaml_gets_no_dry_run` → 3 passed
