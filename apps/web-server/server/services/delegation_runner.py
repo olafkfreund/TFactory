@@ -99,6 +99,8 @@ async def run_delegation(
         AlreadyStartedError,
         get_queue,
         is_handed_over,
+        issue_handed_over_elsewhere,
+        record_delegated,
         update_queue_item,
     )
 
@@ -106,8 +108,14 @@ async def run_delegation(
     spec_dir = project_path / ".tfactory" / "specs" / spec_id
     # One claim from the planner to the answer: a second call changes nothing.
     try:
-        with _hand_over_claim(project_path, spec_id):
-            if is_handed_over(project_id, spec_dir):
+        # The issue's claim too: two tasks on it must not both pass the check.
+        with (
+            _hand_over_claim(project_path, spec_id),
+            _hand_over_claim(project_path, f"issue-{issue_number}"),
+        ):
+            if is_handed_over(project_id, spec_dir) or issue_handed_over_elsewhere(
+                project_id, spec_id, issue_number
+            ):
                 raise AlreadyStartedError(HANDED_OVER)
             earlier: dict[str, Any] = next(
                 (i for i in get_queue(project_id) if i.get("specId") == spec_id), {}
@@ -126,12 +134,7 @@ async def run_delegation(
                 )
                 update_queue_item(project_id, spec_id, status="failed", error=reason)
                 raise
-            update_queue_item(
-                project_id,
-                spec_id,
-                status="delegated",
-                delegatedAt=result["delegatedAt"],
-            )
+            record_delegated(project_id, spec_id, issue_number, result["delegatedAt"])
             return result
     except task_lock.TaskBusyError as e:
         raise TaskBusyError(f"Task {task_id} is already running or starting") from e

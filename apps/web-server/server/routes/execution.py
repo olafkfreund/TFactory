@@ -297,6 +297,38 @@ def _handed_over() -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=HANDED_OVER)
 
 
+# TFactory has no coder of its own (#1114): the way out is AIFactory (#1981).
+_BUILD_THERE = "TFactory does not write code itself: to have it built, use AIFactory."
+NO_LINKED_ISSUE = (
+    "Not started: this task is set to be delegated, but it has no linked issue. "
+    "Start the issue with Auto-Fix to delegate it. " + _BUILD_THERE
+)
+NO_AGENT = (
+    "Not started: this task is set to be delegated, but this project's provider "
+    "has no coding agent. " + _BUILD_THERE
+)
+NO_SPEC = (
+    "Not started: this task is set to be delegated, but it has no spec to hand "
+    "over. Create the task again."
+)
+NOT_APPROVED = (
+    "Not started: this task is set to be delegated, but it needs a review before "
+    "coding and is not approved. Approve it with "
+    "POST /api/tasks/{task_id}/approve-plan, then press Start."
+)
+PRESS_START = (
+    "This task is set to be delegated: nothing was started here. "
+    "Press Start to hand it over."
+)
+
+
+def _issue_number(value: object) -> int | None:
+    """A linked issue's number: a positive int or digit string, never a bool."""
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
 @router.post("/{task_id}/start", dependencies=[Depends(require_task_access("member"))])
 async def start_task(task_id: str, request: StartTaskRequest, raw_request: Request):
     """Start execution of a task.
@@ -371,19 +403,24 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     settings = projects[project_id].get("settings") or {}
     provider_type = (settings.get("gitProvider") or "github").lower()
     wants_delegation = bool(delegation.get("enableDelegation"))
-    issue_number = delegation.get("githubIssueNumber")
-    if isinstance(issue_number, str) and issue_number.isdigit():
-        issue_number = int(issue_number)
+    issue_number = _issue_number(delegation.get("githubIssueNumber"))
     delegates = (
         wants_delegation
         and provider_type in ("github", "gitlab")
-        and isinstance(issue_number, int)
+        and issue_number is not None
     )
+    # A task to delegate is never built here; a refusal writes nothing (#1981).
+    if wants_delegation and not delegates:
+        has_agent = provider_type in ("github", "gitlab")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=NO_LINKED_ISSUE if has_agent else NO_AGENT,
+        )
     # The planner-only run makes the plan itself, so a failed one is retried.
     plans_itself = (
         delegates
         and (spec_dir / "spec.md").exists()
-        and not delegation.get("requireReviewBeforeCoding")
+        and (force_execution or not delegation.get("requireReviewBeforeCoding"))
     )
 
     # Fix 3: Check if a VALID test_plan.json exists - if not, run spec creation first
@@ -530,6 +567,13 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
         else:
             # === STANDARD PATH: Run full spec creation ===
+            # Spec creation runs run.py: never for a task to delegate (#1981).
+            if wants_delegation:
+                reviewing = (spec_dir / "spec.md").exists()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=NOT_APPROVED if reviewing else NO_SPEC,
+                )
             agent_service = get_agent_service()
 
             try:
@@ -624,14 +668,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     # If review is required but not yet approved, set human_review status
     # and return early WITHOUT starting the subprocess (which would just exit)
     if not force_execution:
-        task_metadata_file = spec_dir / "task_metadata.json"
-        require_review = False
-        if task_metadata_file.exists():
-            try:
-                tm = json.loads(task_metadata_file.read_text())
-                require_review = tm.get("requireReviewBeforeCoding", False)
-            except (json.JSONDecodeError, OSError):
-                pass
+        # Both files, as above: an older task has the choice only in requirements.json.
+        require_review = _read_task_metadata(spec_dir).get("requireReviewBeforeCoding")
 
         if require_review:
             try:
@@ -710,13 +748,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             "commentSkippedAsDuplicate": result["commentSkippedAsDuplicate"],
             "copilotAssigned": result["copilotAssigned"],
         }
-
-    if wants_delegation and not isinstance(issue_number, int):
-        logger.warning(
-            "[StartTask] Task %s has enableDelegation=true but no githubIssueNumber "
-            "in metadata — falling through to local execution",
-            sanitize_log(task_id),
-        )
 
     try:
         await agent_service.start_task_execution(
@@ -1008,7 +1039,9 @@ async def _recover_planner_task(
         "enableDelegation"
     )
     auto_restarted = False
-    auto_restart_error = None
+    auto_restart_error = (
+        PRESS_START if request.autoRestart and not auto_restart else None
+    )
 
     # Reset any reviewReason when moving out of human review states
     if reset_status in ("backlog", "in_progress", "ai_review", "done"):

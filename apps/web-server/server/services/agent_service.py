@@ -1980,102 +1980,115 @@ class AgentService:
                     "[AgentService] Spec creation completed, detecting created spec..."
                 )
                 try:
-                    specs_dir = project_path / ".tfactory" / "specs"
-                    if specs_dir.exists():
-                        # Find the newest spec directory (just created)
-                        spec_dirs = sorted(
-                            [d for d in specs_dir.iterdir() if d.is_dir()],
-                            key=lambda d: d.stat().st_mtime,
-                            reverse=True,
+                    # The task's own folder, never the newest one: another
+                    # task's files must not be written (#1981).
+                    detected_spec_id = safe_component(task_id.split(":", 1)[-1])
+                    detected_spec_dir = (
+                        project_path / ".tfactory" / "specs" / detected_spec_id
+                    )
+                    if detected_spec_dir.is_dir():
+                        logger.info(
+                            f"[AgentService] Created spec: {sanitize_log(detected_spec_id)}"
                         )
-                        if spec_dirs:
-                            detected_spec_dir = spec_dirs[0]
-                            detected_spec_id = detected_spec_dir.name
-                            logger.info(
-                                f"[AgentService] Detected created spec: {detected_spec_id}"
-                            )
 
-                            # Check if this spec requires review
-                            review_state_file = detected_spec_dir / "review_state.json"
-                            if review_state_file.exists():
-                                review_data = json.loads(review_state_file.read_text())
-                                if not review_data.get("approved", False):
-                                    # Spec creation completed, now waiting for review
-                                    logger.info(
-                                        f"[AgentService] Spec {detected_spec_id} requires human review"
-                                    )
-
-                                    # Update plan status to human_review
-                                    await self._update_plan_status(
-                                        project_path,
-                                        detected_spec_id,
-                                        "human_review",
-                                        task_id,
-                                    )
-
-                                    # Clean up tracking data
-                                    if task_id in self.running_tasks:
-                                        del self.running_tasks[task_id]
-                                    self._task_sequence_numbers.pop(task_id, None)
-                                    self._last_emitted_task_update.pop(task_id, None)
-                                    self._task_start_times.pop(task_id, None)
-                                    self._task_current_phases.pop(task_id, None)
-                                    self._task_profiles.pop(task_id, None)
-                                    self._task_subtask_states.pop(task_id, None)
-
-                                    # Emit PLAN_REVIEW phase (maps to "human_review" status) — plan_review always scales to 20%
-                                    await self._emit_progress(
-                                        TaskProgress(
-                                            task_id=task_id,
-                                            phase=TaskPhase.PLAN_REVIEW,
-                                            message="Spec created - waiting for human approval",
-                                            percentage=100,
-                                        ),
-                                        previous_phase=TaskPhase.SPEC_CREATION,  # Enable status event emission
-                                    )
-
-                                    logger.info(
-                                        f"[AgentService] Spec {detected_spec_id} transitioned to PLAN_REVIEW phase"
-                                    )
-                                    return  # Exit early - not a failure
-
-                            # If we reach here, spec was created but doesn't need review
-                            # Auto-start task execution immediately
-                            logger.info(
-                                f"[AgentService] Spec {detected_spec_id} created successfully (no review required) — auto-starting execution"
-                            )
-
-                            # Clean up tracking data from spec creation
-                            if task_id in self.running_tasks:
-                                del self.running_tasks[task_id]
-                            self._task_sequence_numbers.pop(task_id, None)
-                            self._last_emitted_task_update.pop(task_id, None)
-                            self._task_start_times.pop(task_id, None)
-                            self._task_current_phases.pop(task_id, None)
-                            self._task_profiles.pop(task_id, None)
-                            self._task_rate_limits.pop(task_id, None)
-                            self._task_subtask_states.pop(task_id, None)
-
-                            # Auto-start task execution
-                            try:
-                                await self.start_task_execution(
-                                    task_id=task_id,
-                                    project_path=project_path,
-                                    spec_id=detected_spec_id,
-                                    auto_continue=True,
-                                )
+                        # Check if this spec requires review
+                        review_state_file = detected_spec_dir / "review_state.json"
+                        if review_state_file.exists():
+                            review_data = json.loads(review_state_file.read_text())
+                            if not review_data.get("approved", False):
+                                # Spec creation completed, now waiting for review
                                 logger.info(
-                                    f"[AgentService] Task execution auto-started for {detected_spec_id}"
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} requires human review"
                                 )
-                            except Exception as exec_err:
-                                logger.error(
-                                    f"[AgentService] Failed to auto-start execution for {detected_spec_id}: {exec_err}"
-                                )
-                                # Fall back to human_review status so user can start manually
+
+                                # Update plan status to human_review
                                 await self._update_plan_status(
-                                    project_path, detected_spec_id, "completed", task_id
+                                    project_path,
+                                    detected_spec_id,
+                                    "human_review",
+                                    task_id,
                                 )
-                            return  # Exit early
+
+                                # Clean up tracking data
+                                if task_id in self.running_tasks:
+                                    del self.running_tasks[task_id]
+                                self._task_sequence_numbers.pop(task_id, None)
+                                self._last_emitted_task_update.pop(task_id, None)
+                                self._task_start_times.pop(task_id, None)
+                                self._task_current_phases.pop(task_id, None)
+                                self._task_profiles.pop(task_id, None)
+                                self._task_subtask_states.pop(task_id, None)
+
+                                # Emit PLAN_REVIEW phase (maps to "human_review" status) — plan_review always scales to 20%
+                                await self._emit_progress(
+                                    TaskProgress(
+                                        task_id=task_id,
+                                        phase=TaskPhase.PLAN_REVIEW,
+                                        message="Spec created - waiting for human approval",
+                                        percentage=100,
+                                    ),
+                                    previous_phase=TaskPhase.SPEC_CREATION,  # Enable status event emission
+                                )
+
+                                logger.info(
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} transitioned to PLAN_REVIEW phase"
+                                )
+                                return  # Exit early - not a failure
+
+                        # If we reach here, spec was created but doesn't need review
+                        # Auto-start task execution immediately
+                        logger.info(
+                            f"[AgentService] Spec {sanitize_log(detected_spec_id)} created successfully (no review required) — auto-starting execution"
+                        )
+
+                        # Clean up tracking data from spec creation
+                        if task_id in self.running_tasks:
+                            del self.running_tasks[task_id]
+                        self._task_sequence_numbers.pop(task_id, None)
+                        self._last_emitted_task_update.pop(task_id, None)
+                        self._task_start_times.pop(task_id, None)
+                        self._task_current_phases.pop(task_id, None)
+                        self._task_profiles.pop(task_id, None)
+                        self._task_rate_limits.pop(task_id, None)
+                        self._task_subtask_states.pop(task_id, None)
+
+                        # A task to delegate gets no second run here (#1981).
+                        from server.services.auto_fix_service import (  # noqa: PLC0415
+                            _read_task_metadata,
+                        )
+
+                        if _read_task_metadata(detected_spec_dir).get(
+                            "enableDelegation"
+                        ):
+                            # run.py has run: say how it ended, never park it.
+                            await self._update_plan_status(
+                                project_path,
+                                detected_spec_id,
+                                "completed" if return_code == 0 else "failed",
+                                task_id,
+                            )
+                            return
+
+                        # Auto-start task execution
+                        try:
+                            await self.start_task_execution(
+                                task_id=task_id,
+                                project_path=project_path,
+                                spec_id=detected_spec_id,
+                                auto_continue=True,
+                            )
+                            logger.info(
+                                f"[AgentService] Task execution auto-started for {sanitize_log(detected_spec_id)}"
+                            )
+                        except Exception as exec_err:
+                            logger.error(
+                                f"[AgentService] Failed to auto-start execution for {sanitize_log(detected_spec_id)}: {sanitize_log(exec_err)}"
+                            )
+                            # Fall back to human_review status so user can start manually
+                            await self._update_plan_status(
+                                project_path, detected_spec_id, "completed", task_id
+                            )
+                        return  # Exit early
                 except Exception as e:
                     logger.warning(f"[AgentService] Failed to detect created spec: {e}")
                     # Fall through to normal completion handling

@@ -249,6 +249,61 @@ def update_queue_item(project_id: str, spec_id: str, **fields: Any) -> None:
             return
 
 
+def issue_handed_over_elsewhere(project_id: str, spec_id: str, number: int) -> bool:
+    """Whether a coding agent has this issue through another task (#1981)."""
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
+    project = load_projects().get(project_id, {})
+    repo = (project.get("settings") or {}).get("gitRepo", "")
+    others = [i for i in get_queue(project_id) if i.get("specId") != spec_id]
+    if any(
+        _same_issue(item, number, repo) and item.get("status") in HANDED_OVER_STATUSES
+        for item in others
+    ):
+        return True
+    # An unconfirmed hand-over, or one cut short, is only in the task's marker.
+    other_repo = {i.get("specId") for i in others if not _same_issue(i, number, repo)}
+    specs = Path(project.get("path", "")) / ".tfactory" / "specs"
+    return any(
+        marker.parent.name not in {spec_id, *other_repo}
+        and _marker_issue(marker) == number
+        for marker in specs.glob(f"*/{HANDOVER_MARKER}")
+    )
+
+
+def _marker_issue(marker: Path) -> Any:
+    try:
+        return json.loads(marker.read_text()).get("issueNumber")
+    except (OSError, ValueError, AttributeError):
+        return None  # unreadable: it still blocks its own task
+
+
+def record_delegated(
+    project_id: str, spec_id: str, issue_number: int, delegated_at: str
+) -> None:
+    """The one queue record the follower reads; Start's task has none yet (#1981)."""
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
+    if _spec_statuses(project_id, spec_id):
+        update_queue_item(
+            project_id, spec_id, status="delegated", delegatedAt=delegated_at
+        )
+        return
+    settings = load_projects().get(project_id, {}).get("settings") or {}
+    _upsert_queue_item(
+        project_id,
+        {
+            "issueNumber": issue_number,
+            "repo": settings.get("gitRepo", ""),
+            "status": "delegated",
+            "specId": spec_id,
+            "createdAt": delegated_at,
+            "updatedAt": delegated_at,
+            "delegatedAt": delegated_at,
+        },
+    )
+
+
 def _existing_issue_numbers(project_path: Path) -> set[str]:
     """Scan ``.tfactory/specs/`` for already-imported issue numbers.
 
@@ -647,10 +702,16 @@ def _queue_claimed(
     """Write the item inside the hand-over claim, else say why nothing changed."""
     from agents import task_lock  # noqa: PLC0415 - backend path
 
-    spec_id = queue_item["specId"]
+    spec_id, number = queue_item["specId"], queue_item["issueNumber"]
     try:
-        with _hand_over_claim(project_path, spec_id):
-            if is_handed_over(project_id, project_path / ".tfactory/specs" / spec_id):
+        # The issue's claim too: Start may be handing it over from another task.
+        with (
+            _hand_over_claim(project_path, spec_id),
+            _hand_over_claim(project_path, f"issue-{number}"),
+        ):
+            if is_handed_over(
+                project_id, project_path / ".tfactory/specs" / spec_id
+            ) or issue_handed_over_elsewhere(project_id, spec_id, number):
                 return HANDED_OVER
             _upsert_queue_item(project_id, queue_item)
     except task_lock.TaskBusyError:
