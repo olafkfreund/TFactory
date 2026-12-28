@@ -283,7 +283,7 @@ def test_shared_token_use_is_logged_once_an_hour_per_project(env, monkeypatch, c
 
     env.settings.LEGACY_SHARED_TOKEN_FULL_ACCESS = True
     monkeypatch.setattr(project_authz, "get_settings", lambda: env.settings)
-    project_authz._warn_shared_token.cache_clear()
+    project_authz._shared_token_hour.clear()
     now = [7200.0]
     monkeypatch.setattr(project_authz.time, "time", lambda: now[0])
 

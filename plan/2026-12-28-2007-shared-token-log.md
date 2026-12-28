@@ -62,12 +62,15 @@ Revert the commit.
 The web tests ran as a whole folder. In a selection of only the files that name `project_authz`,
 `test_codeql_1428_barriers.py` cannot import `core`; dev gives the same error.
 
+The log call stays where it was and a small dictionary (cleared at 1024 entries) decides, instead of a function
+with `lru_cache` that holds the call: moving the line made CodeQL report again what was dismissed as alert 2003.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_mcp_stdio_authz.py` without the hourly limit → 1 failed, 70 passed
 - 1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
-- 1: `pytest -n 6` over every root test that names `project_authz` → 742 passed, 2 warnings
-- 1: `pytest -n 6 tests` in apps/web-server, the whole folder → 625 passed, 1 xfailed
+- 1: `pytest -n 6` over every root test that names `project_authz` → 742 passed, 4 warnings
+- 1: `pytest -n 6 tests` in apps/web-server, the whole folder → 625 passed, 1 xfailed, 89 warnings
 - O1: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
 - O2: `pytest tests/test_mcp_stdio_authz.py` → 71 passed
 
