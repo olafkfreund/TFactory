@@ -74,6 +74,16 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 
 ## Evidence
 
+- 1 red: `pytest tests/test_start_delegated_1973.py` with the new tests on dev's code → 20 failed, 3 passed
+- 1: `pytest tests/test_start_delegated_1973.py` → 23 passed
+- 1: `pytest` on the tests/ files that name delegation, auto_fix, agent_service, execution or task_lock → 2190 passed, 32 skipped
+- 1: `pytest` on apps/web-server/tests → 625 passed, 1 xfailed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_start_delegated_1973.py` → 23 passed
+- O2: `pytest tests/test_start_delegated_1973.py` → 23 passed
+- O2: `pytest tests/test_start_delegated_1973.py` → 23 passed
+- O3: `pytest tests/test_start_delegated_1973.py` → 23 passed
+
 ## Review triage
 
 - agy-plan r1: 5 findings

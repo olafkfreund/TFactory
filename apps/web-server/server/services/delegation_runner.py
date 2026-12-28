@@ -112,7 +112,7 @@ async def run_delegation(
             # Left by a declined agent. The queue says "planning" before a new
             # marker is made, or "declined" would still unlock that one.
             (spec_dir / HANDOVER_MARKER).unlink(missing_ok=True)
-            earlier = next(
+            earlier: dict[str, Any] = next(
                 (i for i in get_queue(project_id) if i.get("specId") == spec_id), {}
             )
             update_queue_item(project_id, spec_id, status="planning")
