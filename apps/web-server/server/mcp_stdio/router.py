@@ -62,6 +62,7 @@ from server.services.audit_service import (
     ACTION_MCP_TASK_CREATE_PR,
     ACTION_MCP_TASK_MERGE,
     ACTION_MCP_TASK_RECOVER,
+    ACTION_MCP_TASK_RERUN,
     ACTION_MCP_TASK_START,
     ACTION_MCP_TASK_STOP,
     log_audit_event_bg,
@@ -467,6 +468,38 @@ async def proxy_get_spec_task(
         if not report_path.is_file():
             raise HTTPException(404, "Report not found")
         result["report"] = {"format": report, "body": report_path.read_text()}
+    return result
+
+
+@router.post("/spec-tasks/{project_id}/{spec_id}/rerun")
+async def proxy_rerun_spec_task(
+    project_id: str,
+    spec_id: str,
+    request: FastAPIRequest,
+    key: _WriteKey,
+    db: _Db,
+) -> dict[str, Any]:
+    resolved_id = _resolve_project(project_id)
+    if resolved_id is None:
+        raise HTTPException(404, "Project not found")
+    await _authorize_key(key, resolved_id, db, "member")
+    spec_dir = (
+        tfactory_tasks_routes._resolve_workspace_root()
+        / "workspaces"
+        / safe_component(resolved_id)
+        / "specs"
+        / safe_component(spec_id)
+    )
+    if not (spec_dir / "status.json").is_file():
+        raise HTTPException(404, "Task not found")
+    result = await tfactory_tasks_routes.rerun_spec(spec_dir)
+    await _audit_mcp_write(
+        key,
+        ACTION_MCP_TASK_RERUN,
+        "task",
+        result.get("task_id"),
+        request,
+    )
     return result
 
 

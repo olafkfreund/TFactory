@@ -84,6 +84,11 @@ _ROUTES = {
         {"json": {"taskIds": ["p1:s1"]}},
         _OK,
     ),
+    ("POST", "/spec-tasks/{project_id}/{spec_id}/rerun"): (
+        "routes.tfactory_tasks.rerun_spec",
+        {},
+        {"task_id": "p1:s1"},
+    ),
     # These two read the workspace themselves and delegate to nothing.
     ("GET", "/spec-tasks"): (None, {}, None),
     ("GET", "/spec-tasks/{project_id}/{spec_id}"): (None, {}, None),

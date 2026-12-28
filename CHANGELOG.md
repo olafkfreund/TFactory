@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- `task_rerun` works against a server TFactory (`TFACTORY_API_URL`). It takes no lane there. A finished
+  result that was not dismissed is still refused, and the answer now says to dismiss it first instead of
+  "Task is already active" (#1999).
 - Stop also ends a run that is writing its tests. Before, it answered "Task is not running" and the
   run went on spending money (#1995).
 - The verdict sentence names every level that did not pass, also one below the level that was reached.
