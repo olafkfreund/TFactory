@@ -13,6 +13,9 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A test run whose pod never started (it could not be scheduled, or its image
+  could not be pulled) is now reported as "could not run", with the pod's state
+  as the reason. Before, a regression run recorded it as a failed test (#1974).
 - With `TFACTORY_TRIAGER_PR_COMMENT` on, verifying the same GitHub pull request again now updates
   the earlier comment instead of adding another one. Only a comment written by the same GitHub
   account is changed; if that cannot be told, a new one is added. Comments posted before this
