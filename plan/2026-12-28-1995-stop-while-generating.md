@@ -54,13 +54,14 @@ Revert the commit. No data changes.
 
 ## Deviations
 
-None yet.
+- `tests/test_stop_during_ingest.py` also changes: after the second diff review a planner that swallowed
+  the stop also pays for no retry and no fallback session (`_end_if_stop_requested` in `planner.py`).
 
 ## Evidence
 
 - 1 red: `pytest tests/test_stop_during_generation.py` with the code of dev → 7 failed, 4 passed (before the last two tests were added)
 - 1: `pytest` over tests/test_stop_during_generation.py, tests/test_stop_during_ingest.py and the planner, generator and rerun files → 185 passed
-- 1: `pytest -n 4` over every root test file that names the planner, the generator or the status module → 2639 passed (before the answers to the diff review)
+- 1: `pytest -n 4` over every root test file that names the planner, the generator or the status module → 2643 passed
 - O1: `pytest tests/test_stop_during_generation.py` → 13 passed
 - O2: `pytest tests/test_stop_during_generation.py` → 13 passed
 - O3: `pytest tests/test_stop_during_generation.py tests/test_stop_during_ingest.py` → passed, part of the 185 above
@@ -74,3 +75,5 @@ None yet.
 - agy-diff r1: 2 findings
 - agy-diff r1 F1 [blocker] A second Stop while the generator unwinds answers 404 => fixed (apps/backend/agents/planner.py)
 - agy-diff r1 F2 A generator that has not begun after an empty plan cannot be stopped => fixed (tests/test_stop_during_generation.py)
+- agy-diff r2: 1 finding
+- agy-diff r2 F1 [blocker] A stopped planner can still start its retry and fallback sessions => fixed (apps/backend/agents/planner.py)

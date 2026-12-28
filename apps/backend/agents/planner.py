@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import traceback
+import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -815,6 +816,16 @@ def _planning_reached_a_model(spec_dir: Path) -> bool:
     return False
 
 
+# Planners asked to stop, from the cancel on: the session can swallow the cancel.
+_STOP_REQUESTED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
+
+def _end_if_stop_requested() -> None:
+    """End a planner that was asked to stop before it pays for another session."""
+    if asyncio.current_task() in _STOP_REQUESTED:
+        raise asyncio.CancelledError
+
+
 async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a planner session can end
     spec_dir: Path,
     project_dir: Path,
@@ -889,6 +900,7 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
         )
         return False, None
 
+    _end_if_stop_requested()
     _planner_log.warning(
         "planner: first session produced %s (%s); retrying once", err_kind, plan
     )
@@ -910,6 +922,7 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
     if ok:
         return True, plan
 
+    _end_if_stop_requested()
     # #785: the configured per-phase planning model produced no valid plan even
     # after a retry — e.g. a broken provider (Gemini CLI's trust gate / an invalid
     # GEMINI_API_KEY) that emits nothing. Rather than dead-end the whole run at
@@ -1731,8 +1744,7 @@ async def stop_planner(spec_dir: Path) -> str | None:
         return None
     generating = any(_is_generator(t) for t in tasks)
     for task in tasks:
-        if _is_generator(task):
-            STOP_ACCEPTED.add(task)
+        (STOP_ACCEPTED if _is_generator(task) else _STOP_REQUESTED).add(task)
         task.cancel()
     _, pending = await asyncio.wait(tasks, timeout=_STOP_TIMEOUT_S)
     if spec_dir in DISPATCHING:
