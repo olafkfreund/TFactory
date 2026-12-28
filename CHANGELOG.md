@@ -4,6 +4,34 @@
 
 ### Security
 
+- Portal file writes and deletes are refused inside `.git` and on a gitfile, also through a symbolic link. Git reads in the file, project, changelog and context routes run without repository hooks or fsmonitor.
+- `detect-repo` and `branches` outside every registered project need an administrator, a git credential is used only by its own organization, and only an administrator takes the default organization slug.
+- A link in a cloned repository is checked out as a text file (`core.symlinks=false`), so it
+  cannot lead out of the clone or into `.git`. Projects that rely on links are affected.
+- An `acw_` key counts as administrator only when its owner is one and it has the new scope `admin`,
+  which only an administrator may give a new key. `api:full` is not enough. **Existing keys lose the
+  administrator routes; make new ones.**
+- A link that leads out of a project folder, clone or task workspace is not opened by a portal
+  request, so it cannot hand out server secrets. Triager merge skips absolute and `..` test paths.
+- Host account status (`cli-accounts` detect and status, `settings/auth-status`,
+  `settings/claude-credentials-exist`, `github/token`) needs an administrator. Others no longer see
+  how the host is signed in to an Insights provider.
+- An `acw_` key without the `admin` scope cannot change organizations, members or API keys, erase an
+  account or read the audit log. A key is refused outside its own organization, also for stored
+  credentials. **Automations that did this need a new key.**
+- Nothing is removed, renamed, linked, truncated or created through a link that leads out of a
+  project. A refused file answers `403`.
+- A
+  non-administrator no longer reads undeclared settings keys; an administrator gets secret-named
+  ones masked.
+- Only an administrator (or the shared token while `APP_LEGACY_SHARED_TOKEN_FULL_ACCESS` is on) may
+  read stored deployment secrets, change settings or credentials, run installs, logins, updates and
+  jobs on the host, have the host ask a model server at an address the settings do not hold, read
+  server logs, search across projects, or register an account. The same now holds for opening a terminal and for registering or repointing a
+  project at a local path (REST and MCP). The same holds for driving a terminal or a live agent
+  console, using the host's GitHub account, and touching host folders outside a project. Other signed-in users get `403`. `GET /api/settings` leaves stored secrets out
+  for them, `GET /api/settings/token` returns the token masked, and erasing another user needs an
+  administrator. See "Portal administrators" in `guides/security-hardening.md`.
 - Four narrow cases of that check: an IPv6 origin keeps its brackets, so a port cannot read as part of the address; an origin with a transport other than `http`, `https`, `ssh`, `git`, `git+ssh`, `ssh+git` or `file` (lower case), a network URL with no host, or one with a `name::address` remote helper, is refused, as is an scp form with a bracketed host that is not an IPv6 address (use `ssh://host:port/path`); a branch name holding a Kubernetes variable reference reaches the verify Job unchanged; and the merge route reports an identity mismatch (409) before any verdict error. A task whose recorded origin is an IPv6 address is not pushed to until ingested again; one with a refused form needs its clone URL changed first. (#1839)
 
 ### Added

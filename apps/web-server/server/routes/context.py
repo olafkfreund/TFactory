@@ -11,6 +11,7 @@ from pathlib import Path as FilePath
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from core.child_env import git_env
 from factory_common.url_safety import assert_safe_outbound_url
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field, SecretStr
@@ -221,6 +222,7 @@ async def refresh_project_index(projectId: str = Path(...)):
             capture_output=True,
             text=True,
             timeout=30,
+            env=git_env(),
         )
 
         files = result.stdout.strip().split("\n") if result.returncode == 0 else []

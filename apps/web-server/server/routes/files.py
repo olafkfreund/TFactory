@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from core.child_env import git_env
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -25,8 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.auth import _is_legacy_api_token, _try_decode_jwt
 from server.database.engine import get_db
 from server.error_ref import client_error
+from server.fs_guard import in_git_dir
 from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
+    ADMIN_ONLY,
     ProjectAccessChecker,
     require_project_role,
     visible_project_ids,
@@ -223,6 +226,8 @@ def resolve_path(project_id: str, relative_path: str) -> Path:
 def _protect_env(path: Path) -> None:
     from .projects import load_projects  # noqa: PLC0415
 
+    if in_git_dir(path):  # .git/config can hold a remote's token
+        raise HTTPException(404, "File not found")
     projects = load_projects()
     owner = project_id_for_path(str(path))
     parts = (
@@ -272,7 +277,7 @@ class DiscoveredProject(BaseModel):
     has_claude_md: bool = False
 
 
-@router.get("/discover")
+@router.get("/discover", dependencies=ADMIN_ONLY)
 async def discover_projects(
     base_path: str = Query(..., description="Base directory to scan for projects"),
     max_depth: int = Query(
@@ -812,6 +817,8 @@ async def write_file(
 ):
     """Write content to a file."""
     full_path = resolve_path(project_id, path)
+    if in_git_dir(full_path):
+        raise HTTPException(403, "Writing into .git/ is not allowed")
     _protect_env(full_path)
 
     # Ensure parent directory exists
@@ -838,6 +845,8 @@ async def delete_file(
 ):
     """Delete a file or directory."""
     full_path = resolve_path(project_id, path)
+    if in_git_dir(full_path):
+        raise HTTPException(403, "Deleting inside .git/ is not allowed")
     _protect_env(full_path)
     if full_path == resolve_path(project_id, ""):
         raise HTTPException(400, "Cannot delete project root")
@@ -847,6 +856,12 @@ async def delete_file(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Path not found",
         )
+
+    # A folder that holds a repository must not be removed with it either.
+    if full_path.is_dir() and any(
+        p.name.lower() == ".git" for p in full_path.rglob("*")
+    ):
+        raise HTTPException(403, "Deleting inside .git/ is not allowed")
 
     try:
         if full_path.is_dir():
@@ -918,7 +933,9 @@ async def search_files(
             query,
             str(full_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=30, env=git_env()
+        )
 
         for line in proc.stdout.strip().split("\n"):
             if not line:
@@ -1028,7 +1045,14 @@ async def get_git_diff(
     base = _require_safe_git_ref(base, "base ref")
 
     try:
-        cmd = ["git", "diff", "--name-status", base]
+        cmd = [
+            "git",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            base,
+        ]
         if path:
             cmd += ["--", path]
 
@@ -1038,6 +1062,7 @@ async def get_git_diff(
             capture_output=True,
             text=True,
             timeout=30,
+            env=git_env(),
         )
 
         if proc.returncode != 0:

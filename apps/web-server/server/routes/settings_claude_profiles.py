@@ -20,13 +20,14 @@ from pathlib import Path
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .project_authz import ADMIN_ONLY
 from .settings import (
     _sync_env_token_for_active_profile,
     load_profiles,
     save_profiles,
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=ADMIN_ONLY)
 logger = logging.getLogger(__name__)
 
 

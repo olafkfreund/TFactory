@@ -9,7 +9,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 from factory_common.logsafe import sanitize_log
 from fastapi import Depends, HTTPException, Request, status
@@ -18,16 +18,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.config import get_settings
 from server.database.engine import get_db
-from server.database.models import OrgMember, Project
+from server.database.models import Organization, OrgMember, Project, User
+from server.oidc.client import is_oidc_enabled
 from server.routes.organizations import ROLE_LEVELS
 from server.services.project_store import get_project_store
 
 from ._specpath import contained_path, safe_component, trusted_project_root
+from .key_guard import ADMIN_SCOPE
 
 logger = logging.getLogger(__name__)
 _FORBIDDEN = status.HTTP_403_FORBIDDEN
 
 __all__ = [
+    "ADMIN_SCOPE",
     "SCOPE_CEILING",
     "EffectiveProjectAccess",
     "ProjectAccessChecker",
@@ -36,7 +39,10 @@ __all__ = [
     "canonical_project_path",
     "check_project_access",
     "creator_org",
+    "is_deployment_admin",
     "is_service_principal",
+    "require_admin_principal",
+    "require_deployment_admin",
     "require_project_role",
     "require_task_access",
     "resolve_project_id",
@@ -75,6 +81,70 @@ def is_service_principal(user: dict[str, Any] | None) -> bool:
         and user.get("is_legacy_token") is True
         and get_settings().LEGACY_SHARED_TOKEN_FULL_ACCESS
     )
+
+
+async def is_deployment_admin(
+    principal: dict[str, Any] | None, db: AsyncSession
+) -> bool:
+    """Who may read deployment secrets, change settings and run host actions.
+
+    Local mode; the full-access shared token; an OIDC user who is admin or owner
+    of the OIDC default org (re-synced on every login); any other user whose own
+    ``role`` is ``admin``. Owning some other org never counts.
+    """
+    if is_service_principal(principal):
+        return True
+    user_id = (principal or {}).get("id")
+    # The shared token names user "default"; never resolve it to that account.
+    if not user_id or (principal or {}).get("is_legacy_token"):
+        return False
+    # An API key also needs the ``admin`` scope. ``api:full`` is not enough:
+    # every REST key holds it.
+    if (principal or {}).get("api_key_id") and ADMIN_SCOPE not in (
+        (principal or {}).get("scopes") or ()
+    ):
+        return False
+    user = await db.get(User, user_id)
+    if user is None or not user.is_active:
+        return False
+    # Without the oidc_sub test a local user could create the "default" org first.
+    if not (user.oidc_sub and is_oidc_enabled()):
+        return user.role == "admin"
+    slug = os.environ.get("APP_OIDC_DEFAULT_ORG_SLUG", "default")
+    row = (
+        await db.execute(
+            select(OrgMember.role, OrgMember.org_id)
+            .join(Organization, Organization.id == OrgMember.org_id)
+            .where(Organization.slug == slug, OrgMember.user_id == user_id)
+        )
+    ).first()
+    return (
+        row is not None
+        and row.role in ("admin", "owner")
+        # an API key limited to another org does not carry the role
+        and (principal or {}).get("org_id") in (None, row.org_id)
+    )
+
+
+async def require_deployment_admin(
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)]
+) -> None:
+    """403 unless the caller is a deployment administrator."""
+    await require_admin_principal(getattr(request.state, "user", None), db)
+
+
+async def require_admin_principal(
+    principal: dict[str, Any] | None, db: AsyncSession
+) -> None:
+    """``require_deployment_admin`` for a handler that already has the principal."""
+    if not await is_deployment_admin(principal, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required",
+        )
+
+
+ADMIN_ONLY = [Depends(require_deployment_admin)]
 
 
 def check_project_access(  # noqa: PLR0912

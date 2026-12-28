@@ -17,6 +17,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from .git import run_git_command
+from .project_authz import ADMIN_ONLY
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ async def check_source_update():
     }
 
 
-@router.post("/source/download")
+@router.post("/source/download", dependencies=ADMIN_ONLY)
 async def download_source_update():
     """
     Download Magestic AI source update via git pull.

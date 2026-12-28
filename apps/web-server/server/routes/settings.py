@@ -7,18 +7,22 @@ Handles reading and writing application configuration.
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.database.engine import get_db
 from server.error_ref import client_error
 
 from ..paths import write_secret_file
+from .project_authz import ADMIN_ONLY, is_deployment_admin
 
 # --------------------------------------------------------------------------
 # Type Definitions for Validation
@@ -378,6 +382,54 @@ def get_settings_file() -> Path:
     return Path(settings.PROJECTS_DATA_DIR) / "settings.json"
 
 
+_SECRET_KEY = re.compile(r"(key|token|secret|password)$", re.IGNORECASE)
+
+
+# Shorter secrets show none of their characters.
+_MIN_LEN_SHOWING_TAIL = 16
+
+
+def _mask(value: object) -> str:
+    text = value if isinstance(value, str) else ""
+    return f"****{text[-4:]}" if len(text) >= _MIN_LEN_SHOWING_TAIL else "****"
+
+
+def _masked(value: object) -> object:
+    """``value`` with every secret-named entry inside it masked."""
+    if isinstance(value, dict):
+        return {
+            k: _mask(v) if v and _SECRET_KEY.search(str(k)) else _masked(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_masked(v) for v in value]
+    return value
+
+
+def _unmasked(new: object, old: object) -> object:
+    """Put the stored secret back where the client sent its own mask."""
+    if isinstance(new, dict) and isinstance(old, dict):
+        return {
+            k: old[k]
+            if _SECRET_KEY.search(str(k)) and old.get(k) and v == _mask(old[k])
+            else _unmasked(v, old.get(k))
+            for k, v in new.items()
+        }
+    if isinstance(new, list) and isinstance(old, list) and len(new) == len(old):
+        return [_unmasked(n, o) for n, o in zip(new, old, strict=True)]
+    return new
+
+
+def _for_admin(current: AppSettings) -> AppSettings:
+    """Declared secret fields as stored (the UI edits them); other secret names masked."""
+    data = current.model_dump()
+    shown = cast("dict[str, Any]", _masked(data))
+    shown.update(
+        {k: data[k] for k in AppSettings.model_fields if _SECRET_KEY.search(k)}
+    )
+    return AppSettings.model_validate(shown)
+
+
 def load_app_settings() -> AppSettings:
     """Load application settings from disk."""
     settings_file = get_settings_file()
@@ -403,12 +455,19 @@ def save_app_settings(settings: AppSettings) -> None:
 
 
 @router.get("", response_model=AppSettings)
-async def get_app_settings():
-    """Get current application settings."""
-    return load_app_settings()
+async def get_app_settings(
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)]
+):
+    """Get current application settings. Stored secrets go to administrators only."""
+    current = load_app_settings()
+    if await is_deployment_admin(getattr(request.state, "user", None), db):
+        return _for_admin(current)
+    # Declared fields only: an undeclared key may hold anything.
+    declared = {k for k in AppSettings.model_fields if not _SECRET_KEY.search(k)}
+    return AppSettings.model_validate(current.model_dump(include=declared))
 
 
-@router.put("", response_model=AppSettings)
+@router.put("", dependencies=ADMIN_ONLY, response_model=AppSettings)
 async def update_app_settings(update: SettingsUpdate):
     """Update application settings (partial update)."""
     current = load_app_settings()
@@ -416,15 +475,15 @@ async def update_app_settings(update: SettingsUpdate):
     # Apply updates
     update_dict = update.model_dump(exclude_unset=True)
     current_dict = current.model_dump()
-    current_dict.update(update_dict)
+    current_dict.update(cast("dict[str, Any]", _unmasked(update_dict, current_dict)))
 
     updated = AppSettings(**current_dict)
     save_app_settings(updated)
 
-    return updated
+    return _for_admin(updated)
 
 
-@router.post("/reset", response_model=AppSettings)
+@router.post("/reset", dependencies=ADMIN_ONLY, response_model=AppSettings)
 async def reset_app_settings():
     """Reset application settings to defaults."""
     default = AppSettings()
@@ -432,17 +491,19 @@ async def reset_app_settings():
     return default
 
 
-@router.get("/token")
+@router.get("/token", dependencies=ADMIN_ONLY)
 async def get_api_token():
-    """Get the current API token (for display to user)."""
+    """Get the current API token, masked. Administrators only."""
     settings = get_settings()
+    # Masked: no caller needs it back, and the operator has it in the token file.
+    token = settings.API_TOKEN
     return {
-        "token": settings.API_TOKEN,
+        "token": _mask(token),
         "note": "Use this token in the Authorization header: Bearer <token>",
     }
 
 
-@router.post("/token/regenerate")
+@router.post("/token/regenerate", dependencies=ADMIN_ONLY)
 async def regenerate_api_token():
     """Regenerate the API token."""
     import secrets
@@ -463,7 +524,7 @@ async def regenerate_api_token():
     }
 
 
-@router.post("/api-key")
+@router.post("/api-key", dependencies=ADMIN_ONLY)
 async def update_api_key(request: UpdateApiKeyRequest):
     """Update global API key and optionally save to .env file.
 
@@ -591,7 +652,7 @@ async def get_tab_state():
     return {"success": True, "data": {"tabs": [], "activeTabId": None}}
 
 
-@router.put("/tab-state")
+@router.put("/tab-state", dependencies=ADMIN_ONLY)
 async def save_tab_state(state: dict):
     """Save tab state."""
     try:
@@ -772,7 +833,7 @@ async def get_auto_switch_settings():
     }
 
 
-@router.patch("/auto-switch")
+@router.patch("/auto-switch", dependencies=ADMIN_ONLY)
 async def update_auto_switch_settings(settings_update: AutoSwitchSettingsUpdate):
     """Update auto-switch settings with validation and secure storage.
 
@@ -843,7 +904,7 @@ class RetryWithProfileRequest(BaseModel):
     )
 
 
-@router.post("/retry-with-profile")
+@router.post("/retry-with-profile", dependencies=ADMIN_ONLY)
 async def retry_with_profile(request: RetryWithProfileRequest):
     """Switch to a different Claude profile and prepare for operation retry.
 
@@ -943,7 +1004,7 @@ async def retry_with_profile(request: RetryWithProfileRequest):
         return {"success": False, "error": "Failed to switch profile"}
 
 
-@router.post("/usage-update")
+@router.post("/usage-update", dependencies=ADMIN_ONLY)
 async def request_usage_update():
     """Request a usage update.
 
@@ -1059,7 +1120,7 @@ async def get_source_env():
     return {"success": True, "data": {}}
 
 
-@router.patch("/source-env")
+@router.patch("/source-env", dependencies=ADMIN_ONLY)
 async def update_source_env(config: SourceEnvUpdate):
     """
     Update Magestic AI source environment configuration.
@@ -1207,7 +1268,7 @@ async def check_source_token():
 # --------------------------------------------------------------------------
 
 
-@router.get("/auth-status")
+@router.get("/auth-status", dependencies=ADMIN_ONLY)
 async def get_auth_status():
     """Check if any OAuth token is configured."""
     from ..paths import get_data_file
@@ -1257,7 +1318,7 @@ async def get_auth_status():
     }
 
 
-@router.get("/claude-credentials-exist")
+@router.get("/claude-credentials-exist", dependencies=ADMIN_ONLY)
 async def check_claude_credentials_exist():
     """Check if ~/.claude/.credentials.json exists with a valid token."""
     cred_path = Path.home() / ".claude" / ".credentials.json"
@@ -1274,7 +1335,7 @@ async def check_claude_credentials_exist():
     return {"exists": exists}
 
 
-@router.post("/import-claude-credentials")
+@router.post("/import-claude-credentials", dependencies=ADMIN_ONLY)
 async def import_claude_credentials():
     """Import token from ~/.claude/.credentials.json into TFactory profiles."""
     from ..paths import get_data_file

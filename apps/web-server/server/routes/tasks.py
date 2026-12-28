@@ -486,6 +486,14 @@ def _resolve_correlation_issue(spec_dir: Path) -> int | None:
     return None
 
 
+def _read_or_empty(path: Path) -> str:
+    """One unreadable file (a link out of the project) must not break the list."""
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
+
+
 def load_spec_metadata(spec_dir: Path) -> dict:
     """Load metadata for a spec from its files."""
     metadata = {
@@ -510,14 +518,14 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                 metadata["title"] = requirements["title"]
             if "description" in requirements:
                 metadata["description"] = requirements["description"]
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Fall back to spec.md if requirements.json not available
     if not metadata["description"]:
         spec_file = spec_dir / "spec.md"
         if spec_file.exists():
-            content = spec_file.read_text()
+            content = _read_or_empty(spec_file)
             # Extract title from first # heading if not already set
             if not metadata["title"] or metadata["title"] == spec_dir.name:
                 title_match = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
@@ -574,7 +582,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                             metadata["phase"] = "coding"
                             metadata["status"] = "human_review"
                             metadata["reviewReason"] = "completed"
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Try to load test_plan.json for status/subtasks
@@ -721,13 +729,13 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                             completed_at=st.get("completed_at"),
                         )
                     )
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Check for worktree
     worktree_marker = spec_dir / ".worktree_path"
     if worktree_marker.exists():
-        metadata["worktree_path"] = worktree_marker.read_text().strip()
+        metadata["worktree_path"] = _read_or_empty(worktree_marker).strip()
         metadata["branch_name"] = f"tfactory/{spec_dir.name}"
 
     # Load task metadata from requirements.json
@@ -736,7 +744,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
         try:
             requirements = json.loads(requirements_file.read_text())
             metadata["task_metadata"] = requirements.get("metadata", {})
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             metadata["task_metadata"] = {}
     else:
         metadata["task_metadata"] = {}
@@ -787,7 +795,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
             metadata["status"] = "human_review"
             metadata["reviewReason"] = "qa_rejected"
         elif (spec_dir / "qa_report.md").exists():
-            report = (spec_dir / "qa_report.md").read_text()
+            report = _read_or_empty(spec_dir / "qa_report.md")
             if "PASSED" in report.upper():
                 metadata["status"] = "human_review"
                 metadata["reviewReason"] = "completed"

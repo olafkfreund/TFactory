@@ -17,17 +17,17 @@ from __future__ import annotations
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Query
 
 from server.config import get_settings
-from server.routes.auth_routes import get_current_user
 
-router = APIRouter()
+from .project_authz import ADMIN_ONLY
+
+router = APIRouter(dependencies=ADMIN_ONLY)
 
 
 @router.get("/api/search")
 async def federated_search(
-    _user: Annotated[object, Depends(get_current_user)],
     q: Annotated[str, Query(description="Search query")] = "",
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> dict:
@@ -53,9 +53,7 @@ async def federated_search(
 
 
 @router.get("/api/needs-you/count")
-async def needs_you_count(
-    _user: Annotated[object, Depends(get_current_user)],
-) -> dict:
+async def needs_you_count() -> dict:
     """Proxy the cockpit's fleet human-blocked count (#148/#149) for the shared
     top-bar badge. Degrades to zero when the cockpit is unreachable/unconfigured.
     """

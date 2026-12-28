@@ -259,7 +259,10 @@ async def proxy_add_project(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     from server.pty.access import project_id_for_path  # noqa: PLC0415
-    from server.routes.project_authz import is_service_principal  # noqa: PLC0415
+    from server.routes.project_authz import (  # noqa: PLC0415
+        is_deployment_admin,
+        is_service_principal,
+    )
     from server.services.project_workspace_service import (  # noqa: PLC0415
         slug_from_git_url,
         workspace_root,
@@ -274,6 +277,9 @@ async def proxy_add_project(
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
         if not project.gitUrl:
+            # Same rule as POST /api/projects: a host path is for administrators.
+            if not await is_deployment_admin(principal, db):
+                raise HTTPException(403, detail="Administrator role required")
             project = project.model_copy(
                 update={"path": allowed_project_path(project.path or "")}
             )

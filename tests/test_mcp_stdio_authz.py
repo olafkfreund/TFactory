@@ -21,6 +21,18 @@ if str(_WEB_SERVER_DIR) not in sys.path:
 PROJECTS = {"p1": {"org_id": "A"}, "pB": {"org_id": "B"}}
 
 
+@pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about project tenancy; who is a deployment administrator is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """mcp_stdio router on SQLite: org A has viewer-a and member-a."""

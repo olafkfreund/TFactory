@@ -28,7 +28,7 @@ from factory_common.url_safety import (
     assert_safe_outbound_url,
     build_no_redirect_opener,
 )
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, HttpUrl, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,8 +38,10 @@ from server.error_ref import InputRejectedError, client_error
 from ..database import LLMEndpoint, User
 from ..database.engine import get_db
 from .auth_routes import get_current_user
+from .project_authz import ADMIN_ONLY, is_service_principal
 
 logger = logging.getLogger(__name__)
+
 
 router = APIRouter(prefix="/api/llm-endpoints", tags=["LLM Endpoints"])
 
@@ -372,10 +374,9 @@ async def delete_endpoint(
     await db.commit()
 
 
-@router.post("/test", response_model=EndpointTestResponse)
+@router.post("/test", dependencies=ADMIN_ONLY, response_model=EndpointTestResponse)
 async def test_arbitrary(
     body: EndpointTestRequest,
-    user: User = Depends(get_current_user),
 ) -> EndpointTestResponse:
     """Test arbitrary credentials before saving (used by the 'Test' button)."""
     import asyncio
@@ -388,16 +389,25 @@ async def test_arbitrary(
     )
 
 
-@router.post("/{endpoint_id}/test", response_model=EndpointTestResponse)
+@router.post(
+    "/{endpoint_id}/test", dependencies=ADMIN_ONLY, response_model=EndpointTestResponse
+)
 async def test_stored(
     endpoint_id: str,
-    user: User = Depends(get_current_user),
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> EndpointTestResponse:
     """Test the credentials of a stored endpoint."""
     import asyncio
 
-    endpoint = await _get_owned_endpoint(endpoint_id, user, db)
+    # The shared token has no user row and owns no endpoint: it may test any.
+    if is_service_principal(getattr(request.state, "user", None)):
+        endpoint = await db.get(LLMEndpoint, endpoint_id)
+        if endpoint is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Endpoint not found")
+    else:
+        user = await get_current_user(request, db)
+        endpoint = await _get_owned_endpoint(endpoint_id, user, db)
     headers: dict[str, str] | None = None
     if endpoint.headers_json:
         try:
