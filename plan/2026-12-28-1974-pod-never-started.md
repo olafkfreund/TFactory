@@ -107,3 +107,9 @@ None yet.
 
 ## Review triage
 
+
+- agy-plan r1: 4 findings
+- agy-plan r1 F1 [blocker] evicted pods read as never started, eviction reason dropped => fixed (apps/backend/tools/runners/kube_sandbox.py)
+- agy-plan r1 F2 [blocker] deadline race or vanished pod read as never started => fixed (apps/backend/tools/runners/kube_sandbox.py)
+- agy-plan r1 F3 test output can still fake the never-ran marker => fixed (apps/backend/tools/runners/kube_sandbox.py)
+- agy-plan r1 F4 never-started lane is retried, waiting the deadline twice => fixed (apps/backend/agents/nix_env.py)
