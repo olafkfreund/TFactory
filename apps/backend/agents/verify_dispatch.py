@@ -65,6 +65,7 @@ import asyncio
 import json
 import logging
 import os
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from agents import completion_outbox, source_identity
 from agents.workspace_status import (
     TERMINAL_STATUSES,
+    truthy,
     worker_ref_lock,
     write_status_patch,
 )
@@ -257,11 +259,40 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     # listens inside the Job pod.
     "OLLAMA_CLOUD_BASE_URL",
     "GITHUB_TOKEN",
+    # #1953: the merge request comment; only a GitLab task, with posting on.
+    "GITLAB_TOKEN",
+    "GITLAB_INSTANCE_URL",
     "GITHUB_MODELS_DEFAULT",
     "QA_LLM_PROVIDER",
     # #1649 — CI-native lane opt-in and poll timeout; not secrets.
     "TFACTORY_CI_NATIVE_LANE",
     "TFACTORY_CI_NATIVE_TIMEOUT_S",
+    # #1896: sessions in the Job build the org context pack themselves.
+    "TFACTORY_ORG_CONTEXT",
+    # #1909: evaluator and triager settings read in the Job. A new documented one
+    # belongs here or in tests/test_verify_job_settings.py with the reason.
+    "TFACTORY_BACKSTAGE_COMPONENT",
+    "TFACTORY_BACKSTAGE_TECHINSIGHTS_URL",
+    "TFACTORY_BACKSTAGE_TOKEN",
+    "TFACTORY_CI_PARITY",
+    "TFACTORY_COMPLETION_SENTINEL",
+    "TFACTORY_CONTAINER_BIN",
+    "TFACTORY_DEP_AGE_CHECK",
+    "TFACTORY_EGRESS_ENABLED",
+    "TFACTORY_EQUIVALENCE_BACKEND",
+    "TFACTORY_EQUIVALENCE_IMAGE",
+    "TFACTORY_EQUIVALENCE_LANE",
+    "TFACTORY_EVENT_SOURCE",
+    "TFACTORY_GEN_SESSION_TIMEOUT_S",
+    "TFACTORY_NIX_JOB_CONCURRENCY",
+    "TFACTORY_RED_PROOF",
+    "TFACTORY_RUNNER_MODE",
+    "TFACTORY_STAGE_EVENT_SENTINEL",
+    "TFACTORY_STAGE_EVENT_WEBHOOK",
+    "TFACTORY_STAGE_EVENT_WEBHOOK_TIMEOUT",
+    "TFACTORY_TRIAGER_HARVEST",
+    "TFACTORY_VERDICT_VOTES",
+    "TFACTORY_VERIFY_BACKEND",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
@@ -281,7 +312,15 @@ _PROVIDER_SECRET_ENV: frozenset[str] = frozenset(
         "GOOGLE_API_KEY",
         "OLLAMA_API_KEY",
         "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        # #1909: a webhook URL may carry its own secret.
+        "TFACTORY_BACKSTAGE_TOKEN",
+        "TFACTORY_STAGE_EVENT_WEBHOOK",
     }
+)
+# Never a plain value in the manifest: without a provider Secret they are left out.
+_SECRET_REF_ONLY_ENV = frozenset(
+    {"TFACTORY_BACKSTAGE_TOKEN", "TFACTORY_STAGE_EVENT_WEBHOOK"}
 )
 # Optional env-source Secret for the provider secrets above. When set, each secret
 # env is sourced ``valueFrom.secretKeyRef`` (name = this value, key = the lower-
@@ -470,7 +509,15 @@ def _gateway_env_entries(gateway_url: str, secret_name: str) -> list[dict[str, A
     return out
 
 
-def _provider_env_entries() -> list[dict[str, Any]]:
+def _posts_to_gitlab(identity_env: str) -> bool:
+    """Whether this task's Job may post a merge request note (#1953)."""
+    if not truthy(os.environ.get("TFACTORY_TRIAGER_PR_COMMENT")):
+        return False
+    record = (json.loads(identity_env) or {}).get("record") or {}
+    return (record.get("values") or {}).get("provider") == "gitlab"
+
+
+def _provider_env_entries(*, gitlab: bool = False) -> list[dict[str, Any]]:
     """Provider/runtime env entries to forward to the verify Job, when set.
 
     Forwards the full provider/runtime set (Claude SDK custom endpoint + model
@@ -489,6 +536,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
     gateway_url = os.environ.get(_ENV_GATEWAY_URL, "").strip().rstrip("/")
     out: list[dict[str, Any]] = []
     for var in _SDK_PASSTHROUGH_ENV:
+        if var.startswith("GITLAB_") and not gitlab:
+            continue
         if gateway_url and var in _GATEWAY_REPLACED:
             continue
         is_secret = var in _PROVIDER_SECRET_ENV
@@ -507,6 +556,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
                     },
                 }
             )
+            continue
+        if var in _SECRET_REF_ONLY_ENV:
             continue
         val = os.environ.get(var)
         if val:
@@ -800,7 +851,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         {"name": "JOB_ID", "value": cfg.job_id},
         {"name": "FACTORY_SERVICE", "value": SERVICE},
         # Always set: the Job reads no record file of its own (#1825).
-        {"name": source_identity.ENV, "value": cfg.source_identity},
+        # Kubernetes expands "$(NAME)" in a value; "$$" is a literal "$".
+        {"name": source_identity.ENV, "value": cfg.source_identity.replace("$", "$$")},
     ]
     # PYTHONPATH so ``python -m agents.verify_pipeline`` imports the TFactory
     # backend (``agents``) AND the web-server (``server.*``, for the terminal store
@@ -862,6 +914,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         "TFACTORY_TRIAGER_GIT_WRITE",
         "TFACTORY_TRIAGER_PR_COMMENT",
         "TFACTORY_PR_STATUS",
+        # #1906. Not TFACTORY_HANDBACK_SEND: the control plane sends, after restore.
+        "TFACTORY_HANDBACK_PREPARE",
     ):
         _sfx_val = os.environ.get(_sfx_var)
         if _sfx_val:
@@ -898,7 +952,7 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
     oauth_env = _oauth_env_entry()
     if oauth_env is not None:
         env.append(oauth_env)
-    env.extend(_provider_env_entries())
+    env.extend(_provider_env_entries(gitlab=_posts_to_gitlab(cfg.source_identity)))
     # Trace context + OTLP config, so the verify Job's spans are children of the
     # span that dispatched it instead of a trace ending here (Factory#638). This
     # builder does not go through the hub's ``build_job_manifest`` — it wraps
@@ -1053,6 +1107,8 @@ async def dispatch_verify_job(  # noqa: PLR0913, PLR0915 - injectable seams, one
         "job_id": job_id,
         "workspace_uri": workspace_uri,
         "project_dir": str(project_dir),
+        # Lets the reaper leave a rerun of this attempt alone (#1853).
+        "rerun_count": int((baseline[1] or {}).get("rerun_count") or 0),
     }
 
     # Build the verify-orchestration manifest from the sandbox coordinates and
@@ -1527,6 +1583,9 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
 # of it for callers that hold a spec dir and nothing else.
 SPEC_WORKER_REF_FILE = "worker_ref.json"
 _PACKED_COMPLETIONS = ".packed-verify-completions"
+_HANDBACK_CLAIMS = ".handback-claims"
+# A claim only guards one send, seconds after the run ended; a week is past any use.
+_CLAIM_KEEP_SECONDS = 7 * 24 * 3600
 
 
 def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
@@ -1624,6 +1683,21 @@ def is_terminal_record(record: dict[str, Any] | None) -> bool:
     return record.get("lifecycle_state") in TERMINAL_STATES
 
 
+# The reaper's own row errors: a row carrying one holds no verdict of the Job's.
+_REAPED_VANISHED = (
+    "verify Job vanished without writing a terminal job-state row (orphaned dispatch)"
+)
+_REAPED_HANDOFF = (
+    "verify Job completed with no verdict row (stage handoff); the row "
+    "is closed but the spec is left alone — a successor may own it"
+)
+_REAPED_NO_VERDICT = (
+    "verify Job finished (deadline/backoff) with no verdict — "
+    "lanes pending, no verdict (#464)"
+)
+_REAP_REASONS = (_REAPED_VANISHED, _REAPED_HANDOFF, _REAPED_NO_VERDICT)
+
+
 async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
     job_id: str,
     *,
@@ -1652,10 +1726,7 @@ async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
         return None  # still running — nothing to reap
 
     if not job_exists:
-        reason = (
-            "verify Job vanished without writing a terminal job-state row "
-            "(orphaned dispatch)"
-        )
+        reason = _REAPED_VANISHED
     elif job_succeeded:
         # #1014: a Job that exited 0 finished its stage — typically generation,
         # which then dispatches the evaluate Job. Its row is still active only
@@ -1664,15 +1735,9 @@ async def reap_if_orphaned(  # noqa: PLR0913 - exact attempt and probe outcome
         # marked failed at 18:28:37, a successor Job started at 18:28:39, and it
         # reached `triaged` normally at 18:42. Note a "is a successor live?"
         # check would not have helped — the successor did not exist yet.
-        reason = (
-            "verify Job completed with no verdict row (stage handoff); the row "
-            "is closed but the spec is left alone — a successor may own it"
-        )
+        reason = _REAPED_HANDOFF
     else:
-        reason = (
-            "verify Job finished (deadline/backoff) with no verdict — "
-            "lanes pending, no verdict (#464)"
-        )
+        reason = _REAPED_NO_VERDICT
     try:
         pending = None
         if not job_succeeded and expected_worker_ref.get("spec_dir"):
@@ -1725,6 +1790,8 @@ def _stage_orphan_retry(path: Path, receipt: dict[str, Any]) -> None:
 
 
 async def _finish_orphan_retry(store: Any, path: Path) -> None:
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+
     try:
         pending = json.loads(await asyncio.to_thread(path.read_text))
         rec = await store.get(pending["job_id"])
@@ -1743,18 +1810,55 @@ async def _finish_orphan_retry(store: Any, path: Path) -> None:
                     return  # Re-read the winning transition on the next sweep.
                 state = rec["lifecycle_state"]
             if state == "stuck" and rec["error"] == pending["reason"]:
-                await asyncio.to_thread(
-                    _mark_spec_reaped,
-                    rec,
-                    pending["reason"],
-                    allow_absent=registration,
-                    rerun_count=pending.get("rerun_count"),
-                )
+                ref = pending["worker_ref"]
+                # A packed Job may have pushed back a result before it was reaped:
+                # the restore decides first. A restored final result is not marked,
+                # so only that result is announced (#1718, #1897).
+                if (
+                    ref.get("workspace_uri")
+                    and not registration
+                    and pending.get("create_rejected") is not True
+                    # A replaced attempt is never restored: do not wait for it.
+                    and _read_spec_worker_ref(
+                        Path(ref["spec_dir"]) / SPEC_WORKER_REF_FILE
+                    )
+                    == ref
+                    and vw.restore_outcome(Path(ref["spec_dir"]), pending["job_id"])
+                    is None
+                ):
+                    return  # the receipt waits for a later tick
+                if not await asyncio.to_thread(_holds_restored_result, ref):
+                    await asyncio.to_thread(
+                        _mark_spec_reaped,
+                        rec,
+                        pending["reason"],
+                        allow_absent=registration,
+                        rerun_count=pending.get("rerun_count"),
+                    )
         await asyncio.to_thread(path.unlink, missing_ok=True)
     except Exception:  # noqa: BLE001 - retain the receipt on store failures
         _log.warning(
             "[verify-dispatch] orphan publication pending at %s", path, exc_info=True
         )
+
+
+def _holds_restored_result(ref: dict[str, Any]) -> bool:
+    """Whether the spec holds a final result that the restore brought back.
+
+    Both halves count: ``evaluator_failed`` with no restore still gets the mark,
+    and so does a restore that brought back no final status.
+    """
+    from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
+    from agents.workspace_status import (  # noqa: PLC0415 - event seam
+        FINAL_STATUSES,
+        read_status,
+    )
+
+    spec_dir = Path(ref["spec_dir"])
+    return (
+        vw.restore_outcome(spec_dir, ref["job_id"]) is True
+        and read_status(spec_dir).get("status") in FINAL_STATUSES
+    )
 
 
 def _valid_workspace_ref(ref: dict[str, Any]) -> bool:
@@ -1808,6 +1912,8 @@ def _mark_spec_reaped(  # noqa: PLR0913 - exact attempt and publication fields
         if data["status"] in _SPEC_TERMINAL_STATUSES:
             return
         # A rerun resets the status first and replaces the ref only at dispatch.
+        if rerun_count is None:
+            rerun_count = ref.get("rerun_count")
         if rerun_count is not None and rerun_count != int(data.get("rerun_count") or 0):
             return
         previous = data["status"]
@@ -1937,14 +2043,16 @@ async def restore_packed_workspaces_once(
     from the current toggle. Returns how many were restored. Never raises, and one
     bad spec never stops the rest.
     """
-    publish = publish_completion and bool(
-        (os.environ.get("TFACTORY_COMPLETION_WEBHOOK") or "").strip()
-    )
+    webhook = bool((os.environ.get("TFACTORY_COMPLETION_WEBHOOK") or "").strip())
+    # Every restored result takes this durable path, relay on or off: the Job has
+    # no webhook, so nothing else would send it (#1718, #1897).
     restored = (
         await asyncio.to_thread(_retry_packed_completions, Path(data_root))
-        if publish
+        if webhook
         else 0
     )
+    # Not tied to the webhook: the restore pass below makes claims without one (#1942).
+    await asyncio.to_thread(_prune_handback_claims, Path(data_root))
     # The walk is filesystem I/O; keep it off the event loop, like the restore.
     for spec_dir, ref in await asyncio.to_thread(_undecided_packed_specs, data_root):
         job_id = ref["job_id"]
@@ -1968,31 +2076,42 @@ async def restore_packed_workspaces_once(
                     spec_dir,
                 )
                 continue
+            # A reaped row says nothing about the result the Job pushed back.
+            reaped = record.get("error") in _REAP_REASONS
             ok = await asyncio.to_thread(
                 _restore_current_packed_spec,
                 spec_dir,
                 ref,
                 data_root,
-                publish=publish,
-                job_succeeded=record["lifecycle_state"] == "done",
+                publish=webhook,
+                keep_unfinished=not (publish_completion or reaped),
+                job_succeeded=record["lifecycle_state"] == "done" or reaped,
             )
             restored += bool(ok)
+            if ok:
+                await asyncio.to_thread(_hand_back, spec_dir, ref, data_root)
         except Exception:  # noqa: BLE001 - a bad spec must not stop the sweep
             _log.warning(
                 "[verify-dispatch] workspace restore skipped for %s",
                 spec_dir,
                 exc_info=True,
             )
+    if webhook and not publish_completion:
+        # No relay loop runs: each pass sends what is due, so a refused send is retried.
+        # shortcut: a serial drain inside the tick; while the webhook is down each due
+        # entry can hold it for the send timeout. Run it apart if reaping lags.
+        await asyncio.to_thread(completion_outbox.relay_once)
     return restored
 
 
-def _restore_current_packed_spec(
+def _restore_current_packed_spec(  # noqa: PLR0913 - keyword-only restore options
     spec_dir: Path,
     ref: dict[str, Any],
     data_root: str,
     *,
     publish: bool,
     job_succeeded: bool,
+    keep_unfinished: bool = False,
 ) -> bool | None:
     from agents import verify_workspace as vw  # noqa: PLC0415 - lazy by design
 
@@ -2027,20 +2146,21 @@ def _restore_current_packed_spec(
         )
         if publish
         else None,
+        keep_unfinished=keep_unfinished,
     )
 
 
 def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordinates
     src: Path,
     status: dict[str, Any],
-    copied: int,
     *,
     retry: Path,
     event_id: str,
     ref: dict[str, Any],
     job_id: str,
     job_succeeded: bool,
-) -> Callable[[], bool] | None:
+) -> Callable[[int], Callable[[], bool]] | None:
+    """Build the event now; the returned call makes it durable after the copy."""
     from agents import triager  # noqa: PLC0415 - packed path only
 
     envelope = triager.build_archived_completion(
@@ -2052,9 +2172,20 @@ def _stage_packed_completion(  # noqa: PLR0913 - archive evidence + retry coordi
     )
     if envelope is None:
         return None
-    pending = {"job_id": job_id, "worker_ref": ref, "files": copied, "event": envelope}
-    write_json_atomic(retry, pending)
-    return partial(_deliver_packed_completion, retry, Path(ref["spec_dir"]), pending)
+
+    def save(copied: int) -> Callable[[], bool]:
+        pending = {
+            "job_id": job_id,
+            "worker_ref": ref,
+            "files": copied,
+            "event": envelope,
+        }
+        write_json_atomic(retry, pending)
+        return partial(
+            _deliver_packed_completion, retry, Path(ref["spec_dir"]), pending
+        )
+
+    return save
 
 
 def _deliver_packed_completion(
@@ -2099,15 +2230,51 @@ def _deliver_packed_completion(
     return restored
 
 
+def _hand_back(spec_dir: Path, ref: dict[str, Any], data_root: str) -> None:
+    """Hand a just-restored result back to AIFactory, if sending is on (#1906).
+
+    shortcut: one POST at a time inside the tick (30 s timeout each); run it
+    apart if reaping lags.
+    """
+    try:
+        from agents.handback.trigger import (  # noqa: PLC0415 - heavy imports
+            handback_restored,
+        )
+
+        name = f"{ref['job_id']}/{ref.get('dispatch_id')}"
+        claim = Path(data_root) / _HANDBACK_CLAIMS / str(uuid5(NAMESPACE_URL, name))
+        handback_restored(spec_dir, claim)
+    except Exception:  # noqa: BLE001 - a hand-back must not stop the sweep
+        _log.warning(
+            "[verify-dispatch] hand-back skipped for %s", spec_dir, exc_info=True
+        )
+
+
+def _prune_handback_claims(data_root: Path) -> None:
+    """Remove hand-back claims older than the keep time (#1942). No link is followed."""
+    root = data_root / _HANDBACK_CLAIMS
+    if root.is_symlink():
+        return
+    cutoff = _wall_time() - _CLAIM_KEEP_SECONDS
+    for path in root.glob("*"):
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+        except OSError:  # gone, or its age cannot be read: it stays
+            continue
+
+
 def _retry_packed_completions(data_root: Path) -> int:
     retry_root = data_root / _PACKED_COMPLETIONS
     restored = 0
     for path in retry_root.glob("workspaces/*/specs/*/*.json"):
         spec_dir = data_root / path.relative_to(retry_root).parent
         try:
-            restored += _deliver_packed_completion(
-                path, spec_dir, json.loads(path.read_text())
-            )
+            pending = json.loads(path.read_text())
+            if _deliver_packed_completion(path, spec_dir, pending):
+                restored += 1
+                _hand_back(spec_dir, pending["worker_ref"], str(data_root))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError):

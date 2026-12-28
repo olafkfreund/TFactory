@@ -20,14 +20,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.mcp_remote.auth import MCP_READ_SCOPE
 from server.routes.organizations import _role_level
+from server.routes.project_authz import ADMIN_SCOPE, is_deployment_admin
 
 from ..database import ApiKey, OrgMember, User
 from ..database.engine import get_db
 from .auth_routes import get_current_user
+from .key_guard import KEY_GUARD, key_org
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/keys", tags=["API Keys"])
+router = APIRouter(prefix="/api/keys", tags=["API Keys"], dependencies=KEY_GUARD)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -167,6 +169,14 @@ async def create_api_key(
             detail="API keys cannot be created with an API key",
         )
 
+    # The list is stored comma-joined, so split it the way it is read back.
+    asked = {s.strip() for s in ",".join(body.scopes or ()).split(",")}
+    if ADMIN_SCOPE in asked and not await is_deployment_admin(principal, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an administrator may create a key with the 'admin' scope",
+        )
+
     # Below member (viewer or unknown role) only mcp:read may be granted.
     if _role_level(membership.role) < _role_level("member") and set(
         body.scopes or ()
@@ -226,6 +236,7 @@ async def create_api_key(
     summary="List current user's API keys",
 )
 async def list_api_keys(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -235,11 +246,10 @@ async def list_api_keys(
     never the full key or its hash.
     """
 
-    result = await db.execute(
-        select(ApiKey)
-        .where(ApiKey.user_id == current_user.id)
-        .order_by(ApiKey.created_at.desc())
-    )
+    query = select(ApiKey).where(ApiKey.user_id == current_user.id)
+    if bound := key_org(request):
+        query = query.where(ApiKey.org_id == bound)
+    result = await db.execute(query.order_by(ApiKey.created_at.desc()))
     keys = result.scalars().all()
 
     return [

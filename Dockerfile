@@ -59,7 +59,7 @@ RUN mkdir -p apps/web-server/static \
 # digest as frontend-build, so both move together in one Dependabot bump.
 FROM docker.io/node:26-bookworm-slim@sha256:c8fedd782bcd1b68d8a7d1ed2577b5f820eba820871323f605292651ff11e3c6 AS node-runtime
 
-FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261223-1a139cb@sha256:9a43d9df91b259d0223640808a0e77e10e8eb7a01b97ab7bda9e881eb0c6fc71 AS runtime
+FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261228-27df6d6@sha256:76cbffe8e6c884135cff996385477a6740f8a16adffef088265f39306e640b09 AS runtime
 
 USER root
 
@@ -163,7 +163,8 @@ ARG RMUX_VERSION=0.3.1
 # SHA-256 of rmux-v0.3.1-x86_64-unknown-linux-gnu.tar.gz from upstream
 # SHA256SUMS file.  Bump together with RMUX_VERSION on upgrades.
 ARG RMUX_SHA256_AMD64=511d3caceea4fcbc1458877a192efffcde5ceb1455f040f1a79c63ab00804cf8
-RUN if [ "$WITH_RMUX" = "true" ]; then \
+RUN set -eu; \
+    if [ "$WITH_RMUX" = "true" ]; then \
       arch="$(uname -m)"; \
       case "$arch" in \
         x86_64) \
@@ -175,7 +176,7 @@ RUN if [ "$WITH_RMUX" = "true" ]; then \
           exit 1 \
           ;; \
       esac; \
-      curl -fsSL "https://github.com/Helvesec/rmux/releases/download/v${RMUX_VERSION}/rmux-v${RMUX_VERSION}-${target}.tar.gz" \
+      curl -fsSL --retry 5 --retry-max-time 300 "https://github.com/Helvesec/rmux/releases/download/v${RMUX_VERSION}/rmux-v${RMUX_VERSION}-${target}.tar.gz" \
            -o /tmp/rmux.tar.gz; \
       echo "${sha}  /tmp/rmux.tar.gz" | sha256sum -c -; \
       mkdir -p /tmp/rmux-extract; \
@@ -239,8 +240,8 @@ RUN mkdir -p /home/nonroot/.npm-global \
 # because nothing asserted the CLI works. Full path, since PATH is set for the
 # runtime user rather than for RUN.
 RUN npm install -g \
-        @anthropic-ai/claude-code@2.1.353 \
-        @openai/codex@0.179.0 \
+        @anthropic-ai/claude-code@2.1.358 \
+        @openai/codex@0.180.0 \
         @google/gemini-cli@0.74.1 \
  && node /home/nonroot/.npm-global/lib/node_modules/@anthropic-ai/claude-code/install.cjs \
  && /home/nonroot/.npm-global/bin/claude --version \

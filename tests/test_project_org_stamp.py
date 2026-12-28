@@ -19,6 +19,18 @@ from fastapi import HTTPException  # noqa: E402
 MEMBERS = [("solo", "A", "member"), ("multi", "A", "member"), ("multi", "B", "member")]
 
 
+@pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about project tenancy; who is a deployment administrator is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     from server.database.models import Base, Organization, OrgMember, User
@@ -225,7 +237,7 @@ def _update(pid, path, user):
 
     req = SimpleNamespace(state=SimpleNamespace(user=user))
     return asyncio.run(
-        projects.update_project(pid, projects.ProjectCreate(path=str(path)), req)
+        projects.update_project(pid, projects.ProjectCreate(path=str(path)), req, None)
     )
 
 

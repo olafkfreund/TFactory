@@ -26,6 +26,8 @@ from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from .project_authz import ADMIN_ONLY
+
 # Add apps/backend to sys.path so ``import agents.cloud.store`` resolves
 # (the canonical pattern used by routes/provider_runtimes.py).
 _BACKEND = Path(__file__).resolve().parents[3] / "backend"
@@ -35,6 +37,7 @@ if str(_BACKEND) not in sys.path:
 from agents.cloud import portal_run, store  # noqa: E402  (after sys.path insert)
 
 logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/cloud", tags=["Cloud"])
 
 
@@ -66,7 +69,11 @@ async def _run_assessment_bg(req: CloudRunRequest) -> None:
         )
 
 
-@router.post("/assessments/run", summary="Launch a cloud check (gate → assessment)")
+@router.post(
+    "/assessments/run",
+    dependencies=ADMIN_ONLY,
+    summary="Launch a cloud check (gate → assessment)",
+)
 async def run_cloud_check(req: CloudRunRequest) -> dict:
     """Run the read-only access/discovery **gate**; if we get in, background the
     assessment and return immediately. The report appears under Cloud Reports."""

@@ -39,9 +39,12 @@ from .quarantine import quarantine_path, quarantined_ids
 from .report import render_json, render_markdown
 from .retry import DEFAULT_MAX_ATTEMPTS, RetryingRunner
 from .runner import RegressionRunner, run_corpus
-from .store import load_baseline, save_run
+from .store import list_runs, load_baseline, load_run, save_run, set_baseline
 
 logger = logging.getLogger(__name__)
+
+# Stands in for a baseline whose pointer exists but whose run cannot be read.
+_UNREADABLE = "unreadable"
 
 # Reading HEAD is a local rev-parse; a hung git must not stall a whole run.
 _GIT_TIMEOUT_S = 5
@@ -123,6 +126,10 @@ def run_regression(
     outcomes = _apply_quarantine(reg_dir, outcomes)
 
     baseline = load_baseline(reg_dir)
+    if baseline is None and (reg_dir / "baseline.json").exists():
+        baseline = RegressionRun(_UNREADABLE, request.project_id, request.ran_at)
+    if baseline is not None:
+        baseline = _with_earlier_passes(reg_dir, baseline, outcomes)
     run = RegressionRun(
         run_id=request.run_id,
         project_id=request.project_id,
@@ -155,6 +162,7 @@ def run_regression(
 
     save_run(reg_dir, run)
     _write_reports(reg_dir, run, diff, drift)
+    _advance_baseline(reg_dir, run, baseline, partial=selected or bool(request.lanes))
 
     logger.info(
         "regression: run=%s done — %s (regressions=%d)",
@@ -163,6 +171,71 @@ def run_regression(
         len(diff.regressions),
     )
     return run, diff
+
+
+def _with_earlier_passes(
+    reg_dir: Path, baseline: RegressionRun, outcomes: list[TestOutcome]
+) -> RegressionRun:
+    """Let passes from stored runs count in *baseline* for this run's *outcomes*.
+
+    A test the baseline lacks takes a pass from any stored run. A test it records
+    as failing, and that fails now, takes a pass only from a run after it, so
+    deleting ``baseline.json`` still accepts a failure. Without this, a test
+    added or fixed while the baseline is old or held could break unseen.
+    """
+    recorded = {r.test_id for r in baseline.results if r.status.is_fail}
+    refailed = recorded & {o.test_id for o in outcomes if o.status.is_fail}
+    wanted = {o.test_id for o in outcomes} - set(baseline.test_ids) | refailed
+    found: dict[str, TestOutcome] = {}
+    # shortcut: reads stored runs on every run while a test has never passed;
+    # keep an index of passes if the history gets large.
+    for run_id in reversed(list_runs(reg_dir)):
+        if run_id <= baseline.run_id:  # sorts by time: ids come from cli.now_run_id
+            wanted -= refailed
+        if not wanted:
+            break
+        earlier = load_run(reg_dir, run_id)
+        for r in earlier.results if earlier else ():
+            if r.test_id in wanted and r.status is TestStatus.PASSED:
+                wanted.discard(r.test_id)
+                found[r.test_id] = r
+    kept = tuple(r for r in baseline.results if r.test_id not in found)
+    return replace(baseline, results=kept + tuple(found.values()))
+
+
+def _advance_baseline(
+    reg_dir: Path,
+    run: RegressionRun,
+    baseline: RegressionRun | None,
+    *,
+    partial: bool,
+) -> None:
+    """Make *run* the next baseline if it is a full run that made nothing worse.
+
+    Otherwise the old baseline stays, so a failure is reported again next time.
+    A *baseline* of None (no pointer file) is replaced by any full run with
+    tests, an unreadable one only by a run with no failing test: a failed read
+    must not accept a break.
+    """
+    if partial or not run.results:
+        return
+    if baseline is not None:
+        passing = {r.test_id for r in baseline.results if not r.status.is_fail}
+        # Raw statuses, so a failure classed ``flaky`` is not recorded either.
+        broke = [
+            r.test_id
+            for r in run.results
+            if r.status.is_fail
+            and (r.test_id in passing or baseline.run_id == _UNREADABLE)
+        ]
+        if broke:
+            logger.info("regression: baseline held by %s", ", ".join(broke))
+            return
+    try:
+        set_baseline(reg_dir, run.run_id)
+    except OSError:
+        # The write is atomic, so the previous baseline is still in place.
+        logger.warning("regression: baseline not updated", exc_info=True)
 
 
 def _apply_quarantine(reg_dir: Path, outcomes: list[TestOutcome]) -> list[TestOutcome]:

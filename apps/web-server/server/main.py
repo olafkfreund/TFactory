@@ -16,18 +16,21 @@ from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.status import HTTP_404_NOT_FOUND
+from starlette.status import HTTP_404_NOT_FOUND, HTTP_500_INTERNAL_SERVER_ERROR
 
 from . import env_bootstrap  # noqa: F401  — loads .env into os.environ first
 from .auth import TokenAuthMiddleware
 from .config import get_settings
 from .crypto.kms import enforce_kms_safety
 from .database.engine import init_db
+from .fs_guard import Refused, RequestFsGuard
 from .logging_config import setup_logging
 from .routes import (
     api_keys,
@@ -96,6 +99,27 @@ logger = logging.getLogger(__name__)
 # continuing through it is how #774 and #742 stayed dead in a "healthy" pod for
 # an entire image generation. ImportError stays out: absent-backend is by design.
 _STARTUP_BUGS = (NameError, AttributeError)
+
+
+async def _sweep_scratches_daily() -> None:
+    """Remove stale ``_nixrun-*`` copies from the volumes, at start and daily (#1947)."""
+    _add_backend_to_path()
+    while True:
+        try:
+            # Late imports: apps/backend is on sys.path only after the call above.
+            from agents.liveness_sweep import default_workspace_root  # noqa: PLC0415
+            from agents.nix_env import sweep_leftover_scratches  # noqa: PLC0415
+
+            from .services.project_workspace_service import (  # noqa: PLC0415
+                workspace_root,
+            )
+
+            await asyncio.to_thread(
+                sweep_leftover_scratches, workspace_root(), default_workspace_root()
+            )
+        except Exception:  # housekeeping must not stop the loop
+            logger.exception("#1947 scratch sweep failed (continuing)")
+        await asyncio.sleep(24 * 3600)
 
 
 def _add_backend_to_path() -> None:
@@ -253,6 +277,13 @@ async def lifespan(app: FastAPI):
         except Exception:  # a reconcile error must not block boot
             logger.exception("#1368 startup reconcile failed (continuing)")
 
+    # A run that died with the last server still holds its admission place
+    # (#1956). In the background: on a rolling update the old pod still beats.
+    if settings.INLINE_ORPHAN_RECONCILE_ENABLED:
+        app.state.dead_places_task = asyncio.create_task(
+            _release_dead_places(settings.INSTANCE_HEARTBEAT_SECONDS)
+        )
+
     # Worktree GC (#742): reclaim the per-spec git worktree of terminal specs so
     # they don't accumulate on the workspaces PVC (#781). ON by default; disable
     # with APP_WORKTREE_GC_ENABLED=0.
@@ -273,6 +304,16 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — a GC error must not block boot
             logger.exception("#742 worktree GC failed (continuing)")
 
+    # Scratch copies left by killed lane runs (#1947): at start, then daily.
+    app.state.instance_tasks.append(asyncio.create_task(_sweep_scratches_daily()))
+
+    # Follow delegated tasks with no page open (#1979).
+    from .services import delegation_tracker  # noqa: PLC0415
+
+    app.state.instance_tasks.append(
+        asyncio.create_task(delegation_tracker.follow_loop())
+    )
+
     # Liveness watchdog driver (#95): periodically flag silent stages as
     # `stalled`. OFF by default; opt in with APP_LIVENESS_SWEEP_ENABLED.
     app.state.liveness_sweep_task = None
@@ -291,16 +332,18 @@ async def lifespan(app: FastAPI):
             settings.LIVENESS_SWEEP_DEADLINE_SECONDS,
         )
 
-    # Completion-event outbox relay driver (#281): drain the durable outbox so
-    # RFC-0001 completion events reach CFactory at-least-once. OFF by default;
-    # opt in with APP_COMPLETION_RELAY_ENABLED.
-    app.state.completion_relay_task = None
-    if settings.COMPLETION_RELAY_ENABLED:
-        from .background.completion_relay import completion_relay_loop
+    # Outbox relay driver (#281): completion events at-least-once to CFactory,
+    # opt in with APP_COMPLETION_RELAY_ENABLED. It always runs for the
+    # hand-backs AIFactory could not take yet (#1903).
+    from .background.completion_relay import completion_relay_loop
 
-        app.state.completion_relay_task = asyncio.create_task(
-            completion_relay_loop(settings.COMPLETION_RELAY_INTERVAL_SECONDS)
+    app.state.completion_relay_task = asyncio.create_task(
+        completion_relay_loop(
+            settings.COMPLETION_RELAY_INTERVAL_SECONDS,
+            settings.COMPLETION_RELAY_ENABLED,
         )
+    )
+    if settings.COMPLETION_RELAY_ENABLED:
         logger.info(
             "Completion relay enabled (every %ss)",
             settings.COMPLETION_RELAY_INTERVAL_SECONDS,
@@ -331,6 +374,10 @@ async def lifespan(app: FastAPI):
     yield
 
     # Shutdown
+    if (places := getattr(app.state, "dead_places_task", None)) is not None:
+        places.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await places
     # #1599: let this process's own inline stages finish (bounded by
     # SHUTDOWN_DRAIN_SECONDS, below the pod's grace period); the heartbeat task
     # keeps running meanwhile. Leftovers are failed with an accurate reason.
@@ -390,6 +437,33 @@ async def lifespan(app: FastAPI):
             pass
 
     logger.info("Shutting down Magestic AI Web Server...")
+
+
+async def _release_dead_places(retry_seconds: float) -> None:
+    """Once no peer replica is alive, release places held by dead runs (#1956)."""
+    try:
+        warned = False
+        while _other_replica_alive():
+            if not warned:
+                logger.warning(
+                    "#1956 another replica looks alive; dead runs keep their places "
+                    "until it is gone"
+                )
+                warned = True
+            await asyncio.sleep(retry_seconds)
+        # Lazy imports, as in lifespan.
+        from .services.agent_service import get_agent_service  # noqa: PLC0415
+        from .services.job_state_store import release_dead_runs  # noqa: PLC0415
+
+        released = await release_dead_runs(keep=get_agent_service().ran_here)
+        if released:
+            logger.warning(
+                "#1956 startup reconcile: released the place of %d dead run(s): %s",
+                len(released),
+                released,
+            )
+    except Exception:  # a background task: log, never take the server down
+        logger.exception("#1956 startup reconcile failed")
 
 
 def _other_replica_alive() -> bool:
@@ -568,6 +642,24 @@ def create_app() -> FastAPI:
     from .observability import CorrelationIdMiddleware, install_httpx_propagation
 
     app.add_middleware(CorrelationIdMiddleware)
+    app.add_middleware(RequestFsGuard)
+
+    # A refused read or write is the caller's error, not a server fault. The
+    # text is fixed: it names no path.
+    @app.exception_handler(Refused)
+    async def _refused(_request: Request, _exc: Exception) -> JSONResponse:
+        detail = "Refused: the path is in .git or a link leaves its project"
+        return JSONResponse({"detail": detail}, status_code=403)
+
+    # Many routes turn any OSError into a 500; a refusal among them is a 403.
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == HTTP_500_INTERNAL_SERVER_ERROR and isinstance(
+            exc.__context__, Refused
+        ):
+            return await _refused(request, exc.__context__)
+        return await http_exception_handler(request, exc)
+
     # Patch httpx clients to forward the correlation ID on outbound
     # calls. Idempotent.
     install_httpx_propagation()

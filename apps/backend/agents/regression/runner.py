@@ -37,6 +37,10 @@ class RegressionRunner(Protocol):
     def run(self, entry: CorpusEntry) -> TestOutcome: ...
 
 
+class LaneNotCollectedError(RuntimeError):
+    """Nothing ran: no workspace for the lane, or its pod never started."""
+
+
 def run_corpus(
     entries: list[CorpusEntry], runner: RegressionRunner
 ) -> list[TestOutcome]:
@@ -51,6 +55,9 @@ def run_corpus(
     for entry in entries:
         try:
             outcomes.append(runner.run(entry))
+        except LaneNotCollectedError:
+            # Not a test result: end the run, so nothing is saved or notified.
+            raise
         except Exception:
             logger.exception(
                 "regression runner raised for test_id=%s (lane=%s); recording ERROR",

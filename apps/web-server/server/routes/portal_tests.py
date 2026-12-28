@@ -17,6 +17,8 @@ from pydantic import BaseModel
 
 from server.error_ref import client_error
 
+from .project_authz import ADMIN_ONLY
+
 # portal_testing lives at the repo root (a nix-runtime harness, deliberately out
 # of the strict backend package).
 _ROOT = Path(__file__).resolve().parents[4]
@@ -27,6 +29,7 @@ from portal_testing import config as portal_config  # noqa: E402
 from portal_testing.dispatch import dispatch_portal_ui  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
 
 router = APIRouter(prefix="/api/portal-tests", tags=["Portal UI tests"])
 
@@ -50,7 +53,11 @@ def list_portals() -> dict:
     }
 
 
-@router.post("/{portal}/dispatch", summary="Dispatch a portal-ui test as a k8s Job")
+@router.post(
+    "/{portal}/dispatch",
+    dependencies=ADMIN_ONLY,
+    summary="Dispatch a portal-ui test as a k8s Job",
+)
 def dispatch(portal: str, run_id: str) -> DispatchResult:
     if portal not in portal_config.PORTALS:
         raise HTTPException(

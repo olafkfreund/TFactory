@@ -12,7 +12,7 @@
           "Auth"
         ],
         "summary": "Create a new user account",
-        "description": "Register a new user.\n\nCreates the user record, a default *Personal* organization, and adds\nthe user as its owner.  Returns JWT access and refresh tokens.",
+        "description": "Register a new user. Administrators (or the shared token) only.\n\nCreates the user record, a default *Personal* organization, and adds\nthe user as its owner.  Returns JWT access and refresh tokens.",
         "operationId": "register_api_auth_register_post",
         "requestBody": {
           "content": {
@@ -7703,7 +7703,7 @@
           "TFactory Tasks"
         ],
         "summary": "Merge Accepted Tests",
-        "description": "Commit the accepted (and optionally flagged) tests to the feature\nbranch via the Triager's git_writer. Dry-run by default \u2014 returns the\nexact git argv + the files that would be committed, nothing written.",
+        "description": "Commit the accepted (and optionally flagged) tests to the feature\nbranch via the Triager's git_writer, and push it when the task records an\norigin. Dry-run by default \u2014 returns the exact git argv + the files that\nwould be committed, nothing written.",
         "operationId": "merge_accepted_tests_api_tfactory_tasks__spec_id__merge_post",
         "parameters": [
           {
@@ -8073,7 +8073,7 @@
           "Settings"
         ],
         "summary": "Get Api Token",
-        "description": "Get the current API token (for display to user).",
+        "description": "Get the current API token, masked. Administrators only.",
         "operationId": "get_api_token_api_settings_token_get",
         "responses": {
           "200": {
@@ -12536,16 +12536,6 @@
               "type": "string",
               "title": "Task Id"
             }
-          },
-          {
-            "name": "tail",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Tail"
-            }
           }
         ],
         "responses": {
@@ -13069,7 +13059,7 @@
           "Auto-Fix"
         ],
         "summary": "Check New Issues",
-        "description": "Manually trigger a poll: find new issues + start each one.\n\nThis is what the frontend's \"Poll now\" / refresh button calls,\nand also what the 5-min auto-poll loop in ``useAutoFix.ts`` calls\nwhen the toggle is enabled.\n\nThe auto-poll in the frontend is per-project + only runs while the\nuser has the GitHub Issues view open \u2014 there's intentionally no\nserver-side cron.  This endpoint is the polling primitive both\ninvocations share.",
+        "description": "Manually trigger a poll: find new issues + start the oldest few.\n\nWith Auto-Fix switched off nothing is listed or started (#1955).\n\nThis is what the frontend's \"Poll now\" / refresh button calls,\nand also what the 5-min auto-poll loop in ``useAutoFix.ts`` calls\nwhen the toggle is enabled.\n\nThe auto-poll in the frontend is per-project + only runs while the\nuser has the GitHub Issues view open \u2014 there's intentionally no\nserver-side cron.  This endpoint is the polling primitive both\ninvocations share.",
         "operationId": "check_new_issues_api_projects__projectId__auto_fix_check_new_post",
         "parameters": [
           {
@@ -13114,7 +13104,7 @@
           "Auto-Fix"
         ],
         "summary": "Start Auto Fix One",
-        "description": "Import + start the agent on a single issue.",
+        "description": "Import a single issue and delegate it; 409 if delegation is off or it has started.",
         "operationId": "start_auto_fix_one_api_projects__projectId__auto_fix__issueNumber__start_post",
         "parameters": [
           {
@@ -21300,6 +21290,17 @@
             ],
             "title": "Nocommit",
             "default": false
+          },
+          "merge_method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merge Method"
           }
         },
         "type": "object",

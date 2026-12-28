@@ -765,9 +765,11 @@ def test_lane_input_fetch_failure_classifies_as_environment(monkeypatch, tmp_pat
             text=True,
             check=False,
         )
-        output = result.stdout + result.stderr
+        output = result.stdout
         assert result.returncode != 0
+        assert not result.stderr  # a pod log does not order two pipes
         assert "lane input fetch failed" in output
+        assert kube_sandbox.lane_never_ran(output.strip())
         assert classify_pytest_failure(output, result.returncode) == "environment"
     finally:
         discard()

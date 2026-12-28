@@ -277,8 +277,15 @@ async def aifactory_complete(
             status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
             detail="rate limit exceeded for this task; retry shortly",
         )
-    projects = load_projects()
-    resolved_id = resolve_project_id(project_id, projects)
+    try:
+        projects = load_projects()
+    except (OSError, ValueError):  # unreadable, bad JSON or bad UTF-8
+        projects = None
+    resolved_id = None
+    if isinstance(projects, dict):
+        # An entry that is not an object (the {"projects": [...]} envelope) lists nothing.
+        entries = {k: v for k, v in projects.items() if isinstance(v, dict)}
+        resolved_id = resolve_project_id(project_id, entries)
     spec_dir = (
         _resolve_workspace_root()
         / "workspaces"
@@ -286,10 +293,22 @@ async def aifactory_complete(
         / "specs"
         / spec_id
     )
-    if resolved_id is None or not (spec_dir / "status.json").exists():
+    if isinstance(projects, dict) and not (spec_dir / "status.json").exists():
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail=f"unknown task {task_id}",
+        )
+    # A task whose project cannot be looked up is refused, not "unknown" (#1837).
+    if resolved_id is None:
+        from agents.handback.rerun import NoBaseCloneError  # noqa: PLC0415
+
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={
+                "action": "checkout_failed",
+                "reason": NoBaseCloneError(project_id).reason,
+                "task_id": task_id,
+            },
         )
 
     # Let an in-flight scan finish under its lock even if the request is cancelled.
@@ -333,14 +352,19 @@ async def _complete_task_locked(
     from agents.handback.loop import (
         decide_loop,
         failure_signature,
+        has_verdicts,
+        judged_this_run,
         read_loop_state,
         read_round1_ledger,
         record_cycle,
+        unrun_failures,
     )
     from agents.handback.rerun import (
         RerunRefusedError,
+        VerifyJobUnfinishedError,
         _rerun_sut_dir,
         planner_running,
+        refuse_while_verify_job_runs,
         rerun_pipeline,
     )
 
@@ -362,6 +386,13 @@ async def _complete_task_locked(
             status_code=http_status.HTTP_409_CONFLICT, detail=exc.detail
         ) from exc
 
+    def _no_verdict(reason: str) -> HTTPException:
+        # Not a pass (#1866): AIFactory records a 4xx as a refused handback.
+        return HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"action": "no_verdict", "reason": reason, "task_id": task_id},
+        )
+
     status = _read_json(spec_dir / "status.json") or {}
     # A stopped planner may still be unwinding (#1785): check before the
     # correction moves the worktree.
@@ -374,7 +405,11 @@ async def _complete_task_locked(
 
     # Failing set from the run that triggered the handback vs. the failures
     # recorded at the previous correction (loop progress fingerprint).
-    verdicts = _read_json(spec_dir / "findings" / "verdicts.json") or {}
+    verdicts = _read_json(spec_dir / "findings" / "verdicts.json")
+    if verdicts is None or not has_verdicts(verdicts):
+        raise _no_verdict(
+            "findings/verdicts.json is missing, unreadable or holds no verdict"
+        )
     # From round 2 only rejects in the frozen round-1 scope count (#1648).
     current = failure_signature(verdicts, read_round1_ledger(spec_dir))
     cycle, previous = read_loop_state(spec_dir)
@@ -383,11 +418,34 @@ async def _complete_task_locked(
     )
 
     if decision.action == "passed":
+        if not judged_this_run(status):
+            raise _no_verdict(
+                f"the run is at {status.get('status')} without a verdict of its own"
+            )
+        # A test that failed before and could not run now is not a pass (#1929).
+        ledger = read_round1_ledger(spec_dir) or {}
+        if unrun := unrun_failures(verdicts, ledger, previous or set()):
+            raise _no_verdict(
+                "failing test(s) did not run this time: " + ", ".join(sorted(unrun))
+            )
         return {"action": "passed", "reason": decision.reason, "task_id": task_id}
 
     if decision.action == "stuck":
         await _mark_stuck(spec_dir, decision.reason)
         return {"action": "stuck", "reason": decision.reason, "task_id": task_id}
+
+    # Before the worktree moves and the cycle is counted (#1853).
+    try:
+        await refuse_while_verify_job_runs(spec_dir)
+    except VerifyJobUnfinishedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "action": "verify_job_running",
+                "reason": exc.reason,
+                "task_id": task_id,
+            },
+        ) from exc
 
     baseline = resolve_base_sha(spec_dir)
     await _advance_worktree_for_fix(spec_dir, resolved_id, task_id, payload)

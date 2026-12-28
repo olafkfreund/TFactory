@@ -23,6 +23,8 @@ from pydantic import BaseModel
 
 from server.error_ref import InputRejectedError, client_error
 
+from .project_authz import ADMIN_ONLY
+
 # Add apps/backend to sys.path so ``import provider_runtime`` resolves (the
 # canonical pattern used by routes/mcp.py + services/auto_fix_service.py).
 _BACKEND = Path(__file__).resolve().parents[3] / "backend"
@@ -32,6 +34,7 @@ if str(_BACKEND) not in sys.path:
 import provider_runtime as pr  # noqa: E402  (after sys.path insert)
 
 logger = logging.getLogger(__name__)
+
 
 router = APIRouter(prefix="/api/provider-runtimes", tags=["Provider Runtimes"])
 
@@ -64,7 +67,11 @@ def list_provider_runtimes(check_latest: bool = True) -> dict:
     }
 
 
-@router.post("/{name}/pin", summary="Pin (or clear) a provider runtime version")
+@router.post(
+    "/{name}/pin",
+    dependencies=ADMIN_ONLY,
+    summary="Pin (or clear) a provider runtime version",
+)
 def pin_provider_runtime(name: str, body: _VersionBody) -> dict:
     try:
         pr.set_pin(name, body.version)
@@ -83,7 +90,11 @@ def pin_provider_runtime(name: str, body: _VersionBody) -> dict:
     return _status_dict(pr.get_status(name, check_latest=False))
 
 
-@router.post("/{name}/update", summary="Install/update a provider runtime (live)")
+@router.post(
+    "/{name}/update",
+    dependencies=ADMIN_ONLY,
+    summary="Install/update a provider runtime (live)",
+)
 def update_provider_runtime(name: str, body: _VersionBody) -> dict:
     try:
         result = pr.run_install(name, body.version)

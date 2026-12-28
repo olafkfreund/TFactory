@@ -26,7 +26,10 @@ variables are grouped at the end under
 ## How to set variables
 
 - **Local dev (docker-compose):** copy `.env.example` to `.env` next to
-  `docker-compose.yml` and uncomment the values you need.
+  `docker-compose.yml` and uncomment the values you need. Every value in
+  `.env` is passed into the container; compose itself sets `HOME`, `APP_HOST`,
+  `APP_PORT`, `APP_DEBUG`, `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`,
+  `TFACTORY_WORKSPACE_ROOT` and `PROJECT_WORKSPACE_ROOT`, which win over `.env`.
 - **Live cluster (gitops / Helm):** variables are set on the TFactory
   control-plane Deployment. In the gitops repo these live under
   `apps/tfactory/manifests`; the Helm chart exposes the equivalent values.
@@ -68,7 +71,7 @@ The Triager can write back to git and to GitHub. All write paths default to
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
 | `TFACTORY_TRIAGER_GIT_WRITE` | off (dry-run) | No | Default OFF `[write]` | Commit accepted tests to the feature branch. Set `1` to actually commit. | `agents/triager.py`, `tools/git_writer.py`, `integrations/pfactory/run.py` |
-| `TFACTORY_TRIAGER_PR_COMMENT` | off (dry-run) | No | Default OFF `[write]` | Post the triage report via `gh pr comment`. Set `1` to actually post. | `agents/triager.py`, `integrations/pfactory/run.py` |
+| `TFACTORY_TRIAGER_PR_COMMENT` | off (dry-run) | No | Default OFF `[write]` | Post the triage report: GitHub via `gh pr comment`; GitLab as one merge request note, updated on a later run, with `GITLAB_TOKEN` (scope `api`) and `GITLAB_INSTANCE_URL` (default `https://gitlab.com`). With `TFACTORY_VERIFY_PROVIDER_SECRET_NAME`, that Secret needs the key `gitlab-token`. A GitLab on a private address or a port other than 443 also needs a `networkPolicy.egress.extraRules` entry (in kubejob mode also `networkPolicy.jobPods.extraEgressRules`). Set `1` to actually post. | `agents/triager.py`, `integrations/pfactory/run.py` |
 | `TFACTORY_PR_STATUS` | off (dry-run) | No | Default OFF `[write]` | Publish the quality-gate commit status on the PR. Set `1` to actually publish. | `agents/triager.py` |
 | `TFACTORY_TRIAGER_GIT_SIGN` | off | No | Default OFF | GPG-sign the commits made by the git-writer. Opt in with `1`. | `tools/git_writer.py` |
 | `TFACTORY_TRIAGER_HARVEST` | on | No | Default ON `[write]` | Promote high-confidence accepts into the project template library at `<project>/.tfactory/templates/`. Set `0` to skip. | `agents/triager.py` |
@@ -108,7 +111,7 @@ correction bundle back to AIFactory, then re-verify, up to a cycle cap.
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
 | `TFACTORY_HANDBACK_PREPARE` | on | No | Default ON | Prepare the handback bundle on a failing verdict. Disable with a falsy value. | `agents/handback/trigger.py` |
-| `TFACTORY_HANDBACK_SEND` | off | No | Default OFF `[write]` | Actually send the handback to AIFactory (triggers a re-build). Opt in with `1`. | `agents/handback/trigger.py` |
+| `TFACTORY_HANDBACK_SEND` | off | No | Default OFF `[write]` | Actually send the handback to AIFactory (triggers a re-build). Opt in with `1`. With `TFACTORY_VERIFY_EXEC=kubejob` and a packed workspace the control plane sends after it restores the Job's result; the Job never gets this flag or the AIFactory token (see the other settings needed in `guides/aifactory-handback.md`). A send AIFactory cannot take yet is retried by the web server (see `guides/aifactory-handback.md`). | `agents/handback/trigger.py` |
 | `TFACTORY_HANDBACK_MAX_CYCLES` | `2` | No | — | Correction-cycle cap for the handback loop. Values `<= 0` fall back to the default. | `agents/handback/loop.py` |
 | `TFACTORY_ACT_GUARDRAIL` | on | No | — | Anti-loop guardrail on agent tool calls (`agents/run_guard.py`). On by default; `off`, `0`, `false` or `no` disables. Thresholds: `TFACTORY_GUARDRAIL_REPEAT_FAIL` (5), `TFACTORY_GUARDRAIL_TOOL_FAIL_HALT` (8), `TFACTORY_GUARDRAIL_NOPROGRESS` (5). | `agents/run_guard.py` |
 | `TFACTORY_RUN_TOKEN_CEILING` | `10000000` | No | — | Per-task token ceiling (input + output, the spec's persisted usage). Over it, no further session starts and the completion event is `failure` with `halt_reason: token_ceiling: ...`. `0` disables. | `agents/run_guard.py`, `agents/session.py` |
@@ -146,13 +149,14 @@ the per-task Nix Kubernetes Job (RFC-0005 / RFC-0016). See
 | `TFACTORY_NIX_RUNNER_IMAGE` | unset | Required for Nix lane | — | Container image for the per-task Nix verify Job. Without it, the Nix lane is unavailable and the lane falls back to host/docker. | `agents/evaluator.py`, `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_IN_IMAGE` | off | No | Default OFF | The Nix store is baked into the runner image (node-agnostic); skip mounting the Nix store PVC. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_STORE_PVC` | unset | No | — | PVC name holding the shared Nix store (ignored when `TFACTORY_NIX_IN_IMAGE` is set). | `agents/nix_env.py`, `agents/verify_dispatch.py` |
-| `TFACTORY_WORKSPACES_PVC` | unset | No | — | PVC name for the shared workspaces / data root mounted into the Nix Job. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_SANDBOX_NAMESPACE` | `factory` | No | — | Kubernetes namespace the Nix/verify Jobs are created in. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
+| `TFACTORY_DEPLOY_DRYRUN_SA` | unset | No | — | ServiceAccount the deploy-lane Job runs as for `kubectl create --dry-run=server` (VAL-2). Unset: the kubectl step does not run. Not in verify Jobs yet. | `agents/nix_env.py` |
 | `TFACTORY_NIX_JOB_CONCURRENCY` | `4` | No | — | Max Nix verify Jobs dispatched in parallel in the image-local regime (the fan-out is `S x (3 + M)` Jobs per spec). Clamped to a minimum of 1. | `agents/nix_env.py` |
 | `TFACTORY_DATA_ROOT` | unset | No | — | Data-root path used to derive the Nix Job's co-mount subPath. | `agents/nix_env.py` |
 | `TFACTORY_VERIFY_EXEC` | `inpod` | No | — | Verify execution mode: `kubejob` dispatches a separate verify Job, and a task whose Job cannot be created fails and can be rerun; anything else, or no runner image, runs in-pod. | `agents/verify_dispatch.py` |
+| `TFACTORY_RED_PROOF` | off | No | Default OFF | Label each verdict with its red proof: whether the test fails without the change. Truthy to enable. | `agents/evaluator.py` |
 | `TFACTORY_EQUIVALENCE_LANE` | off | No | Default OFF | Enable the source-vs-port equivalence lane. Truthy to enable. | `agents/evaluator.py` |
-| `TFACTORY_EQUIVALENCE_BACKEND` | `docker` | No | — | Equivalence-lane backend (`docker`, or a Nix backend). | `agents/equivalence_lane.py` |
+| `TFACTORY_EQUIVALENCE_BACKEND` | `docker` | No | — | Equivalence-lane backend: `docker`, or `kube` (a Kubernetes Job; verify Jobs need this). | `agents/equivalence_lane.py` |
 | `TFACTORY_EQUIVALENCE_IMAGE` | `tfactory-runner-nix:latest` / `tfactory-runner-pytest:latest` | No | — | Image for the equivalence lane (default depends on backend). | `agents/equivalence_lane.py` |
 | `TFACTORY_VERDICT_VOTES` | `3` | No | — | Best-of-N independent evaluation passes for the verdict. | `agents/evaluator.py` |
 | `TFACTORY_CI_PARITY` | `1` | No | Default ON | Apply CI-parity defaults in the docker runner. Set `0` to disable. | `tools/runners/docker_runner.py` |
@@ -175,6 +179,34 @@ as env, never as argv). These control the Job image and how secrets are
 sourced. Provider credentials (`OPENAI_API_KEY`, `GITHUB_TOKEN`, etc.) are
 forwarded from the pod env, or sourced via `secretKeyRef` when a provider
 Secret is named.
+
+The evaluator and triager run in that Job, so their settings are forwarded too,
+when set on the control plane. `TFACTORY_BACKSTAGE_TOKEN` and
+`TFACTORY_STAGE_EVENT_WEBHOOK` count as secrets: the Job reads them only from
+the provider Secret's keys `tfactory-backstage-token` and
+`tfactory-stage-event-webhook`. Without a provider Secret, or without their key in
+it, they do not reach the Job. If the Backstage URL is set, the fact is then
+posted with no token, and a Backstage that requires one rejects it (the run is
+not affected). The webhook and Backstage URLs must be reachable under the Job's
+NetworkPolicy.
+
+A verify Job has no container engine. Leave `TFACTORY_VERIFY_BACKEND` unset or
+set `nixjob`, do not set `TFACTORY_RUNNER_MODE=docker`, and give the
+equivalence lane `TFACTORY_EQUIVALENCE_BACKEND=kube` (not tried in a Job).
+
+These do not reach the Job: `TFACTORY_DEPLOY_DRYRUN_SA` (held: the server dry
+run is not tried from a verify Job, so VAL-2 kubectl stays `not_run`); settings
+for work the control plane does (intake, planning, first generation, review
+lane, completion webhook and outbox, hand-back send); `TFACTORY_VAL3_*` (the
+target gets no workspace and no time budget inside the Job yet, so VAL-3 stays
+`not_run`); `TFACTORY_TRIAGER_GIT_SIGN` (the Job has no signing key, so its
+commits are unsigned); `TFACTORY_TRIAGER_HARVEST_GLOBAL` (its output would be
+lost with the Job); `TFACTORY_DOCS_*` (docs emission does not run in verify
+Jobs yet: the switch, the targets and their credentials are not forwarded, and
+the local copy would be lost); and `TFACTORY_DATA_ROOT` and
+`TFACTORY_WORKSPACE_ROOT` (control-plane paths). The documented settings that
+are not forwarded are listed, with reasons, in `NOT_FORWARDED` in
+`tests/test_verify_job_settings.py`.
 
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
@@ -250,6 +282,8 @@ Controls where TFactory publishes the docs it generates.
 
 | Variable | Default | Required | On/Off | Purpose | Read in |
 |---|---|---|---|---|---|
+| `TFACTORY_DOCS_EMIT` | off | No | Default OFF | Emit test-result docs when triage ends. Not in verify Jobs yet. | `emit/docs/emit_docs.py` |
+| `TFACTORY_DOCS_GIT_WRITE` | off | No | Default OFF | Let remote docs targets commit; otherwise a dry run. | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_DIR` | derived | No | — | Override the local output directory for emitted docs. | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_BACKSTAGE` | off | No | Default OFF | Enable the Backstage TechDocs emission target (also on when `BACKSTAGE_BASE_URL` is set). | `emit/docs/emit_docs.py` |
 | `TFACTORY_DOCS_CONFLUENCE` | off | No | Default OFF | Enable the Confluence emission target (also on when `CONFLUENCE_BASE_URL` is set). | `emit/docs/emit_docs.py` |
@@ -366,7 +400,7 @@ is a fallback (and is never forwarded to verify Jobs, to avoid silent billing).
 | `DEBUG_LOG_FILE` | unset | No | — | Path to write the debug log file. | `core/debug.py` |
 | `QUICK_MODE` | off | No | Default OFF | Use shorter/faster prompts (`true` to enable). | `prompts_pkg/prompts.py` |
 | `USE_CLAUDE_MD` | off | No | Default OFF | Load repo `CLAUDE.md` into the agent context (`true` to enable). | `core/client.py` |
-| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. No effect in a process that cannot import `factory_common` (a backend run without `apps/web-server` on its import path). | `core/client.py` |
+| `TFACTORY_ORG_CONTEXT` | off | No | Default OFF | Inject the repository's org context pack (CONTRIBUTING, CODEOWNERS, AGENTS.md, CLAUDE.md, PR and issue templates, ADRs) into the agent context as reference material (`true` to enable). Claude gets it in the system prompt; every other provider gets it in front of the prompt. Ollama and OpenAI-compatible providers get at most 16,000 bytes of file text. Copilot, which takes the prompt on the command line, goes without the pack (with a warning) when pack plus prompt is over 128,000 bytes or the pack holds a NUL byte. While on it replaces the `USE_CLAUDE_MD` injection: `CLAUDE.md` is included even when `USE_CLAUDE_MD` is unset, is cut at 16,000 bytes, is redacted and tag-escaped, and appears under `# Project Context` instead of `# Project Instructions`. No effect in a process that cannot import `factory_common` (a backend run without `apps/web-server` on its import path); this includes the QA loop and the follow-up planner, which run only from `run.py`. Verify Jobs get the setting too. | `core/client.py`, `providers/__init__.py`, `agents/verify_dispatch.py` |
 | `ENABLE_FANCY_UI` | `true` | No | Default ON | Enable the rich terminal UI. | `ui/capabilities.py` |
 | `NO_COLOR` | unset | No | — | Standard: disable colored output when set. | `ui/capabilities.py`, `cli/mcp_commands.py` |
 | `FORCE_COLOR` | unset | No | — | Standard: force colored output when set. | `ui/capabilities.py` |
@@ -398,7 +432,7 @@ the compose-oriented list.
 | `APP_SSL_ENABLED` | off | No | Default OFF | Serve HTTPS; generates a self-signed cert if no cert/key path is given. | `server/config.py` |
 | `APP_SSL_CERTFILE` | generated | No | — | Path to the TLS certificate (self-signed under the data dir if unset). | `server/config.py` |
 | `APP_SSL_KEYFILE` | generated | No | — | Path to the TLS private key. | `server/config.py` |
-| `APP_CORS_ORIGINS` | localhost set | No | — | Extra CORS origins (comma-separated string or JSON list). | `server/config.py` |
+| `APP_CORS_ORIGINS` | localhost set | No | — | Allowed CORS origins (comma-separated string or JSON list). Replaces the localhost defaults, so list every origin you use. | `server/config.py` |
 | `TFACTORY_DATA_DIR` | `./data` | No | — | Bind-mounted host dir for the container's `/home/nonroot/.tfactory`. | `docker-compose.yml` |
 
 ### Authentication and sessions
@@ -484,9 +518,11 @@ provider config.
 | `APP_LIVENESS_SWEEP_ENABLED` | off | No | Default OFF | Periodic watchdog that flags a silent in-flight stage as `stalled` (#95). | `server/config.py` |
 | `APP_LIVENESS_SWEEP_INTERVAL_SECONDS` | `300` | No | — | How often the liveness sweep runs. | `server/config.py` |
 | `APP_LIVENESS_SWEEP_DEADLINE_SECONDS` | `600` | No | — | Idle budget before the sweep marks a stage stalled. | `server/config.py` |
-| `APP_INLINE_ORPHAN_RECONCILE_ENABLED` | on | No | Default ON | One-shot boot reconcile: fail specs stranded at `planning`/`generating` by a control-plane roll (#774). Set `0` under `--reload` dev servers. | `server/config.py` |
+| `APP_INLINE_ORPHAN_RECONCILE_ENABLED` | on | No | Default ON | Reconcile at boot, then on a timer: fail specs stranded at `planning`/`generating` by a control-plane roll (#774), and at `evaluating`/`triaging` when the server itself ran the verify (#1972). Also frees the admission places held by runs of the previous server, once no other replica is alive (#1956); a row that names a Kubernetes Job is left alone. Set `0` under `--reload` dev servers. | `server/config.py` |
 | `APP_WORKTREE_GC_ENABLED` | on | No | Default ON | One-shot boot GC of per-spec git worktrees for terminal specs, reclaiming PVC disk (#742/#781). | `server/config.py` |
-| `APP_COMPLETION_RELAY_ENABLED` | off | No | Default OFF `[write]` | Drain the durable completion-event outbox to CFactory (#281). Enqueue also needs `TFACTORY_COMPLETION_OUTBOX`. | `server/config.py` |
+| `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` | `3` | No | — | Most new issues one Auto-Fix poll of a project starts; `0` starts none, a negative value stops startup. An issue that fails to import keeps its slot; check the server log. | `server/config.py` |
+| `APP_DELEGATION_FOLLOW_INTERVAL_MINUTES` | `5` | No | — | Minutes between the server's checks on tasks handed to Copilot or Duo; `0` turns them off (an Auto-Fix poll still checks), a negative value stops startup. | `server/config.py` |
+| `APP_COMPLETION_RELAY_ENABLED` | off | No | Default OFF `[write]` | Drain the durable completion-event outbox to CFactory (#281). Enqueue also needs `TFACTORY_COMPLETION_OUTBOX`. The loop itself always runs, for hand-back retries. | `server/config.py` |
 | `APP_COMPLETION_RELAY_INTERVAL_SECONDS` | `30` | No | — | How often the completion relay drains the outbox. | `server/config.py` |
 | `APP_INBOUND_HANDBACK_ENABLED` | off | No | Default OFF | Accept AIFactory's inbound completion webhook to close the fail→handback→re-test loop (#182). | `server/config.py` |
 | `APP_INBOUND_HANDBACK_SECRET` | unset | When inbound handback on | `[secret]` | Shared secret validated against the `X-TFactory-Handback-Token` header. | `server/config.py` |

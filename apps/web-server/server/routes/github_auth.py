@@ -28,6 +28,7 @@ from .github import (
     _persist_cli_token_to_project,
     run_gh_command,
 )
+from .project_authz import ADMIN_ONLY
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ async def check_github_cli():
     }
 
 
-@router.post("/cli/install")
+@router.post("/cli/install", dependencies=ADMIN_ONLY)
 def install_github_cli():
     """Install GitHub CLI (gh) from the official GitHub repository.
 
@@ -163,7 +164,7 @@ def install_github_cli():
     }
 
 
-@router.get("/auth/check")
+@router.get("/auth/check", dependencies=ADMIN_ONLY)
 async def check_github_auth():
     """Check if user is authenticated with GitHub CLI."""
     result = run_gh_command(["auth", "status"])
@@ -180,7 +181,7 @@ async def check_github_auth():
     }
 
 
-@router.get("/auto-detect")
+@router.get("/auto-detect", dependencies=ADMIN_ONLY)
 async def auto_detect_github(
     projectId: str | None = Query(None),
     request: Request = None,  # type: ignore[assignment]
@@ -289,7 +290,7 @@ async def _monitor_gh_auth(proc: asyncio.subprocess.Process, principal: object =
         pass
 
 
-@router.post("/auth/start")
+@router.post("/auth/start", dependencies=ADMIN_ONLY)
 async def start_github_auth(request: Request):
     """Start GitHub CLI authentication flow using device code.
 
@@ -411,7 +412,7 @@ async def start_github_auth(request: Request):
         }
 
 
-@router.get("/auth/status")
+@router.get("/auth/status", dependencies=ADMIN_ONLY)
 async def check_github_auth_status():
     """Poll for GitHub auth flow completion.
 
@@ -427,7 +428,7 @@ async def check_github_auth_status():
     return {"success": True, "data": {"complete": False}}
 
 
-@router.get("/token")
+@router.get("/token", dependencies=ADMIN_ONLY)
 async def get_github_token():
     """Check if a GitHub auth token is available from CLI.
 
@@ -438,7 +439,7 @@ async def get_github_token():
     return {"success": True, "data": {"hasToken": has_token}}
 
 
-@router.post("/persist-token")
+@router.post("/persist-token", dependencies=ADMIN_ONLY)
 async def persist_github_token(
     request: PersistTokenRequest,
     http_request: Request = None,  # type: ignore[assignment]

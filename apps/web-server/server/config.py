@@ -4,12 +4,14 @@ Configuration settings for TFactory Web Server.
 Settings are loaded from environment variables with sensible defaults.
 """
 
+import json
 import os
 import secrets
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, NoDecode
 
 from .paths import get_data_dir, get_data_file, write_secret_file
 
@@ -71,7 +73,7 @@ class Settings(BaseSettings):
 
     # CORS — localhost defaults. Override or extend via APP_CORS_ORIGINS env var.
     # Accepts a comma-separated string ("https://a.com,https://b.com") or a JSON list.
-    CORS_ORIGINS: list[str] = [
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = [
         "http://localhost:3100",
         "http://localhost:3000",
         "https://localhost:3100",
@@ -85,8 +87,7 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             stripped = v.strip()
             if stripped.startswith("["):
-                # Let pydantic handle JSON-list form natively
-                return stripped
+                return json.loads(stripped)
             return [s.strip() for s in stripped.split(",") if s.strip()]
         return v
 
@@ -117,6 +118,13 @@ class Settings(BaseSettings):
     # stages (keep it below the pod's terminationGracePeriodSeconds).
     INSTANCE_HEARTBEAT_SECONDS: float = 15
     SHUTDOWN_DRAIN_SECONDS: float = 600
+
+    # Auto-Fix (#1948) — most new issues one poll starts, oldest first; the rest
+    # wait for a later poll. Every start is a paid run. 0 starts none.
+    AUTO_FIX_MAX_STARTS_PER_ROUND: int = Field(3, ge=0)
+
+    # Minutes between the server's own checks on delegated tasks (#1979); 0 = off.
+    DELEGATION_FOLLOW_INTERVAL_MINUTES: int = Field(5, ge=0)
 
     # Worktree GC (#742) — one-shot at boot: remove the per-spec git worktree of
     # terminal specs to reclaim disk on the workspaces PVC (#781). ON by default;

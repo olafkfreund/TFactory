@@ -21,11 +21,22 @@ if str(_WEB_SERVER_DIR) not in sys.path:
 PROJECTS = {"p1": {"org_id": "A"}, "pB": {"org_id": "B"}}
 
 
+@pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about project tenancy; who is a deployment administrator is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """mcp_stdio router on SQLite: org A has viewer-a and member-a."""
     import server.mcp_stdio.router  # noqa: F401
-    import server.routes.tasks as tasks_mod
     from server.config import get_settings
     from server.database.models import Base, Organization, OrgMember, User
     from server.mcp_remote.auth import AuthenticatedKey
@@ -130,8 +141,8 @@ def env(tmp_path, monkeypatch):
         calls.append(task_id)
         return {"stopped": task_id}
 
-    async def _get_task_logs(task_id: str, tail: int = 100):
-        calls.append(f"logs:{task_id}:{tail}")
+    async def _get_task_logs(task_id: str):
+        calls.append(f"logs:{task_id}")
         return {"logs": task_id}
 
     async def _get_worktree_diff(task_id: str):
@@ -157,9 +168,9 @@ def env(tmp_path, monkeypatch):
         return RunningTasksResponse(tasks=["p1:s1", "pB:s1"], count=2)
 
     monkeypatch.setattr("server.routes.execution.stop_task", _stop_task)
-    monkeypatch.setattr(tasks_mod, "get_task_logs", _get_task_logs, raising=False)
+    monkeypatch.setattr("server.routes.tasks_logs.get_task_logs", _get_task_logs)
     monkeypatch.setattr(
-        tasks_mod, "get_worktree_diff", _get_worktree_diff, raising=False
+        "server.routes.tasks_worktree.get_worktree_diff", _get_worktree_diff
     )
     monkeypatch.setattr("server.routes.tasks.list_tasks", _list_tasks)
     monkeypatch.setattr("server.routes.execution.get_running_tasks", _get_running_tasks)
@@ -717,7 +728,9 @@ def test_handback_rejects_unregistered_disk_status(env, tmp_path, monkeypatch):
         json={"project_id": "orphan", "spec_id": "s1"},
         headers={"X-TFactory-Handback-Token": "test"},
     )
-    assert response.status_code == 404
+    assert response.status_code == 409
+    assert response.json()["detail"]["action"] == "checkout_failed"
+    assert status.read_text() == '{"status":"failed"}'
 
 
 def test_ingest_does_not_reuse_foreign_registered_clone(env, tmp_path, monkeypatch):
@@ -778,7 +791,7 @@ def test_pr_attachment_checks_stored_repository_without_slug(
     assert source.read_text() == '{"repo_slug":"b/hidden"}'
 
 
-def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
+def test_accepted_test_merge_refuses_a_client_folder(env, tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
     (spec_dir / "findings").mkdir(parents=True)
@@ -798,10 +811,8 @@ def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
             "target_branch": "feature",
         },
     )
-    assert (response.status_code, response.json()) == (
-        404,
-        {"detail": "Project not found"},
-    )
+    assert response.status_code == 400
+    assert "repo_dir is not accepted" in response.json()["detail"]
 
 
 def test_visible_member_gets_403_for_admin_merge(env, tmp_path, monkeypatch):
@@ -1136,67 +1147,6 @@ def test_multi_org_member_can_register_under_the_selected_parent(
     assert env.registered[created.json()["id"]]["org_id"] == "B"
 
 
-def test_accepted_test_merge_uses_verified_worktree(env, tmp_path, monkeypatch):
-    from tools import git_writer
-
-    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
-    root = tmp_path / "p1"
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / "README").write_text("x")
-    subprocess.run(["git", "-C", str(root), "add", "README"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        check=True,
-    )
-    worktree = root / ".tfactory" / "worktrees" / "tasks" / "s1"
-    worktree.parent.mkdir(parents=True)
-    subprocess.run(
-        ["git", "-C", str(root), "worktree", "add", "-qb", "feature", str(worktree)],
-        check=True,
-    )
-    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
-    (spec_dir / "findings").mkdir(parents=True)
-    (spec_dir / "tests").mkdir()
-    (spec_dir / "tests" / "test_x.py").write_text("assert True")
-    (spec_dir / "status.json").write_text('{"status":"triaged"}')
-    (spec_dir / "findings" / "verdicts.json").write_text(
-        '{"verdicts":[{"verdict":"accept","test_file":"tests/test_x.py"}]}'
-    )
-    captured = {}
-
-    def writer(request, **_kw):
-        captured["repo_dir"] = request.repo_dir
-        return SimpleNamespace(
-            ok=True,
-            dry_run=False,
-            committed_paths=(),
-            commit_sha="abc",
-            argv_log=(),
-            error=None,
-        )
-
-    monkeypatch.setattr(git_writer, "write_tests_to_branch", writer)
-    env.current_principal["value"] = {"id": "owner", "org_id": "A"}
-    response = env.client.post(
-        "/api/tfactory/tasks/s1/merge",
-        params={"project_id": "p1"},
-        json={"dry_run": False, "repo_dir": str(worktree), "target_branch": "feature"},
-    )
-    assert response.status_code == 200, response.text
-    assert captured["repo_dir"] == worktree.resolve()
-
-
 def test_worktree_terminal_requires_admin(env, tmp_path):
     env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
     response = env.client.post(
@@ -1387,3 +1337,22 @@ def test_mcp_stdio_ingest_rejects_invalid_correlation_key_with_422(env, bad_key)
         },
     )
     assert response.status_code == 422
+
+
+def test_recover_resolves_a_bare_id_of_an_ingested_task(env, tmp_path, monkeypatch):
+    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "ing1"
+    (spec_dir / ".worktree").mkdir(parents=True)
+    (spec_dir / "status.json").write_text('{"status": "stalled"}')
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    monkeypatch.setattr("server.routes.execution.load_projects", lambda: env.registered)
+    env.set_key(user_id="member-a")
+
+    response = env.client.post(
+        "/api/mcp-stdio/tasks/ing1/recover",
+        headers={"Authorization": "Bearer acw_fake"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["task_id"] == "p1:ing1"
+    assert '"pending"' in (spec_dir / "status.json").read_text()

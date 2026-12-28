@@ -15,9 +15,12 @@ avoids a circular import with ``task_control`` (which calls into here).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import shutil
 import subprocess
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -251,6 +254,45 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     return None
 
 
+_JOB_PROBE_SECONDS = 10
+_JOB_UNFINISHED = (
+    "the earlier run's verify Job has not ended, or its state cannot be read; "
+    "nothing was changed, try again when it has ended"
+)
+
+
+class VerifyJobUnfinishedError(RerunRefusedError):
+    """An earlier attempt's verify Job can still write to this task (#1853)."""
+
+    def __init__(self) -> None:
+        super().__init__(_JOB_UNFINISHED)
+
+
+async def refuse_while_verify_job_runs(spec_dir: Path) -> None:
+    """Raise unless the task's last verify Job has ended. Every rerun entry calls
+    this under the task lock and before its first write; a dispatch holds that
+    lock, so no new Job can start before the rerun is done. A probe that fails or
+    times out refuses."""
+    from agents import verify_dispatch as vd  # noqa: PLC0415 - heavy
+
+    try:
+        ref = vd._read_spec_worker_ref(spec_dir / vd.SPEC_WORKER_REF_FILE)
+        if not ref or ref.get("kind") != "k8s-job" or not ref.get("job_name"):
+            return
+        async with asyncio.timeout(_JOB_PROBE_SECONDS):
+            exists, active, _ = await vd._probe_job(
+                ref.get("namespace") or "factory", ref["job_name"]
+            )
+    except (OSError, ValueError, TimeoutError) as exc:
+        raise VerifyJobUnfinishedError from exc
+    # A create with no answer yet may still land (the reconciler waits it out too).
+    pending = ref.get("create_pending_until")
+    if active or (
+        not exists and isinstance(pending, (int, float)) and time.time() < pending
+    ):
+        raise VerifyJobUnfinishedError
+
+
 class PlannerBusyError(RuntimeError):
     """A stopped planner of this spec has not ended yet (#1785)."""
 
@@ -262,6 +304,61 @@ def planner_running(spec_dir: Path) -> bool:
     except ImportError:  # minimal venv: no planner can be running
         return False
     return live_planner(spec_dir) is not None
+
+
+_RUN_REPORTS = (
+    "triage_report.md",
+    "triage_report.json",
+    "pr_comment_body.md",
+    "ac_fidelity.json",
+    "ac_fidelity.md",
+)
+
+
+def _keep_previous_run(spec_dir: Path, status: dict[str, Any]) -> None:
+    """Keep the finished run's verdict apart and set its reports aside (#1852).
+
+    A failed rerun deletes ``findings/verdicts.json``, and nothing deletes the
+    reports, which would then read as the new run's.
+    """
+    findings = spec_dir / "findings"
+    keep = findings / "previous_run"
+    verdicts = findings / "verdicts.json"
+    try:
+        rows = json.loads(verdicts.read_text()).get("verdicts")
+    except (OSError, ValueError, AttributeError):
+        rows = None
+    reports = [findings / n for n in _RUN_REPORTS if (findings / n).exists()]
+    # An empty result never replaces an older kept verdict.
+    if isinstance(rows, list) and rows:
+        kept = keep / verdicts.name
+        # A run that stopped before the Evaluator leaves the kept verdicts in place
+        # and writes no report: keep the older copy, its report and its label.
+        if (
+            not reports
+            and kept.is_file()
+            and kept.read_bytes() == verdicts.read_bytes()
+        ):
+            return
+        # Build the new copy first, so a failed copy leaves the older one.
+        new = findings / "previous_run.tmp"
+        shutil.rmtree(new, ignore_errors=True)
+        new.mkdir()
+        shutil.copy2(verdicts, new / verdicts.name)
+        if keep.exists():
+            shutil.rmtree(keep)
+        new.rename(keep)
+        status["previous_run"] = {
+            "status": status.get("status"),
+            "rerun_count": int(status.get("rerun_count", 0)),
+            "finished_at": status.get("updated_at"),
+        }
+    else:
+        rows = None
+    for report in reports:
+        report.replace(
+            keep / report.name if rows else findings / f"{report.name}.superseded"
+        )
 
 
 def rerun_pipeline(
@@ -297,6 +394,7 @@ def rerun_pipeline(
         # Other status writers may hold only this lock (#1856).
         with worker_ref_lock(spec_dir):
             status = json.loads(status_file.read_text())
+            _keep_previous_run(spec_dir, status)
             # A stopped attempt's plan is discarded (#1785): move it aside, so the new
             # planner's result is never that file.
             plan_file = spec_dir / "test_plan.json"
@@ -314,6 +412,9 @@ def rerun_pipeline(
                 "stopped_at", None
             )  # a rerun attempt is not a stopped one (#1785)
             status.pop("stop_state", None)
+            status.pop("verify_pending", None)  # it belongs to one hand-off (#1857)
+            status.pop("handback_delivery", None)  # so does this (#1903)
+            status.pop("gen_functional_warnings", None)  # and the new plan's (#1911)
             status["updated_at"] = _now_iso()
             write_json_atomic(status_file, status)
 

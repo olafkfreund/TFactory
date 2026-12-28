@@ -176,6 +176,16 @@ def test_viewer_cannot_write(env):
     assert r.status_code == 403
 
 
+def test_only_a_member_may_reject(env, tmp_path):
+    """apply-correction, the cockpit's reject, needs the member role (#1870)."""
+    env.monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+
+    assert env.call("viewer-a", path="apply-correction").status_code == 403
+    member = env.call("member-a", path="apply-correction")
+
+    assert member.json() == {"detail": "Task/spec not found"}  # past the guard
+
+
 def test_enforced_member_passes(env):
     assert env.call("member-a").json()["detail"] == "Task is not running"
 
@@ -316,9 +326,15 @@ def test_every_project_task_route_carries_project_access_dependency():
     assert len(EXPECTED_PROJECT_ROUTES) == 5
 
 
-def test_console_attach_audit_records_request_state_actor(env, tmp_path):
+def test_console_attach_audit_records_request_state_actor(env, tmp_path, monkeypatch):
     from server.rmux import bridge
     from server.rmux.session import SessionState
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):  # the gate: test_deployment_admin_routes.py
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
 
     state = SessionState(
         spec_id="s1",

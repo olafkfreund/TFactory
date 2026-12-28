@@ -189,6 +189,20 @@ async function _post<T>(endpoint: string, body: unknown, options: FetchOptions =
   return (await response.json()) as T;
 }
 
+/** DELETE /api/tasks/{project_id}:{spec_id} — refused (409) while the run is live. */
+export async function deleteSpec(
+  projectId: string, specId: string, options: FetchOptions = {},
+): Promise<void> {
+  _validateSpecId(specId);
+  const { fetchFn = fetch } = options;
+  const endpoint = `${API_BASE}/tasks/${encodeURIComponent(projectId)}:${specId}`;
+  const response = await fetchFn(endpoint, { method: 'DELETE', headers: { ...getAuthHeaders() } });
+  if (response.ok) return;
+  const data = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+  const detail = typeof data?.detail === 'string' ? data.detail : `${response.status} ${response.statusText}`;
+  throw new TFactoryApiError(response.status, endpoint, detail);
+}
+
 // ─── Spec ingestion (WS2 — run TFactory without an AIFactory branch) ───
 
 export interface SpecIngestRequest {
@@ -229,7 +243,6 @@ export async function ingestSpec(
 export interface MergeRequest {
   dry_run?: boolean;
   target_branch?: string | null;
-  repo_dir?: string | null;
   include_flagged?: boolean;
 }
 
@@ -242,6 +255,8 @@ export interface MergeResult {
   commit_sha: string;
   argv: string[][];
   error: string;
+  pushed: boolean;
+  unchanged: boolean;
 }
 
 /** POST /{spec_id}/merge — commit accepted tests (dry-run by default). */

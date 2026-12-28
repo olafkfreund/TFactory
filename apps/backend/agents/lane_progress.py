@@ -9,7 +9,8 @@ end-of-run write goes through the same function.
 
 Per lane that has a subtask in ``test_plan.json``:
 
-- ``error``    — the lane has verdicts and every one is ``stability: error``
+- ``error``    — the lane has verdicts and every one is ``stability: error`` or
+  ``not_run``
 - ``executed`` — a verdict resolves to the lane, or a subtask of it has a run
   artifact (``findings/runs/<id>/``, ``findings/_run_artifacts/<stem>/``,
   ``findings/mutants/<id>.*``)
@@ -124,9 +125,10 @@ def derive_lane_progress(
                 continue
             summary = v.get("signals_summary")
             stability = str((summary or {}).get("stability") or "").strip().lower()
-            # Only an explicit error means the runner failed; a verdict with no
-            # stability was still produced by a lane that ran (#1161).
-            ran[lane] = ran.get(lane, False) or stability != "error"
+            # "error" means the runner failed and "not_run" that no run was
+            # recorded (Factory#3985). A verdict with no stability was still
+            # produced by a lane that ran (#1161).
+            ran[lane] = ran.get(lane, False) or stability not in ("error", "not_run")
         derived = {lane: "executed" if ok else "error" for lane, ok in ran.items()}
         for st in subtasks:
             lane = str(st["lane"]).strip().lower()

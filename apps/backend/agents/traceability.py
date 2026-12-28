@@ -126,6 +126,14 @@ def build_traceability(
         tests: list[dict[str, Any]] = raw_tests if isinstance(raw_tests, list) else []
         refs = _test_refs(tests)
         status = _row_status(str(ac.get("status") or ""), bool(refs))
+        # #1911: a test never generated is a test that did not run, not one that
+        # failed, unless every test that did run was rejected.
+        if (
+            ac.get("status") == "unverified"  # never lift an `unverifiable` cap
+            and ac.get("lost_tests")
+            and {t.get("verdict") for t in tests} != {"reject"}
+        ):
+            status = "not_run"
         # Honest VAL attribution: only a passed AC inherits the run's achieved
         # level; everything else (failed / skipped / uncovered) is VAL-0 — its
         # tests did not establish assurance, so it must not borrow the ceiling.

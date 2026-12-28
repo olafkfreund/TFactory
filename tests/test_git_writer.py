@@ -409,7 +409,8 @@ def test_real_run_commit_fails(tmp_path: Path) -> None:
             _FakeProc(returncode=0),  # verify
             _FakeProc(returncode=0),  # checkout
             _FakeProc(returncode=0),  # add
-            _FakeProc(returncode=1, stderr="nothing to commit"),
+            _FakeProc(returncode=1, stderr="hook refused"),
+            _FakeProc(returncode=1),  # diff --cached: something is staged
         ]
     )
     req = GitWriteRequest(

@@ -39,8 +39,10 @@ sequenceDiagram
   on replan).
 - **Writes:** `test_plan.json` — lane-tagged subtasks across the v0.2 spine, one
   phase per acceptance criterion.
-- **Modes:** initial + replan. `replan_count >= 2` → status `stuck`.
-- **Limits:** hard cap 30 subtasks; soft warning at 15.
+- **Modes:** initial + replan. A rejected subtask is marked `failed` and replaced;
+  a run stops replanning after 12 counted rejections.
+- **Limits:** hard cap 30 subtasks, plus one per counted rejection (at most 41);
+  soft warning at 15.
 - Each subtask carries `(language, framework, lane, target_name, intent)`; the plan
   is validated against the framework registry.
 
@@ -92,7 +94,7 @@ self-validate). Builds an `EvaluatorSignals` bundle per completed test from
 - Renders `findings/triage_report.{md,json}` via `triage_report.py`.
 - **Side-effects (DRY-RUN by default):**
   - `tools/git_writer.py` — commit to the feature branch (`TFACTORY_TRIAGER_GIT_WRITE=1`).
-  - `tools/pr_comment.py` — `gh pr comment` (`TFACTORY_TRIAGER_PR_COMMENT=1`).
+  - `tools/pr_comment.py` — `gh pr comment`, or an update of the earlier run's comment (`TFACTORY_TRIAGER_PR_COMMENT=1`).
 - **Final status:** `triaged / triaged_empty / triager_failed`.
 
 On terminal status the Triager fires the opt-in

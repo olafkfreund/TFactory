@@ -242,14 +242,17 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "tfactory.merge_pr",
-            "description": "Merge the task's worktree PR. Requires mcp:write scope.",
+            "description": (
+                "Merge the task's worktree branch with a merge commit. squash and "
+                "rebase are refused. Requires mcp:write scope."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string"},
                     "merge_method": {
                         "type": "string",
-                        "enum": ["merge", "squash", "rebase"],
+                        "enum": ["merge"],
                         "default": "merge",
                     },
                 },

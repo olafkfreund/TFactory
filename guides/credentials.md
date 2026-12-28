@@ -160,7 +160,12 @@ The result is one of four statuses: `passed`, `failed`, `blocked` (not
 dispatched or not trusted, for example a refused dispatch or a run waiting
 for approval) and `timeout`. The evidence is `ci_run` in
 `findings/ci_lane.json`, the job-state row and a `## CI-native lane` section
-at the top of the triage report.
+at the top of the triage report. That section also says what the policy left
+the Jobs lane: `limited to the policy's secret refs`, or `withheld` with the
+reason (for example `no token`, or `jobs lane not allowed by policy`, which also
+covers a `jobs` lane that names no secrets). It prints no ref and no value, and
+it is left out when the process writing the report did not run the lane. `limited` is an upper bound: the egress opt-in and an
+overlapping verify of the same spec can still withhold a credential.
 
 To switch the lane off, unset `TFACTORY_CI_NATIVE_LANE`. From then on the
 triage report leaves the section out, even for a spec that still has

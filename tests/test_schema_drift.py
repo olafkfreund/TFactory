@@ -213,3 +213,40 @@ def test_vendored_in_sync_with_local_hub():
     canonical = json.loads(hub.read_text(encoding="utf-8"))
     vendored = json.loads(_VENDORED.read_text(encoding="utf-8"))
     assert csd.check_drift(canonical, vendored) == []
+
+
+# -- a busy host is asked again, a missing file is not (Factory#4064) ----------
+
+
+@pytest.mark.parametrize(
+    ("answers", "requests"), [([503, 200], 2), ([404], 1), ([503] * 6, 6)]
+)
+def test_only_a_busy_host_is_asked_again(
+    answers: list[int], requests: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(answers[len(seen)])
+            seen.append(self.path)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(csd.time, "sleep", lambda _s: None)
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/x.json"
+    try:
+        if answers[-1] == 200:
+            assert csd.fetch_canonical(url) == {}
+        else:
+            with pytest.raises(urllib.error.HTTPError):
+                csd.fetch_canonical(url)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert len(seen) == requests

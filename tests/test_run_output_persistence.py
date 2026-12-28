@@ -249,8 +249,9 @@ def test_a_row_with_an_unhashable_test_id_does_not_stop_later_rows(tmp_path):
 
     _enrich_evaluator_verdicts(tmp_path, doc, [bundle])
 
-    assert not _excerpts(doc["verdicts"][0])
-    assert len(_excerpts(doc["verdicts"][1])) == 1
+    # The unusable row names no generated test, so it is removed (Factory#3985).
+    [verdict] = doc["verdicts"]
+    assert len(_excerpts(verdict)) == 1
 
 
 def test_the_first_failing_run_is_used_stdout_first_three_lines(tmp_path):

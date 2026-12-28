@@ -125,8 +125,9 @@ auto-prepares, but the *send* in step 3 is still explicit (`--send`).
 - **AIFactory never finishes** → step 3.2 keeps polling; `/loop` bounds wall time
   by interval, and the cycle cap bounds total corrections. Stop manually if the
   fixer is wedged.
-- **No `verdicts.json`** → the run didn't produce verdicts (a `*_failed` before
-  the Evaluator). Treat as stuck; inspect the logs.
+- **No verdict** → `verdicts.json` is missing, unreadable or empty: treat as
+  stuck and inspect the logs. Unless the run is `triaged`, `triaged_empty` or
+  `triager_failed`, the file may be an earlier run's: never report passed.
 - **Cap reached** → by design — a human reviews `triage_report.md`. Bump
   `TFACTORY_HANDBACK_MAX_CYCLES` only if you understand why it's not converging.
 

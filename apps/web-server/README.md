@@ -113,7 +113,7 @@ When `APP_DEBUG=true`, API docs are available at:
 | `GET /api/projects` | List all projects |
 | `POST /api/projects` | Add a project |
 | `GET /api/projects/{id}/tasks` | Get project tasks |
-| `POST /api/tasks/{id}/start` | Start a task |
+| `POST /api/tasks/{id}/start` | Start a task (409 while it is starting or queued; also while it runs, unless its plan was manually approved) |
 
 ### Settings Routes
 

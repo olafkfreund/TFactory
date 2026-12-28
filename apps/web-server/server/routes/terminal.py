@@ -23,6 +23,7 @@ from server.pty.access import (
 from server.pty.manager import DuplicateSessionError, get_pty_manager
 from server.pty.session import PTYSession
 from server.routes.project_authz import (
+    ADMIN_ONLY,
     canonical_project_path,
     is_service_principal,
     require_project_role,
@@ -214,9 +215,15 @@ async def list_terminals(http_request: Request):
     )
 
 
-@router.post("", response_model=TerminalInfo, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    dependencies=ADMIN_ONLY,
+    response_model=TerminalInfo,
+    status_code=status.HTTP_201_CREATED,
+)
 async def create_terminal(request: CreateTerminalRequest, http_request: Request):
-    """Create a new terminal session.
+    """Create a new terminal session. Deployment administrators only: it is a
+    shell on the host, which can read the deployment's secrets.
 
     After creating, connect to /ws/terminal/{id} for I/O.
     """
@@ -318,13 +325,13 @@ async def cleanup_terminals(http_request: Request):
     return {"cleaned": cleaned}
 
 
-@router.post("/restore")
+@router.post("/restore", dependencies=ADMIN_ONLY)
 async def restore_session(session: dict):
     """Restore a terminal session."""
     return {"success": False, "error": "Session restoration not yet implemented"}
 
 
-@router.post("/restore-date")
+@router.post("/restore-date", dependencies=ADMIN_ONLY)
 async def restore_sessions_from_date(request: dict):
     """Restore terminal sessions from a date."""
     return {"success": False, "error": "Session restoration not yet implemented"}
@@ -581,7 +588,7 @@ async def close_terminal(terminal_id: str, http_request: Request):
         )
 
 
-@router.post("/{terminal_id}/resize")
+@router.post("/{terminal_id}/resize", dependencies=ADMIN_ONLY)
 async def resize_terminal(
     terminal_id: str, request: ResizeTerminalRequest, http_request: Request
 ):
@@ -595,7 +602,7 @@ async def resize_terminal(
     return {"success": True, "cols": request.cols, "rows": request.rows}
 
 
-@router.post("/{terminal_id}/buffer")
+@router.post("/{terminal_id}/buffer", dependencies=ADMIN_ONLY)
 async def save_terminal_buffer(terminal_id: str, request: dict, http_request: Request):
     """Save terminal buffer to session file.
 
@@ -705,13 +712,13 @@ async def check_terminal_alive(terminal_id: str, http_request: Request):
     return {"success": True, "data": session.is_alive()}
 
 
-@router.post("/{terminal_id}/invoke-claude")
+@router.post("/{terminal_id}/invoke-claude", dependencies=ADMIN_ONLY)
 async def invoke_claude_in_terminal(terminal_id: str, request: dict = None):
     """Invoke Claude CLI in terminal."""
     return {"success": False, "error": "Claude invocation not yet implemented"}
 
 
-@router.post("/{terminal_id}/resume-claude")
+@router.post("/{terminal_id}/resume-claude", dependencies=ADMIN_ONLY)
 async def resume_claude_in_terminal(terminal_id: str, request: dict = None):
     """Resume Claude session in terminal."""
     return {"success": False, "error": "Claude resume not yet implemented"}

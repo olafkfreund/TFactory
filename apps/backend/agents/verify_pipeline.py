@@ -331,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
             # Vouch for this archive before it is uploaded (#1160): the control
             # plane restores it only when the marker names THIS job, since the
             # object key is shared with the dispatch-time pack.
-            mark_pushed_back(spec_dir, args.job_id)
+            mark_pushed_back(spec_dir, args.job_id, ceiling_error)
             push_back_workspace(
                 root=packed_root,
                 job_id=args.job_id,

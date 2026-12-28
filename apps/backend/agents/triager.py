@@ -27,7 +27,7 @@ import logging as _logging
 import os
 import traceback
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,6 +43,7 @@ from agents.completion_envelope import (
     CompletionEvidence,
 )
 from agents.confidence import add_system_reason
+from agents.handback.rerun import _git_head
 from agents.run_guard import ceiling_exceeded
 from agents.source_suite import (
     generated_path_conflicts,
@@ -56,7 +57,7 @@ from agents.workspace_status import (
     truthy,
     write_status_patch,
 )
-from repo_ref import is_github
+from repo_ref import is_github, project_of
 
 _triage_log = _logging.getLogger(__name__)
 
@@ -417,9 +418,14 @@ def _triaged_empty_warnings(
         and ac_summary.get("total")
         and not ac_summary.get("verified")
     ):
+        lost = ac_summary.get("lost_tests")
+        why = (
+            f"; {lost} planned test(s) were never generated."
+            if lost
+            else " — no committed test exercises any acceptance criterion."
+        )
         warnings.append(
-            f"0/{ac_summary.get('total')} acceptance criteria verified — no "
-            "committed test exercises any acceptance criterion."
+            f"0/{ac_summary.get('total')} acceptance criteria verified{why}"
         )
     return warnings
 
@@ -477,7 +483,7 @@ def _git_writer_dry_run() -> bool:
 
 def _pr_comment_dry_run() -> bool:
     """Default ON (dry). Operator sets TFACTORY_TRIAGER_PR_COMMENT=1 to
-    actually post via gh pr comment."""
+    actually post (GitHub comment or GitLab merge request note)."""
     return not _truthy(os.environ.get("TFACTORY_TRIAGER_PR_COMMENT"))
 
 
@@ -888,7 +894,17 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
     evidence = _completion_evidence(status)
     outcome, halt_reason = _status_verdict(status_value, evidence, status)
     # Token ceiling (#1510): stopped for cost, whatever verdicts it wrote.
-    ceiling = None if archived else ceiling_exceeded(spec_dir)
+    # An archived run's usage baseline died with its Job, so read what it recorded.
+    # A replay in another process has none either: the status carries it (#1889).
+    from agents.verify_workspace import (  # noqa: PLC0415
+        pushed_back_ceiling,
+        recorded_ceiling,
+    )
+
+    if archived:
+        ceiling = pushed_back_ceiling(spec_dir)
+    else:
+        ceiling = recorded_ceiling(status) or ceiling_exceeded(spec_dir)
     if ceiling:
         outcome, halt_reason = "failure", ceiling
     # #1825: a rewritten workspace never reports success.
@@ -922,7 +938,7 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
         "project_id": status.get("project_id"),
         "spec_id": status.get("spec_id") or source.get("spec_id"),
         "outcome": outcome,
-        "repo": source.get("repo_slug") or source.get("repo"),
+        "repo": source_identity.event_repo(source),
         "branch": source.get("branch"),
         "pr_number": source.get("pr_number") or None,
         "result": _completion_result_summary(status),
@@ -1046,7 +1062,7 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     if _gate is not None:
         envelope["deploy_gate"] = _gate
     try:
-        from agents.dependency_review import (  # noqa: PLC0415 - lazy by design
+        from agents.dependency_review import (  # noqa: PLC0415
             read_dependency_review,
         )
 
@@ -1066,7 +1082,7 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     # subtask. Nothing the coder can do fixes this — the spec must change — so
     # it routes to human_review exactly as a failed dependency review does.
     try:
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.criterion_conflict import (  # noqa: PLC0415
             read_criterion_conflicts,
         )
 
@@ -1094,8 +1110,8 @@ def _attach_traceability(spec_dir: Path, verification_block: dict[str, Any]) -> 
     :func:`agents.traceability.build_traceability`).
     """
     try:
-        from agents.ac_fidelity import build_ac_ledger  # noqa: PLC0415 - lazy by design
-        from agents.traceability import (  # noqa: PLC0415 - lazy by design
+        from agents.ac_fidelity import build_ac_ledger  # noqa: PLC0415
+        from agents.traceability import (  # noqa: PLC0415
             build_traceability,
         )
 
@@ -1109,7 +1125,7 @@ def _attach_traceability(spec_dir: Path, verification_block: dict[str, Any]) -> 
         # Same conflicts the fidelity ledger used (#896) — read back from the
         # finding rather than re-detected, so the matrix and the ledger can
         # never disagree about which criteria are unverifiable.
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.criterion_conflict import (  # noqa: PLC0415
             read_criterion_conflicts,
         )
 
@@ -1133,10 +1149,10 @@ def _deploy_gate_annotation(spec_dir: Path) -> dict | None:
     handback then enforce it. Production apply stays human-gated.
     """
     try:
-        from agents.deploy_policy import (  # noqa: PLC0415 - lazy by design
+        from agents.deploy_policy import (  # noqa: PLC0415
             deploy_gate_for_spec,
         )
-        from agents.task_contract import (  # noqa: PLC0415 - lazy by design
+        from agents.task_contract import (  # noqa: PLC0415
             read_task_contract,
         )
 
@@ -1366,7 +1382,7 @@ def _source_suite_evidence(
             isinstance(evidence, dict)
             and all(evidence.get(key) == value for key, value in ref.items())
             and (
-                row.get("verdict") == "reject"
+                row.get("verdict") in ("reject", "not_run")
                 or (
                     row.get("verdict") == "accept"
                     and sha is not None
@@ -1565,8 +1581,8 @@ def _detect_criterion_conflicts(
     Returns the finding records, or ``[]``.
     """
     try:
-        from agents.ac_fidelity import _split_ac  # noqa: PLC0415 - lazy by design
-        from agents.criterion_conflict import (  # noqa: PLC0415 - lazy by design
+        from agents.ac_fidelity import _split_ac  # noqa: PLC0415
+        from agents.criterion_conflict import (  # noqa: PLC0415
             detect_criterion_conflicts,
             write_criterion_conflicts,
         )
@@ -1727,6 +1743,18 @@ def _run_pr_side_effect(project_dir, findings_dir, source_meta, report_md) -> di
     # project at `gh` either errors after the fact or, worse, comments on a
     # same-named GitHub repo that happens to exist.
     provider = source_meta.get("provider") or "github"
+    if pr_number > 0 and report_md and provider == "gitlab":
+        # #1953: same switch as GitHub, posted through the provider layer.
+        from tools.mr_comment import post_mr_comment  # noqa: PLC0415
+
+        body_path = findings_dir / "pr_comment_body.md"
+        body_path.write_text(report_md)
+        summary = asyncio.run(
+            post_mr_comment(
+                source_meta, pr_number, report_md, dry_run=_pr_comment_dry_run()
+            )
+        )
+        return {**summary, "body_written_to": str(body_path)}
     if pr_number > 0 and report_md and not is_github(provider):
         (findings_dir / "pr_comment_body.md").write_text(report_md)
         return {
@@ -1778,13 +1806,16 @@ def _run_pr_side_effect(project_dir, findings_dir, source_meta, report_md) -> di
 def _load_quality_gate_policy(spec_dir: Path):
     """Build the WS1 GatePolicy from the snapshotted ``.tfactory.yml``.
 
-    Reads the ``quality_gate`` block of ``context/tfactory_yml.json`` (written by
+    Reads the ``quality_gate`` block of ``context/quality_gate.json`` (written
+    by spec ingest, #1908), else of ``context/tfactory_yml.json`` (written by
     the snapshotter). Returns a default (disabled) policy when the file or block
     is absent or unreadable — the gate must never be the thing that breaks a run.
     """
     from agents.quality_gate import GatePolicy
 
-    cfg_path = spec_dir / "context" / "tfactory_yml.json"
+    cfg_path = spec_dir / "context" / "quality_gate.json"
+    if not cfg_path.exists():
+        cfg_path = spec_dir / "context" / "tfactory_yml.json"
     if not cfg_path.exists():
         return GatePolicy()
     try:
@@ -1795,15 +1826,46 @@ def _load_quality_gate_policy(spec_dir: Path):
     return GatePolicy.from_mapping(block)
 
 
+def _pr_status_target(
+    source_meta: dict[str, Any], tree_sha: str
+) -> tuple[str, str, str]:
+    """``(sha, repo_slug, "")``, or ``("", "", why)`` when no status may be posted."""
+    provider = source_meta.get("provider") or "github"
+    sha = source_meta.get("source_sha") or ""
+    # Only the checkout's origin: ``repo_slug`` and ``repo`` are only named.
+    repo_slug = source_identity.event_repo(source_meta) or ""
+    named = project_of(source_meta.get("repo_slug") or source_meta.get("repo"))
+    reason = ""
+    if not is_github(provider):
+        reason = f"provider {provider!r} is not GitHub"
+    elif not sha or not repo_slug:
+        reason = "no sha/repo in source.json"
+    elif named and named.casefold() != repo_slug.casefold():
+        reason = f"repo {named!r} is not the checked-out repository"
+    elif tree_sha != sha:
+        # A rerun after a write-back tests a later tree than ``source_sha``.
+        reason = "the checkout was not at source_sha"
+    return ("", "", reason) if reason else (sha, repo_slug, "")
+
+
 def _run_pr_status_side_effect(
-    project_dir, findings_dir, source_meta, spec_dir
+    project_dir,
+    source_meta,
+    spec_dir,
+    *,
+    tree_sha: str,
+    written_sha: str = "",
 ) -> dict:
     """Publish the WS1 quality-gate commit status (dry-run by default).
 
     No-op unless the ``.tfactory.yml`` ``quality_gate`` block is enabled. Reads
     ``findings/verdicts.json``, evaluates the gate, and posts a GitHub commit
-    status to the head SHA. Best-effort: any failure is captured into the
-    returned summary, never raised.
+    status to ``source_sha`` in the checked-out GitHub repository, and only when
+    ``tree_sha`` (the checkout's HEAD before the write-back) is that commit.
+    ``written_sha`` is
+    the commit the git write-back pushed, the new PR head: it was not verified,
+    so it gets ``pending`` or ``failure``, never ``success``. Best-effort: any
+    failure is captured into the returned summary, never raised.
     """
     from agents.quality_gate import evaluate_gate
 
@@ -1811,12 +1873,11 @@ def _run_pr_status_side_effect(
     if not policy.enabled:
         return {"skipped": True, "reason": "quality_gate not enabled"}
 
-    sha = source_meta.get("sha")
-    repo_slug = source_meta.get("repo_slug") or source_meta.get("repo")
-    if not sha or not repo_slug:
-        return {"skipped": True, "reason": "no sha/repo in source.json"}
+    sha, repo_slug, reason = _pr_status_target(source_meta, tree_sha)
+    if reason:
+        return {"skipped": True, "reason": reason}
 
-    verdicts_path = findings_dir / "verdicts.json"
+    verdicts_path = spec_dir / "findings" / "verdicts.json"
     try:
         gate = evaluate_gate(verdicts_path, policy)
     except ValueError as exc:
@@ -1839,6 +1900,29 @@ def _run_pr_status_side_effect(
         target_url=target_url,
     )
     result = post_pr_status(request, dry_run=_pr_status_dry_run())
+    written_head = None
+    if written_sha and written_sha != sha:
+        # The head may also hold commits pushed during the run: claim nothing on it.
+        note = "Not verified. " + (
+            f"Tests passed on {sha[:7]}"
+            if gate.passed
+            else f"On {sha[:7]}: {gate.summary}"
+        )
+        head = post_pr_status(
+            replace(
+                request,
+                sha=written_sha,
+                state="pending" if gate.passed else gate.state,
+                description=note,
+            ),
+            dry_run=_pr_status_dry_run(),
+        )
+        written_head = {
+            "sha": written_sha,
+            "ok": head.ok,
+            "argv": list(head.argv),
+            "error": head.error,
+        }
     return {
         "skipped": False,
         "passed": gate.passed,
@@ -1850,6 +1934,7 @@ def _run_pr_status_side_effect(
         "ok": result.ok,
         "argv": list(result.argv),
         "error": result.error,
+        **({"written_head": written_head} if written_head else {}),
     }
 
 
@@ -1951,7 +2036,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
     # git_writer commits the accepted tests back through ``project_dir``; if the
     # linked worktree's absolute gitdir pointer names another mount root, every
     # git command there fails (#868). Repair toward this process's view first.
-    from agents.utils import repair_linked_worktree  # noqa: PLC0415 - lazy by design
+    from agents.utils import repair_linked_worktree  # noqa: PLC0415
 
     repair_linked_worktree(project_dir)
     try:
@@ -2027,6 +2112,8 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # a "Committed (accept) | 5" table.
         findings_dir = spec_dir / "findings"
         source_meta = _load_source_meta(spec_dir)
+        # Read before the write-back moves it (#1908).
+        tree_sha = _git_head(project_dir)
         git_result_summary = _run_git_side_effect(
             project_dir, committed, flagged, source_meta
         )
@@ -2057,15 +2144,20 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
         # policy).
-        pr_comment_summary = _run_pr_side_effect(
-            project_dir, findings_dir, source_meta, report_md
+        # Off the loop: the GitLab post runs its own.
+        pr_comment_summary = await asyncio.to_thread(
+            _run_pr_side_effect, project_dir, findings_dir, source_meta, report_md
         )
         # WS1: publish the quality-gate commit status (no-op unless the
         # .tfactory.yml quality_gate block is enabled; dry-run unless
         # TFACTORY_PR_STATUS=1). Best-effort — never breaks the run.
         try:
             pr_status_summary = _run_pr_status_side_effect(
-                project_dir, findings_dir, source_meta, spec_dir
+                project_dir,
+                source_meta,
+                spec_dir,
+                tree_sha=tree_sha,
+                written_sha=git_result_summary.get("commit_sha") or "",
             )
         except Exception as exc:  # noqa: BLE001 — gate must never break triage
             _triage_log.warning("pr_status side-effect failed: %s", exc)
@@ -2095,12 +2187,15 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         accepted_count = len(committed) + source_passed
         committed_count = 0 if delivery_error else len(committed)
         flagged_count = len(flagged)
-        rejected_count = len(rejects) + source_failed
+        # A suite that never ran blocks the run but is not a rejected test.
+        rejected_count = len(rejects) + sum(
+            row["verdict"] == "reject" for row in source_suites
+        )
         # A verdict is terminal even if no test landed. The completion
         # envelope carries product and delivery failures.
         final_status = (
             "triaged"
-            if accepted_count + flagged_count + rejected_count > 0
+            if accepted_count + flagged_count + rejected_count > 0 or source_suites
             else "triaged_empty"
         )
         triager_warnings = _triaged_empty_warnings(
@@ -2167,8 +2262,8 @@ def _record_val3_side_effect(spec_dir: Path) -> None:
     breaks triage; default keeps VAL-3 honestly not_run. Verbatim move out of
     ``run_triager`` (#650)."""
     try:
-        from agents.disposable_target import record_val3  # noqa: PLC0415 - lazy
-        from agents.task_contract import read_tfactory_profile  # noqa: PLC0415 - lazy
+        from agents.disposable_target import record_val3  # noqa: PLC0415
+        from agents.task_contract import read_tfactory_profile  # noqa: PLC0415
 
         _prof = read_tfactory_profile(spec_dir)
         _src = _load_source_meta(spec_dir)
@@ -2191,7 +2286,7 @@ def _run_dependency_review_side_effect(spec_dir: Path, project_dir: Path) -> Non
     reads. A no-manifest-change task short-circuits after one git diff.
     Best-effort: the review must never break triage."""
     try:
-        from agents.dependency_review import (  # noqa: PLC0415 - lazy by design
+        from agents.dependency_review import (  # noqa: PLC0415
             run_dependency_review,
         )
 

@@ -138,6 +138,7 @@ def spec_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seal_identity) -> 
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     monkeypatch.setenv("TFACTORY_CI_NATIVE_TIMEOUT_S", "45")
     monkeypatch.setattr(lane, "_CI_RUNS", {})
+    monkeypatch.setattr(lane, "_JOBS_LANES", {}, raising=False)
     return tmp_path
 
 
@@ -805,6 +806,8 @@ async def test_record_write_failure_is_blocked(
     }
     assert gate_calls[-1] == (spec_dir, frozenset())
     assert lane.read_ci_run(spec_dir, memory_only=True) == doc["ci_run"]
+    withheld = f"- Jobs lane credentials: withheld ({doc['ci_run']['reason']})"
+    assert withheld in lane.report_section(spec_dir).splitlines()
 
 
 @pytest.mark.parametrize(
@@ -1003,3 +1006,49 @@ async def test_evaluator_client_gets_only_listed_credentials(
         # by name: CI runners export their own AGENT_* variables
         assert opts.env.keys() & {"AGENT_OK", "AGENT_NO"} == listed
         assert opts.env.get("AGENT_OK", "fake-allowed") == "fake-allowed"
+
+
+# --- the report says what the Jobs lane was granted --------------------------
+
+_GRANTED = "- Jobs lane credentials: limited to the policy's secret refs"
+
+
+_DENIED = "- Jobs lane credentials: withheld (jobs lane not allowed by policy)"
+
+
+@pytest.mark.parametrize(
+    ("policy", "line"),
+    [
+        (POLICY, _GRANTED),
+        (CI_ONLY, _DENIED),
+        (POLICY.replace("[env:A]", "[]"), _DENIED),
+    ],
+)
+async def test_report_says_what_the_jobs_lane_got(spec_dir, gate_calls, policy, line):
+    await _go(spec_dir, FakeGitHub(policy))
+    assert line in lane.report_section(spec_dir).splitlines()
+
+
+async def test_report_says_credentials_were_withheld_on_a_blocked_lane(
+    spec_dir, gate_calls, monkeypatch
+):
+    monkeypatch.delenv("GITHUB_TOKEN")
+    await _go(spec_dir, FakeGitHub())
+    section = lane.report_section(spec_dir)
+    assert "- Jobs lane credentials: withheld (no token)" in section.splitlines()
+
+
+async def test_report_takes_no_jobs_line_from_the_file(spec_dir, gate_calls):
+    await _go(spec_dir, FakeGitHub())
+    assert _GRANTED in lane.report_section(spec_dir).splitlines()
+    lane._CI_RUNS.clear()
+    lane._JOBS_LANES.clear()  # as in another process
+    section = lane.report_section(spec_dir)
+    assert "`passed`" in section and "Jobs lane" not in section
+
+
+async def test_report_drops_the_jobs_line_of_an_earlier_run(spec_dir, gate_calls):
+    await _go(spec_dir, FakeGitHub())
+    assert "Jobs lane" in lane.report_section(spec_dir)
+    assert await _go(spec_dir, FakeGitHub("other: 1\n")) is None
+    assert "Jobs lane" not in lane.report_section(spec_dir)

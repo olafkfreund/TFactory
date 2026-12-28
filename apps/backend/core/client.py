@@ -522,7 +522,9 @@ def load_claude_md(project_dir: Path) -> str | None:
     return None
 
 
-def _org_context_text(project_dir: Path) -> tuple[str | None, int] | None:
+def _org_context_text(
+    project_dir: Path, max_bytes: int | None = None
+) -> tuple[str | None, int] | None:
     """The repository's org context pack and its source count, or None when the
     builder cannot be imported.
 
@@ -534,7 +536,11 @@ def _org_context_text(project_dir: Path) -> tuple[str | None, int] | None:
         from factory_common.org_context import build_org_context  # noqa: PLC0415
     except ImportError:
         return None
-    pack = build_org_context(project_dir)
+    pack = (
+        build_org_context(project_dir)
+        if max_bytes is None
+        else build_org_context(project_dir, max_bytes=max_bytes)
+    )
     if pack is None:
         return None, 0
     text: str = pack.text

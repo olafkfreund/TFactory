@@ -31,16 +31,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agents.confidence import reason_lines
+
 from .request import blocker_category, round1_ledger
 
 __all__ = [
+    "NOT_RUN",
     "LoopDecision",
     "decide_loop",
     "failure_signature",
+    "has_verdicts",
+    "judged_this_run",
     "max_cycles",
     "read_loop_state",
     "read_round1_ledger",
     "record_cycle",
+    "unrun_failures",
 ]
 
 # Mirrors the Planner's replan cap. Override with TFACTORY_HANDBACK_MAX_CYCLES.
@@ -85,6 +91,54 @@ def failure_signature(verdicts: dict, ledger: dict[str, Any] | None = None) -> s
         and entry.get("verdict") in _FAILING_VERDICTS
         and (ledger is None or blocker_category(entry, ledger) is not None)
     }
+
+
+# Prefix of the measured reason on a test that could not run (#1929).
+NOT_RUN = "not run: "
+
+
+def unrun_failures(
+    verdicts: dict[str, Any], ledger: dict[str, Any], previous: set[str]
+) -> set[str]:
+    """test_ids that failed before and could not run this time.
+
+    A test failed before when its id is in ``previous``, or round 1 rejected its
+    id or file name: the re-run re-plans and may rename an unchanged test.
+    """
+    return {
+        str(entry.get("test_id"))
+        for entry in verdicts.get("verdicts", []) or []
+        if isinstance(entry, dict)
+        and any(
+            source == "system" and text.startswith(NOT_RUN)
+            for text, source in reason_lines(entry)
+        )
+        and (entry.get("test_id") in previous or blocker_category(entry, ledger) == "a")
+    }
+
+
+def has_verdicts(verdicts: Any) -> bool:
+    """True when ``verdicts.json`` was readable and judged at least one test."""
+    rows = verdicts.get("verdicts") if isinstance(verdicts, dict) else None
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and row.get("test_id") not in (None, "")
+        and row.get("verdict") in ("accept", "reject", "flag")
+        for row in rows
+    )
+
+
+def judged_this_run(status: dict[str, Any]) -> bool:
+    """True when the run got as far as the Triager, so the verdicts are its own.
+
+    An allow-list (#1866): any other status (``generated_empty``, ``stalled``,
+    ``*_failed``...) may sit on an earlier run's ``verdicts.json``.
+    """
+    return status.get("status") in (
+        "triaged",
+        "triaged_empty",
+        "triager_failed",
+    ) and status.get("phase") not in ("identity_mismatch", "triager_no_candidates")
 
 
 def decide_loop(

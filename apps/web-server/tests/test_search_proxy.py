@@ -55,20 +55,20 @@ def _run(resp, captured, *, q="checkout", limit=20, settings=None):
             search.httpx, "AsyncClient", lambda **_kw: _Client(resp, captured)
         ),
     ):
-        return asyncio.run(search.federated_search(q=q, limit=limit, _user=None))
+        return asyncio.run(search.federated_search(q=q, limit=limit))
 
 
 def test_blank_query_short_circuits_without_calling_cockpit():
     captured: dict = {}
     with patch.object(search, "get_settings", return_value=_settings()):
-        out = asyncio.run(search.federated_search(q="   ", limit=20, _user=None))
+        out = asyncio.run(search.federated_search(q="   ", limit=20))
     assert out == {"query": "   ", "count": 0, "results": []}
     assert captured == {}  # httpx never touched
 
 
 def test_unconfigured_base_returns_empty():
     with patch.object(search, "get_settings", return_value=_settings(url="")):
-        out = asyncio.run(search.federated_search(q="x", limit=20, _user=None))
+        out = asyncio.run(search.federated_search(q="x", limit=20))
     assert out == {"query": "x", "count": 0, "results": []}
 
 
@@ -101,7 +101,7 @@ def test_needs_you_proxies_and_forwards_read_key():
             search.httpx, "AsyncClient", lambda **_kw: _Client(resp, captured)
         ),
     ):
-        out = asyncio.run(search.needs_you_count(_user=None))
+        out = asyncio.run(search.needs_you_count())
     assert out == {"count": 3}
     assert captured["url"] == "http://cockpit:3111/api/needs-you/count"
     assert captured["headers"]["Authorization"] == "Bearer cfr_test"
@@ -109,7 +109,7 @@ def test_needs_you_proxies_and_forwards_read_key():
 
 def test_needs_you_unconfigured_returns_zero():
     with patch.object(search, "get_settings", return_value=_settings(url="")):
-        out = asyncio.run(search.needs_you_count(_user=None))
+        out = asyncio.run(search.needs_you_count())
     assert out == {"count": 0}
 
 
@@ -122,5 +122,5 @@ def test_needs_you_cockpit_error_degrades_to_zero():
             search.httpx, "AsyncClient", lambda **_kw: _Client(resp, captured)
         ),
     ):
-        out = asyncio.run(search.needs_you_count(_user=None))
+        out = asyncio.run(search.needs_you_count())
     assert out == {"count": 0}

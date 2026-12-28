@@ -61,7 +61,7 @@ nav_order: 5
 - Given a fixed `aifactory_spec.md` + `diff.patch` fixture, planner emits `test_plan.json` with at least one `functional` subtask referencing the diffed function.
 - LLM is mocked at this layer; the test fixes the model's return and asserts the parser builds the right model.
 - On replan request (rejection input present), planner emits a *different* subtask for the same target (no duplicate).
-- 2 replans then `status: stuck` for that subtask.
+- The rejected subtask is `failed` and only its replacement is generated; replanning stops at 12 rejections per task.
 
 ### Gen-Functional agent — pre-flight static check
 

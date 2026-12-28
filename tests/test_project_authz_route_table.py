@@ -39,6 +39,7 @@ def _has_guard(route: APIRoute | APIWebSocketRoute) -> bool:
     roots = {
         project_authz.require_project_role,
         project_authz.creator_org,
+        project_authz.require_admin_principal,
         project_authz.require_task_access,
         task_access.TaskSocketAccess,
         task_access.AllTaskSocketAccess,

@@ -131,7 +131,10 @@ def _instantiate(module_path: str, class_name: str, **kwargs: Any) -> BaseLLMPro
         ) from exc
 
     provider_cls = getattr(module, class_name)
-    return provider_cls(**kwargs)
+    provider = provider_cls(**kwargs)
+    # #1893: the checkout the org context pack is read from.
+    provider._org_context_dir = kwargs.get("working_dir")
+    return provider
 
 
 # ---------------------------------------------------------------------------

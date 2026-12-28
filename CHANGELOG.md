@@ -1,5 +1,190 @@
 # Changelog
 
+## 0.15.0 - 2026-12-28
+
+### Security
+
+- Portal file writes and deletes are refused inside `.git` and on a gitfile, also through a symbolic link. Git reads in the file, project, changelog and context routes run without repository hooks or fsmonitor.
+- `detect-repo` and `branches` outside every registered project need an administrator, a git credential is used only by its own organization, and only an administrator takes the default organization slug.
+- A link in a cloned repository is checked out as a text file (`core.symlinks=false`), so it
+  cannot lead out of the clone or into `.git`. Projects that rely on links are affected.
+- An `acw_` key counts as administrator only when its owner is one and it has the new scope `admin`,
+  which only an administrator may give a new key. `api:full` is not enough. **Existing keys lose the
+  administrator routes; make new ones.**
+- A link that leads out of a project folder, clone or task workspace is not opened by a portal
+  request, so it cannot hand out server secrets. Triager merge skips absolute and `..` test paths.
+- Host account status (`cli-accounts` detect and status, `settings/auth-status`,
+  `settings/claude-credentials-exist`, `github/token`) needs an administrator. Others no longer see
+  how the host is signed in to an Insights provider.
+- An `acw_` key without the `admin` scope cannot change organizations, members or API keys, erase an
+  account or read the audit log. A key is refused outside its own organization, also for stored
+  credentials. **Automations that did this need a new key.**
+- Nothing is removed, renamed, linked, truncated or created through a link that leads out of a
+  project. A refused file answers `403`.
+- A
+  non-administrator no longer reads undeclared settings keys; an administrator gets secret-named
+  ones masked.
+- Only an administrator (or the shared token while `APP_LEGACY_SHARED_TOKEN_FULL_ACCESS` is on) may
+  read stored deployment secrets, change settings or credentials, run installs, logins, updates and
+  jobs on the host, have the host ask a model server at an address the settings do not hold, read
+  server logs, search across projects, or register an account. The same now holds for opening a terminal and for registering or repointing a
+  project at a local path (REST and MCP). The same holds for driving a terminal or a live agent
+  console, using the host's GitHub account, and touching host folders outside a project. Other signed-in users get `403`. `GET /api/settings` leaves stored secrets out
+  for them, `GET /api/settings/token` returns the token masked, and erasing another user needs an
+  administrator. See "Portal administrators" in `guides/security-hardening.md`.
+- Four narrow cases of that check: an IPv6 origin keeps its brackets, so a port cannot read as part of the address; an origin with a transport other than `http`, `https`, `ssh`, `git`, `git+ssh`, `ssh+git` or `file` (lower case), a network URL with no host, or one with a `name::address` remote helper, is refused, as is an scp form with a bracketed host that is not an IPv6 address (use `ssh://host:port/path`); a branch name holding a Kubernetes variable reference reaches the verify Job unchanged; and the merge route reports an identity mismatch (409) before any verdict error. A task whose recorded origin is an IPv6 address is not pushed to until ingested again; one with a refused form needs its clone URL changed first. (#1839)
+
+### Added
+
+- The `## CI-native lane` section of the triage report says whether the Jobs lane credentials are limited to the policy's secret refs or withheld, and why (Part of #1649)
+- `GET /api/tfactory/tasks` rows carry `repo`, the same value as the task's
+  completion event: the GitHub `owner/name` of the origin TFactory recorded from
+  the checkout. It is `null` in every other case (no origin, local path, other
+  host). The event no longer repeats the `repo` the ingest caller named, and a
+  `git_url` that was never cloned is no longer recorded as the origin (#1828).
+
+### Fixed
+
+- A pytest lane run that was killed (pod eviction, restart, out of memory) left its `_nixrun-*` copy of the project on the workspaces volume for good. The web server now removes copies older than 48 hours at start and once a day, and a lane run removes those beside its checkout. Root-owned files that versions before #1391 may have left stay; the log warns and they need a one-off manual delete (#1947).
+
+- A task with "Delegate coding to the project's autonomous agent" ticked no longer starts a local
+  run when it cannot be delegated (no linked issue, or a provider without a coding agent): Start
+  says why and starts nothing, and the page shows it (#1981). The task wizard cannot link an
+  issue, so a ticked task made there is refused. A ticked task that needs a review is handed over
+  by Start once its plan is approved. Two tasks on one issue can no longer both be handed over.
+  The server now follows a task that Start handed over, and the task API keeps the choice.
+- A task handed to Copilot or GitLab Duo is now followed by the server itself, also with no page
+  open and with Auto-Fix off (#1979). Every 5 minutes
+  (`APP_DELEGATION_FOLLOW_INTERVAL_MINUTES`, `0` turns it off) the agent's pull request is noticed,
+  open, merged or closed without merging, and a hand-over with none after 24 hours is marked
+  declined. Nothing is started. After the upgrade, old hand-overs with no pull request are marked
+  declined on the first check. A Copilot pull request is now also recognised with the `gh`
+  provider, and `#12` no longer matches `#123`.
+- Start on a task that Copilot or GitLab Duo already has no longer begins a local run that fails and marks the task as failed: it is refused with a reason. When it cannot be told whether the hand-over went through, it counts as handed over, so nothing is paid for twice; check the issue, then use Recover on the task. A second click during a hand-over is refused. A failed or declined hand-over can be started again, and a delegated task no longer shows as completed after planning. (#1973)
+- A server restart during evaluation or triage no longer leaves the task stuck. The task is
+  marked as failed, says that the restart interrupted it, and can be run again. Runs in
+  Kubernetes Jobs are not affected, and nothing is run again by itself (#1972).
+- A test run whose pod never started (it could not be scheduled, or its image
+  could not be pulled) is now reported as "could not run", with the pod's state
+  as the reason. Before, a regression run recorded it as a failed test (#1974).
+- With `TFACTORY_TRIAGER_PR_COMMENT` on, verifying the same GitHub pull request again now updates
+  the earlier comment instead of adding another one. Only a comment written by the same GitHub
+  account is changed; if that cannot be told, a new one is added. Comments posted before this
+  change stay as they are (#1975).
+- When Copilot or GitLab Duo refuses an assignment, the task no longer shows as delegated with
+  nobody working on it. The task and the Auto-Fix queue say why, and Start works again without
+  posting the plan comment a second time (#1966).
+- A `gh` call that may write (a comment, a new issue, a merge) is no longer repeated after a
+  time-out; it may have reached GitHub the first time (Factory#4072).
+- Two quick clicks on Start no longer start two planners (#1958). The task is
+  claimed before the start waits for anything, so a second start of a task that
+  is starting or queued is refused and nothing is recorded as failed:
+  `POST /api/tasks/{id}/start` and an Auto-Fix start answer 409. A running
+  task is refused the same way, except that `/start` on a manually
+  approved plan still stops the run and starts again. A cancelled start gives
+  its place back.
+- Auto-Fix refuses a start it cannot carry out, and starts one run per issue
+  (#1960). Without delegation nothing is written and the start answers why (409).
+  A second start of a running or delegated issue is refused. A failed start,
+  also one that could not import the issue, is reported to the button. A retried
+  spec that does not say takes `delegateByDefault`, so it can assign Copilot.
+- A GitLab project's triage report is now posted on its merge request, and a later run updates the same note. It uses the GitHub switch, `TFACTORY_TRIAGER_PR_COMMENT`, with `GITLAB_TOKEN` (scope `api`) and `GITLAB_INSTANCE_URL`. With the switch already on and these set, posting to GitLab starts on upgrade, and the verify Job of a GitLab task receives both (with a provider Secret, key `gitlab-token`). Under the chart's default NetworkPolicy an instance on a private address or a port other than 443 needs a `networkPolicy.egress.extraRules` entry (in kubejob mode also `networkPolicy.jobPods.extraEgressRules`). (#1953)
+- A run that had ended could keep its place under `TFACTORY_MAX_CONCURRENT_VERIFIES` for good: after a planner-only run, a Stop, or a wait for plan review, new tasks queued and never started (#1956). The place is now freed when the run's process ends. A released row reads `stuck`. A run that dispatched a Kubernetes Job is left to the verify reaper, and a row held before this change that already names a Job keeps its place. After startup, places still held by runs of the previous server are freed too, as soon as no other replica is alive (never with two or more replicas), unless `APP_INLINE_ORPHAN_RECONCILE_ENABLED=0`. A start that had to wait for a free place crashed; it now waits.
+- The server now checks the Auto-Fix switch (#1955). A `check-new` call for a
+  project with Auto-Fix New off lists and starts no issue, also from a page that
+  was opened before it was switched off, and a poll that is running stops before
+  its next start (`waiting` counts the issues left). A `check-new` call still
+  advances delegated tasks; a page loaded with Auto-Fix off does not poll, as
+  before, so their status does not move until Auto-Fix is on again or
+  `check-new` is called. A script that calls `check-new` on a project that never
+  had Auto-Fix switched on now starts nothing; the one-issue start still works.
+- A `gh` call that runs out of time now ends in time, also when something it started
+  still holds its output (Factory#4068).
+- A new commit of a task that was already handed over is now tested. `POST /api/specs/ingest` answered `409` for every known task id. When the earlier run has ended and the body names another `source_sha`, the run is replaced and its verdicts and reports stay readable as the previous run. The same commit still answers `409 spec already exists`. A new one that cannot be taken (the run has not ended, it may still be working, or the branch checkout does not contain it) answers `409` with a text that says it was not tested, and the earlier run is left as it was. A stopped attempt that is replaced keeps its previous verdicts the same way. The attached pull request number is kept. (#1952)
+- Auto-Fix no longer starts a run for every new issue at once (#1948). One poll of
+  a project starts at most 3, oldest first; the rest wait for a later poll and the
+  log and the `check-new` answer (`waiting`) say how many. Change the limit with
+  `APP_AUTO_FIX_MAX_STARTS_PER_ROUND` (0 starts none). Overlapping polls of one
+  project no longer start an issue twice, and the page no longer sends a second
+  start for each issue the server had just started, which with delegation planned
+  the issue twice. Waiting issues start only on a later poll while Auto-Fix New is
+  on: every 5 minutes or on Refresh with the project's GitHub Issues page open,
+  or on a direct `check-new` call. A poll lists only the newest 100 open
+  issues, so an older waiting issue can drop out and then never starts on its own;
+  start it with its button. An issue that fails to import is retried first and
+  keeps a slot, so if nothing new starts, check the server log. A poll also skips
+  issues already made into a task or imported by hand. Reload open portal tabs
+  after upgrading: an old tab still sends the second start.
+- A spec that was handed over can be deleted from its page in the portal (#1942). Deleting is refused (409, with the reason) while the spec runs, is queued or waits for its verify Job or that Job's result, when its `status.json` cannot be read and when its folder is, or is under, a link. A spec resting between stages (`pending`, `planned`, `evaluated` and the like, or a review that died) can be deleted once its `status.json` is older than the stall deadline (15 minutes by default). The same rule now applies to `DELETE /api/tasks/{task_id}`, which used to delete a running spec.
+- Hand-back claim files (`.handback-claims/` in the data folder) are removed once they are a week old, while Job verify is on (#1942). They used to stay for good.
+- GitLab lists apply the label and branch filter on the server and read every page up to the limit, so labelled issues behind the first page are found. Azure DevOps work items count as closed in every process, custom states included (the hub's fix, Factory#4062).
+- Two writers of one file no longer share a temporary file, so one can no longer move the other's half-written data into place: regression runs and quarantine, flaky history, coverage trend, tests catalog, docs registry and red-proof verdicts. A failed write now leaves no temporary file (#1928).
+- Delegation to a coding agent stops when the planner fails, times out or returns an empty plan: no plan comment is posted and no agent is assigned. The task shows why. Retry with Start (wizard tasks) or the issue's Auto-Fix button, whose queue item is marked `failed` with the reason. A plan written in the planner's worktree is now copied back before the comment is built. A planner that cannot be started counts as failed, and a retry started by rate-limit failover is waited for. A delegation run no longer starts Gen-Functional or a build run after the plan. (#1951)
+- A replan counts a rejection once. The model and the code both raised `replan_count`, so a subtask was stuck after one rejection and the replan budget of 12 ran out after 6. On a full 30-subtask plan the replacement subtask is now kept: the cap grows by one per counted rejection, to 41 at most. The rejection that spends the budget starts no Planner session. The rejected subtask is marked `failed` and only its replacement is generated; a replan that adds no replacement leaves it pending. Counts already stored in a plan are not changed. (#1910)
+- Helm chart: the regression CronJob pod could start on a node that cannot attach a ReadWriteOnce workspaces volume, so the nightly run did nothing. It now runs on the portal pod's node unless `workspaces.accessMode` is `ReadWriteMany`, gets the chart's `tolerations`, and `ReadWriteOncePod` is refused at render time. The default render is unchanged. After upgrading, delete any unfinished `<fullname>-regression-*` Job: one stuck attaching the volume blocks every later run. (#1932)
+- A JUnit suite of a Java api-lane subtask now runs with `mvn test` (or `gradle test`); before, the evaluator handed the `.java` or `.feature` file to pytest and graded the failure. A Karate suite, or a JUnit suite with no test file, no Java sandbox or a run without test results (compile, sandbox or Job failure), is flagged `not run:` with the reason; a hand-back whose failing test then did not run is refused (409 `no_verdict`) instead of answering `passed`; and a JUnit class whose test cases were all skipped is no longer a pass (also in the Java and Kotlin unit lanes). A Maven/Gradle module with api suites gets 3 more Nix Jobs (up to 900 s each) inside the verify Job's 3600 s deadline. Not yet proven on a cluster. (#1929)
+- A Vitest suite could be run with `npx jest` and reported as failed. The subtask's framework now picks the runner (`package.json` only when it names none, or when a Jest-labelled file is Vitest code). A Jest-labelled suite that uses Vitest globals without `vi` or a `vitest` import now runs with Jest, also where only Vitest is declared. A Vitest run that fails without running a test is flagged `not run:` with the reason. A host without the Nix runner needs the `tfactory-runner-vitest` image. The planner prompt no longer offers TypeScript on the api lane (#1943).
+- `docker compose up` now passes `.env` to the app, and a data folder that uid 65532
+  cannot write (the first start on Linux) now stops the app with the one `chown`
+  command to run, instead of a traceback (#1925). No file is re-owned for you. Values in
+  `.env` that were ignored before now apply, except `HOME`, `APP_HOST`, `APP_PORT`,
+  `APP_DEBUG`, `APP_PROJECTS_DATA_DIR`, `APP_BACKEND_PATH`, `TFACTORY_WORKSPACE_ROOT`
+  and `PROJECT_WORKSPACE_ROOT`. Check `.env` before
+  upgrading: `APP_API_TOKEN` replaces the generated token, `APP_DISABLE_AUTH=true`
+  makes the server refuse to start unless `APP_ALLOW_INSECURE_AUTH=true` is set, an
+  incomplete KMS setting also stops it, and `DATABASE_URL` switches the database.
+  Under Docker Compose a line like `KEY=   # text`, as older `.env.example` files had,
+  now sets `KEY` to `# text`: remove such comments.
+  `./data` is no longer part of the
+  image build context. Needs Docker Compose 2.24.0 or newer, or podman-compose 1.2.0 or newer.
+  Provider API keys and base URLs in `.env` apply too, so agents may use and bill
+  them. A comma-separated or empty `APP_CORS_ORIGINS` no longer crashes the server
+  at start (an empty value allows no origin). `pydantic-settings` 2.7.0 or newer
+  is now required.
+- Helm chart: a stuck regression run is now ended after
+  `regressionSchedule.activeDeadlineSeconds` (default 82800, 23 hours; `null`
+  for no limit) instead of blocking every later run, and the CronJob no longer
+  sets `TFACTORY_WORKSPACES_PVC`, which nothing in it read. A Job created before
+  the upgrade gets no limit, so delete any unfinished
+  `<fullname>-regression-*` Job once. `helm upgrade --reuse-values` does not
+  take the new default: set the value there. (#1940)
+- `GET /api/tfactory/tasks` and `GET /api/tfactory/tasks/{spec_id}` carry `halt_reason` beside `outcome` when there is one, for tasks that are `triaged`, `triaged_empty` or `triager_failed` and have a verdict count, so a rejected run can be told from one that stopped for another reason. Such a run that stopped at its token ceiling now reads `outcome: failure` there, as in its completion event. A run that ended `evaluator_failed` or `stuck` still shows neither field. A run restored and announced from a verify Job before this release is not backfilled. (#1927)
+- The portal's merge of accepted tests works for ingested tasks. It reads the branch spec ingest records, takes the folder from the task's project (a `repo_dir` sent by a client is refused), and pushes to the recorded origin and branch. Only files in the task's `tests/` folder are committed, and symlinked and `.git` paths are refused. The recorded branch is pushed even when it is the default branch. Without an origin, the branch must not be checked out anywhere. `merge_method` `squash` or `rebase` on a task worktree is refused instead of doing a plain merge, and GitLab merge requests refuse `rebase`. On GitLab, a plain `merge` still follows the merge request's own squash setting. A repeated merge says the tests are already on the branch, and the answer says when a commit stayed local. The push needs `GH_TOKEN`/`GITHUB_TOKEN` in the web pod (chart: `mcpCredentials.providers.github`) or an SSH origin; other HTTPS hosts, GitLab included, cannot be pushed to from here (#1913).
+- The portal's task page follows the run. The Evidence tab loads per-test evidence without opening Verdicts first. Verdicts and merge count are fetched again when the run's status or status time changes; the report and acceptance ledger too, when their tab is open. A failed fetch keeps what was shown and is retried on the next tab click. The Logs tab takes a new snapshot with each detail poll and says Live only when a recent one brought new lines. A dropped log stream is not reconnected while the page is hidden or after the run ended. A task that fails to load is not polled and shows a Retry button. A finished run is no longer polled: a tab click, or coming back to the hidden page, looks again, so a hand-back or rerun does not show on an untouched page until then. (#1914)
+- The regression baseline was always the first run, so a test added later never counted as a regression. It now moves to each full run that makes nothing worse, and passes from stored runs count: any run for a test the baseline lacks, a later run for a test it records as failing. After upgrading, a test that passed once and fails now is reported as a regression. (#1912)
+- A test subtask lost to a session error stays visible: `gen_functional_warnings` in `status.json` names it with the reason, and the acceptance-criteria report lists it and no longer counts its criterion as verified (the traceability row reads `not_run` unless every test that ran was rejected). A rerun clears the previous run's warnings. A later generation pass counts and verifies the tests of earlier passes; before, a later pass that lost all its subtasks failed the run with `no tests generated`, even with tests from earlier passes on disk. (#1911)
+- The Helm chart can keep the app data directory on a volume: `persistence.data.enabled=true` (off by default, so an upgrade changes nothing). Without it the project registry, verification run data, saved profiles, `.jwt_secret` and `.token` are lost whenever the pod is replaced. Copy the folder out before turning it on: see the chart README (#1915).
+- MCP creation tools: a `repo` that is not a GitHub `owner/name` or https URL, nor `gitlab:`/`azure_devops:` qualified, is refused (the registered project's clone was verified instead), and so is `pr_number` without `branch`/`ref` (the default branch was verified and the verdict posted on the pull request). A timed-out call reports the real wait, not 30s, and says to check `task_status` before repeating it, also on a proxy's 504/524 (#1574).
+- With `TFACTORY_VERIFY_EXEC=kubejob`, documented evaluator and triager settings now reach the verify Job (#1909): judge votes, dependency-age check, equivalence lane, red proof, egress, runner and verify backend, harvest, Backstage fact, stage events, completion sentinel and a few run knobs. **A value already set on the deployment starts to act.** More than 3 `TFACTORY_VERDICT_VOTES` costs more model calls. A verify Job has no container engine: leave `TFACTORY_VERIFY_BACKEND` unset or set `nixjob`, do not set `TFACTORY_RUNNER_MODE=docker`, and give the equivalence lane `TFACTORY_EQUIVALENCE_BACKEND=kube` (its default `docker` cannot run there; `kube` is not tried in a Job). `TFACTORY_BACKSTAGE_TOKEN` and `TFACTORY_STAGE_EVENT_WEBHOOK` reach the Job only from a provider Secret (keys `tfactory-backstage-token`, `tfactory-stage-event-webhook`); without a provider Secret, or without the token's key in it, a set `TFACTORY_BACKSTAGE_TECHINSIGHTS_URL` posts with no token. `TFACTORY_DEPLOY_DRYRUN_SA`, `TFACTORY_VAL3_*`, `TFACTORY_TRIAGER_GIT_SIGN`, `TFACTORY_TRIAGER_HARVEST_GLOBAL` and docs emission (`TFACTORY_DOCS_*`) still do not apply in Jobs.
+- A pytest api-lane test that passes its first stability run and keeps failing afterwards now says so in its verdict reasons, naming shared state as one possible cause. The verdict itself is unchanged. The karate and junit generator prompts now carry the shared-state guidance pytest already had. (#1632)
+- The quality-gate commit status is now published: it reads the commit ingest recorded (`source_sha`), and `/api/specs/ingest` keeps the `quality_gate` policy from origin's default branch. A commit that TFactory's test write-back pushes gets `pending` or `failure`, never `success`, and nothing is posted to GitHub for a GitLab project. The status goes only to the checked-out GitHub repository, and only when the checkout was at `source_sha`. After the upgrade, handover tasks with the gate and `TFACTORY_PR_STATUS=1` on start posting, and each git spec ingest fetches the default branch once more (a failure is an ingest warning) (#1908)
+- With verify Jobs, `TFACTORY_HANDBACK_SEND=1` now sends the hand-back: the control plane sends it after it restores the Job's packed result. `TFACTORY_HANDBACK_PREPARE` reaches the Job. A restore no longer takes the correction cycle count from the Job (#1906).
+- A hand-back that AIFactory cannot take yet (409 while the task waits in its build queue, or 503) is sent again, unchanged, with the completion outbox's backoff and attempt bound and for at most 24 hours; a newer run or verdict stops it. The task's detail view says when a correction is waiting or was not delivered (`handback_delivery` in `status.json`). The web server's outbox relay now always runs for this; `APP_COMPLETION_RELAY_ENABLED` still decides only the completion events. (#1903)
+- A GitLab project can attach its merge request (`repo_slug: gitlab:group/project`) instead of getting `404 Project not found`. The path must be the one the project was cloned from and the one, with its host, recorded at ingest. A github.com clone under any spelling is never taken as GitLab. Any other prefix, such as `bitbucket:`, `gitea:` or `azure_devops:`, is answered with 422 (#1901).
+- With the completion relay off (the default) and a webhook set, the result of a packed verify Job that ends normally is now sent. Before, it was restored and nobody was told. A send that fails is retried by the verify reconcile loop. A result of `evaluator_failed` that the Job ended with was refused or left unsent with the relay on or off; it is now sent too. Results restored before this release are not sent by it (#1897).
+- With `TFACTORY_ORG_CONTEXT` on, every provider gets the org context pack, not only Claude (#1893).
+- A verdict's stability, mutation, CI-parity, coverage and lint values come from the recorded runs, so the confidence score does too. From the judge model only its own decision is read (test id and file, verdict, semantic relevance and notes, reasons, the quoted contradiction, and the criterion a replacement names on accept); every other field is dropped. An accept with no recorded stable run becomes a flag, a pass with no recorded run grades no verification level, a lane with no recorded run is not shown as executed, a verdict that names no generated test is removed, and a failure while adding the recorded values fails the run. (Factory#3985)
+- `TFACTORY_ORG_CONTEXT` reaches the verify Jobs. Before, only sessions in the web pod got the org context pack (#1896).
+- A verify Job that pushed back its result and was then reaped sends that result only, with its own outcome. Before, a `failed` event went out beside it, and the result itself was reported as a failure. A reaped Job with no pushed result is still reported as failed, one reconcile tick later. A restore builds the event before it copies and copies `status.json` last, so a restore that fails part-way cannot leave a final status that nobody announces. With the completion relay off, such a result is queued in the completion outbox and sent once. (#1718)
+- A completion sent again from another process, for example after a web-server restart, still names a token-ceiling stop instead of reporting `success` (#1889)
+- GitLab: a person's access is read from the exact user name and that user's own membership. Before, it came from the first hit of a search, which could be somebody else. Inactive, expired and unclear memberships count as no access (#1890).
+- A verify Job stopped by the token ceiling says so: its completion event carries `halt_reason: token_ceiling: ...`. Before, the event sent after the restore said `verify_job_failed: Job ended without a valid verdict` (#1718).
+- The image build stops when the rmux download, its checksum or its unpacking fails, and it tries the download again after a temporary refusal. Before, a wrong checksum printed an error and the archive was installed anyway (#1885).
+- The stdio MCP proxy (`/api/mcp-stdio/*`) can read a task's logs and diff, approve a plan, create a pull request and merge again: all five answered 500 because they imported functions that had moved. The portal's own task log view failed for the same reason and works again. The audit row for create-pr and merge now records `success`, and the logs route no longer declares a `tail` parameter, which the log reader does not take. approve-plan, create-pr and merge answer 422 to a body that is not a valid JSON object, instead of running with default options. (#1879)
+- The stdio MCP proxy calls that add a project, create and run a task, start a task and recover a task answer 422 to a body that is not a valid JSON object with valid fields, and nothing runs; before, broken JSON ran them with default options. Adding a project without a `path` or `gitUrl` answers 422 instead of 500. Recover through the proxy now resolves a bare id of an ingested task, as the direct route does. (#1880)
+- The handover skills now say the project id must be a UUID, and the KMS tests no longer leave reloaded modules behind that failed a later terminal test (#1835)
+- An unreadable project registry, or a project it does not list, no longer makes the AIFactory handback webhook answer 500 or 404 for an existing task: it is refused with 409 and the reason, and nothing is written. The MCP tools `task_rerun`, `task_status` and `report_get` answer an unreadable registry with an error result instead of raising. (#1837)
+- Actions on an ingested test task now get an answer (#1870). Recover re-runs it, under the same conditions as a rerun. Stop answers 409 while its verify Job has not ended, because it cannot end the Job. A reject (`POST /api/tasks/{task_id}/apply-correction`) is refused with 409 and a reason. Approve (create-pr, merge) is refused: no ingested task is pushed or merged by these routes; use `POST /api/tfactory/tasks/{spec_id}/merge`. A bare id works when one visible project holds it.
+- A handback for a run that left no verdict (`verdicts.json` missing, unreadable or empty) is refused (409 `no_verdict`) instead of being answered `passed`, and only a run that reached the Triager can be answered `passed`. The Evaluator now removes an earlier run's `verdicts.json` when it starts. (#1866)
+- Deleting `project:spec` after an ingest was killed now ends that task and frees the id for bare calls; it was answered 404 until the task was ingested again. A bare id never does this, and a running ingest is refused (409) (#1861).
+- A server that dies while starting a verify no longer leaves the task at `generated`: after the
+  restart the task is failed with `control_plane_restart`, and a rerun starts it again. Tasks already
+  stuck before this release are not changed (#1857)
+- Helm chart: `extraEnv` was documented but no template read it, so a chart-only install could not set the object store (`S3_ENDPOINT` and the other `S3_*` variables) and no packed test lane ran. It now reaches the portal pod and the regression CronJob; the chart README lists the variables. Before upgrading, check any `extraEnv` you already set: it is now applied, must be a list of named entries, and changing it restarts the portal. A lane that cannot be packed is now `not_run` in the deploy lane, and stops a regression run, instead of counting as failed. A lane that ran but whose results could not be brought back is `not_run` in the deploy lane and still counted as failed in a regression run. So is a lane whose pod never started (unschedulable, image pull error), as before (#1936). Test output that only prints the lane marker is no longer read as an environment problem.
+
+- A rerun is now refused (409) while the verify Job of the earlier run has not ended, or its state cannot be read. An earlier run's late result no longer replaces a rerun. (#1853)
+- A rerun no longer loses the earlier verdict: it is kept as the previous run (`previous-run/verdicts.json` and `previous-run/triage-report.md`), and the earlier run's reports are no longer shown as the new run's (#1852).
+
 ## 0.14.17 - 2026-12-23
 
 Merged to `dev` since 0.14.16.

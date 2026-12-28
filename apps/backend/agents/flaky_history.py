@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from core.file_utils import atomic_write
+
 # Keep the most-recent N outcomes per test. 30 is enough to surface a
 # trend without letting ancient history dominate a test that has since
 # stabilised (or rotted).
@@ -109,10 +111,8 @@ def _read_store(store_path: Path) -> dict[str, dict]:
 
 def _write_store(store_path: Path, data: dict[str, dict]) -> None:
     """Persist the store atomically (write-temp-then-rename)."""
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = store_path.with_suffix(store_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
-    tmp.replace(store_path)
+    with atomic_write(store_path, perms=0o666) as f:
+        f.write(json.dumps(data, indent=2, sort_keys=True))
 
 
 def load_history(store_path: Path, test_id: str) -> FlakyHistory:

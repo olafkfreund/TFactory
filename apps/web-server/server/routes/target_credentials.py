@@ -26,10 +26,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import OrgMember, TestTargetCredential, User
 from ..database.engine import get_db
 from .auth_routes import get_current_user
+from .key_guard import KEY_GUARD
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/test-credentials", tags=["Test Credentials"])
+router = APIRouter(
+    prefix="/api/test-credentials", tags=["Test Credentials"], dependencies=KEY_GUARD
+)
 
 # Enum-by-convention; validated here, not in the DB, for forward-compat.
 _VALID_KINDS = {"form", "api_token", "basic_auth", "totp"}

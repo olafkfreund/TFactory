@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from server.routes.project_authz import ProjectAccessChecker
+from server.services.agent_service import TaskBusyError
 
 from ..services import auto_fix_service
 
@@ -99,7 +100,9 @@ async def get_auto_fix_queue(projectId: str) -> list[dict[str, Any]]:
     dependencies=[Depends(ProjectAccessChecker("member"))],
 )
 async def check_new_issues(projectId: str) -> dict[str, Any]:
-    """Manually trigger a poll: find new issues + start each one.
+    """Manually trigger a poll: find new issues + start the oldest few.
+
+    With Auto-Fix switched off nothing is listed or started (#1955).
 
     This is what the frontend's "Poll now" / refresh button calls,
     and also what the 5-min auto-poll loop in ``useAutoFix.ts`` calls
@@ -131,9 +134,17 @@ async def check_new_issues(projectId: str) -> dict[str, Any]:
     dependencies=[Depends(ProjectAccessChecker("member"))],
 )
 async def start_auto_fix_one(projectId: str, issueNumber: int) -> dict[str, Any]:
-    """Import + start the agent on a single issue."""
+    """Import a single issue and delegate it; 409 if delegation is off or it has started."""
     try:
         return await auto_fix_service.start_auto_fix(projectId, issueNumber)
+    except TaskBusyError as e:
+        raise HTTPException(status_code=409, detail="Task is already starting") from e
+    except auto_fix_service.NoDelegationError as e:
+        raise HTTPException(
+            status_code=409, detail=auto_fix_service.NO_DELEGATION
+        ) from e
+    except auto_fix_service.AlreadyStartedError as e:
+        raise HTTPException(status_code=409, detail=e.reason) from e
     except ValueError:
         logger.exception(
             "[auto_fix] start_auto_fix failed project=%s", sanitize_log(projectId)

@@ -17,6 +17,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+# Org context file bytes (about 4k tokens) for providers that may run a model
+# with a small context (#1893). Set on their shared HTTP mixins.
+SMALL_CONTEXT_PACK_BYTES = 16_000
+
 # ---------------------------------------------------------------------------
 # Content blocks (items inside top-level messages)
 # ---------------------------------------------------------------------------
@@ -102,6 +106,7 @@ class UserMessage:
 # ---------------------------------------------------------------------------
 
 __all__ = [
+    "SMALL_CONTEXT_PACK_BYTES",
     "AssistantMessage",
     "TextBlock",
     "ToolResultBlock",

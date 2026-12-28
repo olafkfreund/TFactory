@@ -40,6 +40,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -49,6 +50,7 @@ from typing import Any
 
 from agents import source_identity, task_lock
 from agents.workspace_status import (
+    FINAL_STATUSES,
     TERMINAL_STATUSES,
     owe_completion,
     worker_ref_lock,
@@ -68,6 +70,9 @@ _SERVICE = "tfactory"
 
 # #1160 — control-plane restore of a pushed-back workspace.
 PUSHED_BACK_MARKER = ".pushed_back.json"
+_CEILING_REASON = re.compile(
+    r"token_ceiling: run used [0-9]{1,12} tokens, ceiling [0-9]{1,12}"
+)
 RESTORED_SENTINEL = ".workspace_restored"
 _RESTORE_ATTEMPTS = ".workspace_restore_attempts"
 ENV_RESTORE_MAX_ATTEMPTS = "TFACTORY_WORKSPACE_RESTORE_MAX_ATTEMPTS"
@@ -83,6 +88,16 @@ _NEVER_RESTORED = frozenset(
         RESTORED_SENTINEL,
         _RESTORE_ATTEMPTS,
     }
+)
+
+
+_SOURCE_JSON = Path("context") / "source.json"
+_LOOP_KEYS = (
+    "correction_cycle",
+    "last_failure_signature",
+    "round1_ledger",
+    "handback_sha",
+    "guard_base_sha",
 )
 
 
@@ -337,7 +352,9 @@ def push_back_workspace(
     return uri
 
 
-def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
+def mark_pushed_back(
+    spec_dir: Path, job_id: str, ceiling_reason: str | None = None
+) -> None:
     """In-Job, just before ``push_back_workspace``: vouch for the archive (#1160).
 
     Dispatch and push-back share one object key, so a Job that died before
@@ -345,10 +362,15 @@ def mark_pushed_back(spec_dir: Path, job_id: str) -> None:
     the archive and naming the job, is what tells the control plane the object
     is this Job's result. The upload is a single put, so a push-back cut short
     leaves the old object — without this job's marker.
+
+    ``ceiling_reason`` travels in the marker, not in ``status.json``: the marker
+    is never restored, so a rerun cannot inherit it (#1718).
     """
     marker = {"job_id": job_id, "pushed_at": datetime.now(UTC).isoformat()}
     if dispatch_id := os.environ.get("TFACTORY_DISPATCH_ID"):
         marker["dispatch_id"] = dispatch_id
+    if ceiling_reason:
+        marker["ceiling_reason"] = ceiling_reason
     (Path(spec_dir) / PUSHED_BACK_MARKER).write_text(
         json.dumps(marker), encoding="utf-8"
     )
@@ -360,6 +382,69 @@ def _read_json(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def pushed_back_ceiling(src: Path) -> str | None:
+    """The token-ceiling reason the Job recorded in this archive, if any."""
+    reason = _read_json(Path(src) / PUSHED_BACK_MARKER).get("ceiling_reason")
+    return _ceiling_sentence(reason)
+
+
+def recorded_ceiling(status: dict[str, Any]) -> str | None:
+    """The token-ceiling reason stored with this final result, if any (#1889)."""
+    record, owed = status.get("completion_ceiling"), status.get("completion_id")
+    # The status comes back from the sandbox: any value may be anything.
+    # str(): an unhashable planted status must not raise.
+    if str(status.get("status")) not in FINAL_STATUSES:
+        return None
+    if not isinstance(owed, str) or not owed:
+        return None
+    if not isinstance(record, dict) or record.get("id") != owed:
+        return None
+    return _ceiling_sentence(record.get("reason"))
+
+
+def restored_ceiling(status: dict[str, Any]) -> str | None:
+    """The ceiling a restore kept after announcing the result itself (#1927).
+
+    Only for showing it. A later result owes a new ``completion_id``, so the key
+    speaks only while there is none.
+    """
+    if "completion_id" in status or str(status.get("status")) not in FINAL_STATUSES:
+        return None
+    return _ceiling_sentence(status.get("restored_ceiling"))
+
+
+def _ceiling_sentence(reason: object) -> str | None:
+    # The archive comes from the sandbox and this text goes to the webhook, so
+    # only the exact sentence of ``run_guard.ceiling_exceeded`` is taken.
+    if isinstance(reason, str) and _CEILING_REASON.fullmatch(reason):
+        return reason
+    return None
+
+
+def _keep_loop_state(src: Path, spec_dir: Path) -> None:
+    """Put the control plane's correction-loop keys into the unpacked copy.
+
+    Only the control plane writes them (``agents/handback``). A Job that could
+    lower the count would lift the cap on paid corrections (#1906). Before the
+    copy, and never through a link the Job packed; an unreadable file is dropped,
+    so the control plane's own stays.
+    """
+    path = src / _SOURCE_JSON
+    for place in (path.parent, path):
+        if place.is_symlink():
+            place.unlink()
+    if not path.is_file():
+        return
+    ours, job = _read_json(spec_dir / _SOURCE_JSON), _read_json(path)
+    if not job:
+        path.unlink()
+        return
+    merged = {k: v for k, v in job.items() if k not in _LOOP_KEYS}
+    merged.update({k: ours[k] for k in _LOOP_KEYS if k in ours})
+    if merged != job:
+        write_json_atomic(path, merged)
 
 
 def restore_outcome(spec_dir: Path, job_id: str) -> bool | None:
@@ -382,8 +467,12 @@ def _write_sentinel(spec_dir: Path, **fields: Any) -> None:
 def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
     """Copy ``src`` over ``dst``, per file via a temp sibling + rename, so a reader
     never sees a half-written ``status.json``. ``skip_dir`` (relative) is left
-    alone entirely — the project worktree, which lives inside the spec dir."""
+    alone entirely — the project worktree, which lives inside the spec dir.
+
+    ``status.json`` goes last: a copy that fails part-way must not leave a final
+    status with nobody to announce it."""
     copied = 0
+    last: list[Path] = []
     for root, dirs, files in os.walk(src):
         rel_root = Path(root).relative_to(src)
         if skip_dir is not None:
@@ -392,13 +481,22 @@ def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
             rel = rel_root / name
             if rel_root == Path() and name in _NEVER_RESTORED:
                 continue
-            target = dst / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.tf-restore")
-            shutil.copy2(Path(root) / name, tmp, follow_symlinks=False)
-            tmp.replace(target)
+            if rel == Path("status.json"):
+                last.append(rel)
+                continue
+            _copy_file(src / rel, dst / rel)
             copied += 1
+    for rel in last:
+        _copy_file(src / rel, dst / rel)
+        copied += 1
     return copied
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tf-restore")
+    shutil.copy2(source, tmp, follow_symlinks=False)
+    tmp.replace(target)
 
 
 def _restore_max_attempts() -> int:
@@ -424,7 +522,8 @@ def _archived_terminal_status(src: Path, pushed_at: object) -> dict[str, Any] | 
     when = status.get("updated_at") or pushed_at
     if (
         not isinstance(value, str)
-        or value not in TERMINAL_STATUSES
+        # The Job is over, so no triager follows a failed evaluator (#1897).
+        or value not in TERMINAL_STATUSES | {"evaluator_failed"}
         or not isinstance(when, str)
     ):
         return None
@@ -473,10 +572,53 @@ def _marker_refusal(
 
 
 def _leave_one_announcer(src: Path, stage_completion: object) -> None:
-    """The packed receipt announces this result, so the owed send must not."""
+    """The restoring side announces this result, so the owed send must not.
+
+    With no announcement the send stays owed. The marker is not restored, so its
+    ceiling reason moves into the status first (#1889): for the owed send, or
+    for the task routes once announced (#1927).
+    """
     doc = _read_json(src / "status.json")
-    if stage_completion is not None and doc.pop("completion_id", None):
-        write_json_atomic(src / "status.json", doc)
+    stale = doc.pop("restored_ceiling", None)  # an earlier restore's
+    reason = pushed_back_ceiling(src)
+    if stage_completion is not None:
+        dropped = (doc.pop("completion_id", None), doc.pop("completion_ceiling", None))
+        if reason:
+            doc["restored_ceiling"] = reason
+        elif not any((stale, *dropped)):
+            return
+    elif reason and not recorded_ceiling(doc):
+        doc["completion_ceiling"] = {"id": doc.get("completion_id"), "reason": reason}
+    elif stale is None:
+        return
+    write_json_atomic(src / "status.json", doc)
+
+
+def _rerun_count(spec_dir: Path) -> int:
+    return int(_read_json(spec_dir / "status.json").get("rerun_count") or 0)
+
+
+def _superseded(spec_dir: Path, src: Path) -> str | None:
+    """Why ``src`` is stale: a rerun was accepted since it was packed (#1853)."""
+    newer = _rerun_count(spec_dir) > _rerun_count(src)
+    return "superseded by a rerun" if newer else None
+
+
+_UNFINISHED = "missing or invalid terminal archive status"
+
+
+def _check_archive(
+    src: Path, job_id: str, expected_ref: dict[str, Any], *, announced: bool
+) -> tuple[str | None, dict[str, Any]]:
+    """Why ``src`` cannot be restored, and its final status if it is announced."""
+    marker = _read_json(src / PUSHED_BACK_MARKER)
+    reason = _marker_refusal(marker, job_id, expected_ref)
+    if reason is not None or not announced:
+        return reason, {}
+    status = _archived_terminal_status(src, marker.get("pushed_at"))
+    if status is None:
+        return _UNFINISHED, {}
+    return None, status
 
 
 def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore outcomes and coordinates
@@ -488,8 +630,11 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     data_root: str,
     expected_ref: dict[str, Any],
     retry: Path | None = None,
-    stage_completion: Callable[[Path, dict[str, Any], int], Callable[[], bool] | None]
+    stage_completion: Callable[
+        [Path, dict[str, Any]], Callable[[int], Callable[[], bool]] | None
+    ]
     | None = None,
+    keep_unfinished: bool = False,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
 
@@ -502,6 +647,9 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     Only the spec dir comes back, minus the project worktree inside it: the
     archive also carries the worktree and the shared base clone, and one Job's
     copy of either would corrupt them for every other spec.
+
+    An archive with no final status cannot be announced. It is refused, unless
+    ``keep_unfinished``: then it is restored and nothing is announced.
     """
     spec_dir = Path(spec_dir)
 
@@ -536,19 +684,15 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
         with tempfile.TemporaryDirectory(prefix="tf-restore-") as tmp:
             unpack_workspace(store, uri, tmp)
             src = Path(tmp) / rel
-            marker = _read_json(src / PUSHED_BACK_MARKER)
-            status = None
-            reason = _marker_refusal(marker, job_id, expected_ref)
-            if (
-                reason is None
-                and stage_completion is not None
-                and (status := _archived_terminal_status(src, marker.get("pushed_at")))
-                is None
-            ):
-                reason = "missing or invalid terminal archive status"
+            reason, status = _check_archive(
+                src, job_id, expected_ref, announced=stage_completion is not None
+            )
+            if keep_unfinished and reason == _UNFINISHED:
+                reason, stage_completion = None, None
             with task_lock.writer_lock(spec_dir), worker_ref_lock(spec_dir):
                 if not current():
                     return None
+                reason = _superseded(spec_dir, src) or reason
                 if reason is not None:
                     _log.warning(
                         "[verify-workspace] cannot restore job_id=%s: %s",
@@ -562,13 +706,16 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                         reason=reason,
                     )
                     return False
+                _keep_loop_state(src, spec_dir)
                 _refuse_archived_identity(src, spec_dir, status)
                 _leave_one_announcer(src, stage_completion)
+                # Built before the copy: an error here leaves the spec untouched.
+                stage = stage_completion(src, status) if stage_completion else None
                 copied = _copy_spec_tree(src, spec_dir, skip)
                 finish = None
-                if stage_completion is not None and status is not None:
+                if stage is not None:
                     try:
-                        finish = stage_completion(src, status, copied)
+                        finish = stage(copied)
                     except Exception:  # noqa: BLE001 - publication has its own retry
                         _log.exception(
                             "[verify-workspace] could not stage packed completion"

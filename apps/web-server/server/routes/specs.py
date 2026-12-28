@@ -13,6 +13,7 @@ route); no per-route dependency is needed. Errors map to HTTP codes:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -98,6 +99,16 @@ class SpecIngestRequest(BaseModel):
             "omitted, `ref` (or the remote's default branch) is verified instead."
         ),
     )
+    source_sha: str | None = Field(
+        default=None,
+        description=(
+            "Full commit SHA the sender hands over. When the task id is already "
+            "known, its run has ended and this commit differs, the run is "
+            "replaced and the earlier result is kept as the previous run "
+            "(#1952). Otherwise a known task id answers `409`. The code verified "
+            "is still the tip of `source_branch` / `ref`."
+        ),
+    )
     ref: str | None = Field(
         default=None,
         description=(
@@ -150,9 +161,9 @@ class SpecIngestRequest(BaseModel):
             "The task contract's repo reference, optionally provider-qualified "
             "(RFC-0020 3.5): 'owner/repo' | 'gitlab:group/project' | "
             "'azure_devops:org/project/repo'. Recorded on the spec so the Triager's "
-            "verdict goes to the right host — the PR-comment step is gh-CLI-driven "
-            "and is skipped, with the report written to disk, off GitHub. Absent "
-            "means GitHub, which is what it always meant."
+            "verdict goes to the right host: a GitHub PR comment or a GitLab merge "
+            "request note. For Azure DevOps the report is only written to disk. "
+            "Absent means GitHub, which is what it always meant."
         ),
     )
     pr_number: int | None = Field(
@@ -228,7 +239,11 @@ class PrAttachRequest(BaseModel):
 
     pr_number: int = Field(..., gt=0, description="The opened PR number")
     repo_slug: str | None = Field(
-        default=None, description="owner/name of the PR's repo (for `gh pr comment -R`)"
+        default=None,
+        description=(
+            "owner/name of a GitHub PR's repo, or 'gitlab:group/project' of a merge "
+            "request."
+        ),
     )
 
 
@@ -460,6 +475,35 @@ def _pod_git_auth(
     return _git_askpass_env(*cred, host=_bound_prompt_host(url, cred[0]))
 
 
+async def _live_work(
+    spec_dir: Path, project_root: str, git_env: dict[str, str]
+) -> str | None:
+    """Why the existing run may still be working, or None. Call under the task lock.
+
+    The check is the delete route's (#1942), so there is one list of live work.
+    """
+    from agents.tools_pkg.tools.task_control import _recover  # noqa: PLC0415
+
+    from .tasks import _refuse_delete_of_live_task  # noqa: PLC0415
+
+    # An interrupted replacement holds the old worker_ref aside: put it back first.
+    _recover(spec_dir, project_root, git_env)
+    if not await asyncio.to_thread(spec_dir.exists):
+        return None
+    try:
+        await _refuse_delete_of_live_task(
+            spec_dir, f"{spec_dir.parents[1].name}:{spec_dir.name}"
+        )
+    except HTTPException:
+        # The create decides: a repeat of a known commit is still "exists".
+        return (
+            "the named commit was not tested: the earlier run may still be "
+            "working, or cannot be checked; nothing was changed, send the commit "
+            "again later"
+        )
+    return None
+
+
 @router.post(
     "/ingest", summary="Create a TFactory task from a raw spec (no AIFactory branch)"
 )
@@ -471,7 +515,10 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
 ) -> dict:
     # Imported lazily so the route module loads even in environments where the
     # backend package isn't importable until runtime path setup.
-    from agents.tools_pkg.tools.task_control import create_spec_ingest_workspace
+    from agents.tools_pkg.tools.task_control import (
+        HandoverNotTestedError,
+        create_spec_ingest_workspace,
+    )
 
     # Resolve the project from the web-server's project store (the same source
     # /api/projects uses), by id OR name. The agent-tools file store
@@ -598,8 +645,22 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
     safe_project_id = safe_component(resolved_id)
     safe_spec_id = safe_component(req.spec_id)
 
+    # Only a request that names a commit can replace a run (#1952). The lock is
+    # held from the live-work check to the end of the create, so no dispatch or
+    # rerun starts in between.
+    spec_dir = None
+    spec_lock: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+    if req.source_sha:
+        from agents.handback.rerun import spec_dir_for  # noqa: PLC0415
+
+        spec_dir = spec_dir_for(safe_project_id, safe_spec_id)
+        spec_lock = task_lock.task_lock(spec_dir)
+
     try:
-        with git_auth as git_env:
+        with git_auth as git_env, spec_lock:
+            live_work = None
+            if spec_dir:
+                live_work = await _live_work(spec_dir, project_root, git_env)
             result = create_spec_ingest_workspace(
                 project_id=safe_project_id,
                 spec_id=safe_spec_id,
@@ -614,12 +675,23 @@ async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authoriza
                 repo_ref=repo_slug or req.repo,
                 signed_contract=req.signed_contract,
                 clone_url=entry.get("clonedFrom") or git_url,
+                # Without either, ``git_url`` is only what the caller named.
+                clone_url_cloned=cluster_clone or bool(entry.get("clonedFrom")),
                 originator=req.originator,
                 agent_identity=req.agent_identity,
                 pr_number=req.pr_number,
                 correlation_key=req.correlation_key,
                 git_env=git_env,
+                requested_sha=req.source_sha,
+                live_work=live_work,
+                locked=spec_dir is not None,
             )
+        if spec_dir and result["status"] == "failed":
+            from agents.workspace_status import notify_terminal  # noqa: PLC0415
+
+            notify_terminal(spec_dir)  # the lock is released
+    except HandoverNotTestedError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except task_lock.TaskBusyError as exc:
         # Its message holds the caller's spec id and no server path.
         raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
@@ -673,6 +745,53 @@ async def _bound_repo(resolved_id: str) -> str | None:
     return bound_repo
 
 
+# A plain ASCII host name: no "%", no look-alike letters, no trailing dot.
+_PLAIN_HOST_RE = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+
+
+def _gitlab_identity(resolved_id: str, slug: str | None) -> tuple[str, str, str] | None:
+    """What ingest must have recorded for a ``gitlab:`` slug; None for a GitHub one.
+
+    404 unless the project's clone URL names that path; 422 for any other prefix.
+    Only the registration counts: never the request, never the checkout's config.
+    """
+    from agents.source_identity import normalize_remote  # noqa: PLC0415
+    from repo_ref import parse_repo_ref  # noqa: PLC0415
+
+    from .projects import load_projects  # noqa: PLC0415
+
+    ref = parse_repo_ref(slug)
+    # A GitHub owner/name never holds a colon: one left over is an unknown prefix.
+    if not ref or (ref[0] == "github" and ":" not in ref[1]):
+        return None
+    provider, path = ref
+    if provider != "gitlab":
+        raise HTTPException(422, "use owner/name or gitlab:group/project")
+    entry = load_projects().get(resolved_id) or {}
+    origin = normalize_remote(entry.get("clonedFrom")) or ""
+    host, _, bound = origin.partition("/")
+    name = host.partition(":")[0]  # without the port
+    # A local path has no host. A GitHub clone is not a GitLab project.
+    github = f".{name}".endswith(".github.com")
+    if not _PLAIN_HOST_RE.fullmatch(name) or github or bound != path:
+        raise HTTPException(404, "Project not found")
+    return "gitlab", path, origin
+
+
+def _require_ingested_as(
+    gitlab: tuple[str, str, str] | None, source: dict[str, object]
+) -> None:
+    """409 unless ingest recorded this provider, path and host (None: GitHub).
+
+    A task with no record has none of them, so it is refused too.
+    """
+    recorded = tuple(source.get(k) for k in ("provider", "repo_slug", "origin"))
+    if gitlab and recorded != gitlab:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="identity_mismatch: repo_slug"
+        )
+
+
 @contextlib.contextmanager
 def _writing(spec_dir: Path) -> Iterator[None]:
     """The task's writer lock, answering 409 when it cannot be taken."""
@@ -702,9 +821,10 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     """
     import json
 
-    from agents import source_identity  # noqa: PLC0415 - like its neighbours
+    # PLC0415: lazy imports, like the GitHub branch.
+    from agents import source_identity  # noqa: PLC0415
     from agents.tools_pkg.tools.task_control import _spec_dir
-    from repo_ref import is_github  # noqa: PLC0415 - like its neighbours
+    from repo_ref import is_github  # noqa: PLC0415
 
     # Same name-or-id resolution the ingest route uses (AIFactory sends the name).
     resolved_id = resolve_project_id(project_id)
@@ -713,7 +833,8 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         db_session = db if isinstance(db, AsyncSession) else None
         await require_project_role(principal, resolved_id, "member", db_session)
     resolved_id = resolved_id or project_id
-    if req.repo_slug:
+    gitlab = _gitlab_identity(resolved_id, req.repo_slug)
+    if req.repo_slug and not gitlab:
         from .projects import load_projects  # noqa: PLC0415
 
         entry = load_projects().get(resolved_id)
@@ -733,7 +854,9 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         )
 
     # May run `gh`, so asked before the lock is taken.
-    bound_repo = await _bound_repo(resolved_id) if request is not None else None
+    bound_repo = (
+        await _bound_repo(resolved_id) if request is not None and not gitlab else None
+    )
     with _writing(spec_dir):
         if not source_path.exists():  # deleted meanwhile
             raise HTTPException(
@@ -749,8 +872,10 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
         # The recorded slug, else the repository `origin` names: the project's
         # registration can change after ingest, so it alone cannot fill an empty slug.
         # A record with neither refuses the fill; only a task with no record skips this.
+        _require_ingested_as(gitlab, source)
         if (
             req.repo_slug
+            and not gitlab
             and not source.get("identity_missing")
             and (source_identity.comment_repo(source) or "").lower()
             != req.repo_slug.lower()
@@ -760,7 +885,8 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
             )
         repo_slug = req.repo_slug or recorded
         if (
-            repo_slug
+            not gitlab
+            and repo_slug
             and request is not None
             and (bound_repo or "").lower() != str(repo_slug).lower()
         ):
@@ -776,17 +902,24 @@ async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     # If verify already reached a terminal triaged state, its pr_comment step has
     # already run (and skipped for lack of a PR number, leaving the body on disk).
     # Post it now rather than waiting for a re-run.
-    posted = None
+    posted: dict[str, object] | None = None
     try:
         status_path = spec_dir / "status.json"
         st = json.loads(status_path.read_text()) if status_path.exists() else {}
         body_path = spec_dir / "findings" / "pr_comment_body.md"
-        if (
-            st.get("status") in {"triaged", "triaged_empty"}
-            and body_path.exists()
-            and target
-            and is_github(source.get("provider"))
-        ):
+        ready = st.get("status") in {"triaged", "triaged_empty"} and body_path.exists()
+        if ready and source.get("provider") == "gitlab":
+            from agents.triager import _pr_comment_dry_run  # noqa: PLC0415
+            from tools.mr_comment import post_mr_comment  # noqa: PLC0415
+
+            summary = await post_mr_comment(
+                source,
+                req.pr_number,
+                body_path.read_text(),
+                dry_run=_pr_comment_dry_run(),
+            )
+            posted = {"ok": False, **summary}
+        elif ready and target and is_github(source.get("provider")):
             from agents.triager import _pr_comment_dry_run
             from tools.pr_comment import PRCommentRequest, post_pr_comment
 

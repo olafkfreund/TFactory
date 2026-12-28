@@ -11,19 +11,29 @@ prefix. Shared helpers/models still live in routes/settings.py and are imported.
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from urllib.parse import urlparse
 
 from factory_common.logsafe import sanitize_log
 from factory_common.url_safety import assert_safe_outbound_url
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.database.engine import get_db
 from server.error_ref import client_error
+
+from .project_authz import ADMIN_ONLY, require_admin_principal
+from .settings import get_settings_file
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+# The keys of settings.json that hold an Ollama address.
+OLLAMA_URL_KEYS = ("llmOllamaBaseUrl", "ollamaBaseUrl")
 
 
 def _safe_local_base_url(base_url: str) -> str:
@@ -280,11 +290,44 @@ async def detect_local_llm_providers():
     return {"providers": list(results)}
 
 
+async def require_held_address(
+    request: Request | None,
+    db: AsyncSession,
+    url: str | None,
+    default: str,
+    *keys: str,
+) -> None:
+    """403 unless ``url`` is the address the settings hold, or an administrator asks.
+
+    The host connects to it, so choosing another one is the administrator's.
+    """
+
+    def origin(value: object) -> str:
+        parsed = urlparse(str(value).strip())
+        return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+    if not url or not url.strip():
+        return
+    try:
+        saved = json.loads(get_settings_file().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    held = {origin(default)} | {origin(saved[k]) for k in keys if saved.get(k)}
+    if origin(url) not in held:
+        user = getattr(getattr(request, "state", None), "user", None)
+        await require_admin_principal(user, db)
+
+
 @router.get("/ollama/models")
 async def list_ollama_models(
+    request: Request,
     ollamaBaseUrl: str = Query(default="http://localhost:11434"),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """List available Ollama models."""
+    await require_held_address(
+        request, db, ollamaBaseUrl, "http://localhost:11434", *OLLAMA_URL_KEYS
+    )
     # Guard outside the try: a rejected URL is a 400, not a generic failure.
     base = _safe_local_base_url(ollamaBaseUrl)
     try:
@@ -329,8 +372,10 @@ async def list_ollama_models(
 
 @router.get("/openai-compat/models")
 async def list_openai_compat_models(
+    request: Request,
     baseUrl: str = Query(default="http://localhost:8080"),
     apiKey: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """List available models from an OpenAI-compatible server.
 
@@ -338,6 +383,9 @@ async def list_openai_compat_models(
     and returns ``{models: [{name: str}]}`` — the same envelope shape used by
     the Ollama models endpoint so callers can treat both identically.
     """
+    await require_held_address(
+        request, db, baseUrl, "http://localhost:8080", "llmOpenaiBaseUrl"
+    )
     base = _safe_local_base_url(baseUrl)
     try:
         import httpx
@@ -381,7 +429,7 @@ class OpenAICompatTestRequest(BaseModel):
     )
 
 
-@router.post("/openai-compat/test")
+@router.post("/openai-compat/test", dependencies=ADMIN_ONLY)
 async def test_openai_compat_connection(request: OpenAICompatTestRequest):
     """Test connectivity to an OpenAI-compatible server.
 
@@ -425,7 +473,7 @@ async def test_openai_compat_connection(request: OpenAICompatTestRequest):
         return {"success": False, "error": "Connection test failed"}
 
 
-@router.post("/ollama/pull")
+@router.post("/ollama/pull", dependencies=ADMIN_ONLY)
 async def pull_ollama_model(
     modelName: str = Body(..., embed=True),
     ollamaBaseUrl: str = Body(default="http://localhost:11434", embed=True),
@@ -460,7 +508,7 @@ async def pull_ollama_model(
         return {"success": False, "error": "Failed to pull Ollama model"}
 
 
-@router.post("/ollama/test")
+@router.post("/ollama/test", dependencies=ADMIN_ONLY)
 async def test_ollama_connection(
     ollamaBaseUrl: str = Body(..., embed=True), modelName: str = Body(..., embed=True)
 ):

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +35,20 @@ def reimport_crypto(env: dict[str, str]) -> None:
     for m in _MODULES_TO_EVICT:
         sys.modules.pop(m, None)
     importlib.import_module("server.crypto")
+
+
+@contextlib.contextmanager
+def restored_modules() -> Iterator[None]:
+    """Put back the modules reimport_crypto() evicts, so later tests patch
+    the same objects the app already holds (#1835)."""
+    before = {m: sys.modules[m] for m in _MODULES_TO_EVICT if m in sys.modules}
+    try:
+        yield
+    finally:
+        sys.modules.update(before)
+        for name, module in before.items():
+            parent, _, child = name.rpartition(".")
+            setattr(sys.modules[parent], child, module)
 
 
 def kms_backend_available(backend: str) -> bool:

@@ -130,9 +130,59 @@ Response `action` is one of:
 - `passed` — no failing tests remain.
 - `already_running` — a run is already in flight (idempotent; no double-fire).
 
+The endpoint answers **409** with `detail.action` = `verify_job_running` while the
+verify Job of the earlier run has not ended, or its state cannot be read. Nothing
+is changed and no cycle is counted; send the same request again later.
+
+If `projects.json` cannot be read, or does not list the task's project, the
+webhook answers 409 (`action: checkout_failed`, with the reason) and writes
+nothing. A task that does not exist is still 404.
+
+The endpoint answers **409** with `detail.action` = `no_verdict` when the latest
+run left no verdict: `findings/verdicts.json` is missing, unreadable or holds no
+judged test. The same answer replaces `passed` unless the Triager judged this
+run's tests, because the file may otherwise be an earlier run's. Nothing is
+changed and no cycle is counted. AIFactory records the refusal on its task;
+check the TFactory run's logs and rerun it.
+
 The endpoint is **off** unless `APP_INBOUND_HANDBACK_ENABLED=true`, and rejects
 any call without the matching secret (401). Same `TFACTORY_HANDBACK_MAX_CYCLES`
 bound as the skill — the loop can never run away.
+
+## With verify Jobs
+
+With `TFACTORY_VERIFY_EXEC=kubejob` and a packed workspace (object storage), the
+verify Job prepares the hand-back and the control plane sends it, once, after it
+restores the Job's result. A Job that writes the shared volume directly has no
+restore, so nothing is sent for it.
+
+`TFACTORY_HANDBACK_SEND=1` alone is not enough in a cluster. Set these on the
+TFactory pod:
+
+- `TFACTORY_AIFACTORY_API_URL`, before the task is ingested: the address is
+  recorded then, and the default is `localhost:3101`.
+- `APP_API_TOKEN`: AIFactory's token.
+- For the automatic re-test: `TFACTORY_SELF_API_URL` (default `localhost:3103`),
+  `APP_INBOUND_HANDBACK_ENABLED=true` and `APP_INBOUND_HANDBACK_SECRET`. Without
+  the callback nothing counts the cycles and nothing is re-tested.
+- `TFACTORY_HANDBACK_MAX_CYCLES`, to change the cap. The restore keeps the
+  control plane's cycle count, whatever the Job's copy says.
+
+Only `TFACTORY_HANDBACK_PREPARE` is passed to the Job. Nothing is sent when the
+restored `findings/` or `context/` holds a symlink. A control plane that stops
+between the restore and the send does not send; run the hand-back by hand.
+
+## When AIFactory cannot take it yet
+
+A 409 because the task waits in AIFactory's build queue, or a 503, is not final.
+The web server sends the same hand-back again (same identity, so AIFactory's
+receipt applies it at most once), with the completion outbox's backoff
+(`TFACTORY_COMPLETION_OUTBOX_BACKOFF_*`, `TFACTORY_COMPLETION_OUTBOX_MAX_ATTEMPTS`)
+and for at most 24 hours. It waits in `<workspace root>/outbox/handback/`, so it
+survives a restart. A newer run, verdict or send replaces it. Every other refusal
+is final. The task's detail view shows a waiting or undelivered correction
+(`handback_delivery` in `status.json`). The CLI `--send` only queues the retry;
+a running web server sends it.
 
 ## Environment flags
 

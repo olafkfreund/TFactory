@@ -31,6 +31,7 @@ from server.routes.project_authz import (
     canonical_project_path,
     creator_org,
     is_service_principal,
+    require_admin_principal,
     require_project_role,
 )
 
@@ -44,6 +45,8 @@ from ._specpath import (
 # Single source of truth for the gh-CLI wrapper lives in github.py (its heaviest
 # user); re-exported here so existing `from .git import run_gh_command` resolves.
 from .github import run_gh_command
+from .project_authz import ADMIN_ONLY
+from .settings_llm_providers import OLLAMA_URL_KEYS, require_held_address
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -239,6 +242,8 @@ async def initialize_git(
         path = str(canonical_project_path(request.path))
     project_id = project_id_for_path(path)
     if project_id is None:
+        # A host folder outside every project.
+        await require_admin_principal(principal, db)
         await creator_org(principal, db)
         path = str(canonical_project_path(request.path, allow_unregistered=True))
         from .projects import load_projects  # noqa: PLC0415
@@ -366,8 +371,15 @@ def check_ollama_running(base_url: str | None = None) -> bool:
 
 
 @ollama_router.get("/status")
-async def check_ollama_status(baseUrl: str | None = Query(None)):
+async def check_ollama_status(
+    request: Request,
+    baseUrl: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+):
     """Check Ollama server status."""
+    await require_held_address(
+        request, db, baseUrl, "http://localhost:11434", *OLLAMA_URL_KEYS
+    )
     running = check_ollama_running(baseUrl)
     return {
         "success": True,
@@ -382,7 +394,7 @@ async def check_ollama_installed():
     return {"success": True, "data": {"installed": ollama_path is not None}}
 
 
-@ollama_router.post("/install")
+@ollama_router.post("/install", dependencies=ADMIN_ONLY)
 async def install_ollama():
     """Provide instructions to install Ollama."""
     return {
@@ -392,8 +404,15 @@ async def install_ollama():
 
 
 @ollama_router.get("/models")
-async def list_ollama_models(baseUrl: str | None = Query(None)):
+async def list_ollama_models(
+    request: Request,
+    baseUrl: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+):
     """List available Ollama models."""
+    await require_held_address(
+        request, db, baseUrl, "http://localhost:11434", *OLLAMA_URL_KEYS
+    )
     import json
 
     url = _safe_ollama_base_url(baseUrl)
@@ -407,8 +426,15 @@ async def list_ollama_models(baseUrl: str | None = Query(None)):
 
 
 @ollama_router.get("/embedding-models")
-async def list_ollama_embedding_models(baseUrl: str | None = Query(None)):
+async def list_ollama_embedding_models(
+    request: Request,
+    baseUrl: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+):
     """List Ollama embedding models with installation status."""
+    await require_held_address(
+        request, db, baseUrl, "http://localhost:11434", *OLLAMA_URL_KEYS
+    )
     import json
 
     url = _safe_ollama_base_url(baseUrl)
@@ -444,7 +470,7 @@ class PullModelRequest(BaseModel):
     baseUrl: str | None = None
 
 
-@ollama_router.post("/pull")
+@ollama_router.post("/pull", dependencies=ADMIN_ONLY)
 async def pull_ollama_model(request: PullModelRequest):
     """Pull an Ollama model."""
     import json
@@ -547,7 +573,7 @@ async def check_claude_code_version():
     }
 
 
-@claude_code_router.post("/install")
+@claude_code_router.post("/install", dependencies=ADMIN_ONLY)
 async def install_claude_code():
     """Install Claude Code CLI, including Node.js via fnm if needed.
 
@@ -946,7 +972,7 @@ def _safe_mcp_url(url: str) -> str:
     return validated
 
 
-@mcp_router.post("/health")
+@mcp_router.post("/health", dependencies=ADMIN_ONLY)
 async def check_mcp_health(server: McpServerConfig):
     """Check health of an MCP server."""
     if server.type == "http" and server.url:
@@ -1003,7 +1029,7 @@ async def check_mcp_health(server: McpServerConfig):
     }
 
 
-@mcp_router.post("/test-connection")
+@mcp_router.post("/test-connection", dependencies=ADMIN_ONLY)
 async def test_mcp_connection(server: McpServerConfig):
     """Test full MCP connection."""
     # TODO: Actually test MCP protocol

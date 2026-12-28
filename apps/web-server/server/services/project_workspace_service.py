@@ -273,6 +273,10 @@ async def _update_checkout(
     default branch is reset onto the remote default tip: never pull whatever is
     checked out, it may be a branch deleted upstream (#1594).
     """
+    # Also for clones made before the clone set it: new links arrive as files.
+    await _run_git(
+        ["config", "core.symlinks", "false"], cwd=workspace, timeout=timeout_seconds
+    )
     if branch:
         await _run_git(["checkout", branch], cwd=workspace, timeout=timeout_seconds)
         await _run_git(
@@ -406,7 +410,10 @@ async def clone_or_update(
 
             # Fresh clone. ``--`` ends option parsing so a hostile URL/dir starting
             # with ``-`` can't be read as a git flag (review C1 arg-injection).
-            cmd = ["clone"]
+            # A link from the repository could lead out of the clone or into
+            # ``.git``. ``clone -c`` (not ``git -c``) keeps this in the clone's
+            # own config, so later checkouts, pulls and worktrees obey it too.
+            cmd = ["clone", "-c", "core.symlinks=false"]
             if branch:
                 cmd.extend(["--branch", branch])
             cmd.extend(["--", fetch_url, str(workspace)])

@@ -1024,7 +1024,8 @@ async def test_dispatch_does_not_fall_back_to_inpod_when_apply_fails(store, spec
 
 
 def _dispatch_spec(tmp_path, status="generated"):
-    spec = tmp_path / "specs" / "verify"
+    # Under the data root's layout, where the packed restore looks for specs.
+    spec = tmp_path / "workspaces" / "p" / "specs" / "verify"
     spec.mkdir(parents=True)
     (spec / "status.json").write_text(
         json.dumps({"status": status, "phase": "gen_functional_complete"})
@@ -1093,6 +1094,8 @@ async def test_uncertain_create_error_is_ended_by_the_reconciler(
     store, tmp_path, monkeypatch, completions
 ):
     spec = _dispatch_spec(tmp_path)
+    # No object storage here: one failed restore decides there is no result.
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
 
     async def apply(_namespace, _manifest):
         raise _ApiError(500)
@@ -2718,6 +2721,7 @@ def test_run_limits_reach_the_dispatched_job(monkeypatch):
 @pytest.mark.parametrize("drift", ["none", "durable", "workspace", "missing"])
 async def test_orphan_retry_after_stuck(store, tmp_path, monkeypatch, drift):
     spec = _dispatch_spec(tmp_path)
+    monkeypatch.setenv(vw.ENV_RESTORE_MAX_ATTEMPTS, "1")
     job_id = "orphan"
     ref = (await _dispatch(store, job_id, spec)).worker_ref
     path = spec / "status.json"
@@ -2756,6 +2760,14 @@ async def test_orphan_retry_after_stuck(store, tmp_path, monkeypatch, drift):
         vd._record_spec_worker_ref(spec, newer)
     elif drift == "missing":
         (spec / vd.SPEC_WORKER_REF_FILE).unlink()
+    if drift == "none":
+        # The restore gives up on the first tick; the mark then still cannot be
+        # written, so the receipt is kept for another try.
+        await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+        with monkeypatch.context() as blocked:
+            blocked.setattr(vd, "write_json_atomic", unavailable)
+            await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
+        assert receipt.exists() and sends == [] and path.read_bytes() == original
     for _ in range(2):
         await vd.reconcile_and_reap_once(store=store, data_root=str(tmp_path))
     assert receipt.exists() == (drift == "missing")
@@ -2978,10 +2990,11 @@ async def test_packed_restore_leaves_one_announcer(
     _fake_workspace_pack,  # noqa: F811 - fixture
     publish,
 ):
-    """#1846: the receipt announces a published result; else the mark stays owed."""
+    """#1846, #1897: the receipt announces the result, so no owed send does."""
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("TFACTORY_COMPLETION_WEBHOOK", "https://sink.invalid/events")
     monkeypatch.delenv("JOB_ID", raising=False)
+    monkeypatch.setattr(ob, "_default_deliver", lambda *_: False)  # no network
     monkeypatch.setattr(vd, "_pack_workspace_for", _fake_workspace_pack)
     spec_rel = Path("workspaces/project-a/specs/spec-1")
     spec = tmp_path / spec_rel
@@ -3026,8 +3039,8 @@ async def test_packed_restore_leaves_one_announcer(
     )
 
     restored = json.loads((spec / "status.json").read_text())
-    assert ("completion_id" in restored) is (not publish)
-    assert len(ob.pending(tmp_path / "outbox")) == int(publish)
+    assert "completion_id" not in restored
+    assert len(ob.pending(tmp_path / "outbox")) == 1
 
 
 @pytest.mark.asyncio
@@ -3099,3 +3112,16 @@ async def test_packed_receipt_of_a_replaced_worker_is_dropped(
 
     assert [e.id for e in ob.pending(tmp_path / "outbox")] == []
     assert not receipt.exists()
+
+
+def test_a_job_gets_the_org_context_setting_only_when_it_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def value() -> list[str]:
+        env = _env_of(build_verify_job_manifest(_cfg()))
+        return [e["value"] for e in env if e["name"] == "TFACTORY_ORG_CONTEXT"]
+
+    monkeypatch.delenv("TFACTORY_ORG_CONTEXT", raising=False)
+    assert value() == []
+    monkeypatch.setenv("TFACTORY_ORG_CONTEXT", "true")
+    assert value() == ["true"]

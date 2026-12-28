@@ -80,21 +80,15 @@ convention differs (`-r{N}` suffix).
    phases' subtasks, do not renumber, do not reorder. The Triager
    relies on phase ordering for the report.
 
-4. **Bump the rejected subtask's `replan_count` field** in its
-   existing location (don't move the subtask, just edit its
-   `replan_count` value):
-   - `replan_count: 0 → 1` after the first replan
-   - `replan_count: 1 → 2` after the second
-   - At 2 the post-replan code marks `status="stuck"` and the subtask
-     is omitted from Triager's commit phase. You can still emit a
-     replan-3 phase if Gen-Functional somehow re-rejects, but the
-     pipeline won't act on it.
+4. **Do not change any `replan_count`.** The post-replan code counts
+   the rejection and marks the original subtask `failed`: your new
+   subtask replaces it, and it is not generated again.
 
 5. **Same lane = functional**. Other lanes are not lit at MVP.
 
-6. **Cap is still 30 total subtasks.** If the plan already has 30,
-   the new replan subtask still counts and may push older subtasks
-   out via truncation — keep the existing plan compact.
+6. **A full plan still takes your one replacement subtask.** The cap
+   of 30 grows by one for each counted rejection. Anything more than
+   one new subtask may be cut off.
 
 ---
 
@@ -121,9 +115,8 @@ No Bash, no Edit, no network.
    covering (use the `rationale` field as a hint).
 4. Glob/Grep `{project_dir}/` to find a valid replacement target.
    Be thorough — this is the second chance at this AC; if you
-   hallucinate again, the subtask hits the stuck wall.
-5. Build the new test_plan.json: same plan + one appended phase +
-   bumped `replan_count` on the original.
+   hallucinate again, it costs another replan from the budget of 12.
+5. Build the new test_plan.json: same plan + one appended phase.
 6. Write it back via the Write tool (overwrites).
 
 ---
@@ -134,6 +127,6 @@ No Bash, no Edit, no network.
 - ❌ Renumbering or reordering existing phases
 - ❌ Adding more than one subtask to the replan phase
 - ❌ Using the same target that just failed
-- ❌ Forgetting to bump `replan_count` on the rejected subtask
+- ❌ Editing `replan_count` (the post-replan code does that)
 - ❌ Inventing a different AC for the replan ("might as well fix this
    while I'm here") — stay locked on the original AC

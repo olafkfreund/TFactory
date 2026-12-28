@@ -134,6 +134,17 @@ in preference order, when this assumption stops being acceptable:
 2. Periodic `nix store verify --all` against the upstream substituters.
 3. Per-task (unshared) stores — reverts to cold-fetch cost.
 
+Each pytest lane run copies the checkout into a `_nixrun-<12 hex>` folder beside it and
+removes it when the run ends. A killed run cannot. The web server removes such folders
+older than 48 hours (by ctime; symlinks and other names are left alone) at start and once
+a day, from the volume roots and every spec folder (a linked root or folder is skipped);
+a lane run also does so beside its own checkout, so the first run after an upgrade may be
+slow if many are left. Lane Jobs
+work on a packed copy and the caller unpacks the results, so they put no root-owned files on
+the volume. Root-owned files that versions before the packed copy (#1391) may have left stay:
+the log names the folder (`could not fully remove stale scratch`) and an operator deletes it
+once as root.
+
 ## 5. What teams and operators do
 
 - Teams: write specs with clear UI acceptance criteria (page title, headings, button

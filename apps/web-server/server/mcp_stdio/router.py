@@ -25,7 +25,6 @@ UI-driven actions in the audit log.
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -39,6 +38,7 @@ from fastapi import (
     Query,
     Request as FastAPIRequest,
 )
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
@@ -83,15 +83,18 @@ router = APIRouter(prefix="/api/mcp-stdio", tags=["MCP (stdio)"])
 logger = logging.getLogger(__name__)
 
 
-async def _read_json_body(request: FastAPIRequest) -> dict:
-    """Read request body, return {} if empty."""
+async def _read_options(request: FastAPIRequest, model: type[BaseModel]):
+    """An action's optional body; 422 if it is bad, so defaults never replace it."""
     raw = await request.body()
     if not raw:
-        return {}
+        return None
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+        return model.model_validate_json(raw)
+    except ValidationError as exc:
+        errors = exc.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+        raise HTTPException(422, errors) from exc
 
 
 async def _audit_mcp_write(
@@ -228,19 +231,18 @@ async def proxy_get_task_status(
 @router.get("/tasks/{task_id}/logs")
 async def proxy_get_task_logs(
     task_id: str,
-    tail: int = Query(default=100),
     _=Depends(_authorized_key(MCP_READ_SCOPE, "viewer")),
 ):
-    from ..routes.tasks import get_task_logs
+    from ..routes.tasks_logs import get_task_logs
 
-    return await get_task_logs(task_id, tail=tail)
+    return await get_task_logs(task_id)
 
 
 @router.get("/tasks/{task_id}/worktree/diff")
 async def proxy_get_worktree_diff(
     task_id: str, _=Depends(_authorized_key(MCP_READ_SCOPE, "viewer"))
 ):
-    from ..routes.tasks import get_worktree_diff
+    from ..routes.tasks_worktree import get_worktree_diff
 
     return await get_worktree_diff(task_id)
 
@@ -257,7 +259,10 @@ async def proxy_add_project(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     from server.pty.access import project_id_for_path  # noqa: PLC0415
-    from server.routes.project_authz import is_service_principal  # noqa: PLC0415
+    from server.routes.project_authz import (  # noqa: PLC0415
+        is_deployment_admin,
+        is_service_principal,
+    )
     from server.services.project_workspace_service import (  # noqa: PLC0415
         slug_from_git_url,
         workspace_root,
@@ -265,12 +270,16 @@ async def proxy_add_project(
 
     from ..routes.projects import ProjectCreate, create_project
 
-    body = await _read_json_body(request)
+    project = await _read_options(request, ProjectCreate)
+    if project is None:
+        raise HTTPException(422, "A project body is required")
     principal = acw_principal(key)
-    project = ProjectCreate(**body)
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
         if not project.gitUrl:
+            # Same rule as POST /api/projects: a host path is for administrators.
+            if not await is_deployment_admin(principal, db):
+                raise HTTPException(403, detail="Administrator role required")
             project = project.model_copy(
                 update={"path": allowed_project_path(project.path or "")}
             )
@@ -312,9 +321,9 @@ async def proxy_create_and_run_task(
 ):
     from ..routes.execution import StartTaskRequest, create_and_run_task
 
-    body = await _read_json_body(request)
+    options = await _read_options(request, StartTaskRequest)
     result = await create_and_run_task(
-        project_id, title, description, StartTaskRequest(**body)
+        project_id, title, description, options or StartTaskRequest()
     )
     task_id = result.get("task_id") if isinstance(result, dict) else None
     await _audit_mcp_write(
@@ -524,8 +533,8 @@ async def proxy_start_task(
 ):
     from ..routes.execution import StartTaskRequest, start_task
 
-    body = await _read_json_body(request)
-    result = await start_task(task_id, StartTaskRequest(**body), request)
+    options = await _read_options(request, StartTaskRequest)
+    result = await start_task(task_id, options or StartTaskRequest(), request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_START,
@@ -564,8 +573,9 @@ async def proxy_recover_task(
 ):
     from ..routes.execution import RecoverTaskRequest, recover_task
 
-    body = await _read_json_body(request)
-    result = await recover_task(task_id, RecoverTaskRequest(**body))
+    options = await _read_options(request, RecoverTaskRequest)
+    # ``request`` carries the project a bare id was authorized for.
+    result = await recover_task(task_id, options or RecoverTaskRequest(), request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_RECOVER,
@@ -582,10 +592,10 @@ async def proxy_approve_plan(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_WRITE_SCOPE)),
 ):
-    from ..routes.tasks import ApprovePlanRequest, approve_plan
+    from ..routes.tasks_plan import ApprovePlanRequest, approve_plan
 
-    body = await _read_json_body(request)
-    result = await approve_plan(task_id, ApprovePlanRequest(**body))
+    options = await _read_options(request, ApprovePlanRequest)
+    result = await approve_plan(task_id, options or ApprovePlanRequest())
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_APPROVE_PLAN,
@@ -607,18 +617,17 @@ async def proxy_create_pr(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_MERGE_SCOPE, "admin")),
 ):
-    from ..routes.tasks import CreatePRFromTaskOptions, create_pr_from_task
+    from ..routes.tasks_worktree import CreatePRFromTaskOptions, create_pr_from_task
 
-    body = await _read_json_body(request)
-    result = await create_pr_from_task(
-        task_id, CreatePRFromTaskOptions(**body) if body else None
-    )
+    options = await _read_options(request, CreatePRFromTaskOptions)
+    result = await create_pr_from_task(task_id, options, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_CREATE_PR,
         "task",
         task_id,
         request,
+        details={"success": result.get("success") is not False},
     )
     return result
 
@@ -629,17 +638,16 @@ async def proxy_merge_worktree(
     request: FastAPIRequest,
     key=Depends(_authorized_key(TASK_MERGE_SCOPE, "admin")),
 ):
-    from ..routes.tasks import WorktreeMergeOptions, merge_worktree
+    from ..routes.tasks_worktree import WorktreeMergeOptions, merge_worktree
 
-    body = await _read_json_body(request)
-    result = await merge_worktree(
-        task_id, WorktreeMergeOptions(**body) if body else None
-    )
+    options = await _read_options(request, WorktreeMergeOptions)
+    result = await merge_worktree(task_id, options, request)
     await _audit_mcp_write(
         key,
         ACTION_MCP_TASK_MERGE,
         "task",
         task_id,
         request,
+        details={"success": result.get("success") is not False},
     )
     return result

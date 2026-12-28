@@ -14,11 +14,12 @@ Provides:
 """
 
 import logging
+import os
 import re
 from datetime import datetime
 
 from factory_common.logsafe import sanitize_log
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,10 +27,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import Organization, OrgMember, User
 from ..database.engine import get_db
 from .auth_routes import get_current_user
+from .key_guard import KEY_GUARD, key_org
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/orgs", tags=["Organizations"])
+router = APIRouter(prefix="/api/orgs", tags=["Organizations"], dependencies=KEY_GUARD)
 
 # ---------------------------------------------------------------------------
 # Role hierarchy
@@ -63,6 +65,14 @@ def _slugify(text: str) -> str:
     text = re.sub(r"-+", "-", text)
     text = text.strip("-")
     return text
+
+
+async def _keep_default_slug(slug: str, request: Request, db: AsyncSession) -> None:
+    """Its admins are deployment administrators, so only one may take the slug."""
+    from .project_authz import require_admin_principal  # noqa: PLC0415 - cycle
+
+    if slug == os.environ.get("APP_OIDC_DEFAULT_ORG_SLUG", "default"):
+        await require_admin_principal(getattr(request.state, "user", None), db)
 
 
 async def _ensure_unique_slug(
@@ -239,6 +249,7 @@ def require_org_role(minimum_role: str) -> OrgRoleChecker:
     summary="Create a new organization",
 )
 async def create_organization(
+    request: Request,
     body: CreateOrgRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -254,6 +265,7 @@ async def create_organization(
         )
 
     slug = await _ensure_unique_slug(db, raw_slug)
+    await _keep_default_slug(slug, request, db)
 
     # Create the organization
     org = Organization(
@@ -298,6 +310,7 @@ async def create_organization(
     summary="List organizations the current user belongs to",
 )
 async def list_organizations(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -328,6 +341,8 @@ async def list_organizations(
         .where(OrgMember.user_id == current_user.id)
         .order_by(Organization.name)
     )
+    if bound := key_org(request):
+        query = query.where(Organization.id == bound)
 
     result = await db.execute(query)
     rows = result.all()
@@ -392,6 +407,7 @@ async def get_organization(
     summary="Update organization",
 )
 async def update_organization(
+    request: Request,
     org_id: str,
     body: UpdateOrgRequest,
     membership: OrgMember = Depends(require_org_role("admin")),
@@ -431,6 +447,8 @@ async def update_organization(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"The slug '{new_slug}' is already in use.",
             )
+        if new_slug != org.slug:
+            await _keep_default_slug(new_slug, request, db)
         org.slug = new_slug
 
     if body.plan is not None:

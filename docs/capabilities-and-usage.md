@@ -47,7 +47,8 @@ are evidence, not blind commits.
 | jest, vitest | TypeScript | unit | Implemented |
 | playwright | TypeScript | browser (screenshots, video, trace) | Implemented |
 | cypress | TypeScript | browser | Implemented |
-| junit (Maven, or `gradle test`) | Java | unit in-cluster, api; mutation with PIT | Implemented for unit; other lanes partial |
+| junit (Maven, or `gradle test`) | Java | unit and api, in a per-task Nix Job; mutation not measured in the Job | Implemented, not yet proven on a cluster; for an api suite no service is booted and no target URL is passed, so a suite that needs one fails |
+| karate | Java | api | Generated, not run: the verdict is `flag` with a `not run:` reason |
 | Gradle | Kotlin | unit, in a per-task Nix Job | Implemented |
 | bats (+ shellcheck) | shell | unit, in a per-task Nix Job (mutation not measured) | Implemented |
 | cloud-discover, cloud-prowler | cloud | integration | Implemented (CSPM, read-only) |
@@ -212,6 +213,11 @@ Two equivalent front doors, both **[Implemented]**:
 
 The AIFactory build handoff uses the same `POST /api/specs/ingest` with `git_url` +
 `source_branch` + the signed contract.
+It also sends `source_sha`. A known `spec_id` answers `409`, except that a stopped
+attempt, or an ended one that was not for this `source_sha` (and whose branch now
+contains it), is replaced and its
+verdicts and reports are kept as the previous run (#1952; see
+`guides/spec-sources.md`).
 
 Every ingest of a git project verifies a known commit (#1404). TFactory fetches
 `source_branch`, else `ref`, else origin's default branch, resolves it to a commit and

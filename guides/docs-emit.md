@@ -27,7 +27,7 @@ for the same key — the verify side of the cross-factory memory.
 
 ## Enabling it
 
-Off by default. Opt in:
+Off by default. It does not run in verify Jobs (`TFACTORY_VERIFY_EXEC=kubejob`) yet (#1909). Opt in:
 
 | Env | Effect |
 |---|---|

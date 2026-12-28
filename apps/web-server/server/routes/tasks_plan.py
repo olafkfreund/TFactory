@@ -18,6 +18,8 @@ from pathlib import Path
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from server.services.auto_fix_service import _read_task_metadata
+
 from ._specpath import safe_spec_dir
 from .project_authz import require_task_access
 from .projects import load_projects
@@ -75,6 +77,10 @@ async def approve_plan(
     review_state = ReviewState.load(spec_dir)
     review_state.approve(spec_dir, approved_by="web_user")
 
+    # A task to delegate is never built here: Start hands it over (#1981).
+    delegating = bool(_read_task_metadata(spec_dir).get("enableDelegation"))
+    next_status = "backlog" if delegating else "in_progress"
+
     # Update test_plan.json status back to in_progress
     plan_file = spec_dir / "test_plan.json"
     plan_updated = False
@@ -90,15 +96,13 @@ async def approve_plan(
             )
 
             # Update BOTH status and planStatus fields
-            plan["status"] = "in_progress"
-            plan["planStatus"] = "in_progress"
+            plan["status"] = next_status
+            plan["planStatus"] = next_status
             plan.pop("reviewReason", None)
 
             plan_file.write_text(json.dumps(plan, indent=2))
             plan_updated = True
-            logger.info(
-                "[ApprovePlan] Updated plan file - status: in_progress, planStatus: in_progress"
-            )
+            logger.info("[ApprovePlan] Updated plan file - status and planStatus reset")
         except (json.JSONDecodeError, OSError) as e:
             import logging
 
@@ -115,12 +119,12 @@ async def approve_plan(
     # Emit status change via WebSocket
     from ..websockets.events import emit_task_status
 
-    await emit_task_status(task_id, "in_progress")
+    await emit_task_status(task_id, next_status)
 
     auto_restarted = False
 
     # Auto-restart if requested
-    if request.auto_restart:
+    if request.auto_restart and not delegating:
         try:
             from ..services.agent_service import get_agent_service
 

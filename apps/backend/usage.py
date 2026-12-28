@@ -377,14 +377,14 @@ def record_in_status(
         pass
 
 
-def usage_block_from_status(spec_dir: Path | str) -> dict:
+def usage_block_from_status(spec_dir: Path | str, status: dict | None = None) -> dict:
     """The RFC-0001 ``usage`` block for the completion event (zeros when none).
 
     Carries the per-phase ``workers`` breakdown through to the event when one
     was recorded; the key is omitted entirely otherwise, so a run that observed
     no model is visibly blank rather than plausibly defaulted (#869).
     """
-    status = _read_status(spec_dir)
+    status = _read_status(spec_dir) if status is None else status
     block = _usage_from_status(status).as_event_block()
     workers = _workers_from_status(status)
     if workers:

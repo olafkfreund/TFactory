@@ -575,6 +575,36 @@ def test_get_verdicts_404_when_missing(workspace_root: Path) -> None:
     assert exc.value.status_code == 404
 
 
+def test_previous_run_routes_serve_the_kept_copy(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.routes import tfactory_tasks as routes
+
+    _make_task(workspace_root, project_id="demo", spec_id="042-x")
+    spec_dir = workspace_root / "workspaces" / "demo" / "specs" / "042-x"
+    roles = []
+
+    async def allow(request, spec_id, role, project_id):
+        roles.append(role)
+        return None
+
+    monkeypatch.setattr(routes, "_authorize_spec_request", allow)
+    served = (
+        (routes._get_previous_verdicts_route, "verdicts.json"),
+        (routes._get_previous_triage_report_route, "triage_report.md"),
+    )
+    for route, name in served:
+        with pytest.raises(_HTTPException) as exc:
+            asyncio.run(route("042-x", None))
+        assert exc.value.status_code == 404
+
+        kept = spec_dir / "findings" / "previous_run"
+        kept.mkdir(exist_ok=True)
+        (kept / name).write_text("kept")
+        assert asyncio.run(route("042-x", None)).body == b"kept"
+    assert roles == ["viewer"] * 4  # each route, both times
+
+
 def test_get_triage_report_json_returns_file(
     workspace_root: Path,
 ) -> None:
@@ -981,11 +1011,11 @@ def test_merge_no_verdicts_is_404(workspace_root: Path) -> None:
     assert exc.value.status_code == 404
 
 
-def test_merge_real_run_requires_repo_dir(workspace_root: Path) -> None:
+def test_merge_real_run_needs_a_registered_project(workspace_root: Path) -> None:
     _make_evaluated_task(workspace_root)
     with pytest.raises(_HTTPException) as exc:
         merge_accepted_tests("001-x", MergeRequest(dry_run=False))
-    assert exc.value.status_code == 400
+    assert exc.value.status_code == 409
 
 
 def test_dismiss_marks_status(workspace_root: Path) -> None:
@@ -1097,6 +1127,97 @@ def test_get_task_carries_the_outcome(workspace_root: Path) -> None:
         extra_status=_ALL_REJECT,
     )
     assert get_task("001-x")["outcome"] == "failure"
+
+
+@pytest.mark.parametrize(
+    ("status", "extra", "outcome", "reason"),
+    [
+        ("triaged", _ALL_REJECT, "failure", "product_failed: "),
+        ("triaged", {"verdicts_count": 0}, "failure", "no_evidence: "),
+        (
+            "triaged",
+            {
+                **_ALL_REJECT,
+                "completion_id": "c1",
+                "completion_ceiling": {
+                    "id": "c1",
+                    "reason": "token_ceiling: run used 6 tokens, ceiling 5",
+                },
+            },
+            "failure",
+            "token_ceiling: ",
+        ),
+        (
+            "triaged",
+            {
+                **_ALL_REJECT,
+                "restored_ceiling": "token_ceiling: run used 6 tokens, ceiling 5",
+            },
+            "failure",
+            "token_ceiling: ",
+        ),
+        (
+            "triaged",
+            {
+                "verdicts_count": 1,
+                "restored_ceiling": "token_ceiling: run used 6 tokens, ceiling 5",
+            },
+            "failure",
+            "token_ceiling: ",
+        ),
+        # A ceiling recorded for another result says nothing.
+        (
+            "triaged",
+            {
+                **_ALL_REJECT,
+                "completion_id": "c2",
+                "completion_ceiling": {
+                    "id": "c1",
+                    "reason": "token_ceiling: run used 6 tokens, ceiling 5",
+                },
+                "restored_ceiling": "token_ceiling: run used 6 tokens, ceiling 5",
+            },
+            "failure",
+            "product_failed: ",
+        ),
+    ],
+)
+def test_list_and_get_task_say_why_a_run_stopped(
+    workspace_root: Path,
+    status: str,
+    extra: dict[str, Any],
+    outcome: str,
+    reason: str,
+) -> None:
+    """#1927: a list reader can tell a rejected run from another stop."""
+    _make_task(
+        workspace_root,
+        project_id="p",
+        spec_id="001-x",
+        status=status,
+        extra_status=extra,
+    )
+    (row,) = list_tasks()["tasks"]
+    detail = get_task("001-x")
+    for got in (row, detail):
+        assert got["outcome"] == outcome
+        assert got["halt_reason"].startswith(reason)
+    assert row["halt_reason"] == detail["halt_reason"]
+
+
+def test_a_successful_run_has_no_halt_reason(workspace_root: Path) -> None:
+    """#1927: the key is left out when there is nothing to say."""
+    _make_task(
+        workspace_root,
+        project_id="p",
+        spec_id="001-x",
+        status="triaged",
+        extra_status={"verdicts_count": 1, "accepted_count": 1},
+    )
+    (row,) = list_tasks()["tasks"]
+    assert row["outcome"] == "success"
+    assert "halt_reason" not in row
+    assert "halt_reason" not in get_task("001-x")
 
 
 def test_list_and_get_task_filter_by_visible_projects(

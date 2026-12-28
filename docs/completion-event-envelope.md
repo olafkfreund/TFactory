@@ -170,6 +170,30 @@ counts the gate was decided on:
 When (and only when) the gate fires, the envelope also carries
 `"halt_reason": "no_evidence: verify produced no verdicts"`.
 
+### Token ceiling (#1510)
+
+A run stopped by `TFACTORY_RUN_TOKEN_CEILING` reports `outcome="failure"` with
+`halt_reason="token_ceiling: run used <n> tokens, ceiling <m>"`, whatever
+verdicts it wrote. A verify Job records the reason in its push-back marker, so
+the event sent after the restore carries it too (#1718). The reason is also
+stored in `status.json` (`completion_ceiling`) under the result's event id, so
+a send repeated from another process names it as well (#1889).
+
+A packed verify Job that is reaped (gone, or past its deadline) after it pushed
+back its result sends one completion: that result, with its own `outcome`. The
+reaper's `failed` event is sent only when the restore finds no usable result,
+so it can arrive one reconcile tick later, or after the restore attempts run out
+when object storage is unreachable (#1718). A rerun accepted meanwhile drops the
+old event.
+
+A packed verify Job holds no webhook, so the web-server sends its result after
+it restores it, also when the Job ended normally (#1897). The event is stored in
+the completion outbox first, whether `APP_COMPLETION_RELAY_ENABLED` and
+`TFACTORY_COMPLETION_OUTBOX` are on or off. With the relay off, each verify
+reconcile pass sends what is due, so a failed send is retried. An archive with
+no final status is never announced. Delivery is at least once: deduplicate on
+`id`.
+
 ## Channels
 
 Both are **opt-in** and **best-effort** — a missing/failing target never
