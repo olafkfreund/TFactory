@@ -13,6 +13,9 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- When Copilot or GitLab Duo refuses an assignment, the task no longer shows as delegated with
+  nobody working on it. The task and the Auto-Fix queue say why, and Start works again without
+  posting the plan comment a second time (#1966).
 - A `gh` call that may write (a comment, a new issue, a merge) is no longer repeated after a
   time-out; it may have reached GitHub the first time (Factory#4072).
 - Two quick clicks on Start no longer start two planners (#1958). The task is
