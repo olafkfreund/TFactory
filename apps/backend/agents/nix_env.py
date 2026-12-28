@@ -43,7 +43,11 @@ from agents.source_suite import required_suites, stage_pinned_checkout
 from agents.stability_runner import all_skipped
 from agents.task_contract import read_task_contract
 from tools.runners.docker_runner import DockerRunResult
-from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
+from tools.runners.kube_sandbox import (
+    lane_never_ran,
+    lane_never_started,
+    lane_not_collected,
+)
 from tools.runners.nix_provisioner import (
     Manifest,
     generate_flake,
@@ -1120,6 +1124,9 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
             for attempt in range(1, attempts):
                 if "__PYTEST_EXIT=" in (res.stdout or ""):
+                    break
+                # #1974: it already waited the whole deadline; do not wait again.
+                if lane_never_started(res.stdout or ""):
                     break
                 _log.warning(
                     "run_pytest_lane_via_nix: no pytest exit marker (nix build "
