@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A generated test has to assert only the numbers that the spec states. Numbers from the planner's own
+  words, such as "JUnit 5", no longer reject a correct test (#1994).
+
 ## 0.15.1 - 2026-12-28
 
 ### Fixed

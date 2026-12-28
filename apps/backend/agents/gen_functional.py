@@ -898,22 +898,78 @@ def _waive_repeated_literal_rejection(
     return True
 
 
-def _criterion_text(subtask: object) -> str:
+_CITED_AC = re.compile(r"\bAC\s*[#-]?\s*(\d+)", re.IGNORECASE)
+_LIST_ITEM = re.compile(r"(\d+)[.)]\s+(.*)")
+_DIGITS = re.compile(r"\d+(?:\.\d+)?|\.\d+")
+
+
+def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None:
+    """Every number the approved spec holds for this subtask; ``None`` when unknown.
+
+    Left out are headings, list numbers and the numbered criteria the subtask does
+    not cite. In doubt a line counts: a number too many only demands more.
+    """
+    from agents.source_suite import approved_criteria  # noqa: PLC0415 - lazy
+    from spec_sources import verbatim_body  # noqa: PLC0415 - lazy
+
+    cited = {
+        f"AC#{int(n)}"
+        for n in _CITED_AC.findall(
+            f"{getattr(subtask, 'description', '')} {getattr(subtask, 'rationale', '')}"
+        )
+    }
+    try:
+        criteria = dict(approved_criteria(spec_dir))
+        spec = (spec_dir / "context" / "aifactory_spec.md").read_text()
+        body = verbatim_body(spec) or spec
+    except Exception as exc:  # noqa: BLE001 - then the check works on the words alone
+        _gen_log.debug("criterion numbers: spec not readable (%s)", exc)
+        return None
+    if not cited or not cited <= criteria.keys():
+        return None
+    kept = [criteria[ac] for ac in cited]
+    for line in body.splitlines():
+        item = _LIST_ITEM.match(line)
+        if item is None:
+            kept.append("" if line.startswith("#") else line)
+        elif (
+            f"AC#{item[1]}" in cited or criteria.get(f"AC#{item[1]}") != item[2].strip()
+        ):
+            kept.append(item[2])
+    text = "\n".join(kept)
+    # 1_300 and 1,000 as one number, and [3,7] as two.
+    joined = re.sub(r"(?<=\d)[_,](?=\d)", "", text)
+    return {Decimal(n) for n in _DIGITS.findall(text) + _DIGITS.findall(joined)}
+
+
+def _criterion_text(subtask: object, spec_dir: Path | None = None) -> str:
     """The criterion this subtask claims, as the Planner carried it.
 
     ``description`` is the planner's restatement of the acceptance criterion and
     is where the worked-example values live. ``rationale`` (the raw "AC#N: ..."
     line) is the fallback for plans that put the values only there — union'ing
     both would widen the literal set for no gain on the common shape.
+
+    With ``spec_dir`` only the numbers are returned, without those that only the
+    Planner wrote (#1994): "JUnit 5" is no value to assert.
     """
-    description = (getattr(subtask, "description", None) or "").strip()
-    if not description:
-        return (getattr(subtask, "rationale", None) or "").strip()
-    return description
+    from agents.criterion_literals import criterion_literals  # noqa: PLC0415 - lazy
+
+    text = (getattr(subtask, "description", None) or "").strip()
+    if not text:
+        text = (getattr(subtask, "rationale", None) or "").strip()
+    stated = _numbers_of_the_spec(subtask, spec_dir) if spec_dir else None
+    if stated is None:
+        return text
+    return " ".join(
+        spelled
+        for value, spelled in criterion_literals(text).items()
+        if value in stated
+    )
 
 
 def _criterion_literal_check(
-    subtask: object, source: str
+    subtask: object, source: str, spec_dir: Path | None = None
 ) -> "LiteralDriftResult | None":
     """Run the #888 criterion-literal check, or ``None`` when it is off.
 
@@ -928,7 +984,7 @@ def _criterion_literal_check(
 
     if not enabled():
         return None
-    text = _criterion_text(subtask)
+    text = _criterion_text(subtask, spec_dir)
     if not text:
         return None
     try:
@@ -1184,7 +1240,12 @@ def _record_unresolvable_imports(
 
 
 def _source_guardrail_rejection(
-    subtask: object, source: str, project_dir: Path, *, waive_literal: bool = False
+    subtask: object,
+    source: str,
+    project_dir: Path,
+    *,
+    waive_literal: bool = False,
+    spec_dir: Path | None = None,
 ) -> tuple[str, str] | None:
     """First guardrail to reject the generated source: ``(reason, phase)``.
 
@@ -1228,7 +1289,9 @@ def _source_guardrail_rejection(
     # its own value instead. If a number the criterion states is absent from the
     # test's CODE (comments and docstrings excluded) the criterion was
     # reinterpreted, not tested — route it to a human.
-    drift = None if waive_literal else _criterion_literal_check(subtask, source)
+    drift = (
+        None if waive_literal else _criterion_literal_check(subtask, source, spec_dir)
+    )
     if drift is not None and not drift.ok:
         return (
             "criterion-literal drift: the criterion states "
@@ -1450,7 +1513,7 @@ async def _generate_and_guard(
             )
 
             locked = _code_values(test_path.read_text(), subtask) & set(
-                criterion_literals(_criterion_text(subtask))
+                criterion_literals(_criterion_text(subtask, spec_dir))
             )
 
     # Did the agent actually write the file?
@@ -1484,7 +1547,9 @@ async def _generate_and_guard(
     _record_unresolvable_imports(
         spec_dir, subtask, source, project_dir, Path(project_dir) / files[0]
     )
-    rejection = _source_guardrail_rejection(subtask, source, project_dir)
+    rejection = _source_guardrail_rejection(
+        subtask, source, project_dir, spec_dir=spec_dir
+    )
     return (*rejection, source) if rejection is not None else None
 
 
