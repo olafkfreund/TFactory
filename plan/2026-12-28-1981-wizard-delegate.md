@@ -84,18 +84,18 @@ None yet.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_wizard_delegate_1981.py` with the new tests on dev's code → 19 failed, 2 passed
-- 1: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
-- 1: `pytest` on the tests/ files that name delegation, auto_fix, the providers or the settings → 899 passed, 26 skipped
+- 1 red: `pytest tests/test_wizard_delegate_1981.py` with the new tests on dev's code → 25 failed, 2 passed
+- 1: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
+- 1: `pytest` on the tests/ files that name delegation, auto_fix, the providers or the settings → 905 passed, 26 skipped
 - 1: `pytest` on apps/web-server/tests → 625 passed, 1 xfailed
 - 2: `vitest run task-store.test.ts` with the new tests on dev's page → 5 failed
 - 2: `npm test`, `npm run typecheck`, `npm run build` → 604 passed, exit 0
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
-- O2: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
-- O3: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
-- O4: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
-- O5: `pytest tests/test_wizard_delegate_1981.py` → 21 passed
+- O1: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
+- O2: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
+- O3: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
+- O4: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
+- O5: `pytest tests/test_wizard_delegate_1981.py` → 27 passed
 - O6: `npm test` → 604 passed
 
 ## Review triage
