@@ -279,7 +279,8 @@ def apply_consistent_fail_reason(
     Args:
         verdict: One verdict dict from ``verdicts.json``.
         failure_info: ``{"failure_kind": "import" | "assertion" | "unknown",
-        "ran_and_failed": bool, "rerun_count": int}`` derived from the test's ``StabilityResult``, or
+        "ran_and_failed": bool, "rerun_count": int}`` derived from the test's
+        ``StabilityResult``, or
         ``None`` when stability wasn't computed for this test.
 
     Returns True if ``reasons`` was replaced. No-ops (returns False) when the

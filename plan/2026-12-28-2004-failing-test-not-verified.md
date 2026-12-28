@@ -84,10 +84,12 @@ None yet.
 
 ## Evidence
 
-- 1 red: the new tests on `git archive HEAD` → 12 failed, 1 passed (before the evaluator wiring test was added)
-- O1, O2: `pytest tests/test_failing_test_not_verified.py` → 14 passed
-- 1: `pytest -n 4` over the 90 root test files that name a changed module → 2110 passed, 1 skipped
-- 1: `ruff format` and `ruff check` on the changed Python files → clean
+- 1 red: `pytest tests/test_failing_test_not_verified.py` with the code of dev → 15 failed, 1 passed
+- 1: `pytest tests/test_failing_test_not_verified.py` → 16 passed
+- 1: `pytest -n 6` over every root test file that names a changed module → 2078 passed, 1 skipped
+- 1: `python3` with the new pattern on the stored output of `java-money-verify-20261228c` → all three runs of the failing test are recognised
+- O1: `pytest tests/test_failing_test_not_verified.py` → 16 passed
+- O2: `pytest tests/test_failing_test_not_verified.py` → 16 passed
 
 ## Review triage
 
