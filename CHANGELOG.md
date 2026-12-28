@@ -13,6 +13,12 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A task with "Delegate coding to the project's autonomous agent" ticked no longer starts a local
+  run when it cannot be delegated (no linked issue, or a provider without a coding agent): Start
+  says why and starts nothing, and the page shows it (#1981). The task wizard cannot link an
+  issue, so a ticked task made there is refused. A ticked task that needs a review is handed over
+  by Start once its plan is approved. Two tasks on one issue can no longer both be handed over.
+  The server now follows a task that Start handed over, and the task API keeps the choice.
 - A task handed to Copilot or GitLab Duo is now followed by the server itself, also with no page
   open and with Auto-Fix off (#1979). Every 5 minutes
   (`APP_DELEGATION_FOLLOW_INTERVAL_MINUTES`, `0` turns it off) the agent's pull request is noticed,

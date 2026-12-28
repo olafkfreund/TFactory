@@ -249,6 +249,47 @@ def update_queue_item(project_id: str, spec_id: str, **fields: Any) -> None:
             return
 
 
+def issue_handed_over_elsewhere(project_id: str, spec_id: str, number: int) -> bool:
+    """Whether a coding agent has this issue through another task (#1981)."""
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
+    repo = (load_projects().get(project_id, {}).get("settings") or {}).get(
+        "gitRepo", ""
+    )
+    return any(
+        item.get("specId") != spec_id
+        and _same_issue(item, number, repo)
+        and item.get("status") in HANDED_OVER_STATUSES
+        for item in get_queue(project_id)
+    )
+
+
+def record_delegated(
+    project_id: str, spec_id: str, issue_number: int, delegated_at: str
+) -> None:
+    """The one queue record the follower reads; Start's task has none yet (#1981)."""
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
+    if _spec_statuses(project_id, spec_id):
+        update_queue_item(
+            project_id, spec_id, status="delegated", delegatedAt=delegated_at
+        )
+        return
+    settings = load_projects().get(project_id, {}).get("settings") or {}
+    _upsert_queue_item(
+        project_id,
+        {
+            "issueNumber": issue_number,
+            "repo": settings.get("gitRepo", ""),
+            "status": "delegated",
+            "specId": spec_id,
+            "createdAt": delegated_at,
+            "updatedAt": delegated_at,
+            "delegatedAt": delegated_at,
+        },
+    )
+
+
 def _existing_issue_numbers(project_path: Path) -> set[str]:
     """Scan ``.tfactory/specs/`` for already-imported issue numbers.
 

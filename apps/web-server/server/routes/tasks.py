@@ -119,6 +119,8 @@ class TaskMetadata(BaseModel):
     impact: str | None = None
     # GitHub integration
     githubIssueNumber: int | None = None
+    # Start hands such a task to the project's coding agent (#1981).
+    enableDelegation: bool | None = None  # noqa: N815 - the API name
     affectedFiles: list[str] | None = None
     acceptanceCriteria: list[str] | None = None
     model: str | None = None
@@ -183,6 +185,7 @@ class TaskMetadataUpdate(BaseModel):
     model: str | None = None
     thinkingLevel: str | None = None
     requireReviewBeforeCoding: bool | None = None
+    enableDelegation: bool | None = None  # noqa: N815 - the API name
     category: str | None = None
     priority: str | None = None
     complexity: str | None = None
@@ -1341,6 +1344,9 @@ Created via Magestic AI Web UI
                 "phaseThinking",
                 "mode",
                 "selectedSkills",
+                "enableDelegation",
+                # Spec creation reads it from task_metadata.json only (#1981).
+                "requireReviewBeforeCoding",
             ]
             task_metadata = {
                 field: metadata_dict[field]
@@ -1581,6 +1587,7 @@ async def update_task(task_id: str, update: TaskUpdate):
                 "mode",
                 "requireReviewBeforeCoding",
                 "selectedSkills",
+                "enableDelegation",
             ]
             for field in model_fields:
                 if field in metadata_dict:
