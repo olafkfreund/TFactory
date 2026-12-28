@@ -248,6 +248,7 @@ def test_manifest_below_k8s_gets_the_dry_run(path):
     steps = plan_deploy_steps([path])
     kubectl = [s.argv for s in steps if s.name == "kubectl-create-dry-run"]
     assert kubectl == [("kubectl", "create", "--dry-run=server", "-f", path)]
+    assert "trivy" in [s.name for s in steps]
 
 
 @pytest.mark.parametrize("path", ["mkdocs.yml", "docs/k8s.yaml", "myk8s/a.yaml"])

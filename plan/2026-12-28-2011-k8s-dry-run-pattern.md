@@ -63,7 +63,8 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- After the diff review the trivy scan also starts for `.yml` files below `k8s`. Unlike the dry run this
+  scan already runs in verify Jobs, so a repository with only `.yml` manifests now gets it there.
 
 ## Evidence
 
@@ -72,3 +73,9 @@ None yet.
 - 1: `pytest` over the eight root test files that name the deploy lane or its dispatch → 235 passed
 - O1: `test_manifest_below_k8s_gets_the_dry_run` → 5 passed
 - O2: `test_other_yaml_gets_no_dry_run` → 3 passed
+- 1 red: `pytest tests/test_deploy_runner.py` without the trivy pattern → 1 failed, 24 passed
+
+## Review triage
+
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 low trivy does not start for a `.yml` file below k8s => fixed (apps/backend/tools/runners/deploy_runner.py)

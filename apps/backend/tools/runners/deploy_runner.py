@@ -204,7 +204,7 @@ SCAN_DESCRIPTORS: dict[str, dict] = {
             "--exit-code",
             "1",
         ),
-        "detect": ("*.tf", "**/*.tf", "**/Chart.yaml", "k8s/**/*.yaml", "**/*.yaml"),
+        "detect": ("*.tf", "**/*.tf", "**/Chart.yaml", "*/k8s/*.yml", "**/*.yaml"),
         "description": "Multi-framework IaC misconfig scan (Terraform, Helm, k8s, CFN).",
     },
     "cloud-prowler": {
