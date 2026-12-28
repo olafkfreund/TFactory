@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A generated test that the agent wrote into the code checkout instead of the run folder is taken from
+  there. Before, it counted as not written and was planned again at extra cost (#1993).
 - A verify started from the portal or over MCP is packed for its Job again. Since 0.15.0 it ended with
   `verify_workspace_pack_failed`, because the new file guard also refused the server's own temporary
   folder (#1988).

@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -333,6 +334,56 @@ async def test_agent_didnt_write_triggers_replan(
     assert rr["subtask_id"] == "s0"
     assert "did not Write" in rr["reason"]
     assert rr["failed_target"] == "app/auth/login.py::login_user"
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    """A checkout of its own, so that a test may write into it."""
+    return Path(shutil.copytree(FIXTURE_PROJECT, tmp_path / "checkout"))
+
+
+@pytest.mark.asyncio
+async def test_a_test_written_into_the_checkout_is_taken(
+    spec_dir: Path, checkout: Path, mock_sdk
+) -> None:
+    """#1993: the agent wrote the right path, below its working folder."""
+    _make_plan(spec_dir, subtask_count=1)
+    stray = checkout / "tests" / "test_s0.py"
+
+    def write_stray(_sid: str) -> None:
+        stray.parent.mkdir(exist_ok=True)
+        stray.write_text(_valid_test_source())
+
+    mock_sdk(source_for=write_stray)
+
+    assert await run_gen_functional(spec_dir, checkout) is True
+    assert (spec_dir / "tests" / "test_s0.py").read_text() == _valid_test_source()
+    assert not stray.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["existing", "link"])
+async def test_a_file_the_agent_did_not_write_stays_in_the_checkout(
+    spec_dir: Path, checkout: Path, mock_sdk, tmp_path: Path, kind: str
+) -> None:
+    _make_plan(spec_dir, subtask_count=1)
+    stray = checkout / "tests" / "test_s0.py"
+    stray.parent.mkdir(exist_ok=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text(_valid_test_source())
+    if kind == "existing":
+        stray.write_text(_valid_test_source())
+
+    def session(_sid: str) -> None:
+        if kind == "link":
+            stray.symlink_to(outside)
+
+    mock_sdk(source_for=session)
+
+    assert await run_gen_functional(spec_dir, checkout) is False
+    assert stray.exists()
+    assert not (spec_dir / "tests" / "test_s0.py").exists()
+    assert "no_write" in json.loads((spec_dir / "status.json").read_text())["phase"]
 
 
 @pytest.mark.asyncio

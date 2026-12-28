@@ -70,7 +70,10 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `pytest tests/test_gen_functional.py tests/test_regenerate_test.py` on dev's code → 1 failed, 58 passed
+- 1: `pytest tests/test_gen_functional.py tests/test_regenerate_test.py` → 59 passed
+- O1: `pytest tests/test_gen_functional.py` → pass, part of the 59 above
+- O2: `pytest tests/test_gen_functional.py` → pass, part of the 59 above
 
 ## Review triage
 
