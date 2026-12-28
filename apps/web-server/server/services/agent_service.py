@@ -1988,7 +1988,7 @@ class AgentService:
                     )
                     if detected_spec_dir.is_dir():
                         logger.info(
-                            f"[AgentService] Detected created spec: {detected_spec_id}"
+                            f"[AgentService] Detected created spec: {sanitize_log(detected_spec_id)}"
                         )
 
                         # Check if this spec requires review
@@ -1998,7 +1998,7 @@ class AgentService:
                             if not review_data.get("approved", False):
                                 # Spec creation completed, now waiting for review
                                 logger.info(
-                                    f"[AgentService] Spec {detected_spec_id} requires human review"
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} requires human review"
                                 )
 
                                 # Update plan status to human_review
@@ -2031,14 +2031,14 @@ class AgentService:
                                 )
 
                                 logger.info(
-                                    f"[AgentService] Spec {detected_spec_id} transitioned to PLAN_REVIEW phase"
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} transitioned to PLAN_REVIEW phase"
                                 )
                                 return  # Exit early - not a failure
 
                         # If we reach here, spec was created but doesn't need review
                         # Auto-start task execution immediately
                         logger.info(
-                            f"[AgentService] Spec {detected_spec_id} created successfully (no review required) — auto-starting execution"
+                            f"[AgentService] Spec {sanitize_log(detected_spec_id)} created successfully (no review required) — auto-starting execution"
                         )
 
                         # Clean up tracking data from spec creation
@@ -2078,11 +2078,11 @@ class AgentService:
                                 auto_continue=True,
                             )
                             logger.info(
-                                f"[AgentService] Task execution auto-started for {detected_spec_id}"
+                                f"[AgentService] Task execution auto-started for {sanitize_log(detected_spec_id)}"
                             )
                         except Exception as exec_err:
                             logger.error(
-                                f"[AgentService] Failed to auto-start execution for {detected_spec_id}: {exec_err}"
+                                f"[AgentService] Failed to auto-start execution for {sanitize_log(detected_spec_id)}: {sanitize_log(exec_err)}"
                             )
                             # Fall back to human_review status so user can start manually
                             await self._update_plan_status(

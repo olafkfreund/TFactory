@@ -80,7 +80,7 @@ followed as before.
 
 ## Deviations
 
-None yet.
+- The log lines at the end of spec creation clean the task's id: CodeQL flagged them once the id came from the request.
 
 ## Evidence
 
