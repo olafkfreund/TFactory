@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1972
 intent: intent/2026-12-28-1972-restart-in-triage.md
 ---
