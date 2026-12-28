@@ -71,3 +71,5 @@ None yet.
 - O2: `docker build` with and without the exception → the same 2304 files
 
 ## Review triage
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 An indented exception passes the test => fixed (tests/test_compose_file.py)
