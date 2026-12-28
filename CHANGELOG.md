@@ -13,6 +13,8 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A `gh` call that may write (a comment, a new issue, a merge) is no longer repeated after a
+  time-out; it may have reached GitHub the first time (Factory#4072).
 - Two quick clicks on Start no longer start two planners (#1958). The task is
   claimed before the start waits for anything, so a second start of a task that
   is starting or queued is refused and nothing is recorded as failed:
