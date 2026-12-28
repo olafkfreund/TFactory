@@ -278,6 +278,30 @@ def test_legacy_token_bypass_can_be_disabled(env):
     assert env.calls == []
 
 
+def test_shared_token_use_is_logged_once_an_hour_per_project(env, monkeypatch, caplog):
+    from server.routes import project_authz
+
+    env.settings.LEGACY_SHARED_TOKEN_FULL_ACCESS = True
+    monkeypatch.setattr(project_authz, "get_settings", lambda: env.settings)
+    project_authz._shared_token_hour.clear()
+    now = [7200.0]
+    monkeypatch.setattr(project_authz.time, "time", lambda: now[0])
+
+    def use(project_id: str) -> str:
+        project = {"id": project_id, "org_id": "A"}
+        user = {"is_legacy_token": True}
+        return project_authz.check_project_access(user, project, None).role
+
+    def logged() -> list[str]:
+        return [m for m in caplog.messages if "authz.legacy_token_bypass" in m]
+
+    assert {use(p) for p in ("p1", "p2") * 5} == {"owner"}
+    assert len(logged()) == 2
+    now[0] += 3600
+    use("p1")
+    assert logged()[2:] == ["authz.legacy_token_bypass project=p1"]
+
+
 def test_project_role_intersects_team_grant_and_token_scope(env):
     from server.routes.project_authz import check_project_access
 
