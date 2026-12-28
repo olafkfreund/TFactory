@@ -166,7 +166,6 @@ async def run_delegation(
             spec_id,
             ASSIGNMENT_REFUSED,
             "",
-            done="Nobody was assigned.",
         )
         raise PlannerFailedError(ASSIGNMENT_REFUSED)
 
@@ -305,7 +304,6 @@ async def _record_failure(
     spec_id: str,
     reason: str,
     detail: str,
-    done: str = "Nothing was posted or assigned.",
 ) -> None:
     """Say on the task why it was not delegated."""
     # Lazy, as in run_delegation: agent_service would be an import cycle.
@@ -325,6 +323,9 @@ async def _record_failure(
     writer = TaskLogWriter(
         project_path / ".tfactory" / "specs" / spec_id, project_id=project_id
     )
+    # The plan comment is already on the issue when the assignment is refused.
+    refused = reason == ASSIGNMENT_REFUSED
+    done = "Nobody was assigned." if refused else "Nothing was posted or assigned."
     note = f"Not delegated: {reason}. {done}"
     writer.add_entry(spec_id, TaskPhase.PLANNING, "error", f"{note}\n{detail}".strip())
     writer.set_phase_status(spec_id, TaskPhase.PLANNING, "failed")

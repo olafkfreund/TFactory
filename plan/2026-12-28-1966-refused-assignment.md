@@ -61,16 +61,18 @@ Revert the PR. No data migration.
 
 ## Deviations
 
-None yet.
+- `_record_failure` picks its closing sentence from the reason instead of a new argument: the lint allows five arguments.
 
 ## Evidence
 
-- 1 red: `pytest tests/test_refused_assignment_1966.py` on HEAD's code → 5 failed, 2 passed
+- 1 red: `pytest tests/test_refused_assignment_1966.py` with the new tests on dev's code → 5 failed, 2 passed
 - 1: `pytest tests/test_refused_assignment_1966.py` → 7 passed
-- 1: `pytest` on the tests/ files that name delegation, `auto_fix` or `agent_service` → 496 passed
-- 1: the same in `apps/web-server/tests` → 70 passed
-- 1: `ruff check` on the two Python files → 3 findings in `delegation_runner.py`, the same 3 as on HEAD
-- 2: `CHANGELOG.md`
+- 1: `pytest` on the tests/ files that name delegation, auto_fix or agent_service → 476 passed
+- 1: `pytest` on apps/web-server/tests → 625 passed, 1 xfailed
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_refused_assignment_1966.py` → 7 passed
+- O2: `pytest tests/test_refused_assignment_1966.py` → 7 passed
+- O3: `pytest tests/test_refused_assignment_1966.py` → 7 passed
 
 ## Review triage
 
