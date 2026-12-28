@@ -1,0 +1,81 @@
+---
+status: draft
+issue: 1994
+tiers:
+  1: "standard - narrows one check, with regression checks both ways"
+reviewers:
+  - agy (diff)   # does it let a test through that leaves out a number of the criterion?
+files:
+  - plan/2026-12-28-1994-criterion-numbers.md
+  - apps/backend/agents/gen_functional.py
+  - tests/test_criterion_numbers_1994.py
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: demand only numbers the spec states (#1994)
+
+Decided by the manager on the owner's pre-approval of 2026-12-23.
+
+## Why
+
+The check that a test asserts the numbers of its criterion reads the planner's words. "JUnit 5",
+"3 fraction digits" or "MAX_VALUE + 1" then count as numbers of the criterion, and correct tests are
+rejected and planned anew at extra cost.
+
+## Proposed outcome
+
+- **O1.** Numbers that only the planner wrote are not demanded.
+- **O2.** A number that the cited criterion, or the spec text outside the list of criteria, states is still demanded.
+- **O3.** When the cited criterion cannot be found, the check works as before.
+
+## Design
+
+A number in the planner's words counts only if the approved spec states it. The spec is read from the
+unchanged intake (`context/aifactory_spec.md`, through `approved_criteria`), without its headings, its
+list numbers and the criteria the subtask does not cite. The same text feeds the two-step check that
+an expected value may not vanish.
+
+Rejected: only the cited criterion. A worked example in the text or a table would no longer count.
+
+Risk: a planner that cites the wrong criterion loosens the check for that subtask. The verdict still
+judges the test against the criterion.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 Numbers that only the planner wrote are not demanded | `test_the_planners_own_numbers_are_not_demanded` | pre-merge |
+| O2 A number that the spec states is still demanded | `test_a_number_of_the_spec_is_still_demanded` | pre-merge |
+| O3 When the cited criterion cannot be found, the check works as before | the same test, two cases, and `test_without_a_spec_nothing_changes` | pre-merge |
+
+## Steps
+
+1. `apps/backend/agents/gen_functional.py`: `_numbers_of_the_spec`, used in `_criterion_text`; tests; CHANGELOG. → `pytest tests/test_criterion_numbers_1994.py tests/test_literal_gate_waiver.py`
+   Deps: none
+   Traps: both callers of `_criterion_text`
+   Skills: none
+
+## Post-merge
+
+1. Release, then a Java verify over MCP.
+
+## Tests
+
+`pytest tests/test_criterion_numbers_1994.py tests/test_literal_gate_waiver.py tests/test_gen_functional.py tests/test_regenerate_test.py tests/test_criterion_literals.py tests/test_unresolvable_import_report.py` → all pass.
+
+## Rollback
+
+Revert the commit.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+None yet.
+
+## Review triage
+
+None yet.
