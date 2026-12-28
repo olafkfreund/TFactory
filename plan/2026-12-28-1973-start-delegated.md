@@ -100,3 +100,5 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 - agy-diff r1 F2 Recover releases without holding the hand-over claim => fixed (apps/web-server/server/routes/execution.py)
 - agy-diff r1 F3 A lost race overwrites the winner's queue item => fixed (apps/web-server/server/services/auto_fix_service.py)
 - agy-diff r1 F4 The marker is written non-atomically => fixed (apps/web-server/server/services/delegation_runner.py)
+- agy-diff r2: 1 finding
+- agy-diff r2 F1 The tracker is missing from the files list of the plan => fixed (plan/2026-12-28-1973-start-delegated.md)
