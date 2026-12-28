@@ -102,16 +102,28 @@ def test_link_out_of_the_checkout_is_not_copied(project: Path, tmp_path: Path) -
     assert "k8s/link.yaml" in jobs[0]["script"]  # kubectl reports the missing file
 
 
-def test_name_that_leads_out_of_the_folder_is_not_copied(project: Path) -> None:
-    out = ["k8s/../../k8s/up.yaml", str(project / "k8s" / "web.yaml")]
-    (project.parent / "k8s").mkdir()
-    (project.parent / "k8s" / "up.yaml").write_text("secret")
+def test_name_that_leads_out_of_the_folder_is_not_copied(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temp))
+    seen: list[list[str]] = []
+
+    class Sandbox(_Sandbox):
+        def with_manifest_kw(self, **_kw):
+            seen.append([p.name for p in temp.iterdir() if p.name == project.name])
+            return super().with_manifest_kw(**_kw)
+
+    # Both name a file of the checkout, but the copy would land outside the folder.
+    out = [f"k8s/../../{project.name}/k8s/web.yaml", str(project / "k8s" / "web.yaml")]
     jobs: list[dict] = []
     run_deploy_lane_via_nix(
-        project, files=["k8s/web.yaml", *out], sandbox=_Sandbox(jobs)
+        project, files=["k8s/web.yaml", *out], sandbox=Sandbox(jobs)
     )
 
     assert jobs[0]["files"] == {"k8s/web.yaml": "kind: ConfigMap"}
+    assert seen == [[]]  # nothing beside the folder
 
 
 def test_no_dry_run_when_the_sandbox_cannot_attach_the_account(project: Path) -> None:
