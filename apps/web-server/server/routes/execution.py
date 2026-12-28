@@ -668,14 +668,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     # If review is required but not yet approved, set human_review status
     # and return early WITHOUT starting the subprocess (which would just exit)
     if not force_execution:
-        task_metadata_file = spec_dir / "task_metadata.json"
-        require_review = False
-        if task_metadata_file.exists():
-            try:
-                tm = json.loads(task_metadata_file.read_text())
-                require_review = tm.get("requireReviewBeforeCoding", False)
-            except (json.JSONDecodeError, OSError):
-                pass
+        # Both files, as above: an older task has the choice only in requirements.json.
+        require_review = _read_task_metadata(spec_dir).get("requireReviewBeforeCoding")
 
         if require_review:
             try:

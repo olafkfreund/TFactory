@@ -104,3 +104,7 @@ None yet.
 - agy-plan r1 F1 [blocker] Approve then Start refused a ticked task with no valid plan => fixed (apps/web-server/server/routes/execution.py)
 - agy-plan r1 F2 [blocker] Spec creation ran run.py for a ticked task, review lost on create => fixed (apps/web-server/server/routes/execution.py, apps/web-server/server/routes/tasks.py)
 - agy-plan r1 F3 No test for the Approve-Start chain or the review path => fixed (tests/test_wizard_delegate_1981.py)
+- agy-diff r1: 3 findings
+- agy-diff r1 F1 [blocker] Auto-Fix queued an issue without its claim, so Start and Auto-Fix could both hand it over => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-diff r1 F2 [blocker] An unconfirmed hand-over of another task on the issue was not seen => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-diff r1 F3 A review asked for only in requirements.json was skipped => fixed (apps/web-server/server/routes/execution.py)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -269,6 +270,75 @@ async def test_two_tasks_on_one_issue_at_once_make_one_hand_over(
         await _start()
     assert caught.value.status_code == 409
     assert _queue(world) == []
+    world.provider.assign_to_user.assert_not_awaited()
+
+
+def _other_marker(world: SimpleNamespace, number: int = 42) -> None:
+    other = world.spec.parent / "000-other"
+    other.mkdir()
+    marker = {"issueNumber": number, "state": "claimed"}
+    (other / delegation_runner.HANDOVER_MARKER).write_text(json.dumps(marker))
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_hand_over_of_another_task_blocks_the_issue(
+    world: SimpleNamespace,
+) -> None:
+    _other_marker(world)
+    failed = {"issueNumber": 42, "specId": "000-other", "status": "failed"}
+    _queue(world).append(failed)
+    with pytest.raises(HTTPException) as caught:
+        await _start()
+    assert caught.value.detail == auto_fix_service.HANDED_OVER
+    assert _queue(world) == [failed]
+    world.provider.assign_to_user.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("number", "queued", "blocked"),
+    [
+        (42, None, True),
+        (7, None, False),
+        # The same number in the repository this project had before.
+        (42, {"issueNumber": 42, "repo": "o/old"}, False),
+    ],
+)
+def test_only_a_marker_of_this_issue_blocks_it(
+    world: SimpleNamespace, number: int, queued: dict[str, Any] | None, blocked: bool
+) -> None:
+    world.settings["gitRepo"] = "o/new"
+    _other_marker(world, number)
+    if queued:
+        _queue(world).append({**queued, "specId": "000-other", "status": "failed"})
+    found = auto_fix_service.issue_handed_over_elsewhere("proj", SPEC, 42)
+    assert found is blocked
+
+
+def test_auto_fix_queues_nothing_for_an_issue_another_task_has(
+    world: SimpleNamespace,
+) -> None:
+    item = {"issueNumber": 42, "specId": "002-gh42-x", "status": "planning"}
+    with delegation_runner._hand_over_claim(world.path, "issue-42"):
+        busy = auto_fix_service._queue_claimed("proj", world.path, item)
+    assert busy == auto_fix_service.TASK_BUSY
+    winner = {"issueNumber": 42, "specId": SPEC, "status": "delegated"}
+    _queue(world).append(winner)
+    refused = auto_fix_service._queue_claimed("proj", world.path, item)
+    assert refused == auto_fix_service.HANDED_OVER
+    assert _queue(world) == [winner]
+
+
+@pytest.mark.asyncio
+async def test_a_review_asked_for_only_in_requirements_is_kept(
+    world: SimpleNamespace,
+) -> None:
+    (world.spec / "test_plan.json").write_text(PLAN)
+    path = world.spec / "requirements.json"
+    asked = json.loads(path.read_text())
+    asked["metadata"]["requireReviewBeforeCoding"] = True
+    path.write_text(json.dumps(asked))
+    with contextlib.suppress(HTTPException):
+        await _start()
     world.provider.assign_to_user.assert_not_awaited()
 
 
