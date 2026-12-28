@@ -1988,7 +1988,7 @@ class AgentService:
                     )
                     if detected_spec_dir.is_dir():
                         logger.info(
-                            f"[AgentService] Detected created spec: {sanitize_log(detected_spec_id)}"
+                            f"[AgentService] Created spec: {sanitize_log(detected_spec_id)}"
                         )
 
                         # Check if this spec requires review
