@@ -4052,6 +4052,7 @@ def _enrich_evaluator_verdicts(
         if failure_kind is not None:
             failure_kind_by_test_id[b.test_id] = {
                 "failure_kind": failure_kind,
+                "ran_and_failed": getattr(stability, "ran_and_failed", False),
                 "rerun_count": getattr(stability, "rerun_count", 3),
                 # The underlying exception line (#892) — so the reason names
                 # the missing module instead of just its bucket.

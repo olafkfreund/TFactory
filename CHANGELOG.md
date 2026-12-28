@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.3 - 2026-12-28
+
+### Fixed
+
+- `docker compose up -d --build` over an existing installation no longer stops with `permission denied`
+  on a private folder in `data/`, such as `data/gh` (#2006).
+- A criterion is no longer reported as verified when one of its tests ran and failed an assertion in
+  every run. It is listed as unverified and the table names the test. Tests that did not run, or were
+  rejected for another reason, change nothing (#2004).
+
 ## 0.15.2 - 2026-12-28
 
 ### Fixed

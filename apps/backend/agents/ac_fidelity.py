@@ -9,9 +9,10 @@ This builds a per-AC ledger from the plan (which groups subtasks under a phase
 named ``AC#N: <text>``) and the evaluator verdicts (keyed by ``test_id`` == the
 subtask id). Each AC is graded:
 
-  - verified      — at least one test for it was ACCEPTED (a real, kept verifier);
+  - verified      — at least one test for it was ACCEPTED (a real, kept verifier)
+                    and none ran and failed in every run (#2004);
   - flagged_only  — tests exist but only flagged (need human review) — NOT verified;
-  - unverified    — every test rejected, or no test at all;
+  - unverified    — a test ran and failed, every test rejected, or no test at all;
   - unverifiable  — the criterion contradicts another, so NO test could satisfy
                     it (#896). This is a property of the SPEC, not of the run.
 
@@ -57,6 +58,8 @@ def _ac_status(tests: list[dict], *, unverifiable: bool = False) -> str:
     # TEST wrong, not the criterion right — so this must never report verified.
     if unverifiable:
         return "unverifiable"
+    if any(t.get("ran_and_failed") for t in tests):
+        return "unverified"  # one accept does not outweigh a failing test (#2004)
     verdicts = {t.get("verdict") for t in tests}
     if "accept" in verdicts:
         return "verified"
@@ -198,6 +201,9 @@ def build_ac_ledger(
                 }
                 if isinstance(v.get("red_proof"), dict):
                     test["red_proof"] = v["red_proof"]
+                signals = v.get("signals_summary")
+                if isinstance(signals, dict) and signals.get("ran_and_failed"):
+                    test["ran_and_failed"] = True
                 tests.append(test)
         status = _ac_status(tests, unverifiable=ac_id in unverifiable_ids)
         ac_lost = [
@@ -214,6 +220,12 @@ def build_ac_ledger(
         entry = {"ac_id": ac_id, "text": text, "status": status, "tests": tests}
         if ac_lost:
             entry["lost_tests"] = ac_lost
+        # once per test, even if its retry sits in the same phase
+        failing = list(
+            dict.fromkeys(t["test_id"] for t in tests if t.get("ran_and_failed"))
+        )
+        if failing:
+            entry["failing_tests"] = failing
         if status == "unverifiable":
             entry["conflicts"] = [
                 c
@@ -227,11 +239,13 @@ def build_ac_ledger(
     lost_count = len(
         {_base_id(t["test_id"]) for ac in acs for t in ac.get("lost_tests", [])}
     )
+    failing_count = sum(len(ac.get("failing_tests", [])) for ac in acs)
     return {
         "acceptance": acs,
         "summary": {
             **counts,
             **({"lost_tests": lost_count} if lost_count else {}),
+            **({"failing_tests": failing_count} if failing_count else {}),
             "total": total,
             "verified_fraction": f"{counts['verified']}/{total}",
             # Named for what it measures. The old name, ``all_verified``, read
@@ -333,6 +347,8 @@ def render_markdown(ledger: dict) -> str:
                 lines.append(f"  - {t['verdict']}: `{t['test_id']}`{shots}")
         elif not ac.get("lost_tests"):
             lines.append("  - (no test covers this criterion)")
+        for test_id in ac.get("failing_tests") or []:
+            lines.append(f"  - ran and failed in every run: `{test_id}`")
         for t in ac.get("lost_tests") or []:
             lines.append(f"  - never generated: `{t['test_id']}` - {t['reason']}")
         lines.append("")

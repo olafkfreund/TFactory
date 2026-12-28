@@ -419,11 +419,13 @@ def _triaged_empty_warnings(
         and not ac_summary.get("verified")
     ):
         lost = ac_summary.get("lost_tests")
-        why = (
-            f"; {lost} planned test(s) were never generated."
-            if lost
-            else " — no committed test exercises any acceptance criterion."
-        )
+        failing = ac_summary.get("failing_tests")
+        if failing:
+            why = f"; {failing} test(s) ran and failed in every run."
+        elif lost:
+            why = f"; {lost} planned test(s) were never generated."
+        else:
+            why = " — no committed test exercises any acceptance criterion."
         warnings.append(
             f"0/{ac_summary.get('total')} acceptance criteria verified{why}"
         )
@@ -1637,6 +1639,9 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
             origin = (getattr(c, "verdict", None) or {}).get("regenerated_from")
             if isinstance(origin, str) and origin:
                 row["regenerated_from"] = origin
+            signals = (getattr(c, "verdict", None) or {}).get("signals_summary")
+            if isinstance(signals, dict):
+                row["signals_summary"] = signals
             return row
 
         verdicts = (
