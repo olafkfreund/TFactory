@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Deploy lane: the server dry run gets its own Job. Only that Job has the service account, and it holds
+  only the manifests. `TFACTORY_DEPLOY_DRYRUN_SA` still does not reach verify Jobs (#2014, #2015).
 - The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
   only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
 
