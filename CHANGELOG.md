@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.1 - 2026-12-28
+
+### Fixed
+
+- A verify started from the portal or over MCP is packed for its Job again. Since 0.15.0 it ended with
+  `verify_workspace_pack_failed`, because the new file guard also refused the server's own temporary
+  folder (#1988).
+- A generated test that writes a number as `1300L`, `1_300`, `5m` or `5u32` counts as asserting it.
+  Before, correct Java tests were rejected and planned again at extra cost (#1989).
+
 ## 0.15.0 - 2026-12-28
 
 ### Security

@@ -84,6 +84,11 @@ _LAYOUT_PARAM = re.compile(
 # and Python-style triple-quoted blocks (harmless elsewhere).
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _TRIPLE_QUOTED = re.compile(r'""".*?"""|\'\'\'.*?\'\'\'', re.DOTALL)
+# 1300L (Java, Kotlin), 1.5f, 5m (C#), 5n (JavaScript), 5u32 (Rust); 1_300 in most.
+_DIGIT_SEPARATOR = re.compile(r"(?<=\d)_(?=\d)")
+_TYPED_NUMBER = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)_?(?:[uU]?[lL]{1,2}|[fFdDmMnuU]|[iuf](?:8|16|32|64|128|size))\b"
+)
 _LINE_COMMENT = re.compile(r"(?://|#).*?$", re.MULTILINE)
 
 
@@ -197,6 +202,7 @@ def _stripped_code_values(source: str) -> set[Decimal]:
     body = _BLOCK_COMMENT.sub(" ", source or "")
     body = _TRIPLE_QUOTED.sub(" ", body)
     body = _LINE_COMMENT.sub(" ", body)
+    body = _TYPED_NUMBER.sub(r"\1", _DIGIT_SEPARATOR.sub("", body))
     return set(_numbers_in_text(body))
 
 

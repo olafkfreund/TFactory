@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import tempfile
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -47,8 +48,15 @@ def in_git_dir(path: str | Path) -> bool:
     return any(p.lower() == ".git" for p in Path(os.path.realpath(path)).parts)
 
 
+def _own_staging(path: str) -> bool:
+    """Whether the real path is in a folder this server made to pack or unpack a run."""
+    temp = os.path.realpath(tempfile.gettempdir()) + os.sep
+    real = os.path.realpath(path)
+    return real.startswith((temp + "tf-pack-", temp + "tf-restore-"))
+
+
 def _refused(path: str, event: str) -> bool:
-    if not in_git_dir(path):
+    if not in_git_dir(path) or _own_staging(path):
         return False
     # The server itself adds ``.tfactory/`` to the repo's private exclude file.
     tail = Path(os.path.realpath(path)).parts

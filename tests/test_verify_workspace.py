@@ -18,6 +18,8 @@ import io
 import json
 import os
 import tarfile
+import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -117,6 +119,66 @@ def test_pack_carries_the_spec_tree_and_its_base_clone(
     assert "workspaces/proj-1/specs/spec-7/status.json" in names
     assert "workspaces/proj-1/specs/spec-7/.worktree/test_thing.py" in names
     assert "workspaces/demo-repo/src/app.py" in names
+
+
+@pytest.fixture
+def in_request(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A run a portal request started keeps that request's file guard (#1988)."""
+    assert data_root.is_dir()  # written before the guard is on
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server import fs_guard  # noqa: PLC0415 - path set above
+
+    token = fs_guard._IN_REQUEST.set({})  # noqa: SLF001 - what the middleware does
+    yield
+    fs_guard._IN_REQUEST.reset(token)  # noqa: SLF001
+
+
+@pytest.mark.usefixtures("in_request")
+def test_a_run_started_by_a_request_is_packed_and_unpacked(
+    fake_s3: _FakeS3, data_root: Path
+) -> None:
+    from tools.runners.artifact_store import unpack_workspace  # noqa: PLC0415
+
+    spec = data_root / "workspaces" / "proj-1" / "specs" / "spec-7"
+    uri = vw.pack_for_dispatch(
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        data_root=str(data_root),
+        job_id="job-1",
+        correlation_key=42,
+    )
+    assert uri is not None
+    rel = "workspaces/proj-1/specs/spec-7/.worktree/.git"
+    assert rel in _members(next(iter(fake_s3.objects.values())))
+
+    opened = vw._open_store()  # noqa: SLF001
+    assert opened is not None
+    with tempfile.TemporaryDirectory(prefix="tf-restore-") as tmp:
+        unpack_workspace(opened[0], uri, tmp)
+        assert (Path(tmp) / rel).is_file()
+
+
+@pytest.mark.usefixtures("in_request")
+@pytest.mark.parametrize("name", ["tf-pack", "other-tf-pack-1", "tf-pack-1"])
+def test_git_files_elsewhere_stay_refused(
+    data_root: Path, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the server's own temporary folders; a link inside one does not help."""
+    config = data_root / "workspaces" / "demo-repo" / ".git" / "config"
+    with pytest.raises(PermissionError):
+        config.write_text("[core]\n")
+    temp = data_root / "tmp"
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    made = temp / name
+    made.mkdir(parents=True)
+    if name == "tf-pack-1":
+        (made / "ws").symlink_to(config.parent.parent)
+        target = made / "ws" / ".git" / "config"
+    else:
+        target = made / ".git"
+    with pytest.raises(PermissionError):
+        target.write_text("[core]\n")
 
 
 def test_pack_returns_none_without_an_object_store(
