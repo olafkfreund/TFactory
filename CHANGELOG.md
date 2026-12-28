@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.2 - 2026-12-28
+
 ### Fixed
 
 - `task_rerun` works against a server TFactory (`TFACTORY_API_URL`). It takes no lane there. A finished
@@ -13,13 +15,13 @@
   Before, a run whose unit tests did not run read as if they had (Factory#4082).
 - A generated test has to assert only the numbers that the spec states. Numbers from the planner's own
   words, such as "JUnit 5", no longer reject a correct test (#1994).
+- A generated test that the agent wrote into the code checkout instead of the run folder is taken from
+  there. Before, it counted as not written and was planned again at extra cost (#1993).
 
 ## 0.15.1 - 2026-12-28
 
 ### Fixed
 
-- A generated test that the agent wrote into the code checkout instead of the run folder is taken from
-  there. Before, it counted as not written and was planned again at extra cost (#1993).
 - A verify started from the portal or over MCP is packed for its Job again. Since 0.15.0 it ended with
   `verify_workspace_pack_failed`, because the new file guard also refused the server's own temporary
   folder (#1988).
