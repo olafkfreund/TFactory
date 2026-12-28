@@ -29,6 +29,7 @@ def board(tmp_path, monkeypatch):
     provider.fetch_issues = AsyncMock(return_value=[issue])
     provider.fetch_issue = AsyncMock(return_value=issue)
     agents = MagicMock()
+    agents.is_running.return_value = agents.is_starting.return_value = False
     agents.start_task_execution = AsyncMock()
     run = AsyncMock(return_value={"delegatedAt": "2026-01-01T00:00:00+00:00"})
     events = AsyncMock()

@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from server.routes.project_authz import ProjectAccessChecker
+from server.services.agent_service import TaskBusyError
 
 from ..services import auto_fix_service
 
@@ -136,6 +137,8 @@ async def start_auto_fix_one(projectId: str, issueNumber: int) -> dict[str, Any]
     """Import a single issue and delegate it; 409 if delegation is off or it has started."""
     try:
         return await auto_fix_service.start_auto_fix(projectId, issueNumber)
+    except TaskBusyError as e:
+        raise HTTPException(status_code=409, detail="Task is already starting") from e
     except auto_fix_service.NoDelegationError as e:
         raise HTTPException(
             status_code=409, detail=auto_fix_service.NO_DELEGATION

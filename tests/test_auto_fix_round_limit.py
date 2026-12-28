@@ -49,6 +49,7 @@ def board(tmp_path, monkeypatch):
         started.append(kwargs["spec_id"].split("-")[1])
 
     svc = MagicMock()
+    svc.is_running.return_value = svc.is_starting.return_value = False
     svc.start_task_execution = start
 
     async def delegate(**kwargs):  # every start delegates (#1960)

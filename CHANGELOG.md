@@ -13,6 +13,13 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- Two quick clicks on Start no longer start two planners (#1958). The task is
+  claimed before the start waits for anything, so a second start of a task that
+  is starting or queued is refused and nothing is recorded as failed:
+  `POST /api/tasks/{id}/start` and an Auto-Fix start answer 409. A running
+  task is refused the same way, except that `/start` on a manually
+  approved plan still stops the run and starts again. A cancelled start gives
+  its place back.
 - Auto-Fix refuses a start it cannot carry out, and starts one run per issue
   (#1960). Without delegation nothing is written and the start answers why (409).
   A second start of a running or delegated issue is refused. A failed start,

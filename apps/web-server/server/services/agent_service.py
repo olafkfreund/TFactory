@@ -6,18 +6,21 @@ enabling task execution with real-time streaming of logs and progress.
 """
 
 import asyncio
+import functools
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
+from typing import Any, ParamSpec, TypeVar
 
 from factory_common.logsafe import sanitize_log
 
@@ -494,6 +497,41 @@ def _dedup_signature(payload: dict) -> tuple:
     )
 
 
+class TaskBusyError(ValueError):
+    """A second start of a task that is already starting or running (#1958)."""
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_start_per_task(
+    start: Callable[_P, Coroutine[Any, Any, _R]],
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    """Claim the task before the start's first await (#1958)."""
+    signature = inspect.signature(start)
+
+    @functools.wraps(start)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        arguments = signature.bind(*args, **kwargs).arguments
+        self: AgentService = arguments["self"]
+        task_id: str = arguments["task_id"]
+        if task_id in self.running_tasks or task_id in self._starting:
+            raise TaskBusyError(f"Task {task_id} is already running or starting")
+        self._starting.add(task_id)
+        # The start drops its claim early (spawn failed or registered), so a
+        # newer start may hold it when this one ends: drop only our own.
+        self._claims[task_id] = claim = object()
+        try:
+            return await start(*args, **kwargs)
+        finally:
+            if self._claims.get(task_id) is claim:
+                del self._claims[task_id]
+                self._starting.discard(task_id)
+
+    return wrapper
+
+
 class AgentService:
     """Service for executing AI agents on tasks."""
 
@@ -503,6 +541,7 @@ class AgentService:
         self._awaiting_admission: set[str] = set()
         # Waiting for a place or spawning: not yet in running_tasks (#1956).
         self._starting: set[str] = set()
+        self._claims: dict[str, object] = {}  # who holds each _starting entry
         # Every id this process has asked a place for (#1956).
         self._admitted_ids: set[str] = set()
         self._log_callbacks: dict[str, list[Callable]] = {}
@@ -2414,7 +2453,7 @@ class AgentService:
                 # a "triaged" with zero verdicts maps to `stuck` (#464), a
                 # `review_failed` to `failed`, etc. Best-effort; never raises.
                 try:
-                    from . import job_state_store as _jss  # noqa: PLC0415
+                    from . import job_state_store as _jss
 
                     _native_status: str | None = None
                     _phase: str | None = None
@@ -2962,6 +3001,7 @@ class AgentService:
                 )
             )
 
+    @_one_start_per_task
     async def start_spec_creation(
         self,
         task_id: str,
@@ -2976,9 +3016,6 @@ class AgentService:
         import logging
 
         logger = logging.getLogger(__name__)
-        if task_id in self.running_tasks:
-            raise ValueError(f"Task {task_id} is already running")
-
         # Parse spec_id from task_id (format: "project_id:spec_id")
         if ":" in task_id:
             _, spec_id = task_id.split(":", 1)
@@ -3170,6 +3207,7 @@ class AgentService:
 
         return proc
 
+    @_one_start_per_task
     async def start_task_execution(
         self,
         task_id: str,
@@ -3195,9 +3233,6 @@ class AgentService:
         import logging
 
         logger = logging.getLogger(__name__)
-
-        if task_id in self.running_tasks:
-            raise ValueError(f"Task {task_id} is already running")
 
         # Sanitize request-derived spec_id before it is used to build any
         # filesystem path below (CodeQL py/path-injection).
@@ -3486,27 +3521,27 @@ class AgentService:
         # in `queued` rather than starting and oversubscribing. A freed slot
         # (a finishing verify) auto-promotes the FIFO-next queued job; this poll
         # observes that promotion. Fail-open if the store is unreachable.
-        await self._await_verify_admission(task_id)
-
-        # Start subprocess with a pseudo-TTY to prevent "Stream closed" errors
-        # Claude Code CLI expects a TTY for permission handling
-        import pty
-
-        # Tee stderr to a per-spec file so failures that happen before
-        # the agent writes task_logs.json are still debuggable (#146).
-        # _process_output still drains the PIPE; this is an additional
-        # post-mortem capture, not a replacement.
-        spec_stderr_log = (
-            project_path / ".tfactory" / "specs" / spec_id / "spawn_stderr.log"
-        )
-        try:
-            spec_stderr_log.parent.mkdir(parents=True, exist_ok=True)
-            spec_stderr_log.write_text("")  # truncate any previous capture
-        except OSError as _e:
-            logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
-
         pty_fds: tuple[int, ...] = ()
         try:
+            await self._await_verify_admission(task_id)
+
+            # Start subprocess with a pseudo-TTY to prevent "Stream closed" errors
+            # Claude Code CLI expects a TTY for permission handling
+            import pty
+
+            # Tee stderr to a per-spec file so failures that happen before
+            # the agent writes task_logs.json are still debuggable (#146).
+            # _process_output still drains the PIPE; this is an additional
+            # post-mortem capture, not a replacement.
+            spec_stderr_log = (
+                project_path / ".tfactory" / "specs" / spec_id / "spawn_stderr.log"
+            )
+            try:
+                spec_stderr_log.parent.mkdir(parents=True, exist_ok=True)
+                spec_stderr_log.write_text("")  # truncate any previous capture
+            except OSError as _e:
+                logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
+
             pty_fds = master_fd, slave_fd = pty.openpty()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -3516,13 +3551,14 @@ class AgentService:
                 cwd=str(project_path),
                 env=env,
             )
-        except Exception:
+        except BaseException:
             for fd in pty_fds:
                 os.close(fd)
-            # Nothing was spawned, so no monitor will free the place (#1956).
+            # Nothing was spawned, so no monitor will free the place (#1956),
+            # also when the start was cancelled (#1958).
             self._starting.discard(task_id)
             # Lazy, as the other job-state hooks here.
-            from . import job_state_store as _jss
+            from . import job_state_store as _jss  # noqa: PLC0415
 
             await _jss.release_run(task_id, keep=self._place_kept)
             raise
@@ -3761,6 +3797,10 @@ class AgentService:
         """Check if a task is currently running."""
         return task_id in self.running_tasks
 
+    def is_starting(self, task_id: str) -> bool:
+        """Whether a start of the task has not spawned or ended yet (#1958)."""
+        return task_id in self._starting
+
     def is_queued(self, task_id: str) -> bool:
         """Whether this process still waits to start the task (no slot yet)."""
         return task_id in self._awaiting_admission
@@ -3814,7 +3854,6 @@ class AgentService:
         """Wait for a slot; ``is_queued`` is true meanwhile (#1942)."""
         self._admitted_ids.add(task_id)
         self._awaiting_admission.add(task_id)
-        self._starting.add(task_id)  # until the start registers or fails
         try:
             await self._poll_verify_admission(task_id)
         finally:

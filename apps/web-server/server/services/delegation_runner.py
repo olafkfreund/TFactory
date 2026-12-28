@@ -76,7 +76,10 @@ async def run_delegation(
     Copilot was assigned). Raises :class:`PlannerFailedError` when the planner
     failed, timed out or produced an empty plan.
     """
-    from server.services.agent_service import get_agent_service  # noqa: PLC0415
+    from server.services.agent_service import (  # noqa: PLC0415
+        TaskBusyError,
+        get_agent_service,
+    )
     from server.websockets.events import broadcast_event, emit_task_status  # noqa: PLC0415
 
     from .delegation_formatter import render_plan_as_comment
@@ -93,6 +96,8 @@ async def run_delegation(
         proc, timed_out = await _run_planner(
             agent_service, task_id, project_path, spec_id
         )
+    except TaskBusyError:
+        raise  # another call is starting it: nothing failed (#1958)
     except Exception as exc:
         reason = "the planner could not be run"
         await _record_failure(project_path, project_id, spec_id, reason, str(exc))
@@ -186,6 +191,11 @@ async def _run_planner(
     # is left alone.
     proc = agent_service.running_tasks.get(task_id)
     if proc is None:
+        # A refused start must leave the other run's files alone (#1958).
+        if task_id in agent_service._starting:
+            from server.services.agent_service import TaskBusyError  # noqa: PLC0415
+
+            raise TaskBusyError(f"Task {task_id} is already running or starting")
         inner = Path(".tfactory") / "specs" / spec_id
         _forget_planned(project_path / inner)
         # The monitor copies the worktree's status back, so clear that one too.

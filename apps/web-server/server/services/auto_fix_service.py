@@ -85,6 +85,7 @@ class NoDelegationError(Exception):
 
 
 RUNNING = "Auto-Fix is already running for this issue."
+TASK_BUSY = "The task of this issue is already starting or running."
 HANDED_OVER = "This issue was already delegated. Nothing was started."
 # Queue states after a delegation went through: starting again would pay twice.
 HANDED_OVER_STATUSES = ("delegated", "in_review", "declined", "completed")
@@ -556,6 +557,7 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
     raises :class:`NoDelegationError` before it writes anything (#1960).
     """
     from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+    from server.services.agent_service import get_agent_service  # noqa: PLC0415
 
     from ..websockets.events import broadcast_event
 
@@ -621,6 +623,17 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
             )
             raise
 
+    task_id = f"{project_id}:{spec_id}"
+    agents = get_agent_service()
+    if agents.is_running(task_id) or agents.is_starting(task_id):
+        # Started elsewhere, e.g. on the task page (#1958). That run is no failure
+        # of this issue, so the queue stays as it is.
+        await broadcast_event(
+            "auto_fix:error",
+            {"projectId": project_id, "issueNumber": issue_number, "error": TASK_BUSY},
+        )
+        raise AlreadyStartedError(TASK_BUSY)
+
     queue_item = {
         "issueNumber": issue_number,
         "repo": settings.get("gitRepo", ""),
@@ -630,8 +643,6 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
         "updatedAt": now_iso,
     }
     _upsert_queue_item(project_id, queue_item)
-
-    task_id = f"{project_id}:{spec_id}"
 
     # Delegation flow (#94, #144): hand off to the shared runner so
     # the wizard's task-start path (routes/execution.py) and Auto-Fix
