@@ -13,6 +13,9 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A server restart during evaluation or triage no longer leaves the task stuck. The task is
+  marked as failed, says that the restart interrupted it, and can be run again. Runs in
+  Kubernetes Jobs are not affected, and nothing is run again by itself (#1972).
 - When Copilot or GitLab Duo refuses an assignment, the task no longer shows as delegated with
   nobody working on it. The task and the Auto-Fix queue say why, and Start works again without
   posting the plan comment a second time (#1966).
