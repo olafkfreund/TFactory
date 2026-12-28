@@ -1,0 +1,61 @@
+---
+status: draft
+issue: 1995
+spec: spec/2026-12-28-1995-stop-while-generating.md
+tiers:
+  1: "heavy - concurrency and money: a cancel that may be swallowed"
+reviewers:
+  - agy (plan)   # second view on the cancel paths before approval
+  - agy (diff)   # the implementer's blind spots
+files:
+  - intent/2026-12-28-1995-stop-while-generating.md
+  - spec/2026-12-28-1995-stop-while-generating.md
+  - plan/2026-12-28-1995-stop-while-generating.md
+  - apps/backend/agents/workspace_status.py
+  - apps/backend/agents/planner.py
+  - apps/backend/agents/gen_functional.py
+  - tests/test_stop_during_generation.py
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: Stop also ends a run that is writing its tests
+
+Decided by the manager on the owner's pre-approval of 2026-12-23.
+
+The generator task gets a name and `stop_planner` cancels it too. Its stop stands from the cancel on:
+writes dropped, no further session, no replan or verify. The status is `planner_failed`, phase `stopped`.
+Limits: the evaluator and triager stages stay as they are. A generator that a planner started while it
+outran the stop may open one session before it is cancelled.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 Stop ends a run in `generating` with no further session, replan or verify | `tests/test_stop_during_generation.py` | pre-merge |
+| O2 A slow generator gets 202, stays stopped, and rerun waits | the same file | pre-merge |
+| O3 A stopped run can be run again or replaced | the same file and `tests/test_stop_during_ingest.py` | pre-merge |
+
+## Steps
+
+1. Name the task, move `_STOP_ACCEPTED` to `workspace_status.py`, extend `stop_planner` and `live_planner`,
+   guard the generator's writes and sessions; CHANGELOG. → `pytest tests/test_stop_during_generation.py`
+   Deps: none
+   Traps: a swallowed cancel; a stop while DISPATCHING stays refused; a finished generator is not overwritten
+   Skills: none
+
+## Tests
+
+`pytest tests/test_stop_during_generation.py tests/test_stop_during_ingest.py` and every test file naming a changed module → all pass.
+
+## Rollback
+
+Revert the commit. No data changes.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
