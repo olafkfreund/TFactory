@@ -7,6 +7,7 @@ status writes and the "no later stage" guarantee are the production ones.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 from collections.abc import Awaitable, Callable
@@ -405,3 +406,41 @@ async def test_stop_leaves_another_specs_planner_alone(
     finally:
         await _end(first)
         await _end(second)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_in", [1, 2])
+async def test_a_stopped_planner_pays_for_no_further_session(
+    workspace: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, stopped_in: int
+) -> None:
+    """The session swallows the cancel and leaves no plan (#1995)."""
+    spec_dir = workspace()
+    paid: list[int] = []
+
+    async def _invoke(*_a: object, **_k: object) -> tuple[str, str, dict[str, Any]]:
+        paid.append(len(paid) + 1)
+        if paid[-1] == stopped_in:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(3600)
+        return "complete", "", {}
+
+    async def _client(*_a: object, **_k: object) -> object:
+        return object()
+
+    monkeypatch.setattr(planner, "_invoke_session", _invoke)
+    monkeypatch.setattr(planner, "_resolve_planner_client", _client)
+    monkeypatch.setattr(planner, "_planning_reached_a_model", lambda _d: True)
+    task = planner.schedule_planner(spec_dir, spec_dir.parent)
+    assert task is not None
+    try:
+        for _ in range(200):
+            if len(paid) == stopped_in:
+                break
+            await asyncio.sleep(0.005)
+        answer = await execution.stop_task("proj:spec1", _REQUEST)
+        assert answer["message"] == "Planner stopped"
+        assert task.cancelled()
+        assert len(paid) == stopped_in
+        assert _status(spec_dir)["phase"] == "stopped"
+    finally:
+        await _end(task)
