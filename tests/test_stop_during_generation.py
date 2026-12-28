@@ -184,10 +184,8 @@ async def _swallows_and_writes_nothing(_spec_dir: Path) -> str:
 
 
 async def _swallows_as_session_error(_spec_dir: Path) -> str:
-    try:
+    with contextlib.suppress(asyncio.CancelledError):
         await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
     return "error"
 
 
