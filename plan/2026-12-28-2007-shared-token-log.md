@@ -79,3 +79,4 @@ with `lru_cache` that holds the call: moving the line made CodeQL report again w
 - agy-diff r1: 2 findings
 - agy-diff r1 F1 An error in the web tests is not explained => fixed (plan/2026-12-28-2007-shared-token-log.md)
 - agy-diff r1 F2 The test does not clear the cache afterwards => rejected: its keys are hours of 1970, which no real clock gives, and every later test of this log clears it first
+- agy-diff r2: 0 findings

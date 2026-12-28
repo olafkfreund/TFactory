@@ -148,6 +148,7 @@ async def require_admin_principal(
 ADMIN_ONLY = [Depends(require_deployment_admin)]
 
 
+_MAX_REMEMBERED_PROJECTS = 1024
 _shared_token_hour: dict[str, int] = {}
 
 
@@ -156,7 +157,9 @@ def _first_shared_token_use_this_hour(project_id: str) -> bool:
     hour = int(time.time() // 3600)
     if _shared_token_hour.get(project_id) == hour:
         return False
-    if len(_shared_token_hour) >= 1024:  # the id can come from the request
+    if (
+        len(_shared_token_hour) >= _MAX_REMEMBERED_PROJECTS
+    ):  # the id can come from the request
         _shared_token_hour.clear()
     _shared_token_hour[project_id] = hour
     return True
