@@ -117,6 +117,7 @@ async def test_a_refusal_is_not_a_delegation(
     log = (world.spec / "task_logs.json").read_text()
     assert WHY in log
     assert "Nobody was assigned" in log
+    assert "internal detail" not in caught.value.reason + log
 
 
 @pytest.mark.asyncio

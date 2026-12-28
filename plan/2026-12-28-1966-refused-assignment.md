@@ -78,3 +78,5 @@ Revert the PR. No data migration.
 
 - agy-plan r1: 1 finding
 - agy-plan r1 F1 The no-agent case had an empty error text => fixed (tests/test_refused_assignment_1966.py)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 No assertion that the provider's own error text stays out => fixed (tests/test_refused_assignment_1966.py)
