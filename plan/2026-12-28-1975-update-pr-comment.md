@@ -90,3 +90,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 A comment address without host, owner or repository led to a broken call => fixed (apps/backend/tools/pr_comment.py)
+- agy-plan r1 F2 Whether an app token counts as the author is not tried => rejected: the worst case is a new comment, as before
+- agy-plan r1 F3 The error text named the wrong command => fixed (apps/backend/tools/pr_comment.py)
