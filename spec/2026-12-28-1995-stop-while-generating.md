@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1995
 intent: intent/2026-12-28-1995-stop-while-generating.md
 ---
