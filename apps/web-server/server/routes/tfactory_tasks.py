@@ -1278,8 +1278,8 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
             content = p.read_text(encoding="utf-8")
         except OSError:
             continue
-        rel = str(real.relative_to(spec_root))  # e.g. tests/unit/test_x.py
-        files.append((rel, content))
+        # e.g. tests/unit/test_x.py
+        files.append((str(real.relative_to(spec_root)), content))
 
     if not files:
         raise HTTPException(

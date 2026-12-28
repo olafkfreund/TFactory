@@ -10,12 +10,15 @@ import logging
 import re
 from pathlib import Path as FilePath
 
+from core.child_env import git_env
 from factory_common.logsafe import sanitize_log
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.database.engine import get_db
 from server.error_ref import client_error
-from server.routes.project_authz import ProjectAccessChecker
+from server.routes.project_authz import ProjectAccessChecker, is_deployment_admin
 
 from ..services.insights_service import get_insights_service
 from ._specpath import _require_safe_git_date, _require_safe_git_ref, safe_component
@@ -486,6 +489,7 @@ async def get_changelog_branches(projectId: str = Path(...)):
             capture_output=True,
             text=True,
             timeout=10,
+            env=git_env(),
         )
         current_branch = (
             current_result.stdout.strip() if current_result.returncode == 0 else ""
@@ -499,6 +503,7 @@ async def get_changelog_branches(projectId: str = Path(...)):
             capture_output=True,
             text=True,
             timeout=10,
+            env=git_env(),
         )
 
         if result.returncode != 0:
@@ -592,6 +597,7 @@ async def get_changelog_tags(projectId: str = Path(...)):
             capture_output=True,
             text=True,
             timeout=10,
+            env=git_env(),
         )
 
         if result.returncode != 0:
@@ -699,7 +705,12 @@ async def get_commits_preview(
                 cmd.append("--no-merges")
 
         result = subprocess.run(
-            cmd, cwd=project_path, capture_output=True, text=True, timeout=30
+            cmd,
+            cwd=project_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=git_env(),
         )
 
         if result.returncode != 0:
@@ -861,15 +872,21 @@ class InsightsMessageRequest(BaseModel):
 
 
 @insights_router.get("/providers")
-async def detect_insights_providers(projectId: str = Path(...)):
+async def detect_insights_providers(
+    projectId: str = Path(...),
+    request: Request = None,  # type: ignore[assignment]
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+):
     """Detect all available LLM providers for insights chat."""
     from ..services.insights_providers import detect_all_providers
 
     providers = await detect_all_providers()
-    return {
-        "success": True,
-        "data": [p.to_dict() for p in providers],
-    }
+    data = [p.to_dict() for p in providers]
+    user = getattr(getattr(request, "state", None), "user", None)
+    if not await is_deployment_admin(user, db):
+        # how the host account is signed in is the administrator's business
+        data = [{**p, "authMethod": None} for p in data]
+    return {"success": True, "data": data}
 
 
 class GenerateTaskRequest(BaseModel):

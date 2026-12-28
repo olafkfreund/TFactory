@@ -13,6 +13,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "apps" / "web-server"))
 sys.path.insert(0, str(_ROOT / "apps" / "backend"))
 
+from server.database.engine import get_db  # noqa: E402
 from server.pty import access  # noqa: E402
 from server.pty.manager import DuplicateSessionError, PTYManager  # noqa: E402
 from server.pty.session import PTYSession  # noqa: E402
@@ -25,6 +26,18 @@ BOB = {"id": "bob", "role": "user"}
 ADMIN_NOT_SERVICE = {"id": "root", "role": "admin"}
 SERVICE = {"id": "default", "is_service": True, "is_legacy_token": True}
 USERS = {"alice": ALICE, "bob": BOB, "root": ADMIN_NOT_SERVICE, "svc": SERVICE}
+
+
+@pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about session ownership; who is a deployment administrator is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
 
 
 @pytest.fixture
@@ -77,6 +90,8 @@ def env(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(terminal.router, prefix="/api/terminals")
     app.include_router(terminal_ws.router)
+    # The terminal admin gate takes a session it does not use here (see above).
+    app.dependency_overrides[get_db] = lambda: None
 
     @app.middleware("http")
     async def principal(request, call_next):

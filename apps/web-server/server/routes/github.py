@@ -22,10 +22,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.database.engine import get_db
 from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
+    ADMIN_ONLY,
     ProjectAccessChecker,
     canonical_project_path,
     creator_org,
     is_service_principal,
+    require_admin_principal,
     require_project_role,
     visible_project_ids,
 )
@@ -438,7 +440,7 @@ def _parse_ai_analysis_response(response_content: str) -> dict:
 # ============================================
 
 
-@router.get("/user")
+@router.get("/user", dependencies=ADMIN_ONLY)
 async def get_github_user():
     """Get authenticated GitHub username."""
     result = run_gh_command(["api", "user", "-q", ".login"])
@@ -447,7 +449,7 @@ async def get_github_user():
     return {"success": True, "data": {"username": ""}}
 
 
-@router.get("/repos")
+@router.get("/repos", dependencies=ADMIN_ONLY)
 async def list_github_user_repos(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -509,7 +511,7 @@ async def list_github_user_repos(
     return {"success": True, "data": {"repos": []}}
 
 
-@router.get("/orgs")
+@router.get("/orgs", dependencies=ADMIN_ONLY)
 async def list_github_orgs():
     """List organizations for authenticated user."""
     result = run_gh_command(["api", "user/orgs", "-q", ".[].login"])
@@ -538,7 +540,7 @@ async def detect_github_repo(
         raise HTTPException(404, "Project not found") from None
     project_id = project_id_for_path(path)
     if project_id is None:
-        await creator_org(principal, db)
+        await require_admin_principal(principal, db)
     else:
         await require_project_role(principal, project_id, "viewer", db_session)
     result = await asyncio.to_thread(
@@ -583,7 +585,7 @@ async def get_github_branches(
     if matching and not any(pid in allowed for pid in matching):
         raise HTTPException(404, "Project not found")
     if not matching:
-        await creator_org(getattr(request.state, "user", None), db)
+        await require_admin_principal(getattr(request.state, "user", None), db)
     result = await asyncio.to_thread(
         run_gh_command, ["api", f"repos/{repo}/branches", "--jq", ".[].name"]
     )
@@ -593,7 +595,7 @@ async def get_github_branches(
     return {"success": True, "data": []}
 
 
-@router.post("/repos")
+@router.post("/repos", dependencies=ADMIN_ONLY)
 async def create_github_repo(
     request: CreateRepoRequest,
     http_request: Request,
@@ -646,6 +648,8 @@ async def add_git_remote(
         project_path = str(canonical_project_path(request.projectPath))
     project_id = project_id_for_path(project_path)
     if project_id is None:
+        # A host folder outside every project.
+        await require_admin_principal(principal, db)
         await creator_org(principal, db)
         project_path = str(
             canonical_project_path(request.projectPath, allow_unregistered=True)

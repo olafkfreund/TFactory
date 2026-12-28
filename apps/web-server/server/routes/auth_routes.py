@@ -2,7 +2,7 @@
 Authentication routes for JWT-based user registration, login, and token management.
 
 Provides:
-- POST /api/auth/register  - Create a new account (+ default organization)
+- POST /api/auth/register  - Create a new account (+ default organization), admin only
 - POST /api/auth/login     - Authenticate and receive JWT tokens
 - POST /api/auth/refresh   - Refresh an expired access token
 - POST /api/auth/logout    - Logout (stateless no-op, returns success)
@@ -12,6 +12,7 @@ Provides:
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from jose import JWTError, jwt
@@ -197,14 +198,24 @@ async def get_current_user(
 # ---------------------------------------------------------------------------
 
 
+async def _admin_only(
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)]
+) -> None:
+    # Late import: project_authz imports organizations, which imports this module.
+    from .project_authz import require_deployment_admin  # noqa: PLC0415 - import cycle
+
+    await require_deployment_admin(request, db)
+
+
 @router.post(
     "/register",
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new user account",
+    dependencies=[Depends(_admin_only)],
 )
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
-    """Register a new user.
+    """Register a new user. Administrators (or the shared token) only.
 
     Creates the user record, a default *Personal* organization, and adds
     the user as its owner.  Returns JWT access and refresh tokens.

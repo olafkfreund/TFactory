@@ -21,11 +21,12 @@ from ..database import AuditLog, OrgMember, User
 from ..database.engine import get_db
 from ..services.audit_export import stream_csv, stream_json
 from .auth_routes import get_current_user
+from .key_guard import KEY_GUARD
 from .organizations import _role_level, require_org_role
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/orgs", tags=["Audit"])
+router = APIRouter(prefix="/api/orgs", tags=["Audit"], dependencies=KEY_GUARD)
 
 # ---------------------------------------------------------------------------
 # Response schemas
@@ -164,7 +165,7 @@ async def list_audit_logs(
 
 # Separate router so the export endpoint is mounted at /api/audit/export
 # rather than under /api/orgs/.
-export_router = APIRouter(prefix="/api/audit", tags=["Audit"])
+export_router = APIRouter(prefix="/api/audit", tags=["Audit"], dependencies=KEY_GUARD)
 
 
 @export_router.get(
