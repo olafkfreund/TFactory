@@ -900,7 +900,7 @@ def _waive_repeated_literal_rejection(
 
 _CITED_AC = re.compile(r"\bAC\s*[#-]?\s*(\d+)", re.IGNORECASE)
 _LIST_ITEM = re.compile(r"(\d+)[.)]\s+(.*)")
-_DIGITS = re.compile(r"\d+(?:\.\d+)?")
+_DIGITS = re.compile(r"\d+(?:\.\d+)?|\.\d+")
 
 
 def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None:

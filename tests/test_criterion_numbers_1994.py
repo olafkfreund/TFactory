@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,6 +90,7 @@ def test_without_a_spec_nothing_changes(tmp_path: Path) -> None:
         ("1. The sum is `1300L`.\n", "the sum is 1300"),
         ("1. The sum is 1_300.\n", "the sum is 1300"),
         ("1. The sum is 1,300.\n", "the sum is 1300"),
+        ("1. The rate is .5 here.\\n", "the rate is 0.5"),
         ("1. It takes 500ms.\n", "it takes 500 ms"),
         ("1. The result is -5.\n", "the result is 5 below zero"),
         ("- The result is 5.\n- Another 7.\n", "the result is 5"),
@@ -102,7 +104,8 @@ def test_however_the_spec_writes_a_number_it_is_demanded(
     (tmp_path / "context" / "aifactory_spec.md").write_text(
         f"# X\n\n## Acceptance Criteria\n{spec}"
     )
-    assert _missing(tmp_path, words, "AC#1: it works", "f();")
+    missing = _missing(tmp_path, words, "AC#1: it works", "f();")
+    assert sorted(missing) == sorted(re.findall(r"\d+(?:\.\d+)?", words))
 
 
 def test_a_version_or_time_in_the_words_leaves_no_number(spec_dir: Path) -> None:
