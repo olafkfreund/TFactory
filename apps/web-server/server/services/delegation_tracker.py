@@ -173,9 +173,16 @@ def _advance(project_id: str, item: dict[str, Any], updated: dict[str, Any]) -> 
     """Write the verdict under the hand-over claim; False leaves it for next round."""
     from agents import task_lock  # noqa: PLC0415 - backend path
 
-    from ..routes.projects import load_projects
-    from .auto_fix_service import _upsert_queue_item, get_queue
-    from .delegation_runner import HANDOVER_MARKER, _hand_over_claim
+    from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
+
+    from .auto_fix_service import (  # noqa: PLC0415 - cycle
+        _upsert_queue_item,
+        get_queue,
+    )
+    from .delegation_runner import (  # noqa: PLC0415 - cycle
+        HANDOVER_MARKER,
+        _hand_over_claim,
+    )
 
     project_path = Path(load_projects()[project_id]["path"])
     spec_id = str(item.get("specId"))

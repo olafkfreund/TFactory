@@ -77,15 +77,14 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 
 ## Evidence
 
-- 1 red: `pytest tests/test_start_delegated_1973.py` with the new tests on dev's code → 20 failed, 3 passed
-- 1: `pytest tests/test_start_delegated_1973.py` → 23 passed
-- 1: `pytest` on the tests/ files that name delegation, auto_fix, agent_service, execution or task_lock → 2190 passed, 32 skipped
+- 1 red: `pytest tests/test_start_delegated_1973.py` with the new tests on dev's code → 28 failed, 3 passed
+- 1: `pytest tests/test_start_delegated_1973.py` → 31 passed
+- 1: `pytest` on the tests/ files that name delegation, auto_fix, agent_service, execution or task_lock → 2198 passed, 32 skipped
 - 1: `pytest` on apps/web-server/tests → 625 passed, 1 xfailed
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_start_delegated_1973.py` → 23 passed
-- O2: `pytest tests/test_start_delegated_1973.py` → 23 passed
-- O2: `pytest tests/test_start_delegated_1973.py` → 23 passed
-- O3: `pytest tests/test_start_delegated_1973.py` → 23 passed
+- O1: `pytest tests/test_start_delegated_1973.py` → 31 passed
+- O2: `pytest tests/test_start_delegated_1973.py` → 31 passed
+- O3: `pytest tests/test_start_delegated_1973.py` → 31 passed
 
 ## Review triage
 
@@ -95,3 +94,8 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 - agy-plan r1 F3 Retried planner-only runs end as completed => fixed (apps/web-server/server/services/agent_service.py)
 - agy-plan r1 F4 Start and queue drift; lost race marks item failed => fixed (apps/web-server/server/services/delegation_runner.py)
 - agy-plan r1 F5 Test gaps: concurrent clicks and retry monitor path => fixed (tests/test_start_delegated_1973.py)
+- agy-diff r1: 4 findings
+- agy-diff r1 F1 [blocker] A declined task started again through Auto-Fix is refused for good => fixed (apps/web-server/server/services/delegation_tracker.py)
+- agy-diff r1 F2 Recover releases without holding the hand-over claim => fixed (apps/web-server/server/routes/execution.py)
+- agy-diff r1 F3 A lost race overwrites the winner's queue item => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-diff r1 F4 The marker is written non-atomically => fixed (apps/web-server/server/services/delegation_runner.py)
