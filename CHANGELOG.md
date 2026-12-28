@@ -13,6 +13,9 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A test run whose pod never started (it could not be scheduled, or its image
+  could not be pulled) is now reported as "could not run", with the pod's state
+  as the reason. Before, a regression run recorded it as a failed test (#1974).
 - When Copilot or GitLab Duo refuses an assignment, the task no longer shows as delegated with
   nobody working on it. The task and the Auto-Fix queue say why, and Start works again without
   posting the plan comment a second time (#1966).

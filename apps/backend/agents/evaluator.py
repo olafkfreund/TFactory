@@ -3375,7 +3375,7 @@ def _build_source_suite_bundle(
         if passed:
             reason = "required pytest suite passed at the ingested revision"
         elif never_ran:
-            reason = "required pytest suite did not run: the lane got no workspace"
+            reason = "required pytest suite did not run: the lane never ran"
         elif result.returncode:
             reason = f"required pytest suite exited {result.returncode}"
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks

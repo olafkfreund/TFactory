@@ -38,7 +38,7 @@ class RegressionRunner(Protocol):
 
 
 class LaneNotCollectedError(RuntimeError):
-    """The lane never got its workspace (pack or input fetch failed): nothing ran."""
+    """Nothing ran: no workspace for the lane, or its pod never started."""
 
 
 def run_corpus(
