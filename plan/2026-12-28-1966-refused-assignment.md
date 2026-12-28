@@ -73,3 +73,6 @@ None yet.
 - 2: `CHANGELOG.md`
 
 ## Review triage
+
+- agy-plan r1: 1 finding
+- agy-plan r1 F1 The no-agent case had an empty error text => fixed (tests/test_refused_assignment_1966.py)
