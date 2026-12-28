@@ -123,6 +123,9 @@ class Settings(BaseSettings):
     # wait for a later poll. Every start is a paid run. 0 starts none.
     AUTO_FIX_MAX_STARTS_PER_ROUND: int = Field(3, ge=0)
 
+    # Minutes between the server's own checks on delegated tasks (#1979); 0 = off.
+    DELEGATION_FOLLOW_INTERVAL_MINUTES: int = Field(5, ge=0)
+
     # Worktree GC (#742) — one-shot at boot: remove the per-spec git worktree of
     # terminal specs to reclaim disk on the workspaces PVC (#781). ON by default;
     # set APP_WORKTREE_GC_ENABLED=0 to disable.
