@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2011
 tiers:
   1: "light - one pattern and its tests, with an existing check"
