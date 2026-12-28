@@ -49,8 +49,15 @@ PLANNER_TIMEOUT_SECONDS = 300
 MONITOR_TIMEOUT_SECONDS = 60
 
 
+# A refused hand-over (#1966); shown on the task, the queue item and the 502.
+ASSIGNMENT_REFUSED = (
+    "the provider did not accept the assignment. Check that Copilot (GitLab: Duo) "
+    "is switched on for this repository and that the token may start it"
+)
+
+
 class PlannerFailedError(Exception):
-    """The planner made no plan, so nothing was posted or assigned.
+    """Not delegated: no plan was made (#1951) or nobody was assigned (#1966).
 
     ``reason`` is our own fixed text, safe to show to the caller.
     """
@@ -74,7 +81,7 @@ async def run_delegation(
     on success; ``{"status": "delegated", "warning": "..."}`` if a step
     degraded but the flow still completed (e.g. comment failed to post but
     Copilot was assigned). Raises :class:`PlannerFailedError` when the planner
-    failed, timed out or produced an empty plan.
+    failed, timed out or produced an empty plan, or the assignment was refused.
     """
     from server.services.agent_service import (  # noqa: PLC0415
         TaskBusyError,
@@ -146,16 +153,22 @@ async def run_delegation(
     # ------------------------------------------------------------------
     # 4. Assign Copilot.
     # ------------------------------------------------------------------
-    assigned = False
     try:
-        await provider.assign_to_user(str(issue_number), ["Copilot"])
-        assigned = True
+        answer = await provider.assign_to_user(str(issue_number), ["Copilot"])
     except NotImplementedError:
-        logger.warning(
-            "[delegation_runner] provider does not support assign_to_user; "
-            "skipping Copilot assignment (project=%s)",
-            sanitize_log(project_id),
+        answer = False  # no agent to hand over to
+    # Only False is a refusal. None is "cannot tell": a second paid run is worse
+    # than waiting (#1966).
+    if answer is False:
+        await _record_failure(
+            project_path,
+            project_id,
+            spec_id,
+            ASSIGNMENT_REFUSED,
+            "",
+            done="Nobody was assigned.",
         )
+        raise PlannerFailedError(ASSIGNMENT_REFUSED)
 
     # ------------------------------------------------------------------
     # 5. Emit status + broadcast event.
@@ -179,7 +192,7 @@ async def run_delegation(
         "delegatedAt": delegated_at,
         "commentPosted": posted,
         "commentSkippedAsDuplicate": skipped_dup,
-        "copilotAssigned": assigned,
+        "copilotAssigned": True,
     }
 
 
@@ -287,7 +300,12 @@ def _planner_failure(
 
 
 async def _record_failure(
-    project_path: Path, project_id: str, spec_id: str, reason: str, detail: str
+    project_path: Path,
+    project_id: str,
+    spec_id: str,
+    reason: str,
+    detail: str,
+    done: str = "Nothing was posted or assigned.",
 ) -> None:
     """Say on the task why it was not delegated."""
     # Lazy, as in run_delegation: agent_service would be an import cycle.
@@ -307,7 +325,7 @@ async def _record_failure(
     writer = TaskLogWriter(
         project_path / ".tfactory" / "specs" / spec_id, project_id=project_id
     )
-    note = f"Not delegated: {reason}. Nothing was posted or assigned."
+    note = f"Not delegated: {reason}. {done}"
     writer.add_entry(spec_id, TaskPhase.PLANNING, "error", f"{note}\n{detail}".strip())
     writer.set_phase_status(spec_id, TaskPhase.PLANNING, "failed")
     await get_agent_service()._update_plan_status(
