@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1979
 spec: spec/2026-12-28-1979-follow-delegated.md
 tiers:
