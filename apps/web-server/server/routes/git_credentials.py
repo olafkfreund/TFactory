@@ -34,10 +34,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import GitCredential, OrgMember, User
 from ..database.engine import get_db
 from .auth_routes import get_current_user
+from .key_guard import KEY_GUARD
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/git-credentials", tags=["Git Credentials"])
+router = APIRouter(
+    prefix="/api/git-credentials", tags=["Git Credentials"], dependencies=KEY_GUARD
+)
 
 
 # ---------------------------------------------------------------------------

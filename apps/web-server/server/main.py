@@ -16,18 +16,21 @@ from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.status import HTTP_404_NOT_FOUND
+from starlette.status import HTTP_404_NOT_FOUND, HTTP_500_INTERNAL_SERVER_ERROR
 
 from . import env_bootstrap  # noqa: F401  — loads .env into os.environ first
 from .auth import TokenAuthMiddleware
 from .config import get_settings
 from .crypto.kms import enforce_kms_safety
 from .database.engine import init_db
+from .fs_guard import Refused, RequestFsGuard
 from .logging_config import setup_logging
 from .routes import (
     api_keys,
@@ -639,6 +642,24 @@ def create_app() -> FastAPI:
     from .observability import CorrelationIdMiddleware, install_httpx_propagation
 
     app.add_middleware(CorrelationIdMiddleware)
+    app.add_middleware(RequestFsGuard)
+
+    # A refused read or write is the caller's error, not a server fault. The
+    # text is fixed: it names no path.
+    @app.exception_handler(Refused)
+    async def _refused(_request: Request, _exc: Exception) -> JSONResponse:
+        detail = "Refused: the path is in .git or a link leaves its project"
+        return JSONResponse({"detail": detail}, status_code=403)
+
+    # Many routes turn any OSError into a 500; a refusal among them is a 403.
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == HTTP_500_INTERNAL_SERVER_ERROR and isinstance(
+            exc.__context__, Refused
+        ):
+            return await _refused(request, exc.__context__)
+        return await http_exception_handler(request, exc)
+
     # Patch httpx clients to forward the correlation ID on outbound
     # calls. Idempotent.
     install_httpx_propagation()

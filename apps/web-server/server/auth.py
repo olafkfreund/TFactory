@@ -5,7 +5,7 @@ Supports dual authentication:
 1. JWT tokens (primary) - validated via python-jose, populates request.state.user
 2. Legacy bearer token (fallback) - simple string comparison for API key access
 
-Public paths (no auth required): /api/auth/*, /api/health, static assets, etc.
+Public paths (no auth required): /api/auth/* except register, /api/health, static assets, etc.
 """
 
 import hmac
@@ -248,7 +248,7 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Skip auth for public prefixes (static files + auth routes)
-        if path.startswith(self.PUBLIC_PREFIXES):
+        if path != "/api/auth/register" and path.startswith(self.PUBLIC_PREFIXES):
             return await call_next(request)
 
         # Skip auth for non-API paths (SPA routes handled by static files)

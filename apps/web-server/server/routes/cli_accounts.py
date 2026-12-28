@@ -24,6 +24,8 @@ from pydantic import BaseModel, Field, SecretStr
 
 from server.paths import write_secret_file
 
+from .project_authz import ADMIN_ONLY
+
 # apps/backend on sys.path so the shared user-prefix helpers resolve (same
 # pattern as routes/provider_runtimes.py).
 _BACKEND = Path(__file__).resolve().parents[3] / "backend"
@@ -596,7 +598,7 @@ def _broadcast_cli_auth_event(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/cli-accounts/detect")
+@router.get("/cli-accounts/detect", dependencies=ADMIN_ONLY)
 async def detect_cli_accounts():
     """Detect both Codex and Gemini CLIs and their credential status."""
     loop = asyncio.get_event_loop()
@@ -609,14 +611,14 @@ async def detect_cli_accounts():
     }
 
 
-@router.get("/cli-accounts/{cli}/status")
+@router.get("/cli-accounts/{cli}/status", dependencies=ADMIN_ONLY)
 async def get_cli_status(cli: str):
     """Get detailed status for a specific CLI."""
     _validate_cli(cli)
     return _get_cli_status(cli).model_dump()
 
 
-@router.post("/cli-accounts/{cli}/import")
+@router.post("/cli-accounts/{cli}/import", dependencies=ADMIN_ONLY)
 async def import_cli_credentials(cli: str):
     """Import existing credentials from the CLI's default location."""
     _validate_cli(cli)
@@ -694,7 +696,7 @@ async def import_cli_credentials(cli: str):
         }
 
 
-@router.post("/cli-accounts/{cli}/api-key")
+@router.post("/cli-accounts/{cli}/api-key", dependencies=ADMIN_ONLY)
 async def set_cli_api_key(cli: str, body: APIKeyRequest):
     """Save a manual API key for a CLI."""
     _validate_cli(cli)
@@ -709,7 +711,7 @@ async def set_cli_api_key(cli: str, body: APIKeyRequest):
     return {"success": True, "message": f"API key saved for {cli}"}
 
 
-@router.post("/cli-accounts/{cli}/start-login")
+@router.post("/cli-accounts/{cli}/start-login", dependencies=ADMIN_ONLY)
 async def start_cli_login(cli: str, request: Request):
     """Start terminal-based login polling.
 
@@ -757,7 +759,7 @@ async def start_cli_login(cli: str, request: Request):
         }
 
 
-@router.post("/cli-accounts/{cli}/start-login-terminal")
+@router.post("/cli-accounts/{cli}/start-login-terminal", dependencies=ADMIN_ONLY)
 async def start_cli_login_terminal(cli: str, request: Request):
     """Start an interactive terminal session that runs the CLI login command.
 
@@ -832,7 +834,7 @@ async def start_cli_login_terminal(cli: str, request: Request):
     }
 
 
-@router.post("/cli-accounts/{cli}/install")
+@router.post("/cli-accounts/{cli}/install", dependencies=ADMIN_ONLY)
 def install_or_update_cli(cli: str):
     """Install or update a CLI tool via npm.
 
@@ -959,7 +961,7 @@ def install_or_update_cli(cli: str):
     }
 
 
-@router.delete("/cli-accounts/{cli}")
+@router.delete("/cli-accounts/{cli}", dependencies=ADMIN_ONLY)
 async def remove_cli_account(cli: str):
     """Remove stored credentials for a CLI."""
     _validate_cli(cli)
