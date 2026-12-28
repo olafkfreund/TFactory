@@ -85,3 +85,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] Approve then Start refused a ticked task with no valid plan => fixed (apps/web-server/server/routes/execution.py)
+- agy-plan r1 F2 [blocker] Spec creation ran run.py for a ticked task, review lost on create => fixed (apps/web-server/server/routes/execution.py, apps/web-server/server/routes/tasks.py)
+- agy-plan r1 F3 No test for the Approve-Start chain or the review path => fixed (tests/test_wizard_delegate_1981.py)
