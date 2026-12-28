@@ -56,8 +56,10 @@ from tools.runners.nix_provisioner import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from agents.execution_sandbox import ExecutionSandbox
-    from tools.runners.deploy_runner import DeployLaneResult
+    from tools.runners.deploy_runner import DeployLaneResult, DeployStep, StepResult
     from tools.runners.kube_sandbox import KubeJobSandbox
 
 _log = logging.getLogger(__name__)
@@ -2149,7 +2151,9 @@ def _slice_marked_segment(output: str, begin: str, end_prefix: str) -> str:
     return "\n".join(seg)
 
 
-def deploy_environment() -> dict[str, object]:
+def deploy_environment(
+    tools: Iterable[str] = _DEPLOY_NIX_TOOLS,
+) -> dict[str, object]:
     """Synthesize the Nix env manifest for the DRY-RUN deploy lane (#597).
 
     The deploy *verifier's* toolchain — not the app's — so it is synthesized here
@@ -2162,11 +2166,86 @@ def deploy_environment() -> dict[str, object]:
     return {
         "language": "python",  # harmless base shell; the scanners ride as system_packages
         "toolchain": {},
-        "system_packages": list(_DEPLOY_NIX_TOOLS),
+        "system_packages": list(tools),
         "verify_commands": [],
         "provisioning": {"method": "nix", "generated": True},
         "network": "none",
     }
+
+
+def _copy_manifests(project_dir: Path, steps: list[DeployStep], dest: Path) -> None:
+    """Copy the files the kubectl steps name. A name or link that leads out of the
+    checkout is left out: kubectl then fails on the missing file."""
+    root = project_dir.resolve()
+    for step in steps:
+        for flag, name in itertools.pairwise(step.argv):
+            if flag != "-f" or Path(name).is_absolute() or ".." in Path(name).parts:
+                continue
+            source = (root / name).resolve()
+            if source.is_relative_to(root) and source.is_file():
+                target = dest / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+
+
+def _run_deploy_job(
+    sandbox: ExecutionSandbox, workdir: Path, steps: list[DeployStep], timeout: int
+) -> dict[tuple[str, ...], StepResult]:
+    """Run ``steps`` in one Nix Job over ``workdir``; results by argv."""
+    from tools.runners.deploy_runner import StepResult  # noqa: PLC0415 - lazy
+
+    mount = _NIX_MOUNT
+    # Write the generated deploy flake into a dedicated subdir so it never
+    # overwrites an app-owned flake.nix at the worktree root.
+    flake_dir = workdir / _DEPLOY_STAGE
+    flake_dir.mkdir(parents=True, exist_ok=True)
+    tools = [t for t in _DEPLOY_NIX_TOOLS if t in {step.tool for step in steps}]
+    (flake_dir / _FLAKE).write_text(
+        generate_flake(deploy_environment(tools)), encoding="utf-8"
+    )
+
+    # One Job runs every step, each bracketed by markers so we can recover per-step
+    # status + output. ``cd`` to the worktree root so the scanners see the IaC;
+    # ``set +e`` keeps a failing scan from aborting the rest.
+    body = [f"cd {mount}"]
+    for i, step in enumerate(steps):
+        argv = " ".join(_shquote(a) for a in step.argv)
+        body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
+        body.append(f"{argv}; echo __DEPLOY_STEP_{i}_EXIT=$?")
+    (workdir / _JOB_SCRIPT).write_text(
+        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
+    )
+
+    job_cmd = (
+        f"nix develop path:{mount}/{_DEPLOY_STAGE}#default "
+        f"--command bash {mount}/{_JOB_SCRIPT}"
+    )
+    try:
+        res = sandbox.run([job_cmd], workdir=str(workdir), timeout=timeout)
+    finally:
+        (workdir / _JOB_SCRIPT).unlink(missing_ok=True)
+
+    out = res.stdout or ""
+    lost = lane_not_collected(out)  # last line only: step output cannot forge it
+    results: dict[tuple[str, ...], StepResult] = {}
+    for i, step in enumerate(steps):
+        code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
+        seg = _slice_marked_segment(
+            out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
+        )
+        status = "passed" if code == 0 else "failed"
+        reason = None if status == "passed" else f"exit {code}"
+        if lost:
+            status, reason = "not_run", "lane not collected"
+        results[tuple(step.argv)] = StepResult(
+            name=step.name,
+            level=step.level,
+            status=status,
+            returncode=None if lost else code,
+            reason=reason,
+            output=seg,
+        )
+    return results
 
 
 def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lane knobs
@@ -2185,7 +2264,8 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     (VAL-0). This mirrors :func:`run_gotest_lane_via_nix`: it writes a generated
     deploy flake into a dedicated ``.tf_deploy`` dir in the co-mounted worktree
     (never clobbering an app-owned ``flake.nix``), runs the available-tool deploy
-    steps in ONE Nix Job against the IaC at the worktree root, recovers each
+    steps in ONE Nix Job against the IaC at the worktree root (the kubectl dry run
+    in its own Job with only the manifests, #2014), recovers each
     step's exit code from a marker line, then feeds the results to
     :func:`run_deploy_lane` so the honest, gate-normalized VAL block is built by
     the same code the local path uses (a tool absent from the flake stays an
@@ -2211,8 +2291,10 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     # Without the SA configured (RBAC not deployed) keep the hermetic posture and
     # drop kubectl so the rung stays an honest not_run — never a dry-run that
     # fails for lack of cluster auth.
+    # Only the KubeJobSandbox can attach one (with_manifest_kw).
     deploy_sa = os.environ.get(_DEPLOY_DRYRUN_SA_ENV)
-    if not deploy_sa:
+    with_kw = getattr(sandbox, "with_manifest_kw", None)
+    if not deploy_sa or with_kw is None:
         available.discard("kubectl")
     planned = plan_deploy_steps(files, required_scans=required_scans)
     runnable = [s for s in planned if s.tool in available]
@@ -2221,71 +2303,22 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         # to the local runner (which produces the identical honest not_run block).
         return None
 
-    # When a kubectl server-dry-run will run, give THIS deploy Job the scoped SA
-    # token + API network (verify lanes stay token-less). The other scanners
-    # (tfsec/trivy/tofu) are unaffected — they don't touch the cluster. getattr:
-    # only the KubeJobSandbox carries with_manifest_kw; other ExecutionSandbox
-    # impls fall through unchanged.
-    _with_kw = getattr(sandbox, "with_manifest_kw", None)
-    if (
-        deploy_sa
-        and _with_kw is not None
-        and any(s.tool == "kubectl" for s in runnable)
-    ):
-        sandbox = _with_kw(service_account=deploy_sa, network_none=False)
-
-    pd = Path(project_dir)
-    mount = _NIX_MOUNT
-
-    # Write the generated deploy flake into a dedicated subdir so it never
-    # overwrites an app-owned flake.nix at the worktree root.
-    flake_dir = pd / _DEPLOY_STAGE
-    flake_dir.mkdir(parents=True, exist_ok=True)
-    (flake_dir / _FLAKE).write_text(
-        generate_flake(deploy_environment()), encoding="utf-8"
-    )
-
-    # One Job runs every runnable step, each bracketed by markers so we can
-    # recover per-step status + output. ``cd`` to the worktree root so the
-    # scanners see the IaC; ``set +e`` keeps a failing scan from aborting the rest.
-    body = [f"cd {mount}"]
-    for i, step in enumerate(runnable):
-        argv = " ".join(_shquote(a) for a in step.argv)
-        body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
-        body.append(f"{argv}; echo __DEPLOY_STEP_{i}_EXIT=$?")
-    (pd / _JOB_SCRIPT).write_text(
-        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
-    )
-
-    job_cmd = (
-        f"nix develop path:{mount}/{_DEPLOY_STAGE}#default "
-        f"--command bash {mount}/{_JOB_SCRIPT}"
-    )
-    try:
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
-    finally:
-        (pd / _JOB_SCRIPT).unlink(missing_ok=True)
-
-    out = res.stdout or ""
-    lost = lane_not_collected(out)  # last line only: step output cannot forge it
     precomputed: dict[tuple[str, ...], StepResult] = {}
-    for i, step in enumerate(runnable):
-        code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
-        seg = _slice_marked_segment(
-            out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
-        )
-        status = "passed" if code == 0 else "failed"
-        reason = None if status == "passed" else f"exit {code}"
-        if lost:
-            status, reason = "not_run", "lane not collected"
-        precomputed[tuple(step.argv)] = StepResult(
-            name=step.name,
-            level=step.level,
-            status=status,
-            returncode=None if lost else code,
-            reason=reason,
-            output=seg,
-        )
+    kubectl = [step for step in runnable if step.tool == "kubectl"]
+    others = [step for step in runnable if step.tool != "kubectl"]
+    if kubectl and with_kw is not None:  # planned only when the sandbox has it
+        # Only this Job gets the SA token, so nothing else from the checkout may be
+        # in it (#2014). It runs first: another step could change the manifests.
+        with tempfile.TemporaryDirectory(prefix="tf-dry-run-") as tmp:
+            _copy_manifests(Path(project_dir), kubectl, Path(tmp))
+            precomputed |= _run_deploy_job(
+                with_kw(service_account=deploy_sa, network_none=False),
+                Path(tmp),
+                kubectl,
+                timeout,
+            )
+    if others:
+        precomputed |= _run_deploy_job(sandbox, Path(project_dir), others, timeout)
 
     def _run_fn(argv: tuple[str, ...]) -> StepResult:
         return precomputed.get(
