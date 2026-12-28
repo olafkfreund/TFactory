@@ -76,4 +76,6 @@ None yet.
 
 ## Review triage
 
-None yet.
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 `1e+5f` counts as 5, `0755L` as 755 => rejected: the same happens today without a suffix; such numbers do not occur in criteria
+- agy-diff r1 F2 The hard link of a `.git` file is still refused and falls back to a copy => rejected: works as intended and is the safer way
