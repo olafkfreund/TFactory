@@ -94,7 +94,7 @@ self-validate). Builds an `EvaluatorSignals` bundle per completed test from
 - Renders `findings/triage_report.{md,json}` via `triage_report.py`.
 - **Side-effects (DRY-RUN by default):**
   - `tools/git_writer.py` — commit to the feature branch (`TFACTORY_TRIAGER_GIT_WRITE=1`).
-  - `tools/pr_comment.py` — `gh pr comment` (`TFACTORY_TRIAGER_PR_COMMENT=1`).
+  - `tools/pr_comment.py` — `gh pr comment`, or an update of the earlier run's comment (`TFACTORY_TRIAGER_PR_COMMENT=1`).
 - **Final status:** `triaged / triaged_empty / triager_failed`.
 
 On terminal status the Triager fires the opt-in
