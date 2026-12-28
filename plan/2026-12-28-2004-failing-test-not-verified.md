@@ -97,3 +97,4 @@ None yet.
 - agy-plan r1 F1 A test and its retry in one phase are named and counted twice => fixed (apps/backend/agents/ac_fidelity.py)
 - agy-plan r1 F2 The table leaves out a failing test that is flagged and locked by a person, traceability does not => rejected: a test that fails every run is rejected, not flagged, and a lock is a person's own decision about that test
 - agy-plan r1 F3 No test for a flagged failing test and one that never ran => fixed (tests/test_failing_test_not_verified.py)
+- agy-diff r1: 0 findings
