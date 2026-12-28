@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import sys
@@ -337,8 +336,7 @@ async def test_a_review_asked_for_only_in_requirements_is_kept(
     asked = json.loads(path.read_text())
     asked["metadata"]["requireReviewBeforeCoding"] = True
     path.write_text(json.dumps(asked))
-    with contextlib.suppress(HTTPException):
-        await _start()
+    assert (await _start())["status"] == "human_review"
     world.provider.assign_to_user.assert_not_awaited()
 
 

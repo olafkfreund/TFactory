@@ -108,3 +108,5 @@ None yet.
 - agy-diff r1 F1 [blocker] Auto-Fix queued an issue without its claim, so Start and Auto-Fix could both hand it over => fixed (apps/web-server/server/services/auto_fix_service.py)
 - agy-diff r1 F2 [blocker] An unconfirmed hand-over of another task on the issue was not seen => fixed (apps/web-server/server/services/auto_fix_service.py)
 - agy-diff r1 F3 A review asked for only in requirements.json was skipped => fixed (apps/web-server/server/routes/execution.py)
+- agy-diff r2: 1 finding
+- agy-diff r2 F1 The review test accepted any refusal => fixed (tests/test_wizard_delegate_1981.py)
