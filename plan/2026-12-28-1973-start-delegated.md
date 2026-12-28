@@ -13,6 +13,7 @@ files:
   - spec/2026-12-28-1973-start-delegated.md
   - plan/2026-12-28-1973-start-delegated.md
   - apps/web-server/server/services/delegation_runner.py
+  - apps/web-server/server/services/delegation_tracker.py
   - apps/web-server/server/services/auto_fix_service.py
   - apps/web-server/server/services/agent_service.py
   - apps/web-server/server/routes/execution.py
@@ -48,7 +49,7 @@ leaves a planner-only exit 0, retried or not, to `run_delegation`.
 
 ## Steps
 
-1. Red tests, then the four source files as in the spec → verify by the new file
+1. Red tests, then the five source files as in the spec → verify by the new file
    and every test file that names a changed module.
    Deps: none
    Traps: the claim is taken before the planner and held until the answer; only a
