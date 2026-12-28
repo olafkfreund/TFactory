@@ -91,3 +91,4 @@ None yet.
 - agy-plan r1 F1 No-paid-run outcome only partly verified: receiver unchecked, notice and hand-back untested => fixed (spec/2026-12-28-1972-restart-in-triage.md)
 - agy-plan r1 F2 Same-boot clean-up deletes the interrupted task's worktree before rerun => fixed (apps/backend/agents/liveness_sweep.py)
 - agy-plan r1 F3 Guide calls the reconcile one-shot, but it also repeats => fixed (docs/environment-reference.md)
+- agy-diff r1: 0 findings
