@@ -26,7 +26,7 @@ from server.services.auto_fix_service import (
     is_handed_over,
     release_unconfirmed_hand_over,
 )
-from server.services.delegation_runner import hand_over_running
+from server.services.delegation_runner import _hand_over_claim, hand_over_running
 
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
@@ -927,11 +927,14 @@ async def _recover_ingested_task(ingest_dir: Path) -> dict[str, Any]:
 
 
 def _release_hand_over(project_id: str, project_path: Path, spec_dir: Path) -> None:
-    """Recover is the way back from an unconfirmed or declined hand-over (#1973)."""
-    if hand_over_running(project_path, spec_dir.name):
-        raise _task_busy()
+    """Recover is the way back from an unconfirmed hand-over (#1973)."""
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
     try:
-        release_unconfirmed_hand_over(project_id, spec_dir)
+        with _hand_over_claim(project_path, spec_dir.name):
+            release_unconfirmed_hand_over(project_id, spec_dir)
+    except task_lock.TaskBusyError as e:
+        raise _task_busy() from e
     except AlreadyStartedError as e:
         raise _handed_over() from e
 

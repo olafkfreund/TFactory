@@ -70,6 +70,11 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 
 ## Deviations
 
+- The tracker removes `delegation.json` in the step that marks the item declined, under the hand-over claim; "declined" no longer unlocks a marker anywhere.
+- Auto-Fix writes its queue item only inside the claim, and leaves "delegated" to `run_delegation`, so a lost race changes nothing.
+- Recover holds the claim while it checks and releases, not only a look before.
+- The marker is written with `write_json_atomic`; Recover releases only one that says "claimed", so an unreadable one stays handed over.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_start_delegated_1973.py` with the new tests on dev's code → 20 failed, 3 passed

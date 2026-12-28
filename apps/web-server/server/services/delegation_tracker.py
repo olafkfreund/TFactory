@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
@@ -62,7 +63,7 @@ async def scan_delegated_tasks(project_id: str) -> dict[str, Any]:
     Returns a summary of transitions made this pass — useful for the
     caller (``check_new_and_start_all``) to surface in logs/responses.
     """
-    from .auto_fix_service import _provider_for, _upsert_queue_item, get_queue
+    from .auto_fix_service import _provider_for, get_queue
 
     queue = get_queue(project_id)
     delegated = [q for q in queue if q.get("status") == "delegated"]
@@ -132,7 +133,8 @@ async def scan_delegated_tasks(project_id: str) -> dict[str, Any]:
             updated["prNumber"] = match["number"]
             updated["prUrl"] = match["url"]
             updated["updatedAt"] = now.isoformat()
-            _upsert_queue_item(project_id, updated)
+            if not _advance(project_id, item, updated):
+                continue
             promoted.append(
                 {
                     "issueNumber": issue_number,
@@ -152,7 +154,8 @@ async def scan_delegated_tasks(project_id: str) -> dict[str, Any]:
             updated["status"] = "declined"
             updated["declinedAt"] = now.isoformat()
             updated["updatedAt"] = now.isoformat()
-            _upsert_queue_item(project_id, updated)
+            if not _advance(project_id, item, updated):
+                continue
             declined.append({"issueNumber": issue_number})
             await _emit_status(project_id, item, "declined")
 
@@ -164,6 +167,32 @@ async def scan_delegated_tasks(project_id: str) -> dict[str, Any]:
         sanitize_log(len(declined)),
     )
     return {"checked": len(delegated), "promoted": promoted, "declined": declined}
+
+
+def _advance(project_id: str, item: dict[str, Any], updated: dict[str, Any]) -> bool:
+    """Write the verdict under the hand-over claim; False leaves it for next round."""
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    from ..routes.projects import load_projects
+    from .auto_fix_service import _upsert_queue_item, get_queue
+    from .delegation_runner import HANDOVER_MARKER, _hand_over_claim
+
+    project_path = Path(load_projects()[project_id]["path"])
+    spec_id = str(item.get("specId"))
+    try:
+        with _hand_over_claim(project_path, spec_id):
+            # Changed while the PRs were fetched: that is another hand-over.
+            if item not in get_queue(project_id):
+                return False
+            if updated["status"] == "declined":
+                # That agent delivered nothing, so it may be asked again. The
+                # marker goes first: a stop in between leaves it "delegated".
+                spec_dir = project_path / ".tfactory" / "specs" / spec_id
+                (spec_dir / HANDOVER_MARKER).unlink(missing_ok=True)
+            _upsert_queue_item(project_id, updated)
+    except task_lock.TaskBusyError:
+        return False
+    return True
 
 
 def _find_copilot_pr_for_issue(

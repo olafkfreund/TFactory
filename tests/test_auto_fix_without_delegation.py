@@ -31,7 +31,16 @@ def board(tmp_path, monkeypatch):
     agents = MagicMock()
     agents.is_running.return_value = agents.is_starting.return_value = False
     agents.start_task_execution = AsyncMock()
-    run = AsyncMock(return_value={"delegatedAt": "2026-01-01T00:00:00+00:00"})
+
+    async def delegated(**kwargs):
+        # The real one marks the item inside its claim (#1973).
+        at = "2026-01-01T00:00:00+00:00"
+        auto_fix_service.update_queue_item(
+            "p1", kwargs["spec_id"], status="delegated", delegatedAt=at
+        )
+        return {"delegatedAt": at}
+
+    run = AsyncMock(side_effect=delegated)
     events = AsyncMock()
     monkeypatch.setattr("server.routes.projects.load_projects", lambda: projects)
     monkeypatch.setattr("server.routes.projects.save_projects", lambda _p: None)

@@ -38,7 +38,7 @@ from typing import Any
 from factory_common.logsafe import sanitize_log
 
 from server.config import get_settings
-from server.services.delegation_runner import HANDOVER_MARKER, hand_over_running
+from server.services.delegation_runner import HANDOVER_MARKER, _hand_over_claim
 from server.services.git_base_url import safe_git_base_url
 
 logger = logging.getLogger(__name__)
@@ -214,8 +214,6 @@ def _spec_statuses(project_id: str, spec_id: str) -> set[Any]:
 def is_handed_over(project_id: str, spec_dir: Path) -> bool:
     """Whether a coding agent has, or may have, this task (#1973)."""
     statuses = _spec_statuses(project_id, spec_dir.name)
-    if "declined" in statuses:
-        return False
     # The queue covers what Auto-Fix delegated before there was a marker.
     return (spec_dir / HANDOVER_MARKER).exists() or not statuses.isdisjoint(
         HANDED_OVER_STATUSES
@@ -225,14 +223,16 @@ def is_handed_over(project_id: str, spec_dir: Path) -> bool:
 def release_unconfirmed_hand_over(project_id: str, spec_dir: Path) -> None:
     """Recover's way back; refuses a hand-over the provider accepted (#1973)."""
     marker = spec_dir / HANDOVER_MARKER
+    try:
+        # Only a marker that says it is unconfirmed is released, not an unreadable one.
+        released = json.loads(marker.read_text()).get("state") == "claimed"
+    except FileNotFoundError:
+        released = True
+    except (OSError, ValueError, AttributeError):
+        released = False
     statuses = _spec_statuses(project_id, spec_dir.name)
-    if "declined" not in statuses:
-        try:
-            accepted = json.loads(marker.read_text()).get("state") == "assigned"
-        except (OSError, ValueError, AttributeError):
-            accepted = False
-        if accepted or not statuses.isdisjoint(HANDED_OVER_STATUSES):
-            raise AlreadyStartedError(HANDED_OVER)
+    if not released or not statuses.isdisjoint(HANDED_OVER_STATUSES):
+        raise AlreadyStartedError(HANDED_OVER)
     marker.unlink(missing_ok=True)
 
 
@@ -627,8 +627,10 @@ async def _delegate_queued(
     except Exception as e:
         # Any failure, not only the planner's: "planning" offers no retry.
         reason = e.reason if isinstance(e, PlannerFailedError) else DELEGATION_FAILED
-        _upsert_queue_item(
-            project_id, {**queue_item, "status": "failed", "error": reason}
+        _queue_claimed(
+            project_id,
+            project_path,
+            {**queue_item, "status": "failed", "error": reason},
         )
         # The button stops spinning only on an event.
         await broadcast_event(
@@ -636,6 +638,23 @@ async def _delegate_queued(
             {"projectId": project_id, "issueNumber": issue_number, "error": reason},
         )
         raise
+
+
+def _queue_claimed(
+    project_id: str, project_path: Path, queue_item: dict[str, Any]
+) -> str | None:
+    """Write the item inside the hand-over claim, else say why nothing changed."""
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    spec_id = queue_item["specId"]
+    try:
+        with _hand_over_claim(project_path, spec_id):
+            if is_handed_over(project_id, project_path / ".tfactory/specs" / spec_id):
+                return HANDED_OVER
+            _upsert_queue_item(project_id, queue_item)
+    except task_lock.TaskBusyError:
+        return TASK_BUSY
+    return None
 
 
 async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
@@ -732,19 +751,6 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
 
     task_id = f"{project_id}:{spec_id}"
     agents = get_agent_service()
-    if (
-        agents.is_running(task_id)
-        or agents.is_starting(task_id)
-        or hand_over_running(project_path, spec_id)
-    ):
-        # Started elsewhere, e.g. on the task page (#1958). That run is no failure
-        # of this issue, so the queue stays as it is.
-        await broadcast_event(
-            "auto_fix:error",
-            {"projectId": project_id, "issueNumber": issue_number, "error": TASK_BUSY},
-        )
-        raise AlreadyStartedError(TASK_BUSY)
-
     queue_item = {
         "issueNumber": issue_number,
         "repo": settings.get("gitRepo", ""),
@@ -753,21 +759,23 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
         "createdAt": now_iso,
         "updatedAt": now_iso,
     }
-    _upsert_queue_item(project_id, queue_item)
-
-    result = await _delegate_queued(project_id, project_path, queue_item)
-
-    # Mirror the delegation outcome onto the queue so the tracker has
-    # a delegatedAt timestamp to start its 24h decline clock.
-    _upsert_queue_item(
-        project_id,
-        {
-            **queue_item,
-            "status": "delegated",
-            "delegatedAt": result["delegatedAt"],
-            "updatedAt": result["delegatedAt"],
-        },
+    # Started elsewhere, e.g. on the task page (#1958). That run is no failure
+    # of this issue, so the queue stays as it is.
+    reason = (
+        TASK_BUSY
+        if agents.is_running(task_id) or agents.is_starting(task_id)
+        else _queue_claimed(project_id, project_path, queue_item)
     )
+    if reason:
+        await broadcast_event(
+            "auto_fix:error",
+            {"projectId": project_id, "issueNumber": issue_number, "error": reason},
+        )
+        raise AlreadyStartedError(reason)
+
+    # run_delegation marks the item delegated, inside its claim.
+    await _delegate_queued(project_id, project_path, queue_item)
+
     # The page reloads the queue on this; without it a retry keeps the old error.
     await broadcast_event(
         "auto_fix:complete",

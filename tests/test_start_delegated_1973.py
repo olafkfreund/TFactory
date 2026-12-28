@@ -23,6 +23,7 @@ from server.services import (  # noqa: E402
     agent_service,
     auto_fix_service,
     delegation_runner,
+    delegation_tracker,
 )
 
 SPEC = "001-gh42-test"
@@ -252,15 +253,42 @@ async def test_start_and_auto_fix_at_once_leave_the_winner_in_the_queue(
 
 @pytest.mark.asyncio
 async def test_a_lost_race_does_not_mark_the_item_failed(
-    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    world: SimpleNamespace,
 ) -> None:
-    """Another replica takes the claim after Auto-Fix looked."""
+    """Another replica holds the claim."""
     _queue(world, "failed", error="old")
-    monkeypatch.setattr(auto_fix_service, "hand_over_running", lambda *_a: False)
+    before = dict(_item(world))
     claim = delegation_runner._hand_over_claim(world.path, SPEC)
     with claim, pytest.raises(auto_fix_service.AlreadyStartedError):
         await auto_fix_service.start_auto_fix("proj", 42)
-    assert _item(world)["status"] != "failed"
+    assert _item(world) == before
+
+
+@pytest.mark.asyncio
+async def test_a_lost_race_keeps_the_winners_whole_item(
+    world: SimpleNamespace,
+) -> None:
+    """Another replica finishes while Auto-Fix is between looking and writing."""
+    _queue(world, "failed", error="old")
+    winner = {
+        "issueNumber": 42,
+        "repo": "",
+        "specId": SPEC,
+        "status": "delegated",
+        "delegatedAt": "2026-01-01T00:00:00+00:00",
+    }
+
+    def finish(_task_id: str) -> bool:
+        delegation_runner._write_marker(world.spec, 42, "assigned")
+        world.settings["autoFix"]["queue"] = [dict(winner)]
+        return False
+
+    world.agents.is_starting.side_effect = finish
+    with pytest.raises(auto_fix_service.AlreadyStartedError):
+        await auto_fix_service.start_auto_fix("proj", 42)
+
+    assert _item(world) == winner
+    world.provider.assign_to_user.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -273,16 +301,56 @@ async def test_a_failed_start_says_so_in_the_queue(world: SimpleNamespace) -> No
     assert _item(world)["error"] == delegation_runner.ASSIGNMENT_REFUSED
 
 
-@pytest.mark.asyncio
-async def test_a_declined_task_starts_again(world: SimpleNamespace) -> None:
+async def _delegate_then_wait_a_day(world: SimpleNamespace) -> None:
+    _queue(world, "failed")
     await _start()
-    _queue(world, "declined")
+    _item(world)["delegatedAt"] = "2026-01-01T00:00:00+00:00"
+    world.provider.provider_type = "github"
+    world.provider.fetch_prs = AsyncMock(return_value=[])
 
-    assert (await _start())["status"] == "delegated"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["start", "auto-fix"])
+async def test_a_declined_task_starts_again(world: SimpleNamespace, how: str) -> None:
+    await _delegate_then_wait_a_day(world)
+    await delegation_tracker.scan_delegated_tasks("proj")
+    assert _item(world)["status"] == "declined"
+    assert not (world.spec / "delegation.json").exists()
+
+    if how == "start":
+        await _start()
+    else:
+        await auto_fix_service.start_auto_fix("proj", 42)
 
     assert world.provider.assign_to_user.await_count == 2
     assert _item(world)["status"] == "delegated"
     await _refused(world)
+
+
+@pytest.mark.asyncio
+async def test_the_tracker_waits_for_the_claim(world: SimpleNamespace) -> None:
+    await _delegate_then_wait_a_day(world)
+    before = dict(_item(world))
+
+    with delegation_runner._hand_over_claim(world.path, SPEC):
+        result = await delegation_tracker.scan_delegated_tasks("proj")
+
+    assert result["declined"] == []
+    assert _item(world) == before
+    assert (world.spec / "delegation.json").exists()
+
+
+def test_the_marker_is_replaced_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delegation_runner._write_marker(tmp_path, 42, "claimed")
+    before = (tmp_path / "delegation.json").read_bytes()
+    monkeypatch.setattr("os.replace", MagicMock(side_effect=OSError("stopped")))
+
+    with pytest.raises(OSError):
+        delegation_runner._write_marker(tmp_path, 42, "assigned")
+
+    assert (tmp_path / "delegation.json").read_bytes() == before
 
 
 async def _recover() -> dict[str, Any]:
@@ -343,6 +411,40 @@ async def test_recover_does_not_release_a_hand_over(
     assert caught.value.status_code == 409
     assert {p.name: p.read_bytes() for p in world.spec.iterdir()} == before
     world.agents.start_task_execution.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ['{"state": "assi', "[]", "{}"])
+async def test_recover_does_not_release_an_unreadable_marker(
+    recoverable: SimpleNamespace, content: str
+) -> None:
+    world = recoverable
+    (world.spec / "delegation.json").write_text(content)
+
+    with pytest.raises(HTTPException) as caught:
+        await _recover()
+
+    assert caught.value.status_code == 409
+    assert (world.spec / "delegation.json").read_text() == content
+
+
+@pytest.mark.asyncio
+async def test_recover_holds_the_claim_while_it_releases(
+    recoverable: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start on another replica cannot begin between the check and the release."""
+    world = recoverable
+    real = execution.release_unconfirmed_hand_over
+    held: list[bool] = []
+
+    def release(*args: Any) -> None:
+        held.append(delegation_runner.hand_over_running(world.path, SPEC))
+        real(*args)
+
+    monkeypatch.setattr(execution, "release_unconfirmed_hand_over", release)
+    await _recover()
+
+    assert held == [True]
 
 
 @pytest.mark.asyncio

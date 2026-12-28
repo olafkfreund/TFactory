@@ -109,9 +109,6 @@ async def run_delegation(
         with _hand_over_claim(project_path, spec_id):
             if is_handed_over(project_id, spec_dir):
                 raise AlreadyStartedError(HANDED_OVER)
-            # Left by a declined agent. The queue says "planning" before a new
-            # marker is made, or "declined" would still unlock that one.
-            (spec_dir / HANDOVER_MARKER).unlink(missing_ok=True)
             earlier: dict[str, Any] = next(
                 (i for i in get_queue(project_id) if i.get("specId") == spec_id), {}
             )
@@ -285,8 +282,10 @@ async def _hand_over(
 
 
 def _write_marker(spec_dir: Path, issue_number: int, state: str) -> None:
-    (spec_dir / HANDOVER_MARKER).write_text(
-        json.dumps({"issueNumber": issue_number, "state": state})
+    from core.file_utils import write_json_atomic  # noqa: PLC0415 - backend path
+
+    write_json_atomic(
+        spec_dir / HANDOVER_MARKER, {"issueNumber": issue_number, "state": state}
     )
 
 
