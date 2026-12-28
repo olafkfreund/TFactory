@@ -215,3 +215,12 @@ def test_executed_run_has_no_verdict_class() -> None:
     block = build_verification_block(_v("unit", "accept", 2) + _import_flag("api", 1))
     assert "verdict_class" not in block
     assert block["achieved_level"] == "VAL-1"
+
+
+def test_a_unit_lane_that_did_not_run_is_named_in_the_claim() -> None:
+    """Factory#4082: a level below the reached one is a gap too."""
+    block = build_verification_block(
+        _v("unit", "not_run") + _v("api", "accept"), target_level="VAL-2"
+    )
+    assert block["achieved_level"] == "VAL-2"
+    assert "NOT verified: VAL-1 not_run (" in block["claim"], block["claim"]
