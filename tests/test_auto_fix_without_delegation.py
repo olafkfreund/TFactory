@@ -160,7 +160,7 @@ async def test_a_second_start_during_the_first_is_refused(board):
     assert board.run.await_count == 1
 
 
-@pytest.mark.parametrize("status", ["delegated", "in_review", "declined", "completed"])
+@pytest.mark.parametrize("status", ["delegated", "in_review", "completed"])
 @pytest.mark.asyncio
 async def test_a_handed_over_issue_is_not_started_again(board, status):
     from fastapi import HTTPException
@@ -181,7 +181,7 @@ async def test_a_handed_over_issue_is_not_started_again(board, status):
     )
 
 
-@pytest.mark.parametrize("status", ["failed", "planning"])
+@pytest.mark.parametrize("status", ["failed", "planning", "declined"])
 @pytest.mark.asyncio
 async def test_a_dead_or_failed_run_can_be_started_again(board, status):
     board.settings["delegateByDefault"] = True

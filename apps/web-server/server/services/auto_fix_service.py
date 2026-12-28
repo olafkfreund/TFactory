@@ -31,13 +31,14 @@ import json
 import logging
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from factory_common.logsafe import sanitize_log
 
 from server.config import get_settings
+from server.services.delegation_runner import HANDOVER_MARKER, hand_over_running
 from server.services.git_base_url import safe_git_base_url
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ OLD_BUILDING = (
 
 
 IMPORT_FAILED = "The issue could not be imported; the server log has the cause."
+DELEGATION_FAILED = "Delegation failed; the server log has the cause."
 
 
 class NoDelegationError(Exception):
@@ -86,9 +88,13 @@ class NoDelegationError(Exception):
 
 RUNNING = "Auto-Fix is already running for this issue."
 TASK_BUSY = "The task of this issue is already starting or running."
-HANDED_OVER = "This issue was already delegated. Nothing was started."
+HANDED_OVER = (
+    "Already delegated, or that could not be confirmed: check the issue. "
+    "Nothing was started."
+)
 # Queue states after a delegation went through: starting again would pay twice.
-HANDED_OVER_STATUSES = ("delegated", "in_review", "declined", "completed")
+# "declined" is not one: that agent delivered nothing, so it may be asked again.
+HANDED_OVER_STATUSES = ("delegated", "in_review", "completed")
 
 
 class AlreadyStartedError(Exception):
@@ -195,6 +201,51 @@ def _upsert_queue_item(project_id: str, item: dict[str, Any]) -> None:
     if not found:
         queue.append(item)
     _set_queue(project_id, queue)
+
+
+def _spec_statuses(project_id: str, spec_id: str) -> set[Any]:
+    return {
+        item.get("status")
+        for item in get_queue(project_id)
+        if item.get("specId") == spec_id
+    }
+
+
+def is_handed_over(project_id: str, spec_dir: Path) -> bool:
+    """Whether a coding agent has, or may have, this task (#1973)."""
+    statuses = _spec_statuses(project_id, spec_dir.name)
+    if "declined" in statuses:
+        return False
+    # The queue covers what Auto-Fix delegated before there was a marker.
+    return (spec_dir / HANDOVER_MARKER).exists() or not statuses.isdisjoint(
+        HANDED_OVER_STATUSES
+    )
+
+
+def release_unconfirmed_hand_over(project_id: str, spec_dir: Path) -> None:
+    """Recover's way back; refuses a hand-over the provider accepted (#1973)."""
+    marker = spec_dir / HANDOVER_MARKER
+    statuses = _spec_statuses(project_id, spec_dir.name)
+    if "declined" not in statuses:
+        try:
+            accepted = json.loads(marker.read_text()).get("state") == "assigned"
+        except (OSError, ValueError, AttributeError):
+            accepted = False
+        if accepted or not statuses.isdisjoint(HANDED_OVER_STATUSES):
+            raise AlreadyStartedError(HANDED_OVER)
+    marker.unlink(missing_ok=True)
+
+
+def update_queue_item(project_id: str, spec_id: str, **fields: Any) -> None:
+    """Change the queue item of an Auto-Fix task; other tasks have none."""
+    for item in get_queue(project_id):
+        if item.get("specId") == spec_id:
+            now = datetime.now(UTC).isoformat()
+            changed = {**item, "updatedAt": now, **fields}
+            if changed["status"] != "failed":
+                changed.pop("error", None)
+            _upsert_queue_item(project_id, changed)
+            return
 
 
 def _existing_issue_numbers(project_path: Path) -> set[str]:
@@ -542,6 +593,51 @@ async def start_auto_fix(project_id: str, issue_number: int | str) -> dict[str, 
         return await _start_claimed(project_id, number)
 
 
+async def _delegate_queued(
+    project_id: str, project_path: Path, queue_item: dict[str, Any]
+) -> dict[str, Any]:
+    """Run the delegation of a queued issue; a failure is said on its item."""
+    # Delegation flow (#94, #144): hand off to the shared runner so
+    # the wizard's task-start path (routes/execution.py) and Auto-Fix
+    # take the exact same code path. The runner awaits the planner
+    # subprocess (fix for gap #3 from #144) before reading the plan
+    # and posting the enrichment comment.
+    from server.services.agent_service import TaskBusyError  # noqa: PLC0415
+    from server.websockets.events import broadcast_event  # noqa: PLC0415
+
+    from .delegation_runner import PlannerFailedError, run_delegation  # noqa: PLC0415
+
+    issue_number, spec_id = queue_item["issueNumber"], queue_item["specId"]
+    try:
+        return await run_delegation(
+            project_id=project_id,
+            project_path=project_path,
+            spec_id=spec_id,
+            issue_number=issue_number,
+            provider=_provider_for(project_id),
+        )
+    except (TaskBusyError, AlreadyStartedError) as e:
+        # A lost race is no failure: the queue item belongs to the winner.
+        reason = e.reason if isinstance(e, AlreadyStartedError) else TASK_BUSY
+        await broadcast_event(
+            "auto_fix:error",
+            {"projectId": project_id, "issueNumber": issue_number, "error": reason},
+        )
+        raise AlreadyStartedError(reason) from e
+    except Exception as e:
+        # Any failure, not only the planner's: "planning" offers no retry.
+        reason = e.reason if isinstance(e, PlannerFailedError) else DELEGATION_FAILED
+        _upsert_queue_item(
+            project_id, {**queue_item, "status": "failed", "error": reason}
+        )
+        # The button stops spinning only on an event.
+        await broadcast_event(
+            "auto_fix:error",
+            {"projectId": project_id, "issueNumber": issue_number, "error": reason},
+        )
+        raise
+
+
 async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
     """Import a single issue → write spec → delegate the implementation.
 
@@ -604,6 +700,17 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
         )
         raise NoDelegationError(NO_DELEGATION)
 
+    if spec_id and is_handed_over(project_id, specs_dir / spec_id):
+        await broadcast_event(
+            "auto_fix:error",
+            {
+                "projectId": project_id,
+                "issueNumber": issue_number,
+                "error": HANDED_OVER,
+            },
+        )
+        raise AlreadyStartedError(HANDED_OVER)
+
     now_iso = datetime.now(timezone.utc).isoformat()
 
     if spec_id is None:
@@ -625,7 +732,11 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
 
     task_id = f"{project_id}:{spec_id}"
     agents = get_agent_service()
-    if agents.is_running(task_id) or agents.is_starting(task_id):
+    if (
+        agents.is_running(task_id)
+        or agents.is_starting(task_id)
+        or hand_over_running(project_path, spec_id)
+    ):
         # Started elsewhere, e.g. on the task page (#1958). That run is no failure
         # of this issue, so the queue stays as it is.
         await broadcast_event(
@@ -644,37 +755,7 @@ async def _start_claimed(project_id: str, issue_number: int) -> dict[str, Any]:
     }
     _upsert_queue_item(project_id, queue_item)
 
-    # Delegation flow (#94, #144): hand off to the shared runner so
-    # the wizard's task-start path (routes/execution.py) and Auto-Fix
-    # take the exact same code path. The runner awaits the planner
-    # subprocess (fix for gap #3 from #144) before reading the plan
-    # and posting the enrichment comment.
-    from .delegation_runner import PlannerFailedError, run_delegation
-
-    try:
-        result = await run_delegation(
-            project_id=project_id,
-            project_path=project_path,
-            spec_id=spec_id,
-            issue_number=issue_number,
-            provider=_provider_for(project_id),
-        )
-    except Exception as e:
-        # Any failure, not only the planner's: "planning" offers no retry.
-        reason = (
-            e.reason
-            if isinstance(e, PlannerFailedError)
-            else "Delegation failed; the server log has the cause."
-        )
-        _upsert_queue_item(
-            project_id, {**queue_item, "status": "failed", "error": reason}
-        )
-        # The button stops spinning only on an event.
-        await broadcast_event(
-            "auto_fix:error",
-            {"projectId": project_id, "issueNumber": issue_number, "error": reason},
-        )
-        raise
+    result = await _delegate_queued(project_id, project_path, queue_item)
 
     # Mirror the delegation outcome onto the queue so the tracker has
     # a delegatedAt timestamp to start its 24h decline clock.

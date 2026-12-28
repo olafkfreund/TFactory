@@ -19,6 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.database.engine import get_db
 from server.error_ref import client_error
 from server.services.agent_service import TaskBusyError, get_agent_service
+from server.services.auto_fix_service import (
+    HANDED_OVER,
+    AlreadyStartedError,
+    _read_task_metadata,
+    is_handed_over,
+    release_unconfirmed_hand_over,
+)
+from server.services.delegation_runner import hand_over_running
 
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
@@ -284,6 +292,11 @@ def _task_busy() -> HTTPException:
     )
 
 
+def _handed_over() -> HTTPException:
+    """409 for a task a coding agent has, or may have (#1973)."""
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=HANDED_OVER)
+
+
 @router.post("/{task_id}/start", dependencies=[Depends(require_task_access("member"))])
 async def start_task(task_id: str, request: StartTaskRequest, raw_request: Request):
     """Start execution of a task.
@@ -347,6 +360,32 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     ):
         raise _task_busy()
 
+    # Being handed over: change nothing, also not for an approved plan (#1973).
+    if hand_over_running(project_path, spec_id):
+        raise _task_busy()
+
+    # A coding agent has it: a local run would fail and hide that (#1973).
+    if is_handed_over(project_id, spec_dir):
+        raise _handed_over()
+    delegation = _read_task_metadata(spec_dir)
+    settings = projects[project_id].get("settings") or {}
+    provider_type = (settings.get("gitProvider") or "github").lower()
+    wants_delegation = bool(delegation.get("enableDelegation"))
+    issue_number = delegation.get("githubIssueNumber")
+    if isinstance(issue_number, str) and issue_number.isdigit():
+        issue_number = int(issue_number)
+    delegates = (
+        wants_delegation
+        and provider_type in ("github", "gitlab")
+        and isinstance(issue_number, int)
+    )
+    # The planner-only run makes the plan itself, so a failed one is retried.
+    plans_itself = (
+        delegates
+        and (spec_dir / "spec.md").exists()
+        and not delegation.get("requireReviewBeforeCoding")
+    )
+
     # Fix 3: Check if a VALID test_plan.json exists - if not, run spec creation first
     # This handles the case where projects.py created the spec directory but spec_runner.py hasn't run yet
     # A valid plan MUST have "phases" array - minimal plans with just {"status": "..."} are invalid
@@ -380,7 +419,7 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             logger.warning(f"[StartTask] Failed to parse test_plan.json: {e}")
             plan_is_valid = False
 
-    if not test_plan.exists() or not plan_is_valid:
+    if not plans_itself and (not test_plan.exists() or not plan_is_valid):
         # Need to run spec creation first - read title/description from requirements.json
         from datetime import datetime
 
@@ -628,18 +667,7 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     # Copilot delegation AND the project's git provider is GitHub AND we
     # know which issue this task came from, hand off to the shared
     # delegation runner instead of running the local coder/QA pipeline.
-    settings = projects[project_id].get("settings") or {}
-    provider_type = (settings.get("gitProvider") or "github").lower()
-    wants_delegation = bool(task_metadata.get("enableDelegation"))
-    issue_number = task_metadata.get("githubIssueNumber")
-    if isinstance(issue_number, str) and issue_number.isdigit():
-        issue_number = int(issue_number)
-
-    if (
-        wants_delegation
-        and provider_type in ("github", "gitlab")
-        and isinstance(issue_number, int)
-    ):
+    if delegates:
         from server.services.delegation_runner import (
             PlannerFailedError,
             run_delegation,
@@ -653,11 +681,13 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                 project_id=project_id,
                 project_path=project_path,
                 spec_id=spec_id,
-                issue_number=int(issue_number),
+                issue_number=int(str(issue_number)),
                 provider=provider,
             )
         except TaskBusyError as e:
             raise _task_busy() from e
+        except AlreadyStartedError as e:
+            raise _handed_over() from e
         except PlannerFailedError as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -896,6 +926,16 @@ async def _recover_ingested_task(ingest_dir: Path) -> dict[str, Any]:
     }
 
 
+def _release_hand_over(project_id: str, project_path: Path, spec_dir: Path) -> None:
+    """Recover is the way back from an unconfirmed or declined hand-over (#1973)."""
+    if hand_over_running(project_path, spec_dir.name):
+        raise _task_busy()
+    try:
+        release_unconfirmed_hand_over(project_id, spec_dir)
+    except AlreadyStartedError as e:
+        raise _handed_over() from e
+
+
 async def _recover_planner_task(
     task_id: str, request: RecoverTaskRequest
 ) -> dict[str, Any]:
@@ -924,6 +964,8 @@ async def _recover_planner_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task/spec not found",
         )
+
+    _release_hand_over(project_id, project_path, spec_dir)
 
     # Clean up from running_tasks if present
     agent_service = get_agent_service()
@@ -958,7 +1000,10 @@ async def _recover_planner_task(
 
     # Reset status from request body or default to backlog
     reset_status = request.targetStatus or "backlog"
-    auto_restart = request.autoRestart
+    # A task to delegate is never built here: Start delegates it again (#1973).
+    auto_restart = request.autoRestart and not _read_task_metadata(spec_dir).get(
+        "enableDelegation"
+    )
     auto_restarted = False
     auto_restart_error = None
 

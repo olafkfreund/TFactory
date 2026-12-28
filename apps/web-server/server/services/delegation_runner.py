@@ -54,6 +54,9 @@ ASSIGNMENT_REFUSED = (
     "the provider did not accept the assignment. Check that Copilot (GitLab: Duo) "
     "is switched on for this repository and that the token may start it"
 )
+UNCONFIRMED = "The hand-over could not be confirmed"
+# In the spec dir: this task was, or may have been, handed over (#1973).
+HANDOVER_MARKER = "delegation.json"
 
 
 class PlannerFailedError(Exception):
@@ -82,9 +85,97 @@ async def run_delegation(
     degraded but the flow still completed (e.g. comment failed to post but
     Copilot was assigned). Raises :class:`PlannerFailedError` when the planner
     failed, timed out or produced an empty plan, or the assignment was refused.
+    Raises ``AlreadyStartedError`` when the task was, or may have been, handed
+    over before, and ``TaskBusyError`` while another call is handing it over
+    (#1973).
     """
+    from agents import task_lock  # type: ignore[import-not-found]  # noqa: PLC0415
+
+    from server.services.agent_service import TaskBusyError  # noqa: PLC0415
+
+    from .auto_fix_service import (  # noqa: PLC0415 - cycle
+        DELEGATION_FAILED,
+        HANDED_OVER,
+        AlreadyStartedError,
+        get_queue,
+        is_handed_over,
+        update_queue_item,
+    )
+
+    task_id = f"{project_id}:{spec_id}"
+    spec_dir = project_path / ".tfactory" / "specs" / spec_id
+    # One claim from the planner to the answer: a second call changes nothing.
+    try:
+        with _hand_over_claim(project_path, spec_id):
+            if is_handed_over(project_id, spec_dir):
+                raise AlreadyStartedError(HANDED_OVER)
+            # Left by a declined agent. The queue says "planning" before a new
+            # marker is made, or "declined" would still unlock that one.
+            (spec_dir / HANDOVER_MARKER).unlink(missing_ok=True)
+            earlier = next(
+                (i for i in get_queue(project_id) if i.get("specId") == spec_id), {}
+            )
+            update_queue_item(project_id, spec_id, status="planning")
+            try:
+                result = await _hand_over(
+                    project_id, project_path, spec_id, issue_number, provider
+                )
+            except TaskBusyError:
+                update_queue_item(project_id, spec_id, **earlier)
+                raise
+            except Exception as e:
+                reason = (
+                    e.reason if isinstance(e, PlannerFailedError) else DELEGATION_FAILED
+                )
+                update_queue_item(project_id, spec_id, status="failed", error=reason)
+                raise
+            update_queue_item(
+                project_id,
+                spec_id,
+                status="delegated",
+                delegatedAt=result["delegatedAt"],
+            )
+            return result
+    except task_lock.TaskBusyError as e:
+        raise TaskBusyError(f"Task {task_id} is already running or starting") from e
+
+
+def _hand_over_claim(project_path: Path, spec_id: str) -> Any:
+    """The lock of one hand-over, valid across replicas on one data volume.
+
+    The kernel drops it when its owner dies, so no dead claim is left.
+    """
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    # A name of its own: the task's folder lock belongs to other writers.
+    return task_lock.task_lock(
+        project_path / ".tfactory" / "specs" / f"{spec_id}.delegation"
+    )
+
+
+def hand_over_running(project_path: Path, spec_id: str) -> bool:
+    """Whether some process is handing this task over right now."""
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    try:
+        with _hand_over_claim(project_path, spec_id):
+            return False
+    except task_lock.TaskBusyError:
+        return True
+
+
+async def _hand_over(
+    project_id: str,
+    project_path: Path,
+    spec_id: str,
+    issue_number: int,
+    provider: Any,
+) -> dict[str, Any]:
+    """The steps of :func:`run_delegation`; the caller holds the claim."""
     from server.services.agent_service import (  # noqa: PLC0415
         TaskBusyError,
+        TaskLogWriter,
+        TaskPhase,
         get_agent_service,
     )
     from server.websockets.events import broadcast_event, emit_task_status  # noqa: PLC0415
@@ -123,32 +214,23 @@ async def run_delegation(
         spec_dir / "test_plan.json",
         spec_dir / "spec.md",
     )
+    # From here the agent may get the task. "in_progress" with no process is
+    # what makes the page offer Recover, should this server stop before the answer.
+    _write_marker(spec_dir, issue_number, "claimed")
+    await agent_service._update_plan_status(
+        project_path, spec_id, "in_progress", task_id, emit_events=False
+    )
+    TaskLogWriter(spec_dir, project_id=project_id).add_entry(
+        spec_id,
+        TaskPhase.PLANNING,
+        "info",
+        "Handing the task over. If this does not finish, check the issue first, "
+        "then use Recover.",
+    )
 
-    # ------------------------------------------------------------------
-    # 3. Dedupe — skip if a previous run already posted the marker.
-    # ------------------------------------------------------------------
-    posted = False
-    skipped_dup = False
-    try:
-        existing = await _existing_enrichment_comment(provider, issue_number)
-        if existing is not None:
-            logger.info(
-                "[delegation_runner] enrichment comment already exists on "
-                "issue=%s (id=%s) — skipping re-post",
-                sanitize_log(issue_number),
-                sanitize_log(existing),
-            )
-            skipped_dup = True
-        else:
-            await provider.add_comment(str(issue_number), plan_md)
-            posted = True
-    except Exception as e:
-        logger.warning(
-            "[delegation_runner] comment post failed project=%s issue=%s err=%s",
-            sanitize_log(project_id),
-            sanitize_log(issue_number),
-            sanitize_log(e),
-        )
+    posted, skipped_dup = await _post_plan_comment(
+        provider, project_id, issue_number, plan_md
+    )
 
     # ------------------------------------------------------------------
     # 4. Assign Copilot.
@@ -157,9 +239,14 @@ async def run_delegation(
         answer = await provider.assign_to_user(str(issue_number), ["Copilot"])
     except NotImplementedError:
         answer = False  # no agent to hand over to
+    except Exception:
+        # It may have gone through, so the marker stays (#1973).
+        await _record_unconfirmed(project_path, project_id, spec_id)
+        raise
     # Only False is a refusal. None is "cannot tell": a second paid run is worse
     # than waiting (#1966).
     if answer is False:
+        (spec_dir / HANDOVER_MARKER).unlink()
         await _record_failure(
             project_path,
             project_id,
@@ -168,6 +255,8 @@ async def run_delegation(
             "",
         )
         raise PlannerFailedError(ASSIGNMENT_REFUSED)
+
+    _write_marker(spec_dir, issue_number, "assigned")
 
     # ------------------------------------------------------------------
     # 5. Emit status + broadcast event.
@@ -193,6 +282,69 @@ async def run_delegation(
         "commentSkippedAsDuplicate": skipped_dup,
         "copilotAssigned": True,
     }
+
+
+def _write_marker(spec_dir: Path, issue_number: int, state: str) -> None:
+    (spec_dir / HANDOVER_MARKER).write_text(
+        json.dumps({"issueNumber": issue_number, "state": state})
+    )
+
+
+async def _record_unconfirmed(
+    project_path: Path, project_id: str, spec_id: str
+) -> None:
+    """Say on the task what to do; it stays in progress so Recover is offered."""
+    from server.services.agent_service import (  # noqa: PLC0415
+        TaskLogWriter,
+        TaskPhase,
+    )
+    from server.websockets.events import emit_task_status  # noqa: PLC0415
+
+    task_id = f"{project_id}:{spec_id}"
+    logger.warning(
+        "[delegation_runner] hand-over unconfirmed task=%s", sanitize_log(task_id)
+    )
+    TaskLogWriter(
+        project_path / ".tfactory" / "specs" / spec_id, project_id=project_id
+    ).add_entry(
+        spec_id,
+        TaskPhase.PLANNING,
+        "error",
+        f"{UNCONFIRMED}. Check the issue first, then use Recover.",
+    )
+    await emit_task_status(task_id, "in_progress")
+
+
+async def _post_plan_comment(
+    provider: Any, project_id: str, issue_number: int, plan_md: str
+) -> tuple[bool, bool]:
+    """``(posted, skipped as duplicate)``; a failed post stops nothing."""
+    # ------------------------------------------------------------------
+    # Dedupe — skip if a previous run already posted the marker.
+    # ------------------------------------------------------------------
+    posted = False
+    skipped_dup = False
+    try:
+        existing = await _existing_enrichment_comment(provider, issue_number)
+        if existing is not None:
+            logger.info(
+                "[delegation_runner] enrichment comment already exists on "
+                "issue=%s (id=%s) — skipping re-post",
+                sanitize_log(issue_number),
+                sanitize_log(existing),
+            )
+            skipped_dup = True
+        else:
+            await provider.add_comment(str(issue_number), plan_md)
+            posted = True
+    except Exception as e:
+        logger.warning(
+            "[delegation_runner] comment post failed project=%s issue=%s err=%s",
+            sanitize_log(project_id),
+            sanitize_log(issue_number),
+            sanitize_log(e),
+        )
+    return posted, skipped_dup
 
 
 async def _run_planner(

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "apps" / "web-server"))
 
 from server.services import agent_service as agent_module  # noqa: E402
 from server.services import delegation_runner  # noqa: E402
+from server.services.agent_service import TaskBusyError
 
 SPEC = "001-gh42-test"
 PLAN = {"phases": [{"name": "Impl", "subtasks": [{"description": "do it"}]}]}
@@ -224,7 +225,7 @@ async def test_the_monitors_retry_is_the_run_that_counts(tmp_path, code):
 
 
 @pytest.mark.asyncio
-async def test_a_second_click_waits_for_the_running_planner(tmp_path):
+async def test_a_second_click_is_refused_while_the_planner_runs(tmp_path):
     """It arrives after ``planned`` is written, before the monitor lets go."""
     spec_dir = _project(tmp_path)
     provider = _provider()
@@ -266,7 +267,9 @@ async def test_a_second_click_waits_for_the_running_planner(tmp_path):
     release.set()
 
     assert (await first)[0] is None
-    assert (await second)["status"] == "delegated"
+    # Refused at once: assigning twice is paid twice (#1973).
+    with pytest.raises(TaskBusyError):
+        await second
     agent.start_task_execution.assert_awaited_once()
 
 

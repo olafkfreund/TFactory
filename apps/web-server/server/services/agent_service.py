@@ -1761,6 +1761,7 @@ class AgentService:
         spec_id: str | None = None,
         cmd: list[str] | None = None,
         env: dict | None = None,
+        planner_only: bool = False,
     ) -> None:
         """Monitor subprocess and clean up when it finishes.
 
@@ -1963,6 +1964,7 @@ class AgentService:
                                 spec_id,
                                 cmd=None,
                                 env=None,
+                                planner_only="--stop-after-planning" in cmd,
                             )
                         )
                         logger.info(
@@ -2267,6 +2269,7 @@ class AgentService:
                                 spec_id,
                                 cmd=None,  # Prevent second retry
                                 env=None,  # Prevent second retry
+                                planner_only="--stop-after-planning" in cmd,
                             )
                         )
 
@@ -2430,6 +2433,12 @@ class AgentService:
             # emission. Letting _update_plan_status also emit produced the
             # 5-event flurry + phase:N/A blip — kept the file write here,
             # moved the WebSocket events to the explicit _emit_progress.
+            # A planner-only run built nothing: run_delegation says how it ended,
+            # so no "completed" here (#1973).
+            # A retry is monitored without cmd, so it says so itself.
+            planned_only = return_code == 0 and (
+                planner_only or "--stop-after-planning" in (cmd or ())
+            )
             if spec_id and project_path:
                 status = "completed" if return_code == 0 else "failed"
                 logger.info(
@@ -2440,9 +2449,10 @@ class AgentService:
                     sanitize_log(task_id),
                     sanitize_log(project_path),
                 )
-                await self._update_plan_status(
-                    project_path, spec_id, status, task_id, emit_events=False
-                )
+                if not planned_only:
+                    await self._update_plan_status(
+                        project_path, spec_id, status, task_id, emit_events=False
+                    )
                 logger.info(
                     "[AgentService._monitor_process] _update_plan_status call completed"
                 )
@@ -2524,7 +2534,7 @@ class AgentService:
             # Emit completion/failure progress with previous_phase to trigger status event
             # NOTE: Cleanup is deferred until AFTER these emissions so _emit_progress
             # can still read _spec_dirs (for plan file), _task_sequence_numbers, and _task_start_times
-            if return_code == 0:
+            if return_code == 0 and not planned_only:
                 await self._emit_progress(
                     TaskProgress(
                         task_id=task_id,
@@ -2552,7 +2562,7 @@ class AgentService:
                         logger.debug(
                             "Failed to send task completion notification", exc_info=True
                         )
-            else:
+            elif return_code != 0:
                 logger.error(
                     "[AgentService] Task %s failed with exit code %s",
                     sanitize_log(task_id),
