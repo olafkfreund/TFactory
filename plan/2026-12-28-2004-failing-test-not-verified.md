@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2004
 tiers:
   1: "standard - local grading logic with a regression check"
