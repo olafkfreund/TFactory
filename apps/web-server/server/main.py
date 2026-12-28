@@ -304,6 +304,13 @@ async def lifespan(app: FastAPI):
     # Scratch copies left by killed lane runs (#1947): at start, then daily.
     app.state.instance_tasks.append(asyncio.create_task(_sweep_scratches_daily()))
 
+    # Follow delegated tasks with no page open (#1979).
+    from .services import delegation_tracker  # noqa: PLC0415
+
+    app.state.instance_tasks.append(
+        asyncio.create_task(delegation_tracker.follow_loop())
+    )
+
     # Liveness watchdog driver (#95): periodically flag silent stages as
     # `stalled`. OFF by default; opt in with APP_LIVENESS_SWEEP_ENABLED.
     app.state.liveness_sweep_task = None
