@@ -100,3 +100,4 @@ None yet.
 - agy-plan r1 F1 No test shows that a transition takes the hand-over claim => fixed (tests/test_delegation_follow_1979.py)
 - agy-plan r1 F2 A merge request GitLab leaves out can hide that the list was cut off => fixed (apps/web-server/server/services/delegation_tracker.py)
 - agy-plan r1 F3 A cancelled task is not awaited in a test => fixed (tests/test_delegation_follow_1979.py)
+- agy-diff r1: 0 findings
