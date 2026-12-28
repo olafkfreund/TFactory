@@ -17,7 +17,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "backend"))
 
 from agents import nix_env
-from agents.regression import CorpusEntry, nix_runner as nr, run_corpus
+from agents.regression import CorpusEntry, run_corpus
+from agents.regression import nix_runner as nr
 from agents.regression.runner import LaneNotCollectedError
 from tools.runners.docker_runner import DockerRunResult
 from tools.runners.kube_sandbox import (
