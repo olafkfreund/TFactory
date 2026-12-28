@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- `task_rerun` works against a server TFactory (`TFACTORY_API_URL`). It takes no lane there. A finished
+  result that was not dismissed is still refused, and the answer now says to dismiss it first instead of
+  "Task is already active" (#1999).
 - A generated test has to assert only the numbers that the spec states. Numbers from the planner's own
   words, such as "JUnit 5", no longer reject a correct test (#1994).
 
