@@ -74,7 +74,11 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `pytest tests/test_criterion_numbers_1994.py` on the code before → 13 failed (it cannot take the spec folder)
+- 1: `pytest` on the six files under Tests → 156 passed
+- O1: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
+- O2: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
+- O3: `pytest tests/test_criterion_numbers_1994.py` → pass, part of the 156 above
 
 ## Review triage
 

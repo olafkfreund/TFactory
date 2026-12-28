@@ -898,22 +898,63 @@ def _waive_repeated_literal_rejection(
     return True
 
 
-def _criterion_text(subtask: object) -> str:
+_CITED_AC = re.compile(r"\bAC\s*[#-]?\s*(\d+)", re.IGNORECASE)
+_NOT_STATED = re.compile(r"^\s*(?:#.*|\d+[.)]\s)", re.MULTILINE)
+_ANY_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None:
+    """Numbers the approved spec states for this subtask; ``None`` when unknown.
+
+    The spec without its headings, its list numbers and the criteria the subtask
+    does not cite.
+    """
+    from agents.criterion_literals import criterion_literals  # noqa: PLC0415 - lazy
+    from agents.source_suite import approved_criteria  # noqa: PLC0415 - lazy
+    from spec_sources import verbatim_body  # noqa: PLC0415 - lazy
+
+    cited = {
+        f"AC#{int(n)}"
+        for n in _CITED_AC.findall(
+            f"{getattr(subtask, 'description', '')} {getattr(subtask, 'rationale', '')}"
+        )
+    }
+    try:
+        criteria = dict(approved_criteria(spec_dir))
+        spec = (spec_dir / "context" / "aifactory_spec.md").read_text()
+    except (OSError, ValueError):
+        return None
+    if not cited or not cited <= criteria.keys():
+        return None
+    rest = verbatim_body(spec) or spec
+    for text in criteria.values():
+        rest = rest.replace(text, " ")
+    own = " ".join(criteria[ac] for ac in cited)
+    return set(criterion_literals(f"{_NOT_STATED.sub(' ', rest)} {own}"))
+
+
+def _criterion_text(subtask: object, spec_dir: Path | None = None) -> str:
     """The criterion this subtask claims, as the Planner carried it.
 
     ``description`` is the planner's restatement of the acceptance criterion and
     is where the worked-example values live. ``rationale`` (the raw "AC#N: ..."
     line) is the fallback for plans that put the values only there — union'ing
     both would widen the literal set for no gain on the common shape.
+
+    With ``spec_dir``, numbers only the Planner wrote are left out (#1994):
+    "JUnit 5" or "3 fraction digits" is no value to assert.
     """
-    description = (getattr(subtask, "description", None) or "").strip()
-    if not description:
-        return (getattr(subtask, "rationale", None) or "").strip()
-    return description
+    text = (getattr(subtask, "description", None) or "").strip()
+    if not text:
+        text = (getattr(subtask, "rationale", None) or "").strip()
+    stated = _numbers_of_the_spec(subtask, spec_dir) if spec_dir else None
+    if stated is None:
+        return text
+    return _ANY_NUMBER.sub(lambda m: m[0] if Decimal(m[0]) in stated else " ", text)
 
 
 def _criterion_literal_check(
-    subtask: object, source: str
+    subtask: object, source: str, spec_dir: Path | None = None
 ) -> "LiteralDriftResult | None":
     """Run the #888 criterion-literal check, or ``None`` when it is off.
 
@@ -928,10 +969,10 @@ def _criterion_literal_check(
 
     if not enabled():
         return None
-    text = _criterion_text(subtask)
-    if not text:
-        return None
     try:
+        text = _criterion_text(subtask, spec_dir)
+        if not text:
+            return None
         return check_criterion_literals(
             text, source, language=getattr(subtask, "language", None)
         )
@@ -1184,7 +1225,12 @@ def _record_unresolvable_imports(
 
 
 def _source_guardrail_rejection(
-    subtask: object, source: str, project_dir: Path, *, waive_literal: bool = False
+    subtask: object,
+    source: str,
+    project_dir: Path,
+    *,
+    waive_literal: bool = False,
+    spec_dir: Path | None = None,
 ) -> tuple[str, str] | None:
     """First guardrail to reject the generated source: ``(reason, phase)``.
 
@@ -1228,7 +1274,9 @@ def _source_guardrail_rejection(
     # its own value instead. If a number the criterion states is absent from the
     # test's CODE (comments and docstrings excluded) the criterion was
     # reinterpreted, not tested — route it to a human.
-    drift = None if waive_literal else _criterion_literal_check(subtask, source)
+    drift = (
+        None if waive_literal else _criterion_literal_check(subtask, source, spec_dir)
+    )
     if drift is not None and not drift.ok:
         return (
             "criterion-literal drift: the criterion states "
@@ -1450,7 +1498,7 @@ async def _generate_and_guard(
             )
 
             locked = _code_values(test_path.read_text(), subtask) & set(
-                criterion_literals(_criterion_text(subtask))
+                criterion_literals(_criterion_text(subtask, spec_dir))
             )
 
     # Did the agent actually write the file?
@@ -1484,7 +1532,9 @@ async def _generate_and_guard(
     _record_unresolvable_imports(
         spec_dir, subtask, source, project_dir, Path(project_dir) / files[0]
     )
-    rejection = _source_guardrail_rejection(subtask, source, project_dir)
+    rejection = _source_guardrail_rejection(
+        subtask, source, project_dir, spec_dir=spec_dir
+    )
     return (*rejection, source) if rejection is not None else None
 
 
