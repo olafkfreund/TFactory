@@ -129,6 +129,7 @@ async def test_run_delegation_awaits_planner_before_reading_plan(tmp_path: Path)
 
     mock_agent = MagicMock()
     mock_agent.running_tasks = {}
+    mock_agent._update_plan_status = AsyncMock()
     mock_agent.start_task_execution = AsyncMock(return_value=proc)
 
     mock_provider = MagicMock()
@@ -182,6 +183,7 @@ async def test_run_delegation_skips_comment_if_marker_already_present(
     proc = _stub_proc()
     mock_agent = MagicMock()
     mock_agent.running_tasks = {}
+    mock_agent._update_plan_status = AsyncMock()
 
     async def _plan(**_kwargs):
         (spec_dir / "status.json").write_text('{"status": "planned"}')

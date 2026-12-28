@@ -31,7 +31,16 @@ def board(tmp_path, monkeypatch):
     agents = MagicMock()
     agents.is_running.return_value = agents.is_starting.return_value = False
     agents.start_task_execution = AsyncMock()
-    run = AsyncMock(return_value={"delegatedAt": "2026-01-01T00:00:00+00:00"})
+
+    async def delegated(**kwargs):
+        # The real one marks the item inside its claim (#1973).
+        at = "2026-01-01T00:00:00+00:00"
+        auto_fix_service.update_queue_item(
+            "p1", kwargs["spec_id"], status="delegated", delegatedAt=at
+        )
+        return {"delegatedAt": at}
+
+    run = AsyncMock(side_effect=delegated)
     events = AsyncMock()
     monkeypatch.setattr("server.routes.projects.load_projects", lambda: projects)
     monkeypatch.setattr("server.routes.projects.save_projects", lambda _p: None)
@@ -160,7 +169,7 @@ async def test_a_second_start_during_the_first_is_refused(board):
     assert board.run.await_count == 1
 
 
-@pytest.mark.parametrize("status", ["delegated", "in_review", "declined", "completed"])
+@pytest.mark.parametrize("status", ["delegated", "in_review", "completed"])
 @pytest.mark.asyncio
 async def test_a_handed_over_issue_is_not_started_again(board, status):
     from fastapi import HTTPException
@@ -181,7 +190,7 @@ async def test_a_handed_over_issue_is_not_started_again(board, status):
     )
 
 
-@pytest.mark.parametrize("status", ["failed", "planning"])
+@pytest.mark.parametrize("status", ["failed", "planning", "declined"])
 @pytest.mark.asyncio
 async def test_a_dead_or_failed_run_can_be_started_again(board, status):
     board.settings["delegateByDefault"] = True
