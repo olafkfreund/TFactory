@@ -105,6 +105,13 @@ None yet.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_pod_never_started_1974.py` with the new tests on dev's code → 7 failed, 7 passed
+- 1: `pytest tests/test_pod_never_started_1974.py` → 14 passed
+- 1: `pytest` on the tests/ files that name kube_sandbox, nix_env, regression or evaluator → 3147 passed, 2 skipped
+- 2: CHANGELOG.md
+- O1: `pytest tests/test_pod_never_started_1974.py` → 14 passed
+- O2: `pytest tests/test_pod_never_started_1974.py` → 14 passed
+
 ## Review triage
 
 
