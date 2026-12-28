@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1966
 intent: intent/2026-12-28-1966-refused-assignment.md
 ---
