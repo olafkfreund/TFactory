@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Stop also ends a run that is writing its tests. Before, it answered "Task is not running" and the
+  run went on spending money (#1995).
 - A generated test has to assert only the numbers that the spec states. Numbers from the planner's own
   words, such as "JUnit 5", no longer reject a correct test (#1994).
 

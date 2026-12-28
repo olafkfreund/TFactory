@@ -61,6 +61,7 @@ from agents.workspace_status import (
     now_iso,
     patch_status_if,
     read_status,
+    stop_accepted,
     write_status_patch,
 )
 
@@ -96,7 +97,16 @@ def _read_status(spec_dir: Path) -> dict:
 
 
 def _write_status_patch(spec_dir: Path, **fields: object) -> None:
+    if stop_accepted():
+        _gen_log.info("[gen_functional] stopped, write dropped spec=%s", spec_dir.name)
+        return
     write_status_patch(spec_dir, "gen_functional", **fields)
+
+
+def _end_if_stopped() -> None:
+    """End a generator whose stop stands: a session can swallow the cancel (#1995)."""
+    if stop_accepted():
+        raise asyncio.CancelledError
 
 
 # ─── The agent itself ─────────────────────────────────────────────────────
@@ -1467,10 +1477,12 @@ async def _generate_and_guard(
         if brief:
             prompt += "\n\n" + brief
         client = await _resolve_client(spec_dir, project_dir)
+        _end_if_stopped()  # before the paid session
         before = {
             f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files
         }
         status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+        _end_if_stopped()  # before a rejection can schedule a replan
         if status != "error":  # a session that broke off may leave half a file
             _take_from_checkout(spec_dir, Path(project_dir), before)
         if replacement_path is not None and (
@@ -1922,7 +1934,10 @@ def schedule_gen_functional(
     """
     if os.environ.get("TFACTORY_AUTO_GENERATE", "1") == "0":
         return None
-    task = asyncio.create_task(run_gen_functional(spec_dir, project_dir, mode=mode))
+    task = asyncio.create_task(
+        run_gen_functional(spec_dir, project_dir, mode=mode),
+        name=f"generator:{spec_dir}",
+    )
     _BG_GEN_FUNCTIONAL_TASKS.add(task)
     task.add_done_callback(_BG_GEN_FUNCTIONAL_TASKS.discard)
     return task
