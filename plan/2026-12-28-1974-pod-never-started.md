@@ -106,11 +106,11 @@ None yet.
 ## Evidence
 
 - 1 red: `pytest tests/test_pod_never_started_1974.py` with the new tests on dev's code → 7 failed, 7 passed
-- 1: `pytest tests/test_pod_never_started_1974.py` → 14 passed
+- 1: `pytest tests/test_pod_never_started_1974.py` → 15 passed
 - 1: `pytest` on the tests/ files that name kube_sandbox, nix_env, regression or evaluator → 3147 passed, 2 skipped
 - 2: CHANGELOG.md
-- O1: `pytest tests/test_pod_never_started_1974.py` → 14 passed
-- O2: `pytest tests/test_pod_never_started_1974.py` → 14 passed
+- O1: `pytest tests/test_pod_never_started_1974.py` → 15 passed
+- O2: `pytest tests/test_pod_never_started_1974.py` → 15 passed
 
 ## Review triage
 
@@ -120,3 +120,5 @@ None yet.
 - agy-plan r1 F2 [blocker] deadline race or vanished pod read as never started => fixed (apps/backend/tools/runners/kube_sandbox.py)
 - agy-plan r1 F3 test output can still fake the never-ran marker => fixed (apps/backend/tools/runners/kube_sandbox.py)
 - agy-plan r1 F4 never-started lane is retried, waiting the deadline twice => fixed (apps/backend/agents/nix_env.py)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 No test for a pod that is being disrupted => fixed (tests/test_pod_never_started_1974.py)

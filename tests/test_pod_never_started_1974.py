@@ -39,11 +39,23 @@ def _state(kind: str = "", reason: str = "") -> types.SimpleNamespace:
 
 
 def _pod(
-    phase: str, kind: str = "", reason: str = "", evicted: str = ""
+    phase: str,
+    kind: str = "",
+    reason: str = "",
+    evicted: str = "",
+    disrupted: bool = False,
 ) -> types.SimpleNamespace:
     """A pod; with no ``kind`` it has no container statuses and is unscheduled."""
     lane = [NS(name="lane", state=_state(kind, reason))] if kind else None
-    unscheduled = [NS(type="PodScheduled", status="False", reason="Unschedulable")]
+    conditions = []
+    if not kind:
+        conditions.append(
+            NS(type="PodScheduled", status="False", reason="Unschedulable")
+        )
+    if disrupted:
+        conditions.append(
+            NS(type="DisruptionTarget", status="True", reason="EvictionByEvictionAPI")
+        )
     return NS(
         metadata=NS(name="p"),
         status=NS(
@@ -51,7 +63,7 @@ def _pod(
             reason=evicted or None,
             init_container_statuses=None,
             container_statuses=lane,
-            conditions=None if kind else unscheduled,
+            conditions=conditions or None,
         ),
     )
 
@@ -172,6 +184,7 @@ def test_a_started_lane_is_still_graded(
         # Evicted with no container statuses, with and without a scheduling mark.
         _Cluster(["failed"], [[_pod("Failed", evicted="Evicted")]]),
         _Cluster(["failed"], [[_pod("Pending", evicted="Evicted")]]),
+        _Cluster(["failed"], [[_pod("Pending", disrupted=True)]]),
         # Ready to start at the last look, then the deadline removed the pod.
         _Cluster(
             ["active", "failed"],
@@ -180,7 +193,7 @@ def test_a_started_lane_is_still_graded(
         # No pod was ever seen: gone already, or refused by a quota.
         _Cluster(["failed"], [[]]),
     ],
-    ids=["evicted", "evicted-pending", "deadline-near-start", "no-pod"],
+    ids=["evicted", "evicted-pending", "disrupted", "deadline-near-start", "no-pod"],
 )
 def test_without_evidence_the_result_is_unchanged(
     monkeypatch: pytest.MonkeyPatch, cluster: _Cluster
