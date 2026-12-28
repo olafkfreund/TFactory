@@ -31,6 +31,7 @@ import json
 import logging
 import re
 import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -834,6 +835,24 @@ def _switched_on(project_id: str) -> bool:
     return bool((get_config(project_id) or {}).get("enabled"))
 
 
+@contextlib.contextmanager
+def round_lock(project_path: Path) -> Iterator[bool]:
+    """One round per project at a time; False while another one holds it.
+
+    A ``flock``: it holds between replicas on one data volume (#1948), and the
+    page's round and the delegation follower (#1979) both take it.
+    """
+    lock = project_path / ".tfactory" / "auto_fix.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
     """Manual-poll convenience: find new issues + start the oldest few.
 
@@ -853,14 +872,9 @@ async def check_new_and_start_all(project_id: str) -> dict[str, Any]:
 
     from server.routes.projects import load_projects  # noqa: PLC0415 - cycle
 
-    # One round per project at a time (#1948): two tabs, or replicas on one data
-    # volume, would list the same issues and start each of them twice.
-    lock = Path(load_projects()[project_id]["path"]) / ".tfactory" / "auto_fix.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    # Two tabs, or replicas, would list the same issues and start each twice.
+    with round_lock(Path(load_projects()[project_id]["path"])) as held:
+        if not held:
             return {
                 "checked": 0,
                 "started": [],
