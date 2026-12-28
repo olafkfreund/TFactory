@@ -13,6 +13,13 @@ Merged to `dev` since 0.14.8.
 
 ### Fixed
 
+- A task handed to Copilot or GitLab Duo is now followed by the server itself, also with no page
+  open and with Auto-Fix off (#1979). Every 5 minutes
+  (`APP_DELEGATION_FOLLOW_INTERVAL_MINUTES`, `0` turns it off) the agent's pull request is noticed,
+  open, merged or closed without merging, and a hand-over with none after 24 hours is marked
+  declined. Nothing is started. After the upgrade, old hand-overs with no pull request are marked
+  declined on the first check. A Copilot pull request is now also recognised with the `gh`
+  provider, and `#12` no longer matches `#123`.
 - Start on a task that Copilot or GitLab Duo already has no longer begins a local run that fails and marks the task as failed: it is refused with a reason. When it cannot be told whether the hand-over went through, it counts as handed over, so nothing is paid for twice; check the issue, then use Recover on the task. A second click during a hand-over is refused. A failed or declined hand-over can be started again, and a delegated task no longer shows as completed after planning. (#1973)
 - A server restart during evaluation or triage no longer leaves the task stuck. The task is
   marked as failed, says that the restart interrupted it, and can be run again. Runs in
