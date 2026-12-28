@@ -2306,7 +2306,7 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     precomputed: dict[tuple[str, ...], StepResult] = {}
     kubectl = [step for step in runnable if step.tool == "kubectl"]
     others = [step for step in runnable if step.tool != "kubectl"]
-    if kubectl:
+    if kubectl and with_kw is not None:  # planned only when the sandbox has it
         # Only this Job gets the SA token, so nothing else from the checkout may be
         # in it (#2014). It runs first: another step could change the manifests.
         with tempfile.TemporaryDirectory(prefix="tf-dry-run-") as tmp:
