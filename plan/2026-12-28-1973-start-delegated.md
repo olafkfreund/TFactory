@@ -75,3 +75,10 @@ Revert the PR. A leftover `delegation.json` or lock file is ignored by the old c
 ## Evidence
 
 ## Review triage
+
+- agy-plan r1: 5 findings
+- agy-plan r1 F1 [blocker] Two clicks can start a second paid planner and corrupt status.json => fixed (apps/web-server/server/services/delegation_runner.py)
+- agy-plan r1 F2 [blocker] No way back after declined, empty or unconfirmed hand-over => fixed (apps/web-server/server/services/auto_fix_service.py)
+- agy-plan r1 F3 Retried planner-only runs end as completed => fixed (apps/web-server/server/services/agent_service.py)
+- agy-plan r1 F4 Start and queue drift; lost race marks item failed => fixed (apps/web-server/server/services/delegation_runner.py)
+- agy-plan r1 F5 Test gaps: concurrent clicks and retry monitor path => fixed (tests/test_start_delegated_1973.py)
