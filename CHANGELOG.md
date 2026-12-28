@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- A criterion is no longer reported as verified when one of its tests ran and failed an assertion in
+  every run. It is listed as unverified and the table names the test. Tests that did not run, or were
+  rejected for another reason, change nothing (#2004).
+
 ## 0.15.2 - 2026-12-28
 
 ### Fixed

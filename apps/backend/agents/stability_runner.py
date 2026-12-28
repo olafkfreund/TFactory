@@ -130,6 +130,14 @@ _PYTEST_TEST_FAILURE_CODE = 1
 _SHELL_NOT_RUN_CODES = (125, 126, 127)
 
 
+# A runner's own count of failed tests: pytest, Gradle and cargo say "N failed";
+# Maven counts a throwing test under "Errors".
+_FAILED_COUNT_RE = re.compile(
+    r"\b[1-9]\d* failed\b"
+    r"|\bTests run: \d+, (?:Failures: [1-9]|Failures: \d+, Errors: [1-9])"
+)
+
+
 def all_skipped(text: str) -> bool:
     """Whether pytest's summary reports skips without any executed outcomes."""
     return bool(re.search(r"\b[1-9]\d*\s+skipped\b", text)) and not bool(
@@ -237,6 +245,18 @@ class StabilityResult:
     def never_ran(self) -> bool:
         """No run got its workspace: nothing here says anything about the test."""
         return bool(self.runs) and all(lane_never_ran(r.stdout_tail) for r in self.runs)
+
+    @property
+    def ran_and_failed(self) -> bool:
+        """Every run executed the test and its assertions failed (#2004).
+
+        ``assertion`` alone is not proof: a Gradle compile error prints
+        "BUILD FAILED". So each run must also count a failed test.
+        """
+        return self.failure_kind == "assertion" and all(
+            _FAILED_COUNT_RE.search(f"{r.stdout_tail}\n{r.stderr_tail}")
+            for r in self.runs
+        )
 
     @property
     def failure_kind(self) -> str | None:

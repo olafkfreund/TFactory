@@ -279,7 +279,7 @@ def apply_consistent_fail_reason(
     Args:
         verdict: One verdict dict from ``verdicts.json``.
         failure_info: ``{"failure_kind": "import" | "assertion" | "unknown",
-        "rerun_count": int}`` derived from the test's ``StabilityResult``, or
+        "ran_and_failed": bool, "rerun_count": int}`` derived from the test's ``StabilityResult``, or
         ``None`` when stability wasn't computed for this test.
 
     Returns True if ``reasons`` was replaced. No-ops (returns False) when the
@@ -296,6 +296,8 @@ def apply_consistent_fail_reason(
         return False
     if not isinstance(failure_info, dict):
         return False
+    if failure_info.get("ran_and_failed"):
+        summary["ran_and_failed"] = True  # the AC ledger grades on this (#2004)
     kind = failure_info.get("failure_kind")
     runs = failure_info.get("rerun_count", 3)
     if kind == "assertion":
