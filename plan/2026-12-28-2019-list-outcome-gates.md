@@ -69,3 +69,5 @@ Revert the pull request; nothing is stored.
 - codex-diff r1 F1 [blocker] a deeply nested finding could stop the event and the list => fixed (tests/test_tfactory_routes_tasks.py)
 - codex-diff r1 F2 a finding was read twice and could differ => fixed (apps/backend/agents/triager.py)
 - codex-diff r1 F3 the list does not know of a verify Job that failed late => deferred: #2020
+- codex-diff r2: 1 finding
+- codex-diff r2 F1 the list read the findings of runs that had already failed => fixed (apps/web-server/server/routes/tfactory_tasks.py)
