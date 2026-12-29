@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2024
 tiers:
   1: "standard — one rule in the level grading, with regression tests"
