@@ -14,7 +14,7 @@ name: pytest
 language: python
 lanes:
   - unit
-  # api: Python API/contract tests are pytest tests driving `requests` against
+  # api: Python API/contract tests are pytest tests driving an HTTP client against
   # a running HTTP target. The target is either declared in .tfactory.yml, or
   # (spec-ingest, #612) self-served by the Evaluator from the detected app
   # entrypoint when no target is configured. Either way the Evaluator runs the
@@ -113,7 +113,11 @@ context_block: |
     - The target is a running instance of the SUT itself, reachable at
       os.environ["TFACTORY_TARGET_URL"] (a base URL like "http://127.0.0.1:PORT",
       no trailing slash). Read it at test time, not import time.
-    - Use the `requests` library (already installed) to drive real HTTP calls —
+    - Drive real HTTP calls with a client the project DECLARES in pyproject.toml or
+      its requirements files: `httpx` or `requests`. When it declares neither, use
+      `urllib.request` from the standard library (it raises HTTPError for 4xx/5xx:
+      catch it to read the status). The project's own pytest runs this file too, and
+      one undeclared import stops all of its tests. Use
       no TestClient/ASGI transport, no mocking the app: this lane proves the
       app boots and answers over the network, not just that the code is importable.
     - One test per acceptance criterion: assert status_code, response headers,
@@ -133,11 +137,11 @@ context_block: |
       module-level os.environ[...] read raises KeyError at collection time when
       the var is unset):
         import os
-        import requests
+        import httpx  # only when the project declares it
 
         def test_health_endpoint_returns_200():
             base_url = os.environ["TFACTORY_TARGET_URL"]
-            resp = requests.get(f"{base_url}/health", timeout=10)
+            resp = httpx.get(f"{base_url}/health", timeout=10)
             assert resp.status_code == 200
 
 # Evaluator hooks — dotted-path references for per-language Evaluator primitives.
