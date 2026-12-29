@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.4 - 2026-12-29
+
 ### Fixed
 
 - A generated test that passes against the app, but checks too little, no longer marks its verification
