@@ -270,6 +270,18 @@ def _python_subdir_serve(pd: Path, targets: list[str] | None, port: int) -> str 
     return None
 
 
+def _package_serve(pd: Path, port: int) -> str | None:
+    """``python -m <pkg>`` for the only package that starts itself and takes a port (#2018)."""
+    found = []
+    for main in (*pd.glob("*/__main__.py"), *pd.glob("src/*/__main__.py")):
+        pkg = main.parent
+        code = "".join(f.read_text(errors="ignore") for f in sorted(pkg.glob("*.py")))
+        if pkg.name.isidentifier() and "--port" in code:
+            host = "--host 127.0.0.1 " if "--host" in code else ""
+            found.append(f"python -m {pkg.name} {host}--port {port}")
+    return found[0] if len(found) == 1 else None
+
+
 def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each scoped by _serves()
     project_dir: Path,
     env: dict | None = None,
@@ -355,6 +367,7 @@ def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each s
         pkg = pd / "package.json"
         if pkg.is_file() and '"start"' in pkg.read_text(errors="ignore"):
             return "npm start"
+        return _package_serve(pd, port)
     return None
 
 
@@ -551,6 +564,24 @@ def _unhealthy_reason(stdout: str, cap: int = 450) -> str:
             keep.append(line)
     # The tail matters: a traceback ends with the exception.
     return "\n".join(keep)[-cap:]
+
+
+def _needs_unknown_app(
+    lane: str, test_file: Path, extra_env: dict[str, str] | None, spec_dir: Path
+) -> bool:
+    """An api test that calls the app, while nobody knows how to start it (#2018)."""
+    return (
+        lane == "api"
+        and "TFACTORY_TARGET_URL" not in (extra_env or {})
+        and not _has_external_target(spec_dir)
+        and "TFACTORY_TARGET_URL" in Path(test_file).read_text(errors="ignore")
+    )
+
+
+_NO_START_COMMAND = (
+    "no start command was found for the app: name it in the spec, for example "
+    "as python -m app --port 8000"
+)
 
 
 def _guard_serve(svc_prelude: str, serve_prelude: str) -> str:
@@ -1080,6 +1111,16 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         if serve_command:
             url = f"http://127.0.0.1:{serve_port}"
             serve_prelude = _serve_prelude(serve_command, url, mount)
+            # The app may write beside itself (a database file); this copy is thrown away.
+            for path in (scratch, *scratch.rglob("*")):
+                with contextlib.suppress(OSError):
+                    if not path.is_symlink():
+                        path.chmod(0o777)
+        elif _needs_unknown_app(lane, staged_test, extra_env, spec_dir):
+            serve_prelude = (
+                f'echo "{_APP_NOT_HEALTHY_MARKER} {_NO_START_COMMAND}"\n'
+                f'TF_REASON="{_NO_START_COMMAND}"\nTF_NOT_HEALTHY=1\n'
+            )
         svc_prelude = _services_prelude(services)
         serve_prelude = _guard_serve(svc_prelude, serve_prelude)
         # TFactory#1152: the browser lane runs Playwright, not pytest, but through
@@ -1140,7 +1181,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
                 res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
 
         stdout = res.stdout or ""
-        app_unhealthy = bool(serve_command or services) and (
+        app_unhealthy = bool(serve_prelude or services) and (
             _APP_NOT_HEALTHY_MARKER in stdout
         )
         if app_unhealthy:
@@ -2458,6 +2499,29 @@ def _browser_targets(
     return _spec_text_targets(spec_dir, project_dir, text_exts) or None
 
 
+_NAMED_COMMAND_RE = re.compile(
+    r"(?i)\b(?:start|run|serve|launch)(?:s|ed)?\b[^`\n.]{0,60}`([^`\n]{1,300})`"
+)
+_PORT_OPTION_RE = re.compile(r"(--port[ =])\d{1,5}\b")
+
+
+def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
+    """The start command the ingested spec names, on our port (#2018).
+
+    Only one that takes ``--port <number>``: without it the address is a guess. It is
+    spec text, so it passes the same check as the contract's and runs only in the Job.
+    """
+    try:
+        text = (Path(spec_dir) / "context" / "aifactory_spec.md").read_text()
+    except OSError:
+        return None
+    for named in _NAMED_COMMAND_RE.findall(text):
+        command, found = _PORT_OPTION_RE.subn(rf"\g<1>{port}", named.strip())
+        if found and _is_safe_serve_command(command):
+            return str(command)
+    return None
+
+
 def detect_api_serve_command(
     spec_dir: Path, project_dir: Path, env: dict[str, Any] | None = None, *, port: int
 ) -> str | None:
@@ -2468,6 +2532,10 @@ def detect_api_serve_command(
     targets retries without them (as the api lane did before #1582).
     """
     pd = Path(project_dir)
+    if not (env or {}).get("serve_command") and (
+        named := _spec_named_serve(spec_dir, port)
+    ):
+        return named
     targets = _api_targets(spec_dir, pd)
     return (
         detect_serve_command(pd, env, port=port, targets=targets) if targets else None

@@ -1521,6 +1521,7 @@ def _render_and_write_report(
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
+    not_run: Sequence[Any] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1547,6 +1548,7 @@ def _render_and_write_report(
         flagged=flagged,
         rejected=tuple(rejects),
         skipped=tuple(skipped),
+        not_run=tuple(not_run),
         collisions=dedup_result.collisions,
         dedup_input_count=len(keepers),
         decisions=decisions,
@@ -1622,7 +1624,9 @@ def _detect_criterion_conflicts(
         return []
 
 
-def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) -> dict:
+def _write_ac_fidelity(
+    spec_dir, committed, flagged, rejects, source_suites=(), not_run=()
+) -> dict:
     """Build + write the per-AC fidelity ledger (findings/ac_fidelity.{json,md}).
 
     Maps the triager's own accept/flag/reject decisions back to the plan's
@@ -1660,6 +1664,7 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
             [_row(c, "accept") for c in committed]
             + [_row(c, "flag") for c in flagged]
             + [_row(c, "reject") for c in rejects]
+            + [_row(c, "not_run") for c in not_run]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were
@@ -2119,6 +2124,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         catalog = _load_catalog_from_spec(spec_dir)
         decisions = _resolve_catalog_decisions(candidates, catalog)
         keepers, skipped, rejects = _bucket_candidates(candidates, decisions)
+        not_run = [c for c in candidates if c.verdict_label == "not_run"]
 
         # 3. Dedup + rank the keepers into committed/flagged survivors.
         dedup_result, committed, flagged = _dedup_and_rank(keepers)
@@ -2152,11 +2158,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             regenerated=regenerated,
             source_suites=source_suites,
             test_changes=test_changes,
+            not_run=not_run,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, rejects, source_suites
+            spec_dir, committed, flagged, rejects, source_suites, not_run
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push

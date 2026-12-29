@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- API tests run for an app TFactory does not recognise: it is started with the command the spec names, or
+  as the package with `__main__.py`, and may write beside itself. Without a start command the test does
+  not run and says why. The report names every test that did not run (#2018).
 - Deploy lane: the server dry run gets its own Job. Only that Job has the service account, and it holds
   only the manifests. `TFACTORY_DEPLOY_DRYRUN_SA` still does not reach verify Jobs (#2014, #2015).
 - The warning that the shared token was used (`authz.legacy_token_bypass`) is logged at most once an hour
