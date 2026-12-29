@@ -160,3 +160,6 @@ def test_the_gate_counts_what_did_not_run(tmp_path):
     gate = evaluate_gate(path, GatePolicy(enabled=True, min_accept_rate=1.0))
     assert not gate.passed
     assert "accept-rate 50%" in gate.reasons[0]
+    path.write_text(json.dumps({"verdicts": rows[1:]}))
+    policy = GatePolicy(enabled=True, min_accepted=0, min_accept_rate=1.0)
+    assert not evaluate_gate(path, policy).passed

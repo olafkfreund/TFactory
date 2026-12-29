@@ -3194,7 +3194,9 @@ def _maybe_self_serve_api_bundle(
 
         env = environment_from_contract(spec_dir)
         port = find_free_port()
-        serve_cmd = detect_serve_command(Path(project_dir), env, port=port)
+        serve_cmd = detect_serve_command(
+            Path(project_dir), env, port=port, packages=False
+        )
         if not serve_cmd:
             _eval_log.info(
                 "api lane self-serve: no serve command detected for %s", st.get("id")

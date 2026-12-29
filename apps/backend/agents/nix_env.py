@@ -155,9 +155,12 @@ def api_services_fallback_env(
         serve and (serve.startswith("python") or "uvicorn" in serve)
     ):
         return _API_SERVICES_FALLBACK_ENV
-    if test_file and not serve:
-        if _needs_unknown_app(lane, test_file, extra_env, spec_dir):
-            return _API_SERVICES_FALLBACK_ENV
+    if (
+        test_file
+        and not serve
+        and _needs_unknown_app(lane, test_file, extra_env, spec_dir)
+    ):
+        return _API_SERVICES_FALLBACK_ENV
     return None
 
 
@@ -298,7 +301,8 @@ def _package_serve(pd: Path, serves: Callable[[Path], bool], port: int) -> str |
     """``python -m <pkg>`` for the only package that starts itself and takes a port (#2018)."""
     found = []
     root = pd.resolve()
-    for main in (*pd.glob("*/__main__.py"), *pd.glob("src/*/__main__.py")):
+    tops = [d for d in (pd, pd / "src") if d == pd or not d.is_symlink()]
+    for main in (hit for top in tops for hit in top.glob("*/__main__.py")):
         pkg = main.parent
         linked = main.resolve() != root / main.relative_to(pd)
         code = "" if linked or not serves(pkg) else _code_of(pkg)
@@ -601,11 +605,16 @@ def _reads_target_url(source: str) -> bool:
         return False
     keys: list[ast.expr] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript):
-            keys.append(node.slice)
-        elif isinstance(node, ast.Call):
-            called = getattr(node.func, "attr", getattr(node.func, "id", ""))
-            keys += node.args[:1] if called in ("get", "getenv") else []
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if ast.unparse(node.value).endswith("environ"):
+                keys.append(node.slice)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
+            ("environ.get", "getenv")
+        ):
+            keys += [
+                *node.args[:1],
+                *(k.value for k in node.keywords if k.arg == "key"),
+            ]
     return any(
         isinstance(k, ast.Constant) and k.value == "TFACTORY_TARGET_URL" for k in keys
     )
@@ -2585,12 +2594,11 @@ def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
         return None
     for named in _NAMED_COMMAND_RE.finditer(text):
         lead = text[max(0, named.start() - 80) : named.start(1)]
-        clause = re.split(r"[.;:!?]\s|\n\s*\n|\n\s*(?:[-*#]|\d+\.)\s", lead)[-1]
+        clause = re.split(r"[.;!?]\s|\n\s*\n|\n\s*(?:[-*#]|\d+\.)\s", lead)[-1]
         if _NEGATED_RE.search(" ".join(clause.split())):
             continue  # "do not run ..."
-        if not _is_safe_serve_command(named[1].strip().split(" #")[0]):
-            continue
-        if command := _on_port(named[1].strip(), port):
+        command = _on_port(named[1].strip(), port)
+        if command and _is_safe_serve_command(command):
             return command
     return None
 
@@ -2612,7 +2620,9 @@ def detect_api_serve_command(
     targets = _api_targets(spec_dir, pd)
     # A spec that names code outside every package does not ask for a package (#2018).
     only_tests = all(
-        "tests" in Path(t).parts or Path(t).name.startswith(("test_", "conftest."))
+        "tests" in Path(t).parts
+        or Path(t).name.startswith(("test_", "conftest."))
+        or t.endswith("_test.py")
         for t in targets or []
     )
     return (
