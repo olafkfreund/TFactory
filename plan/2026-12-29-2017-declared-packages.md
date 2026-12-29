@@ -1,0 +1,80 @@
+---
+status: draft
+issue: 2017
+tiers:
+  1: "standard — one more check before a generated test is kept, with regression tests"
+reviewers:
+  - codex   # diff review: the check must not refuse tests that work in the project
+files:
+  - plan/2026-12-29-2017-declared-packages.md
+  - apps/backend/agents/preflight_static.py
+  - apps/backend/agents/gen_functional.py
+  - frameworks/pytest/descriptor.yaml
+  - tests/*.py
+  - CHANGELOG.md
+dependencies: []
+---
+
+# Plan: a committed test uses only what the project declares
+
+## Why
+
+TFactory committed a test with `import requests` to a project that declares only `pytest` and
+`httpx`. After that, the project's own `pytest` stopped at collection and ran no test at all. The
+instructions for API tests say to use `requests`, "already installed". It is installed in TFactory.
+
+## Proposed outcome
+
+- **O1.** A generated Python test that imports an HTTP client the project does not declare is
+  refused before it is kept, and the reason names what to use.
+- **O2.** The instructions for API tests ask for a declared client, or the standard library.
+- **O3.** Tests that work in the project are not refused.
+
+## Design
+
+The check covers `requests` and `httpx`: TFactory's own environment adds these two to every project.
+Any other undeclared package is missing in the test job as well, so such a test already fails there.
+
+A client counts as declared when a `pyproject.toml`, `requirements*.txt`, `setup.cfg`, `setup.py` or
+`Pipfile` of the project names it, down to two folders deep. `httpx` also comes with
+`fastapi[standard]` and `fastapi[all]`. A project with none of these files has no Python environment
+of its own to break, and is not checked.
+
+Rejected: installing the project a second time and running every test there. It costs minutes for each
+run and finds nothing more than this. Adding the package to the project: TFactory adds tests, and does
+not change what the project depends on.
+
+Risk: a client that comes only through another package is refused. The generator then uses the
+standard library, which always works.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 an undeclared client is refused | `tests/test_declared_packages.py` | pre-merge |
+| O2 the instructions ask for a declared client | `tests/test_declared_packages.py` | pre-merge |
+| O3 a working test is kept | `tests/test_declared_packages.py` | pre-merge |
+
+## Steps
+
+1. `preflight_static.py`: `undeclared_client()`; `gen_functional.py`: the first guard; `frameworks/pytest/descriptor.yaml`: the API lane text → verify by `pytest tests/test_declared_packages.py tests/test_preflight_static.py tests/test_framework_registry.py`
+   Deps: none
+   Traps: only Python tests; the reason must reach the generator's next try.
+   Skills: none
+
+## Tests
+
+The command of the step, then the whole suite in CI.
+
+## Rollback
+
+Revert the commit.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
+
