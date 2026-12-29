@@ -1047,29 +1047,42 @@ def build_archived_completion(
     return payload
 
 
+def read_gates(spec_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The run's dependency review and criterion conflicts. An unreadable one counts
+    as absent: it must break neither the event nor the task list."""
+    from agents.criterion_conflict import (  # noqa: PLC0415
+        read_criterion_conflicts,
+    )
+    from agents.dependency_review import read_dependency_review  # noqa: PLC0415
+
+    found: list[dict[str, Any] | None] = []
+    for read in (read_dependency_review, read_criterion_conflicts):
+        try:
+            found.append(read(spec_dir))
+        except Exception:  # noqa: BLE001 - e.g. RecursionError on nested JSON
+            found.append(None)
+    return found[0], found[1]
+
+
 def gated_outcome(
-    spec_dir: Path, outcome: str | None, halt_reason: str | None
+    gates: tuple[dict[str, Any] | None, dict[str, Any] | None],
+    outcome: str | None,
+    halt_reason: str | None,
 ) -> tuple[str | None, str | None]:
     """The run's outcome after the gates that need a person.
 
     A success becomes ``human_review`` when an agent-added dependency failed its
     review (#650: unpinned, or a HIGH/CRITICAL vulnerability) or the acceptance
     criteria contradict each other (#896: only the spec can fix that). The
-    completion event and the task list both read it, so they cannot disagree (#2019).
+    completion event and the task list both use it, so they cannot disagree (#2019).
     """
-    from agents.criterion_conflict import (  # noqa: PLC0415
-        read_criterion_conflicts,
-    )
-    from agents.dependency_review import read_dependency_review  # noqa: PLC0415
-
+    dep, conflict = gates
     if outcome != "success":
         return outcome, halt_reason
-    dep = read_dependency_review(spec_dir)
     if dep and dep.get("status") == "fail":
         why = dep.get("reason") or "agent-added dependency failed the gate"
         halt_reason = "dependency_review: " + str(why)
         return "human_review", halt_reason
-    conflict = read_criterion_conflicts(spec_dir)
     if conflict and conflict.get("gating"):
         why = conflict.get("reason") or "acceptance criteria are mutually unsatisfiable"
         halt_reason = "criterion_conflict: " + str(why)
@@ -1086,19 +1099,15 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     The other two are attached so CFactory can render the findings, and they
     lower the outcome (:func:`gated_outcome`). An absent block changes nothing.
     """
-    from agents.criterion_conflict import (  # noqa: PLC0415
-        read_criterion_conflicts,
-    )
-    from agents.dependency_review import read_dependency_review  # noqa: PLC0415
-
     if (gate := _deploy_gate_annotation(spec_dir)) is not None:
         envelope["deploy_gate"] = gate
-    if (dep := read_dependency_review(spec_dir)) is not None:
+    gates = dep, conflict = read_gates(spec_dir)
+    if dep is not None:
         envelope["dependency_review"] = dep
-    if (conflict := read_criterion_conflicts(spec_dir)) is not None:
+    if conflict is not None:
         envelope["criterion_conflict"] = conflict
     outcome, halt_reason = gated_outcome(
-        spec_dir, envelope.get("outcome"), envelope.get("halt_reason")
+        gates, envelope.get("outcome"), envelope.get("halt_reason")
     )
     if outcome != envelope.get("outcome"):
         envelope["outcome"], envelope["halt_reason"] = outcome, halt_reason

@@ -56,8 +56,16 @@ Revert the pull request; nothing is stored.
 
 ## Deviations
 
-None yet.
+- A verify Job that failed after its verdict is still not seen by the list: #2020 (review r1 F3).
 
 ## Evidence
 
+- 1: `pytest tests/test_tfactory_routes_tasks.py tests/test_criterion_conflict.py tests/test_gate_honesty.py` and the triager and dependency tests → 278 passed
+- O1: tests/test_tfactory_routes_tasks.py
+
 ## Review triage
+
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] a deeply nested finding could stop the event and the list => fixed (tests/test_tfactory_routes_tasks.py)
+- codex-diff r1 F2 a finding was read twice and could differ => fixed (apps/backend/agents/triager.py)
+- codex-diff r1 F3 the list does not know of a verify Job that failed late => deferred: #2020

@@ -1162,6 +1162,25 @@ def test_list_detail_and_event_agree_on_a_gated_run(  # noqa: PLR0913 - one per 
         assert (got["outcome"], got.get("halt_reason")) == (outcome, reason)
 
 
+def test_an_unreadable_gate_breaks_neither_list_nor_event(workspace_root: Path) -> None:
+    """#2019: json raises RecursionError, no ValueError, on deep nesting."""
+    from agents.triager import _build_completion_envelope  # noqa: PLC0415 - heavy
+
+    spec_dir = _make_task(
+        workspace_root,
+        project_id="p",
+        spec_id="001-x",
+        status="triaged",
+        extra_status={"verdicts_count": 1, "accepted_count": 1, "committed_count": 1},
+    )
+    (spec_dir / "findings").mkdir(exist_ok=True)
+    (spec_dir / "findings" / "dependency_review.json").write_text("[" * 200_000)
+    status = json.loads((spec_dir / "status.json").read_text())
+
+    assert _summary_row(spec_dir / "status.json")["outcome"] == "success"
+    assert _build_completion_envelope(spec_dir, status)["outcome"] == "success"
+
+
 def test_get_task_carries_the_outcome(workspace_root: Path) -> None:
     """#1706: the detail response has the same derived outcome as the list."""
     _make_task(

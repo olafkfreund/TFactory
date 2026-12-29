@@ -205,6 +205,7 @@ def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, st
             _completion_evidence,
             _status_verdict,
             gated_outcome,
+            read_gates,
         )
         from agents.verify_workspace import (  # noqa: PLC0415 - backend path
             recorded_ceiling,
@@ -224,7 +225,7 @@ def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, st
     # A run stopped at the token ceiling (#1510) says so, whatever it judged.
     if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
         outcome, halt_reason = "failure", ceiling
-    outcome, halt_reason = gated_outcome(spec_dir, outcome, halt_reason)
+    outcome, halt_reason = gated_outcome(read_gates(spec_dir), outcome, halt_reason)
     derived = {"outcome": outcome}
     if halt_reason is not None:
         derived["halt_reason"] = halt_reason
