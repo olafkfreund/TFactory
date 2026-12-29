@@ -836,6 +836,7 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
         "committed_count",
         "flagged_count",
         "rejected_count",
+        "not_run_count",
         "source_suites_passed",
         "source_suites_failed",
         "verdicts_count",
@@ -1624,9 +1625,7 @@ def _detect_criterion_conflicts(
         return []
 
 
-def _write_ac_fidelity(
-    spec_dir, committed, flagged, rejects, source_suites=(), not_run=()
-) -> dict:
+def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) -> dict:
     """Build + write the per-AC fidelity ledger (findings/ac_fidelity.{json,md}).
 
     Maps the triager's own accept/flag/reject decisions back to the plan's
@@ -1663,8 +1662,16 @@ def _write_ac_fidelity(
         verdicts = (
             [_row(c, "accept") for c in committed]
             + [_row(c, "flag") for c in flagged]
-            + [_row(c, "reject") for c in rejects]
-            + [_row(c, "not_run") for c in not_run]
+            + [
+                _row(
+                    c,
+                    # #2018: listed with the rejects, but it is not one
+                    "not_run"
+                    if getattr(c, "verdict_label", "") == "not_run"
+                    else "reject",
+                )
+                for c in rejects
+            ]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were
@@ -2163,7 +2170,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, rejects, source_suites, not_run
+            spec_dir, committed, flagged, [*rejects, *not_run], source_suites
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
@@ -2244,6 +2251,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             committed_count=committed_count,
             rejected_count=rejected_count,
             flagged_count=flagged_count,
+            not_run_count=len(not_run),
             **(
                 {
                     "source_suites_passed": source_passed,

@@ -6,11 +6,14 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from agents.handback.loop import unrun_failures
 from agents.traceability import build_traceability
 from agents.triage_dedup import TriageCandidate
 from agents.triage_report import build_report, render_json, render_markdown
-from agents.triager import _write_ac_fidelity
+from agents.triager import _completion_result_summary, _write_ac_fidelity
+from emit.docs.render_test_results import render_test_results
 
+NOT_RUN = SimpleNamespace(test_id="health", test_file="f", verdict_label="not_run")
 REASON = "no start command was found for the app"
 
 
@@ -67,9 +70,7 @@ def test_its_criterion_is_not_run(tmp_path, others, grade, status):
         tmp_path,
         by["accept"],
         by["flag"],
-        by["reject"],
-        (),
-        [SimpleNamespace(test_id="health", test_file="f")],
+        [*by["reject"], NOT_RUN],
     )
     ledger = json.loads((tmp_path / "findings" / "ac_fidelity.json").read_text())
     assert ledger["acceptance"][0]["status"] == grade
@@ -100,10 +101,31 @@ def test_a_test_that_ran_and_failed_still_fails_the_criterion(tmp_path):
         tmp_path,
         [],
         [],
-        [failed],
-        (),
-        [SimpleNamespace(test_id="health", test_file="f")],
+        [failed, NOT_RUN],
     )
     ledger = json.loads((tmp_path / "findings" / "ac_fidelity.json").read_text())
     (row,) = build_traceability(ledger, None)
     assert row["status"] == "failed"
+
+
+def test_a_failed_test_that_did_not_run_again_is_no_pass():
+    verdicts = {
+        "verdicts": [{"test_id": "health", "verdict": "not_run", "reasons": ["x"]}]
+    }
+    assert unrun_failures(verdicts, {}, {"health"}) == {"health"}
+    assert unrun_failures(verdicts, {}, set()) == set(), "it never failed"
+
+
+def test_the_event_and_the_results_page_count_it():
+    assert _completion_result_summary({"not_run_count": 9})["not_run_count"] == 9
+    report = _report(
+        committed=[_candidate("unit", "accept")],
+        not_run=[_candidate("health", "not_run")],
+    )
+    bundle = render_test_results(
+        json.loads(render_json(report)), correlation_key="k", spec_id="s"
+    )
+    assert "**Did not run:** 1" in bundle.markdown
+    assert "**Accept rate:** 50%" in bundle.markdown
+    assert "`health`" in bundle.markdown
+    assert bundle.registry_entry["not_run"] == 1

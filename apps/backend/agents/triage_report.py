@@ -364,7 +364,6 @@ def render_json(report: TriageReport) -> str:
         "dedup_collisions": [_collision_to_json(c) for c in report.collisions],
     }
     if report.not_run:
-        doc["summary"]["not_run_count"] = len(report.not_run)
         doc["not_run"] = [_candidate_to_json(c) for c in report.not_run]
     if report.source_suites:
         doc["source_suites"] = list(report.source_suites)

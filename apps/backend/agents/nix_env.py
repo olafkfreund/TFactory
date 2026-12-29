@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -138,11 +139,13 @@ def api_services_fallback_env(
         return None
     from agents.services_gate import required_services  # noqa: PLC0415 - lazy
 
-    # A uvicorn-served python app needs the Job too (requests, SUT), services or not.
+    # A python app needs the Job too (requests, SUT), services or not.
     serve = detect_api_serve_command(
         spec_dir, Path(project_dir), port=_API_SELF_SERVE_PORT
     )
-    if required_services(spec_dir, project_dir) or "uvicorn" in (serve or ""):
+    if required_services(spec_dir, project_dir) or (
+        serve and (serve.startswith("python") or "uvicorn" in serve)
+    ):
         return _API_SERVICES_FALLBACK_ENV
     return None
 
@@ -270,12 +273,22 @@ def _python_subdir_serve(pd: Path, targets: list[str] | None, port: int) -> str 
     return None
 
 
-def _package_serve(pd: Path, port: int) -> str | None:
+def _code_of(pkg: Path) -> str:
+    """The package's own top-level code. Links are not followed: they may leave the checkout."""
+    code = ""
+    for file in sorted(pkg.glob("*.py")):
+        with contextlib.suppress(OSError):
+            if file.is_file() and not file.is_symlink():
+                code += file.read_text(errors="ignore")
+    return code
+
+
+def _package_serve(pd: Path, serves: Callable[[Path], bool], port: int) -> str | None:
     """``python -m <pkg>`` for the only package that starts itself and takes a port (#2018)."""
     found = []
     for main in (*pd.glob("*/__main__.py"), *pd.glob("src/*/__main__.py")):
         pkg = main.parent
-        code = "".join(f.read_text(errors="ignore") for f in sorted(pkg.glob("*.py")))
+        code = "" if pkg.is_symlink() or not serves(pkg) else _code_of(pkg)
         if pkg.name.isidentifier() and "--port" in code:
             host = "--host 127.0.0.1 " if "--host" in code else ""
             found.append(f"python -m {pkg.name} {host}--port {port}")
@@ -367,7 +380,7 @@ def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each s
         pkg = pd / "package.json"
         if pkg.is_file() and '"start"' in pkg.read_text(errors="ignore"):
             return "npm start"
-        return _package_serve(pd, port)
+        return _package_serve(pd, _serves, port)
     return None
 
 
@@ -566,6 +579,11 @@ def _unhealthy_reason(stdout: str, cap: int = 450) -> str:
     return "\n".join(keep)[-cap:]
 
 
+_READS_URL_RE = re.compile(
+    r"""(?:environ(?:\.get\(|\[)|getenv\()\s*["']TFACTORY_TARGET_URL"""
+)
+
+
 def _needs_unknown_app(
     lane: str, test_file: Path, extra_env: dict[str, str] | None, spec_dir: Path
 ) -> bool:
@@ -574,7 +592,7 @@ def _needs_unknown_app(
         lane == "api"
         and "TFACTORY_TARGET_URL" not in (extra_env or {})
         and not _has_external_target(spec_dir)
-        and "TFACTORY_TARGET_URL" in Path(test_file).read_text(errors="ignore")
+        and bool(_READS_URL_RE.search(Path(test_file).read_text(errors="ignore")))
     )
 
 
@@ -1115,7 +1133,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             for path in (scratch, *scratch.rglob("*")):
                 with contextlib.suppress(OSError):
                     if not path.is_symlink():
-                        path.chmod(0o777)
+                        mode = path.stat().st_mode & 0o777
+                        path.chmod(0o777 if path.is_dir() else mode | 0o666)
         elif _needs_unknown_app(lane, staged_test, extra_env, spec_dir):
             serve_prelude = (
                 f'echo "{_APP_NOT_HEALTHY_MARKER} {_NO_START_COMMAND}"\n'
@@ -2502,6 +2521,7 @@ def _browser_targets(
 _NAMED_COMMAND_RE = re.compile(
     r"(?i)\b(?:start|run|serve|launch)(?:s|ed)?\b[^`\n.]{0,60}`([^`\n]{1,300})`"
 )
+_NEGATED_RE = re.compile(r"(?i)\b(?:not|never|no longer|instead of)\b|n't\b")
 _PORT_OPTION_RE = re.compile(r"(--port[ =])\d{1,5}\b")
 
 
@@ -2515,10 +2535,16 @@ def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
         text = (Path(spec_dir) / "context" / "aifactory_spec.md").read_text()
     except OSError:
         return None
-    for named in _NAMED_COMMAND_RE.findall(text):
-        command, found = _PORT_OPTION_RE.subn(rf"\g<1>{port}", named.strip())
+    for named in _NAMED_COMMAND_RE.finditer(text):
+        before = re.split(r"[.\n]", text[max(0, named.start() - 80) : named.start()])[
+            -1
+        ]
+        if _NEGATED_RE.search(before) or _NEGATED_RE.search(named[0].split("`")[0]):
+            continue  # "do not run ..."
+        command, found = _PORT_OPTION_RE.subn(rf"\g<1>{port}", named[1].strip())
         if found and _is_safe_serve_command(command):
-            return str(command)
+            # Quoted again, so the Job's shell reads words and no syntax ("# note", "~").
+            return shlex.join(shlex.split(command))
     return None
 
 
