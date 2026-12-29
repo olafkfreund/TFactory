@@ -1066,9 +1066,9 @@ def read_gates(spec_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | 
 
 def gated_outcome(
     gates: tuple[dict[str, Any] | None, dict[str, Any] | None],
-    outcome: str | None,
+    outcome: str,
     halt_reason: str | None,
-) -> tuple[str | None, str | None]:
+) -> tuple[str, str | None]:
     """The run's outcome after the gates that need a person.
 
     A success becomes ``human_review`` when an agent-added dependency failed its
@@ -1107,9 +1107,9 @@ def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> Non
     if conflict is not None:
         envelope["criterion_conflict"] = conflict
     outcome, halt_reason = gated_outcome(
-        gates, envelope.get("outcome"), envelope.get("halt_reason")
+        gates, envelope.get("outcome") or "", envelope.get("halt_reason")
     )
-    if outcome != envelope.get("outcome"):
+    if halt_reason is not None:
         envelope["outcome"], envelope["halt_reason"] = outcome, halt_reason
 
 
