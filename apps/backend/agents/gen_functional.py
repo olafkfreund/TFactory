@@ -1262,7 +1262,8 @@ def _source_guardrail_rejection(
     ``None`` means every guardrail passed and the file may be committed. Three
     guards run in cost order:
 
-      1. Pre-flight static check — Python only (AST + subprocess introspection).
+      1. Pre-flight static check — Python only (declared HTTP client #2017, then
+         AST + subprocess introspection).
       2. Flake-risk lint — Python only (AST).
       3. Criterion-literal drift (#888) — every language; a test that never
          asserts a value its criterion states verified nothing about it.
@@ -1273,9 +1274,16 @@ def _source_guardrail_rejection(
     so it counts as Python.
     """
     from agents.flake_risk_lint import flake_risk_lint
-    from agents.preflight_static import preflight_check
+    from agents.preflight_static import preflight_check, undeclared_client
 
     is_python = (getattr(subtask, "language", None) or "python") == "python"
+
+    undeclared = undeclared_client(source, project_dir) if is_python else None
+    if undeclared:
+        return (
+            f"pre-flight rejected: {undeclared}",
+            "gen_functional_preflight_rejected",
+        )
 
     pre = preflight_check(source, project_dir=project_dir) if is_python else None
     if pre is not None and not pre.ok:
