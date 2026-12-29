@@ -380,6 +380,40 @@ def requirements_files(root: Path, *, limit: int = 5) -> list[Path]:
     return found
 
 
+# TFactory's own environment has these for every project (nix_provisioner), so a test
+# that uses one passes here and stops the project's own pytest at collection (#2017).
+_HTTP_CLIENTS = ("requests", "httpx")
+_MANIFESTS = ("pyproject.toml", "requirements*.txt", "setup.cfg", "setup.py", "Pipfile")
+_BRINGS_HTTPX_RE = re.compile(r"\bfastapi\s*\[[^\]]*\b(?:standard|all)\b")
+
+
+def undeclared_client(source: str, project_dir: Path | None) -> str | None:
+    """Why this test cannot run in the project's own environment, or None."""
+    imports, _syntax_error = extract_imports(source)
+    used = {i.module.split(".")[0] for i in imports} & set(_HTTP_CLIENTS)
+    if not used or project_dir is None:
+        return None
+    declared = ""
+    for folder in ("", "*/", "*/*/"):
+        for name in _MANIFESTS:
+            for hit in Path(project_dir).glob(folder + name):
+                skipped = set(hit.relative_to(project_dir).parts) & _ROOT_SCAN_SKIP
+                if hit.is_file() and not hit.is_symlink() and not skipped:
+                    declared += hit.read_text(errors="ignore") + "\n"
+    if not declared:
+        return None  # no Python environment of its own to break
+    has = {c for c in _HTTP_CLIENTS if re.search(rf"(?<![\w-]){c}(?![\w-])", declared)}
+    if _BRINGS_HTTPX_RE.search(declared):
+        has.add("httpx")
+    if used <= has:
+        return None
+    use = " or ".join(sorted(has)) or "urllib.request from the standard library"
+    return (
+        f"the project does not declare {', '.join(sorted(used - has))}, so this test "
+        f"would stop its own pytest at collection. Use {use} instead (#2017)."
+    )
+
+
 def _shadowed_elsewhere(
     detail: str, module: str, project_dir: Path | None
 ) -> str | None:

@@ -76,5 +76,12 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest tests/test_declared_packages.py tests/test_preflight_static.py tests/test_framework_registry.py tests/test_lang_registry_descriptors.py` → 177 passed
+- 1: `pytest tests/test_gen_functional*.py` → 144 passed
+- 1 red: `pytest tests/test_declared_packages.py on origin/dev` → ImportError, undeclared_client does not exist
+- O1: tests/test_declared_packages.py
+- O2: tests/test_declared_packages.py
+- O3: tests/test_declared_packages.py
+
 ## Review triage
 
