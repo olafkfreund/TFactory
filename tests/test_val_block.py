@@ -224,3 +224,52 @@ def test_a_unit_lane_that_did_not_run_is_named_in_the_claim() -> None:
     )
     assert block["achieved_level"] == "VAL-2"
     assert "NOT verified: VAL-1 not_run (" in block["claim"], block["claim"]
+
+
+def _unit(verdict, stability="stable", mutation="killed"):
+    return {
+        "test_id": f"{verdict}-{stability}-{mutation}",
+        "lane": "unit",
+        "verdict": verdict,
+        "signals_summary": {"stability": stability, "mutation": mutation},
+    }
+
+
+def _val1(*verdicts):
+    block = build_verification_block(list(verdicts))
+    return next(row for row in block["levels"] if row["level"] == "VAL-1")
+
+
+def test_a_weak_test_does_not_fail_the_level():
+    weak = _unit("reject", mutation="survived")
+    row = _val1(_unit("accept"), weak)
+    assert row["status"] == "passed"
+    assert "1 weak test" in row["reason"]
+
+
+def test_a_level_with_only_weak_tests_is_not_proven():
+    block = build_verification_block([_unit("reject", mutation="survived")])
+    status = {row["level"]: row["status"] for row in block["levels"]}
+    assert status["VAL-0"] == "passed", "it did run"
+    assert status["VAL-1"] == "not_run"
+    assert block["achieved_level"] == "VAL-0"
+
+
+def test_a_test_that_failed_still_fails_the_level():
+    weak = _unit("reject", mutation="survived")
+    for bad in (
+        _unit("reject", stability="consistent_fail", mutation="survived"),
+        _unit("reject", stability="flaky", mutation="survived"),
+        _unit("reject"),
+    ):
+        row = _val1(_unit("accept"), weak, bad)
+        assert row["status"] == "failed"
+        assert "1/2" in row["reason"]
+
+
+def test_a_flag_on_a_failed_run_or_an_unknown_verdict_is_no_pass():
+    weak = _unit("reject", mutation="survived")
+    row = _val1(weak, _unit("flag", stability="consistent_fail"))
+    assert row["status"] == "failed"
+    assert "1 weak test(s) not counted" in row["reason"]
+    assert _val1(_unit("weak"))["status"] == "failed"
