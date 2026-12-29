@@ -383,8 +383,45 @@ def requirements_files(root: Path, *, limit: int = 5) -> list[Path]:
 # TFactory's own environment has these for every project (nix_provisioner), so a test
 # that uses one passes here and stops the project's own pytest at collection (#2017).
 _HTTP_CLIENTS = ("requests", "httpx")
-_MANIFESTS = ("pyproject.toml", "requirements*.txt", "setup.cfg", "setup.py", "Pipfile")
-_BRINGS_HTTPX_RE = re.compile(r"\bfastapi\s*\[[^\]]*\b(?:standard|all)\b")
+_MANIFESTS = (
+    "pyproject.toml",
+    "requirements*.txt",
+    "requirements/*.txt",
+    "setup.cfg",
+    "setup.py",
+    "Pipfile",
+)
+# A dependency entry: the name starts a line or a string, and an extra, a version, a
+# marker or the end follows. Prose such as a description does not match.
+_ENTRY = r"""(?im)(?:^\s*|["']){}\s*(?:\[[^\]]*\]\s*)?(?:[<>=!~;@,("']|$)"""
+_BRINGS_HTTPX_RE = re.compile(
+    r"\bfastapi\s*(?:\[|=\s*\{[^}\n]*\bextras\b)[^\]}\n]*\b(?:standard|all)\b", re.I
+)
+
+
+def _declared_text(project_dir: Path) -> str:
+    """The project's dependency files and the files they include, without comments."""
+    root = project_dir.resolve()
+    todo = [
+        hit
+        for folder in ("", "*/", "*/*/")
+        for name in _MANIFESTS
+        for hit in project_dir.glob(folder + name)
+        if not set(hit.relative_to(project_dir).parts) & _ROOT_SCAN_SKIP
+    ]
+    seen: set[Path] = set()
+    text = ""
+    while todo:
+        file = todo.pop().resolve()
+        if file in seen or not file.is_relative_to(root) or not file.is_file():
+            continue
+        seen.add(file)
+        lines = re.sub(r"(?m)(?:^|\s)#.*$", "", file.read_text(errors="ignore"))
+        text += lines + "\n"
+        if file.suffix == ".txt":
+            included = re.findall(r"(?m)^\s*(?:-r|--requirement)[ =]*(\S+)", lines)
+            todo += [file.parent / name for name in included]
+    return text
 
 
 def undeclared_client(source: str, project_dir: Path | None) -> str | None:
@@ -393,16 +430,10 @@ def undeclared_client(source: str, project_dir: Path | None) -> str | None:
     used = {i.module.split(".")[0] for i in imports} & set(_HTTP_CLIENTS)
     if not used or project_dir is None:
         return None
-    declared = ""
-    for folder in ("", "*/", "*/*/"):
-        for name in _MANIFESTS:
-            for hit in Path(project_dir).glob(folder + name):
-                skipped = set(hit.relative_to(project_dir).parts) & _ROOT_SCAN_SKIP
-                if hit.is_file() and not hit.is_symlink() and not skipped:
-                    declared += hit.read_text(errors="ignore") + "\n"
+    declared = _declared_text(Path(project_dir))
     if not declared:
         return None  # no Python environment of its own to break
-    has = {c for c in _HTTP_CLIENTS if re.search(rf"(?<![\w-]){c}(?![\w-])", declared)}
+    has = {c for c in _HTTP_CLIENTS if re.search(_ENTRY.format(c), declared)}
     if _BRINGS_HTTPX_RE.search(declared):
         has.add("httpx")
     if used <= has:

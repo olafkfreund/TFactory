@@ -72,12 +72,13 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 1: files in a `requirements/` folder, and files included with `-r`, count as well. Only a
+  dependency entry counts, not every mention of the name.
 
 ## Evidence
 
-- 1: `pytest tests/test_declared_packages.py tests/test_preflight_static.py tests/test_framework_registry.py tests/test_lang_registry_descriptors.py` → 177 passed
-- 1: `pytest tests/test_gen_functional*.py` → 144 passed
+- 1: `pytest tests/test_declared_packages.py tests/test_preflight_static.py tests/test_framework_registry.py tests/test_lang_registry_descriptors.py` → 153 passed
+- 1: `pytest tests/test_gen_functional*.py` → 177 passed
 - 1 red: `pytest tests/test_declared_packages.py on origin/dev` → ImportError, undeclared_client does not exist
 - O1: tests/test_declared_packages.py
 - O2: tests/test_declared_packages.py
@@ -85,3 +86,11 @@ None yet.
 
 ## Review triage
 
+- codex r1: 7 findings
+- codex r1 F1 [blocker] a comment counted as a declaration => fixed (apps/backend/agents/preflight_static.py)
+- codex r1 F2 upper and lower case were different names => fixed (apps/backend/agents/preflight_static.py)
+- codex r1 F3 the extras of fastapi as a table were missed => fixed (apps/backend/agents/preflight_static.py)
+- codex r1 F4 an import for types only is refused => rejected: rare, and the generator then writes the test without it
+- codex r1 F5 an import by name at run time is missed => rejected: generated tests do not import a client this way
+- codex r1 F6 a linked folder outside the project was read => fixed (apps/backend/agents/preflight_static.py)
+- codex r1 F7 included requirement files were missed => fixed (apps/backend/agents/preflight_static.py)
