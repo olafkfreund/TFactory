@@ -305,7 +305,11 @@ def _host_runner_mode() -> bool:
 
 
 def _nix_verify_mode(
-    spec_dir: Path, project_dir: Path | None = None, lane: str | None = None
+    spec_dir: Path,
+    project_dir: Path | None = None,
+    lane: str | None = None,
+    test_file: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> bool:
     """Whether the pytest lane should run via the Nix k8s Job (RFC-0016 #469).
 
@@ -327,7 +331,8 @@ def _nix_verify_mode(
     try:
         # One predicate with run_pytest_lane_via_nix so they cannot drift (#1187, #1397).
         return has_nix_env(spec_dir, project_dir) or (
-            api_services_fallback_env(spec_dir, project_dir, lane) is not None
+            api_services_fallback_env(spec_dir, project_dir, lane, test_file, extra_env)
+            is not None
         )
     except Exception:  # noqa: BLE001 - any contract-read issue → legacy runner
         return False
@@ -350,7 +355,7 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
     isn't selected / is unavailable / errors — so the caller falls through to the
     legacy host/docker runner. Never raises (a config gap must not fail the lane).
     """
-    if not _nix_verify_mode(spec_dir, project_dir, lane):
+    if not _nix_verify_mode(spec_dir, project_dir, lane, test_file, extra_env):
         return None
     try:
         nix_res = run_pytest_lane_via_nix(

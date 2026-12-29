@@ -7,10 +7,16 @@ from types import SimpleNamespace
 
 import pytest
 from agents.handback.loop import unrun_failures
+from agents.quality_gate import GatePolicy, evaluate_gate
 from agents.traceability import build_traceability
 from agents.triage_dedup import TriageCandidate
 from agents.triage_report import build_report, render_json, render_markdown
-from agents.triager import _completion_result_summary, _write_ac_fidelity
+from agents.triager import (
+    _completion_evidence,
+    _completion_result_summary,
+    _status_verdict,
+    _write_ac_fidelity,
+)
 from emit.docs.render_test_results import render_test_results
 
 NOT_RUN = SimpleNamespace(test_id="health", test_file="f", verdict_label="not_run")
@@ -129,3 +135,28 @@ def test_the_event_and_the_results_page_count_it():
     assert "**Accept rate:** 50%" in bundle.markdown
     assert "`health`" in bundle.markdown
     assert bundle.registry_entry["not_run"] == 1
+
+
+@pytest.mark.parametrize("status", ["triaged", "triaged_empty"])
+def test_a_run_with_tests_that_did_not_run_is_no_success(status):
+    doc = {
+        "accepted_count": 1,
+        "verdicts_count": 2,
+        "source_suites_passed": 1,
+        "not_run_count": 1,
+    }
+    outcome, reason = _status_verdict(status, _completion_evidence(doc), doc)
+    assert outcome == "failure"
+    assert reason == "not_run: 1 generated tests did not run"
+
+
+def test_the_gate_counts_what_did_not_run(tmp_path):
+    path = tmp_path / "verdicts.json"
+    rows = [
+        {"test_id": "a", "verdict": "accept"},
+        {"test_id": "b", "verdict": "not_run"},
+    ]
+    path.write_text(json.dumps({"verdicts": rows}))
+    gate = evaluate_gate(path, GatePolicy(enabled=True, min_accept_rate=1.0))
+    assert not gate.passed
+    assert "accept-rate 50%" in gate.reasons[0]

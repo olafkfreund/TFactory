@@ -18,6 +18,7 @@ runtime — the lane runs as a k8s Job using the tfactory-runner-nix image).
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import itertools
@@ -132,9 +133,16 @@ _API_SERVICES_FALLBACK_ENV: dict[str, Any] = {
 
 
 def api_services_fallback_env(
-    spec_dir: Path, project_dir: Path | None, lane: str | None
+    spec_dir: Path,
+    project_dir: Path | None,
+    lane: str | None,
+    test_file: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """The fallback nix env for an api lane with sidecar services or a uvicorn app."""
+    """The fallback nix env for an api lane with sidecar services or a python app.
+
+    Also for a test whose app nobody knows how to start: the Job says so (#2018).
+    """
     if lane != "api" or project_dir is None:
         return None
     from agents.services_gate import required_services  # noqa: PLC0415 - lazy
@@ -147,6 +155,9 @@ def api_services_fallback_env(
         serve and (serve.startswith("python") or "uvicorn" in serve)
     ):
         return _API_SERVICES_FALLBACK_ENV
+    if test_file and not serve:
+        if _needs_unknown_app(lane, test_file, extra_env, spec_dir):
+            return _API_SERVICES_FALLBACK_ENV
     return None
 
 
@@ -286,9 +297,11 @@ def _code_of(pkg: Path) -> str:
 def _package_serve(pd: Path, serves: Callable[[Path], bool], port: int) -> str | None:
     """``python -m <pkg>`` for the only package that starts itself and takes a port (#2018)."""
     found = []
+    root = pd.resolve()
     for main in (*pd.glob("*/__main__.py"), *pd.glob("src/*/__main__.py")):
         pkg = main.parent
-        code = "" if pkg.is_symlink() or not serves(pkg) else _code_of(pkg)
+        linked = main.resolve() != root / main.relative_to(pd)
+        code = "" if linked or not serves(pkg) else _code_of(pkg)
         if pkg.name.isidentifier() and "--port" in code:
             host = "--host 127.0.0.1 " if "--host" in code else ""
             found.append(f"python -m {pkg.name} {host}--port {port}")
@@ -301,6 +314,7 @@ def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each s
     *,
     port: int = 8099,
     targets: list[str] | None = None,
+    packages: bool = True,
 ) -> str | None:
     """How to start the app inside the materialized env for a browser/api lane.
 
@@ -380,7 +394,7 @@ def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each s
         pkg = pd / "package.json"
         if pkg.is_file() and '"start"' in pkg.read_text(errors="ignore"):
             return "npm start"
-        return _package_serve(pd, _serves, port)
+        return _package_serve(pd, _serves, port) if packages else None
     return None
 
 
@@ -579,9 +593,22 @@ def _unhealthy_reason(stdout: str, cap: int = 450) -> str:
     return "\n".join(keep)[-cap:]
 
 
-_READS_URL_RE = re.compile(
-    r"""(?:environ(?:\.get\(|\[)|getenv\()\s*["']TFACTORY_TARGET_URL"""
-)
+def _reads_target_url(source: str) -> bool:
+    """The code looks up TFACTORY_TARGET_URL; a comment or a longer name does not count."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    keys: list[ast.expr] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            keys.append(node.slice)
+        elif isinstance(node, ast.Call):
+            called = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            keys += node.args[:1] if called in ("get", "getenv") else []
+    return any(
+        isinstance(k, ast.Constant) and k.value == "TFACTORY_TARGET_URL" for k in keys
+    )
 
 
 def _needs_unknown_app(
@@ -592,7 +619,7 @@ def _needs_unknown_app(
         lane == "api"
         and "TFACTORY_TARGET_URL" not in (extra_env or {})
         and not _has_external_target(spec_dir)
-        and bool(_READS_URL_RE.search(Path(test_file).read_text(errors="ignore")))
+        and _reads_target_url(Path(test_file).read_text(errors="ignore"))
     )
 
 
@@ -996,7 +1023,9 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
     """
     mount = _NIX_MOUNT
     env = environment_from_contract(spec_dir)
-    fallback = api_services_fallback_env(spec_dir, project_dir, lane)
+    fallback = api_services_fallback_env(
+        spec_dir, project_dir, lane, test_file, extra_env
+    )
     if not has_nix_env(spec_dir, project_dir) and fallback is None:
         return None
     # #1582: every caller (single run, batched stability/mutation, regression) gets
@@ -2522,7 +2551,26 @@ _NAMED_COMMAND_RE = re.compile(
     r"(?i)\b(?:start|run|serve|launch)(?:s|ed)?\b[^`\n.]{0,60}`([^`\n]{1,300})`"
 )
 _NEGATED_RE = re.compile(r"(?i)\b(?:not|never|no longer|instead of)\b|n't\b")
-_PORT_OPTION_RE = re.compile(r"(--port[ =])\d{1,5}\b")
+
+
+def _on_port(command: str, port: int) -> str | None:
+    """The command with its ``--port <number>`` replaced, as quoted words; else None."""
+    if re.search(r"\S#", command):
+        return None  # no telling a comment from a value
+    try:
+        words = shlex.split(command, comments=True)
+    except ValueError:
+        return None
+    found = False
+    for i, word in enumerate(words):
+        if re.fullmatch(r"--port=\d{1,5}", word):
+            words[i], found = f"--port={port}", True
+        elif word == "--port" and re.fullmatch(
+            r"\d{1,5}", "".join(words[i + 1 : i + 2])
+        ):
+            words[i + 1], found = str(port), True
+    # Quoted again, so the Job's shell reads words and no syntax.
+    return shlex.join(words) if found else None
 
 
 def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
@@ -2536,15 +2584,14 @@ def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
     except OSError:
         return None
     for named in _NAMED_COMMAND_RE.finditer(text):
-        before = re.split(r"[.\n]", text[max(0, named.start() - 80) : named.start()])[
-            -1
-        ]
-        if _NEGATED_RE.search(before) or _NEGATED_RE.search(named[0].split("`")[0]):
+        lead = text[max(0, named.start() - 80) : named.start(1)]
+        clause = re.split(r"[.;:!?]\s|\n\s*\n|\n\s*(?:[-*#]|\d+\.)\s", lead)[-1]
+        if _NEGATED_RE.search(" ".join(clause.split())):
             continue  # "do not run ..."
-        command, found = _PORT_OPTION_RE.subn(rf"\g<1>{port}", named[1].strip())
-        if found and _is_safe_serve_command(command):
-            # Quoted again, so the Job's shell reads words and no syntax ("# note", "~").
-            return shlex.join(shlex.split(command))
+        if not _is_safe_serve_command(named[1].strip().split(" #")[0]):
+            continue
+        if command := _on_port(named[1].strip(), port):
+            return command
     return None
 
 
@@ -2563,9 +2610,14 @@ def detect_api_serve_command(
     ):
         return named
     targets = _api_targets(spec_dir, pd)
+    # A spec that names code outside every package does not ask for a package (#2018).
+    only_tests = all(
+        "tests" in Path(t).parts or Path(t).name.startswith(("test_", "conftest."))
+        for t in targets or []
+    )
     return (
         detect_serve_command(pd, env, port=port, targets=targets) if targets else None
-    ) or detect_serve_command(pd, env, port=port)
+    ) or detect_serve_command(pd, env, port=port, packages=only_tests)
 
 
 def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:

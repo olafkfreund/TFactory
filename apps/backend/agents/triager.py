@@ -670,6 +670,8 @@ def _status_verdict(
     Then #1701 ``product_failed``, for a triaged run whose verdicts were all
     rejects.
 
+    Then #2018 ``not_run``: a run with generated tests that never ran.
+
     Then #1253 ``zero_tests`` (see :func:`_zero_tests_verdict`), which catches
     the stage before: a run whose GENERATION produced nothing has no verdicts to
     be missing, so ``no_evidence`` cannot see it.
@@ -693,6 +695,10 @@ def _status_verdict(
                 + f"{rejected} generated tests failed against the product"
             )
             return "failure", halt_reason
+    not_run = int(status.get("not_run_count") or 0)
+    if not_run and status_value in ("triaged", "triaged_empty"):
+        # #2018: what the other tests proved does not cover these.
+        return "failure", f"not_run: {not_run} generated tests did not run"
     outcome = _outcome_for_status(status_value)
     if outcome == "failure":
         # zero_tests only ever refuses; it never softens a status that already
@@ -2123,6 +2129,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
                 committed_count=0,
                 rejected_count=0,
                 flagged_count=0,
+                not_run_count=0,
                 dedup_collision_count=0,
             )
             return True

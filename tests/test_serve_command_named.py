@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import stat
 
 import pytest
@@ -50,6 +51,9 @@ def test_the_spec_names_the_command(tmp_path):
         "Run `python -m $(id) --port 8000`.",
         "Do not run `python -m demo --port 8000`.",
         "Don't start it with `python -m demo --port 8000`.",
+        "Do not\nrun `python -m demo --port 8000`.",
+        "Run `python -m demo --note '--port 8000'`.",
+        "Run `python -m demo --port 8000 --note a#b`.",
         "The port is given as `--port 8000`.",
         "Tests run in CI. The page `x --port 8000` is unrelated.",
     ],
@@ -61,8 +65,13 @@ def test_other_text_starts_nothing(tmp_path, text):
 def test_the_command_to_avoid_is_not_the_one_to_start(tmp_path):
     text = "Do not run `python -m demo --port 8000`. Start with `python -m real --port 1 # x`."
     assert detect_api_serve_command(_spec(tmp_path, text), tmp_path, port=8200) == (
-        "python -m real --port 8200 '#' x"
-    ), "words for the shell, no syntax"
+        "python -m real --port 8200"
+    ), "the comment is no argument"
+    text = "Do not run the demo; start with `python -m real --port=1 --db 'a b'`."
+    (tmp_path / "context" / "aifactory_spec.md").write_text(text)
+    assert detect_api_serve_command(tmp_path, tmp_path, port=8200) == (
+        "python -m real --port=8200 --db 'a b'"
+    ), "quoted again for the shell"
 
 
 def test_a_named_python_app_gets_the_job_without_a_flake(tmp_path):
@@ -83,6 +92,48 @@ def test_a_package_outside_the_spec_or_the_checkout_is_not_started(tmp_path):
     (root / "roombook" / "cli.py").symlink_to(other / "cli.py")
     (root / "roombook" / "gone.py").symlink_to(other / "gone.py")
     assert detect_serve_command(root) is None
+
+
+def test_the_api_lane_keeps_to_what_the_spec_targets(tmp_path):
+    (tmp_path / "spec").mkdir()
+    spec = _spec(tmp_path / "spec", "no command")
+    root = tmp_path / "root"
+    _package(root, name="tools", cli="add('--port')")
+    source = spec / "context" / "source.json"
+    source.write_text(json.dumps({"target_paths": ["frontend/widget.ts"]}))
+    assert detect_api_serve_command(spec, root, port=8200) is None
+    source.write_text(json.dumps({"target_paths": ["tests/test_api.py"]}))
+    assert (
+        detect_api_serve_command(spec, root, port=8200) == "python -m tools --port 8200"
+    )
+
+
+def test_a_linked_source_folder_is_not_searched(tmp_path):
+    _package(tmp_path / "other", name="worker", cli="add('--port')")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "src").symlink_to(tmp_path / "other")
+    assert detect_serve_command(root) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "reads"),
+    [
+        ('os.environ["TFACTORY_TARGET_URL"]', True),
+        ('os.getenv("TFACTORY_TARGET_URL", "")', True),
+        ('os.environ.get("TFACTORY_TARGET_URL")', True),
+        ('os.getenv("TFACTORY_TARGET_URL_TOKEN")', False),
+        ('1  # os.environ["TFACTORY_TARGET_URL"]', False),
+    ],
+)
+def test_without_a_nix_file_the_job_still_says_what_is_missing(tmp_path, line, reads):
+    spec = _spec(tmp_path, "no command")
+    test = tmp_path / "test_x.py"
+    test.write_text(f"import os\nURL = {line}\n")
+    env = api_services_fallback_env(spec, tmp_path, "api", test, {})
+    assert (env is not None) is reads
+    given = {"TFACTORY_TARGET_URL": "http://x"}
+    assert api_services_fallback_env(spec, tmp_path, "api", test, given) is None
 
 
 @pytest.mark.parametrize("src", ["", "src"])
