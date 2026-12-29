@@ -109,12 +109,14 @@ def evaluate_gate(verdicts_path: Path, policy: GatePolicy) -> GateResult:
     accepted = counts["accept"]
     flagged = counts["flag"]
     rejected = counts["reject"]
-    accept_rate = accepted / total if total else 0.0
+    # #2018: a test that did not run was not accepted, so it lowers the rate.
+    not_run = sum(v.get("verdict") == "not_run" for v in verdicts)
+    accept_rate = accepted / (total + not_run) if total + not_run else 0.0
     flag_rate = flagged / total if total else 0.0
 
     reasons: list[str] = []
 
-    if total == 0:
+    if total + not_run == 0:
         if policy.min_accepted > 0:
             reasons.append("no tests were evaluated")
     else:

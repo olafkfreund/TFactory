@@ -69,6 +69,7 @@ def _render_markdown(
     flagged = triage.get("flagged") or []
     rejected = triage.get("rejected") or []
     skipped = triage.get("skipped") or []
+    not_run = triage.get("not_run") or []
 
     parts: list[str] = []
     # Front matter (TechDocs/Backstage-friendly; also human-readable).
@@ -95,7 +96,7 @@ def _render_markdown(
     flagged_n = int(summary.get("flagged_count", len(flagged)))
     rejected_n = int(summary.get("rejected_count", len(rejected)))
     skipped_n = int(summary.get("skipped_count", len(skipped)))
-    graded = committed_n + flagged_n + rejected_n
+    graded = committed_n + flagged_n + rejected_n + len(not_run)
     accept_rate = (committed_n / graded) if graded else 0.0
 
     parts.append("\n" + _h(2, "Verdict summary"))
@@ -104,10 +105,12 @@ def _render_markdown(
     parts.append(f"- **Rejected:** {rejected_n}\n")
     if skipped_n:
         parts.append(f"- **Skipped:** {skipped_n}\n")
+    if not_run:
+        parts.append(f"- **Did not run:** {len(not_run)}\n")
     parts.append(f"- **Accept rate:** {accept_rate * 100:.0f}%\n")
 
     # Per-test signals (the moat: coverage delta · mutation · stability · CI-parity).
-    graded_candidates = committed + flagged + rejected
+    graded_candidates = committed + flagged + rejected + not_run
     if graded_candidates:
         parts.append("\n" + _h(2, "Per-test verdicts"))
         parts.append(
@@ -153,7 +156,8 @@ def render_test_results(
     )
     flagged_n = int(summary.get("flagged_count", len(triage.get("flagged") or [])))
     rejected_n = int(summary.get("rejected_count", len(triage.get("rejected") or [])))
-    graded = committed_n + flagged_n + rejected_n
+    not_run_n = len(triage.get("not_run") or [])
+    graded = committed_n + flagged_n + rejected_n + not_run_n
     accept_rate = round(committed_n / graded, 4) if graded else 0.0
 
     registry_entry: dict[str, Any] = {
@@ -170,6 +174,7 @@ def render_test_results(
         "flagged": flagged_n,
         "rejected": rejected_n,
         "accept_rate": accept_rate,
+        **({"not_run": not_run_n} if not_run_n else {}),
     }
 
     return DocBundle(

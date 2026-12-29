@@ -670,6 +670,8 @@ def _status_verdict(
     Then #1701 ``product_failed``, for a triaged run whose verdicts were all
     rejects.
 
+    Then #2018 ``not_run``: a run with generated tests that never ran.
+
     Then #1253 ``zero_tests`` (see :func:`_zero_tests_verdict`), which catches
     the stage before: a run whose GENERATION produced nothing has no verdicts to
     be missing, so ``no_evidence`` cannot see it.
@@ -693,6 +695,10 @@ def _status_verdict(
                 + f"{rejected} generated tests failed against the product"
             )
             return "failure", halt_reason
+    not_run = int(status.get("not_run_count") or 0)
+    if not_run and status_value in ("triaged", "triaged_empty"):
+        # #2018: what the other tests proved does not cover these.
+        return "failure", f"not_run: {not_run} generated tests did not run"
     outcome = _outcome_for_status(status_value)
     if outcome == "failure":
         # zero_tests only ever refuses; it never softens a status that already
@@ -836,6 +842,7 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
         "committed_count",
         "flagged_count",
         "rejected_count",
+        "not_run_count",
         "source_suites_passed",
         "source_suites_failed",
         "verdicts_count",
@@ -1047,58 +1054,70 @@ def build_archived_completion(
     return payload
 
 
+def read_gates(spec_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The run's dependency review and criterion conflicts. An unreadable one counts
+    as absent: it must break neither the event nor the task list."""
+    from agents.criterion_conflict import (  # noqa: PLC0415
+        read_criterion_conflicts,
+    )
+    from agents.dependency_review import read_dependency_review  # noqa: PLC0415
+
+    found: list[dict[str, Any] | None] = []
+    for read in (read_dependency_review, read_criterion_conflicts):
+        try:
+            found.append(read(spec_dir))
+        except Exception:  # noqa: BLE001 - e.g. RecursionError on nested JSON
+            found.append(None)
+    return found[0], found[1]
+
+
+def gated_outcome(
+    gates: tuple[dict[str, Any] | None, dict[str, Any] | None],
+    outcome: str,
+    halt_reason: str | None,
+) -> tuple[str, str | None]:
+    """The run's outcome after the gates that need a person.
+
+    A success becomes ``human_review`` when an agent-added dependency failed its
+    review (#650: unpinned, or a HIGH/CRITICAL vulnerability) or the acceptance
+    criteria contradict each other (#896: only the spec can fix that). The
+    completion event and the task list both use it, so they cannot disagree (#2019).
+    """
+    dep, conflict = gates
+    if outcome != "success":
+        return outcome, halt_reason
+    if dep and dep.get("status") == "fail":
+        why = dep.get("reason") or "agent-added dependency failed the gate"
+        halt_reason = "dependency_review: " + str(why)
+        return "human_review", halt_reason
+    if conflict and conflict.get("gating"):
+        why = conflict.get("reason") or "acceptance criteria are mutually unsatisfiable"
+        halt_reason = "criterion_conflict: " + str(why)
+        return "human_review", halt_reason
+    return outcome, halt_reason
+
+
 def _apply_gate_annotations(spec_dir: Path, envelope: CompletionEnvelope) -> None:
-    """Attach the deploy-gate and dependency-review verdicts to the envelope.
+    """Attach the deploy-gate, dependency-review and criterion-conflict verdicts.
 
     RFC-0013 (#447): when the contract's deployment block marks the change
     high-risk or production, surface the deploy gate verdict so the merge
     policy / handback can hold a change back without a DRY-RUN deploy proof.
-
-    #650: agent-added dependency review — the 6th verdict signal. Surface the
-    persisted block on the envelope so CFactory can render the findings, and
-    GATE on fail (unpinned or HIGH/CRITICAL added vuln): a would-be success
-    outcome is downgraded to human_review, consistent with the VAL honesty
-    rule — never silently accept. Best-effort read; absent block = no change.
+    The other two are attached so CFactory can render the findings, and they
+    lower the outcome (:func:`gated_outcome`). An absent block changes nothing.
     """
-    _gate = _deploy_gate_annotation(spec_dir)
-    if _gate is not None:
-        envelope["deploy_gate"] = _gate
-    try:
-        from agents.dependency_review import (  # noqa: PLC0415
-            read_dependency_review,
-        )
-
-        _dep = read_dependency_review(spec_dir)
-    except Exception:  # noqa: BLE001 - the dep review must never break emit
-        _dep = None
-    if _dep is not None:
-        envelope["dependency_review"] = _dep
-        if _dep.get("status") == "fail" and envelope.get("outcome") == "success":
-            envelope["outcome"] = "human_review"
-            envelope["halt_reason"] = "dependency_review: " + str(
-                _dep.get("reason") or "agent-added dependency failed the gate"
-            )
-
-    # #896: contradictory acceptance criteria travel into the envelope so a
-    # human sees the contradiction NAMED, rather than inferring it from a stuck
-    # subtask. Nothing the coder can do fixes this — the spec must change — so
-    # it routes to human_review exactly as a failed dependency review does.
-    try:
-        from agents.criterion_conflict import (  # noqa: PLC0415
-            read_criterion_conflicts,
-        )
-
-        _conflict = read_criterion_conflicts(spec_dir)
-    except Exception:  # noqa: BLE001 - must never break emit
-        _conflict = None
-    if _conflict is not None:
-        envelope["criterion_conflict"] = _conflict
-        if _conflict.get("gating") and envelope.get("outcome") == "success":
-            envelope["outcome"] = "human_review"
-            envelope["halt_reason"] = "criterion_conflict: " + str(
-                _conflict.get("reason")
-                or "acceptance criteria are mutually unsatisfiable"
-            )
+    if (gate := _deploy_gate_annotation(spec_dir)) is not None:
+        envelope["deploy_gate"] = gate
+    gates = dep, conflict = read_gates(spec_dir)
+    if dep is not None:
+        envelope["dependency_review"] = dep
+    if conflict is not None:
+        envelope["criterion_conflict"] = conflict
+    outcome, halt_reason = gated_outcome(
+        gates, envelope.get("outcome") or "", envelope.get("halt_reason")
+    )
+    if halt_reason is not None:
+        envelope["outcome"], envelope["halt_reason"] = outcome, halt_reason
 
 
 def _attach_traceability(spec_dir: Path, verification_block: dict[str, Any]) -> None:
@@ -1509,6 +1528,7 @@ def _render_and_write_report(
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
+    not_run: Sequence[Any] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1535,6 +1555,7 @@ def _render_and_write_report(
         flagged=flagged,
         rejected=tuple(rejects),
         skipped=tuple(skipped),
+        not_run=tuple(not_run),
         collisions=dedup_result.collisions,
         dedup_input_count=len(keepers),
         decisions=decisions,
@@ -1647,7 +1668,16 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         verdicts = (
             [_row(c, "accept") for c in committed]
             + [_row(c, "flag") for c in flagged]
-            + [_row(c, "reject") for c in rejects]
+            + [
+                _row(
+                    c,
+                    # #2018: listed with the rejects, but it is not one
+                    "not_run"
+                    if getattr(c, "verdict_label", "") == "not_run"
+                    else "reject",
+                )
+                for c in rejects
+            ]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were
@@ -2099,6 +2129,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
                 committed_count=0,
                 rejected_count=0,
                 flagged_count=0,
+                not_run_count=0,
                 dedup_collision_count=0,
             )
             return True
@@ -2107,6 +2138,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         catalog = _load_catalog_from_spec(spec_dir)
         decisions = _resolve_catalog_decisions(candidates, catalog)
         keepers, skipped, rejects = _bucket_candidates(candidates, decisions)
+        not_run = [c for c in candidates if c.verdict_label == "not_run"]
 
         # 3. Dedup + rank the keepers into committed/flagged survivors.
         dedup_result, committed, flagged = _dedup_and_rank(keepers)
@@ -2140,11 +2172,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             regenerated=regenerated,
             source_suites=source_suites,
             test_changes=test_changes,
+            not_run=not_run,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, rejects, source_suites
+            spec_dir, committed, flagged, [*rejects, *not_run], source_suites
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
@@ -2225,6 +2258,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             committed_count=committed_count,
             rejected_count=rejected_count,
             flagged_count=flagged_count,
+            not_run_count=len(not_run),
             **(
                 {
                     "source_suites_passed": source_passed,

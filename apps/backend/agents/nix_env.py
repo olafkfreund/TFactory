@@ -18,6 +18,7 @@ runtime — the lane runs as a k8s Job using the tfactory-runner-nix image).
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import itertools
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -56,8 +58,10 @@ from tools.runners.nix_provisioner import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from agents.execution_sandbox import ExecutionSandbox
-    from tools.runners.deploy_runner import DeployLaneResult
+    from tools.runners.deploy_runner import DeployLaneResult, DeployStep, StepResult
     from tools.runners.kube_sandbox import KubeJobSandbox
 
 _log = logging.getLogger(__name__)
@@ -129,18 +133,33 @@ _API_SERVICES_FALLBACK_ENV: dict[str, Any] = {
 
 
 def api_services_fallback_env(
-    spec_dir: Path, project_dir: Path | None, lane: str | None
+    spec_dir: Path,
+    project_dir: Path | None,
+    lane: str | None,
+    test_file: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """The fallback nix env for an api lane with sidecar services or a uvicorn app."""
+    """The fallback nix env for an api lane with sidecar services or a python app.
+
+    Also for a test whose app nobody knows how to start: the Job says so (#2018).
+    """
     if lane != "api" or project_dir is None:
         return None
     from agents.services_gate import required_services  # noqa: PLC0415 - lazy
 
-    # A uvicorn-served python app needs the Job too (requests, SUT), services or not.
+    # A python app needs the Job too (requests, SUT), services or not.
     serve = detect_api_serve_command(
         spec_dir, Path(project_dir), port=_API_SELF_SERVE_PORT
     )
-    if required_services(spec_dir, project_dir) or "uvicorn" in (serve or ""):
+    if required_services(spec_dir, project_dir) or (
+        serve and (serve.startswith("python") or "uvicorn" in serve)
+    ):
+        return _API_SERVICES_FALLBACK_ENV
+    if (
+        test_file
+        and not serve
+        and _needs_unknown_app(lane, test_file, extra_env, spec_dir)
+    ):
         return _API_SERVICES_FALLBACK_ENV
     return None
 
@@ -268,12 +287,38 @@ def _python_subdir_serve(pd: Path, targets: list[str] | None, port: int) -> str 
     return None
 
 
+def _code_of(pkg: Path) -> str:
+    """The package's own top-level code. Links are not followed: they may leave the checkout."""
+    code = ""
+    for file in sorted(pkg.glob("*.py")):
+        with contextlib.suppress(OSError):
+            if file.is_file() and not file.is_symlink():
+                code += file.read_text(errors="ignore")
+    return code
+
+
+def _package_serve(pd: Path, serves: Callable[[Path], bool], port: int) -> str | None:
+    """``python -m <pkg>`` for the only package that starts itself and takes a port (#2018)."""
+    found = []
+    root = pd.resolve()
+    tops = [d for d in (pd, pd / "src") if d == pd or not d.is_symlink()]
+    for main in (hit for top in tops for hit in top.glob("*/__main__.py")):
+        pkg = main.parent
+        linked = main.resolve() != root / main.relative_to(pd)
+        code = "" if linked or not serves(pkg) else _code_of(pkg)
+        if pkg.name.isidentifier() and "--port" in code:
+            host = "--host 127.0.0.1 " if "--host" in code else ""
+            found.append(f"python -m {pkg.name} {host}--port {port}")
+    return found[0] if len(found) == 1 else None
+
+
 def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each scoped by _serves()
     project_dir: Path,
     env: dict | None = None,
     *,
     port: int = 8099,
     targets: list[str] | None = None,
+    packages: bool = True,
 ) -> str | None:
     """How to start the app inside the materialized env for a browser/api lane.
 
@@ -353,6 +398,7 @@ def detect_serve_command(  # noqa: PLR0911 - one return per serve family, each s
         pkg = pd / "package.json"
         if pkg.is_file() and '"start"' in pkg.read_text(errors="ignore"):
             return "npm start"
+        return _package_serve(pd, _serves, port) if packages else None
     return None
 
 
@@ -549,6 +595,47 @@ def _unhealthy_reason(stdout: str, cap: int = 450) -> str:
             keep.append(line)
     # The tail matters: a traceback ends with the exception.
     return "\n".join(keep)[-cap:]
+
+
+def _reads_target_url(source: str) -> bool:
+    """The code looks up TFACTORY_TARGET_URL; a comment or a longer name does not count."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    keys: list[ast.expr] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if ast.unparse(node.value).endswith("environ"):
+                keys.append(node.slice)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
+            ("environ.get", "getenv")
+        ):
+            keys += [
+                *node.args[:1],
+                *(k.value for k in node.keywords if k.arg == "key"),
+            ]
+    return any(
+        isinstance(k, ast.Constant) and k.value == "TFACTORY_TARGET_URL" for k in keys
+    )
+
+
+def _needs_unknown_app(
+    lane: str, test_file: Path, extra_env: dict[str, str] | None, spec_dir: Path
+) -> bool:
+    """An api test that calls the app, while nobody knows how to start it (#2018)."""
+    return (
+        lane == "api"
+        and "TFACTORY_TARGET_URL" not in (extra_env or {})
+        and not _has_external_target(spec_dir)
+        and _reads_target_url(Path(test_file).read_text(errors="ignore"))
+    )
+
+
+_NO_START_COMMAND = (
+    "no start command was found for the app: name it in the spec, for example "
+    "as python -m app --port 8000"
+)
 
 
 def _guard_serve(svc_prelude: str, serve_prelude: str) -> str:
@@ -945,7 +1032,9 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
     """
     mount = _NIX_MOUNT
     env = environment_from_contract(spec_dir)
-    fallback = api_services_fallback_env(spec_dir, project_dir, lane)
+    fallback = api_services_fallback_env(
+        spec_dir, project_dir, lane, test_file, extra_env
+    )
     if not has_nix_env(spec_dir, project_dir) and fallback is None:
         return None
     # #1582: every caller (single run, batched stability/mutation, regression) gets
@@ -1078,6 +1167,17 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         if serve_command:
             url = f"http://127.0.0.1:{serve_port}"
             serve_prelude = _serve_prelude(serve_command, url, mount)
+            # The app may write beside itself (a database file); this copy is thrown away.
+            for path in (scratch, *scratch.rglob("*")):
+                with contextlib.suppress(OSError):
+                    if not path.is_symlink():
+                        mode = path.stat().st_mode & 0o777
+                        path.chmod(0o777 if path.is_dir() else mode | 0o666)
+        elif _needs_unknown_app(lane, staged_test, extra_env, spec_dir):
+            serve_prelude = (
+                f'echo "{_APP_NOT_HEALTHY_MARKER} {_NO_START_COMMAND}"\n'
+                f'TF_REASON="{_NO_START_COMMAND}"\nTF_NOT_HEALTHY=1\n'
+            )
         svc_prelude = _services_prelude(services)
         serve_prelude = _guard_serve(svc_prelude, serve_prelude)
         # TFactory#1152: the browser lane runs Playwright, not pytest, but through
@@ -1138,7 +1238,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
                 res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
 
         stdout = res.stdout or ""
-        app_unhealthy = bool(serve_command or services) and (
+        app_unhealthy = bool(serve_prelude or services) and (
             _APP_NOT_HEALTHY_MARKER in stdout
         )
         if app_unhealthy:
@@ -2149,7 +2249,9 @@ def _slice_marked_segment(output: str, begin: str, end_prefix: str) -> str:
     return "\n".join(seg)
 
 
-def deploy_environment() -> dict[str, object]:
+def deploy_environment(
+    tools: Iterable[str] = _DEPLOY_NIX_TOOLS,
+) -> dict[str, object]:
     """Synthesize the Nix env manifest for the DRY-RUN deploy lane (#597).
 
     The deploy *verifier's* toolchain — not the app's — so it is synthesized here
@@ -2162,11 +2264,86 @@ def deploy_environment() -> dict[str, object]:
     return {
         "language": "python",  # harmless base shell; the scanners ride as system_packages
         "toolchain": {},
-        "system_packages": list(_DEPLOY_NIX_TOOLS),
+        "system_packages": list(tools),
         "verify_commands": [],
         "provisioning": {"method": "nix", "generated": True},
         "network": "none",
     }
+
+
+def _copy_manifests(project_dir: Path, steps: list[DeployStep], dest: Path) -> None:
+    """Copy the files the kubectl steps name. A name or link that leads out of the
+    checkout is left out: kubectl then fails on the missing file."""
+    root = project_dir.resolve()
+    for step in steps:
+        for flag, name in itertools.pairwise(step.argv):
+            if flag != "-f" or Path(name).is_absolute() or ".." in Path(name).parts:
+                continue
+            source = (root / name).resolve()
+            if source.is_relative_to(root) and source.is_file():
+                target = dest / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+
+
+def _run_deploy_job(
+    sandbox: ExecutionSandbox, workdir: Path, steps: list[DeployStep], timeout: int
+) -> dict[tuple[str, ...], StepResult]:
+    """Run ``steps`` in one Nix Job over ``workdir``; results by argv."""
+    from tools.runners.deploy_runner import StepResult  # noqa: PLC0415 - lazy
+
+    mount = _NIX_MOUNT
+    # Write the generated deploy flake into a dedicated subdir so it never
+    # overwrites an app-owned flake.nix at the worktree root.
+    flake_dir = workdir / _DEPLOY_STAGE
+    flake_dir.mkdir(parents=True, exist_ok=True)
+    tools = [t for t in _DEPLOY_NIX_TOOLS if t in {step.tool for step in steps}]
+    (flake_dir / _FLAKE).write_text(
+        generate_flake(deploy_environment(tools)), encoding="utf-8"
+    )
+
+    # One Job runs every step, each bracketed by markers so we can recover per-step
+    # status + output. ``cd`` to the worktree root so the scanners see the IaC;
+    # ``set +e`` keeps a failing scan from aborting the rest.
+    body = [f"cd {mount}"]
+    for i, step in enumerate(steps):
+        argv = " ".join(_shquote(a) for a in step.argv)
+        body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
+        body.append(f"{argv}; echo __DEPLOY_STEP_{i}_EXIT=$?")
+    (workdir / _JOB_SCRIPT).write_text(
+        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
+    )
+
+    job_cmd = (
+        f"nix develop path:{mount}/{_DEPLOY_STAGE}#default "
+        f"--command bash {mount}/{_JOB_SCRIPT}"
+    )
+    try:
+        res = sandbox.run([job_cmd], workdir=str(workdir), timeout=timeout)
+    finally:
+        (workdir / _JOB_SCRIPT).unlink(missing_ok=True)
+
+    out = res.stdout or ""
+    lost = lane_not_collected(out)  # last line only: step output cannot forge it
+    results: dict[tuple[str, ...], StepResult] = {}
+    for i, step in enumerate(steps):
+        code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
+        seg = _slice_marked_segment(
+            out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
+        )
+        status = "passed" if code == 0 else "failed"
+        reason = None if status == "passed" else f"exit {code}"
+        if lost:
+            status, reason = "not_run", "lane not collected"
+        results[tuple(step.argv)] = StepResult(
+            name=step.name,
+            level=step.level,
+            status=status,
+            returncode=None if lost else code,
+            reason=reason,
+            output=seg,
+        )
+    return results
 
 
 def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lane knobs
@@ -2185,7 +2362,8 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     (VAL-0). This mirrors :func:`run_gotest_lane_via_nix`: it writes a generated
     deploy flake into a dedicated ``.tf_deploy`` dir in the co-mounted worktree
     (never clobbering an app-owned ``flake.nix``), runs the available-tool deploy
-    steps in ONE Nix Job against the IaC at the worktree root, recovers each
+    steps in ONE Nix Job against the IaC at the worktree root (the kubectl dry run
+    in its own Job with only the manifests, #2014), recovers each
     step's exit code from a marker line, then feeds the results to
     :func:`run_deploy_lane` so the honest, gate-normalized VAL block is built by
     the same code the local path uses (a tool absent from the flake stays an
@@ -2211,8 +2389,10 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     # Without the SA configured (RBAC not deployed) keep the hermetic posture and
     # drop kubectl so the rung stays an honest not_run — never a dry-run that
     # fails for lack of cluster auth.
+    # Only the KubeJobSandbox can attach one (with_manifest_kw).
     deploy_sa = os.environ.get(_DEPLOY_DRYRUN_SA_ENV)
-    if not deploy_sa:
+    with_kw = getattr(sandbox, "with_manifest_kw", None)
+    if not deploy_sa or with_kw is None:
         available.discard("kubectl")
     planned = plan_deploy_steps(files, required_scans=required_scans)
     runnable = [s for s in planned if s.tool in available]
@@ -2221,71 +2401,22 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         # to the local runner (which produces the identical honest not_run block).
         return None
 
-    # When a kubectl server-dry-run will run, give THIS deploy Job the scoped SA
-    # token + API network (verify lanes stay token-less). The other scanners
-    # (tfsec/trivy/tofu) are unaffected — they don't touch the cluster. getattr:
-    # only the KubeJobSandbox carries with_manifest_kw; other ExecutionSandbox
-    # impls fall through unchanged.
-    _with_kw = getattr(sandbox, "with_manifest_kw", None)
-    if (
-        deploy_sa
-        and _with_kw is not None
-        and any(s.tool == "kubectl" for s in runnable)
-    ):
-        sandbox = _with_kw(service_account=deploy_sa, network_none=False)
-
-    pd = Path(project_dir)
-    mount = _NIX_MOUNT
-
-    # Write the generated deploy flake into a dedicated subdir so it never
-    # overwrites an app-owned flake.nix at the worktree root.
-    flake_dir = pd / _DEPLOY_STAGE
-    flake_dir.mkdir(parents=True, exist_ok=True)
-    (flake_dir / _FLAKE).write_text(
-        generate_flake(deploy_environment()), encoding="utf-8"
-    )
-
-    # One Job runs every runnable step, each bracketed by markers so we can
-    # recover per-step status + output. ``cd`` to the worktree root so the
-    # scanners see the IaC; ``set +e`` keeps a failing scan from aborting the rest.
-    body = [f"cd {mount}"]
-    for i, step in enumerate(runnable):
-        argv = " ".join(_shquote(a) for a in step.argv)
-        body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
-        body.append(f"{argv}; echo __DEPLOY_STEP_{i}_EXIT=$?")
-    (pd / _JOB_SCRIPT).write_text(
-        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
-    )
-
-    job_cmd = (
-        f"nix develop path:{mount}/{_DEPLOY_STAGE}#default "
-        f"--command bash {mount}/{_JOB_SCRIPT}"
-    )
-    try:
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
-    finally:
-        (pd / _JOB_SCRIPT).unlink(missing_ok=True)
-
-    out = res.stdout or ""
-    lost = lane_not_collected(out)  # last line only: step output cannot forge it
     precomputed: dict[tuple[str, ...], StepResult] = {}
-    for i, step in enumerate(runnable):
-        code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
-        seg = _slice_marked_segment(
-            out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
-        )
-        status = "passed" if code == 0 else "failed"
-        reason = None if status == "passed" else f"exit {code}"
-        if lost:
-            status, reason = "not_run", "lane not collected"
-        precomputed[tuple(step.argv)] = StepResult(
-            name=step.name,
-            level=step.level,
-            status=status,
-            returncode=None if lost else code,
-            reason=reason,
-            output=seg,
-        )
+    kubectl = [step for step in runnable if step.tool == "kubectl"]
+    others = [step for step in runnable if step.tool != "kubectl"]
+    if kubectl and with_kw is not None:  # planned only when the sandbox has it
+        # Only this Job gets the SA token, so nothing else from the checkout may be
+        # in it (#2014). It runs first: another step could change the manifests.
+        with tempfile.TemporaryDirectory(prefix="tf-dry-run-") as tmp:
+            _copy_manifests(Path(project_dir), kubectl, Path(tmp))
+            precomputed |= _run_deploy_job(
+                with_kw(service_account=deploy_sa, network_none=False),
+                Path(tmp),
+                kubectl,
+                timeout,
+            )
+    if others:
+        precomputed |= _run_deploy_job(sandbox, Path(project_dir), others, timeout)
 
     def _run_fn(argv: tuple[str, ...]) -> StepResult:
         return precomputed.get(
@@ -2425,6 +2556,53 @@ def _browser_targets(
     return _spec_text_targets(spec_dir, project_dir, text_exts) or None
 
 
+_NAMED_COMMAND_RE = re.compile(
+    r"(?i)\b(?:start|run|serve|launch)(?:s|ed)?\b[^`\n.]{0,60}`([^`\n]{1,300})`"
+)
+_NEGATED_RE = re.compile(r"(?i)\b(?:not|never|no longer|instead of)\b|n't\b")
+
+
+def _on_port(command: str, port: int) -> str | None:
+    """The command with its ``--port <number>`` replaced, as quoted words; else None."""
+    if re.search(r"\S#", command):
+        return None  # no telling a comment from a value
+    try:
+        words = shlex.split(command, comments=True)
+    except ValueError:
+        return None
+    found = False
+    for i, word in enumerate(words):
+        if re.fullmatch(r"--port=\d{1,5}", word):
+            words[i], found = f"--port={port}", True
+        elif word == "--port" and re.fullmatch(
+            r"\d{1,5}", "".join(words[i + 1 : i + 2])
+        ):
+            words[i + 1], found = str(port), True
+    # Quoted again, so the Job's shell reads words and no syntax.
+    return shlex.join(words) if found else None
+
+
+def _spec_named_serve(spec_dir: Path, port: int) -> str | None:
+    """The start command the ingested spec names, on our port (#2018).
+
+    Only one that takes ``--port <number>``: without it the address is a guess. It is
+    spec text, so it passes the same check as the contract's and runs only in the Job.
+    """
+    try:
+        text = (Path(spec_dir) / "context" / "aifactory_spec.md").read_text()
+    except OSError:
+        return None
+    for named in _NAMED_COMMAND_RE.finditer(text):
+        lead = text[max(0, named.start() - 80) : named.start(1)]
+        clause = re.split(r"[.;!?]\s|\n\s*\n|\n\s*(?:[-*#]|\d+\.)\s", lead)[-1]
+        if _NEGATED_RE.search(" ".join(clause.split())):
+            continue  # "do not run ..."
+        command = _on_port(named[1].strip(), port)
+        if command and _is_safe_serve_command(command):
+            return command
+    return None
+
+
 def detect_api_serve_command(
     spec_dir: Path, project_dir: Path, env: dict[str, Any] | None = None, *, port: int
 ) -> str | None:
@@ -2435,10 +2613,21 @@ def detect_api_serve_command(
     targets retries without them (as the api lane did before #1582).
     """
     pd = Path(project_dir)
+    if not (env or {}).get("serve_command") and (
+        named := _spec_named_serve(spec_dir, port)
+    ):
+        return named
     targets = _api_targets(spec_dir, pd)
+    # A spec that names code outside every package does not ask for a package (#2018).
+    only_tests = all(
+        "tests" in Path(t).parts
+        or Path(t).name.startswith(("test_", "conftest."))
+        or t.endswith("_test.py")
+        for t in targets or []
+    )
     return (
         detect_serve_command(pd, env, port=port, targets=targets) if targets else None
-    ) or detect_serve_command(pd, env, port=port)
+    ) or detect_serve_command(pd, env, port=port, packages=only_tests)
 
 
 def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:

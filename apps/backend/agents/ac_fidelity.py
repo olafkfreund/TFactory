@@ -214,7 +214,8 @@ def build_ac_ledger(
             )
             for entry in lost.get(base, [])
         ]
-        if ac_lost and status in ("verified", "flagged_only"):
+        not_run = any(t.get("verdict") == "not_run" for t in tests)
+        if (ac_lost or not_run) and status in ("verified", "flagged_only"):
             status = "unverified"  # part of the planned coverage never ran
         counts[status] = counts.get(status, 0) + 1
         entry = {"ac_id": ac_id, "text": text, "status": status, "tests": tests}
