@@ -142,11 +142,13 @@ def _label(v: dict[str, Any]) -> str:
     """
     verdict = str(v.get("verdict") or "").lower()
     summary = v.get("signals_summary")
-    if verdict == "reject" and isinstance(summary, dict):
-        signals = (summary.get("stability"), summary.get("mutation"))
-        if signals == ("stable", "survived"):
-            return "weak"
-    return verdict
+    signals = summary if isinstance(summary, dict) else {}
+    stability = signals.get("stability")
+    if verdict == "reject" and stability == "stable":
+        return "weak" if signals.get("mutation") == "survived" else verdict
+    if verdict in _PASS_VERDICTS and stability == "consistent_fail":
+        return "failed"  # it ran and failed each time: a note does not make that a pass
+    return "unknown" if verdict == "weak" else verdict
 
 
 def _level_status(verdicts: list[str]) -> str:
@@ -252,6 +254,8 @@ def build_verification_block(
             entry["reason"] = (
                 f"{lane_name} lane: {n_fail}/{n_ran} test verdict(s) did not pass"
             )
+            if weak := lane_verdicts.count("weak"):
+                entry["reason"] += f"; {weak} weak test(s) not counted"
         elif "weak" in lane_verdicts:
             entry["reason"] = (
                 f"{lane_verdicts.count('weak')} weak test(s) were rejected and not counted"

@@ -265,3 +265,11 @@ def test_a_test_that_failed_still_fails_the_level():
         row = _val1(_unit("accept"), weak, bad)
         assert row["status"] == "failed"
         assert "1/2" in row["reason"]
+
+
+def test_a_flag_on_a_failed_run_or_an_unknown_verdict_is_no_pass():
+    weak = _unit("reject", mutation="survived")
+    row = _val1(weak, _unit("flag", stability="consistent_fail"))
+    assert row["status"] == "failed"
+    assert "1 weak test(s) not counted" in row["reason"]
+    assert _val1(_unit("weak"))["status"] == "failed"

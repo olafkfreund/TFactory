@@ -58,14 +58,19 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 1: a flagged test that failed in every run counts as failed. Without the weak test beside it, it
+  would now be the only proof of the level.
 
 ## Evidence
 
-- 1: `pytest tests/test_val_block.py and the 189 tests that use the level block` → 189 passed
+- 1: `pytest tests/test_val_block.py and the other tests that use the level block` → 190 passed
 - 1 red: `pytest tests/test_val_block.py before the change` → 3 failed, 19 passed
 - O1: tests/test_val_block.py
 - O2: tests/test_val_block.py
 
 ## Review triage
 
+- codex r1: 3 findings
+- codex r1 F1 [blocker] a flagged test that failed could prove the level => fixed (apps/backend/agents/val_block.py)
+- codex r1 F2 a stored verdict named "weak" was left out => fixed (apps/backend/agents/val_block.py)
+- codex r1 F3 the reason of a failed level left out the weak tests => fixed (apps/backend/agents/val_block.py)
