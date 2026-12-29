@@ -4,15 +4,17 @@
 
 ### Fixed
 
-- API tests run for an app TFactory does not recognise: it is started with the command the spec names, or
-  as the package with `__main__.py`, and may write beside itself. Without a start command the test does
-  not run and says why. The report names every test that did not run (#2018).
+- A generated Python test that imports `requests` or `httpx` is refused when the project does not declare
+  it. Such a test ran in TFactory and stopped the project's own `pytest` at collection (#2017).
 - Deploy lane: the server dry run gets its own Job. Only that Job has the service account, and it holds
   only the manifests. `TFACTORY_DEPLOY_DRYRUN_SA` still does not reach verify Jobs (#2014, #2015).
 - The warning that the shared token was used (`authz.legacy_token_bypass`) is logged at most once an hour
   per project. It came on every request and filled the log. Access does not change (#2007).
 - The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
   only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
+- API tests run for an app TFactory does not recognise: it is started with the command the spec names, or
+  as the package with `__main__.py`, and may write beside itself. Without a start command the test does
+  not run and says why. The report names every test that did not run (#2018).
 
 ## 0.15.3 - 2026-12-28
 
