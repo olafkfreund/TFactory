@@ -82,7 +82,6 @@ def test_a_test_failing_every_run_takes_verified_away(output: str) -> None:
         _stability("> Task :compileTestJava FAILED\nBUILD FAILED"),
         _stability(_PYTEST_FAIL, "FAILED: the run was cut off"),
         _stability("", ""),
-        _stability("KeyError: 'TFACTORY_TARGET_URL'\nFAILED\n1 failed"),
         classify_stability_runs(
             [
                 StabilityRun(returncode=0),
@@ -92,12 +91,22 @@ def test_a_test_failing_every_run_takes_verified_away(output: str) -> None:
             rerun_count=2,
         ),
     ],
-    ids=["import", "setup", "compile", "one-run", "never-ran", "environment", "flaky"],
+    ids=["import", "setup", "compile", "one-run", "never-ran", "flaky"],
 )
 def test_other_rejects_change_nothing(stability: StabilityResult) -> None:
     ledger = build_ac_ledger(_PLAN, [_ACCEPTED, _rejected(stability)])
     assert ledger["acceptance"][0]["status"] == "verified"
     assert "failing_tests" not in ledger["summary"]
+
+
+def test_a_test_without_its_environment_did_not_run() -> None:
+    """#2018: it did not fail, and its criterion is not proven without it."""
+    row = _rejected(_stability("KeyError: 'TFACTORY_TARGET_URL'\nFAILED\n1 failed"))
+    assert row["verdict"] == "not_run"
+    ledger = build_ac_ledger(_PLAN, [_ACCEPTED, row])
+    assert ledger["acceptance"][0]["status"] == "unverified"
+    assert "failing_tests" not in ledger["summary"]
+    assert build_traceability(ledger, None)[0]["status"] == "not_run"
 
 
 def test_a_lint_reject_and_an_accepted_regeneration_change_nothing() -> None:

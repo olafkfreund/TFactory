@@ -14,6 +14,9 @@
   per project. It came on every request and filled the log. Access does not change (#2007).
 - The deploy lane plans the server dry run for manifests directly in `k8s/` and for `.yml` files, not
   only for `.yaml` files in a folder below it. The trivy scan covers `.yml` files there too (#2011).
+- API tests run for an app TFactory does not recognise: it is started with the command the spec names, or
+  as the package with `__main__.py`, and may write beside itself. Without a start command the test does
+  not run and says why. The report names every test that did not run (#2018).
 
 ## 0.15.3 - 2026-12-28
 

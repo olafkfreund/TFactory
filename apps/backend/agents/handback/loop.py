@@ -109,9 +109,12 @@ def unrun_failures(
         str(entry.get("test_id"))
         for entry in verdicts.get("verdicts", []) or []
         if isinstance(entry, dict)
-        and any(
-            source == "system" and text.startswith(NOT_RUN)
-            for text, source in reason_lines(entry)
+        and (
+            entry.get("verdict") == "not_run"  # the app did not start (#2018)
+            or any(
+                source == "system" and text.startswith(NOT_RUN)
+                for text, source in reason_lines(entry)
+            )
         )
         and (entry.get("test_id") in previous or blocker_category(entry, ledger) == "a")
     }

@@ -130,7 +130,10 @@ def build_traceability(
         # failed, unless every test that did run was rejected.
         if (
             ac.get("status") == "unverified"  # never lift an `unverifiable` cap
-            and ac.get("lost_tests")
+            and (
+                ac.get("lost_tests")
+                or any(t.get("verdict") == "not_run" for t in tests)  # #2018
+            )
             and not ac.get("failing_tests")  # it did run, and failed (#2004)
             and {t.get("verdict") for t in tests} != {"reject"}
         ):

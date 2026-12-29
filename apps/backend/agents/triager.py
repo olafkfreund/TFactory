@@ -670,6 +670,8 @@ def _status_verdict(
     Then #1701 ``product_failed``, for a triaged run whose verdicts were all
     rejects.
 
+    Then #2018 ``not_run``: a run with generated tests that never ran.
+
     Then #1253 ``zero_tests`` (see :func:`_zero_tests_verdict`), which catches
     the stage before: a run whose GENERATION produced nothing has no verdicts to
     be missing, so ``no_evidence`` cannot see it.
@@ -693,6 +695,10 @@ def _status_verdict(
                 + f"{rejected} generated tests failed against the product"
             )
             return "failure", halt_reason
+    not_run = int(status.get("not_run_count") or 0)
+    if not_run and status_value in ("triaged", "triaged_empty"):
+        # #2018: what the other tests proved does not cover these.
+        return "failure", f"not_run: {not_run} generated tests did not run"
     outcome = _outcome_for_status(status_value)
     if outcome == "failure":
         # zero_tests only ever refuses; it never softens a status that already
@@ -836,6 +842,7 @@ def _completion_result_summary(status: dict) -> dict[str, Any]:
         "committed_count",
         "flagged_count",
         "rejected_count",
+        "not_run_count",
         "source_suites_passed",
         "source_suites_failed",
         "verdicts_count",
@@ -1521,6 +1528,7 @@ def _render_and_write_report(
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
+    not_run: Sequence[Any] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1547,6 +1555,7 @@ def _render_and_write_report(
         flagged=flagged,
         rejected=tuple(rejects),
         skipped=tuple(skipped),
+        not_run=tuple(not_run),
         collisions=dedup_result.collisions,
         dedup_input_count=len(keepers),
         decisions=decisions,
@@ -1659,7 +1668,16 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         verdicts = (
             [_row(c, "accept") for c in committed]
             + [_row(c, "flag") for c in flagged]
-            + [_row(c, "reject") for c in rejects]
+            + [
+                _row(
+                    c,
+                    # #2018: listed with the rejects, but it is not one
+                    "not_run"
+                    if getattr(c, "verdict_label", "") == "not_run"
+                    else "reject",
+                )
+                for c in rejects
+            ]
         )
         verdicts.extend(source_suites)
         # The ingested spec, so the report can name the parts of it that were
@@ -2111,6 +2129,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
                 committed_count=0,
                 rejected_count=0,
                 flagged_count=0,
+                not_run_count=0,
                 dedup_collision_count=0,
             )
             return True
@@ -2119,6 +2138,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         catalog = _load_catalog_from_spec(spec_dir)
         decisions = _resolve_catalog_decisions(candidates, catalog)
         keepers, skipped, rejects = _bucket_candidates(candidates, decisions)
+        not_run = [c for c in candidates if c.verdict_label == "not_run"]
 
         # 3. Dedup + rank the keepers into committed/flagged survivors.
         dedup_result, committed, flagged = _dedup_and_rank(keepers)
@@ -2152,11 +2172,12 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             regenerated=regenerated,
             source_suites=source_suites,
             test_changes=test_changes,
+            not_run=not_run,
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, rejects, source_suites
+            spec_dir, committed, flagged, [*rejects, *not_run], source_suites
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
@@ -2237,6 +2258,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             committed_count=committed_count,
             rejected_count=rejected_count,
             flagged_count=flagged_count,
+            not_run_count=len(not_run),
             **(
                 {
                     "source_suites_passed": source_passed,

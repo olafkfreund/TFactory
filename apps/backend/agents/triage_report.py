@@ -85,6 +85,7 @@ class TriageReport:
     flagged: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     rejected: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     skipped: tuple[TriageCandidate, ...] = field(default_factory=tuple)
+    not_run: tuple[TriageCandidate, ...] = field(default_factory=tuple)  # #2018
     collisions: tuple[DedupCollision, ...] = field(default_factory=tuple)
     dedup_input_count: int = 0
     decisions: dict = field(default_factory=dict)  # test_id → CandidateDecision
@@ -182,6 +183,7 @@ def build_report(
     collisions: Sequence[DedupCollision],
     dedup_input_count: int,
     skipped: Sequence[TriageCandidate] = (),
+    not_run: Sequence[TriageCandidate] = (),
     decisions: dict | None = None,
     spec_dir: Path | None = None,
     component_ref: str | None = None,
@@ -224,6 +226,7 @@ def build_report(
         flagged=tuple(flagged),
         rejected=tuple(rejected),
         skipped=tuple(skipped),
+        not_run=tuple(not_run),
         collisions=tuple(collisions),
         dedup_input_count=dedup_input_count,
         decisions=dict(decisions) if decisions else {},
@@ -360,6 +363,8 @@ def render_json(report: TriageReport) -> str:
         "skipped": [_candidate_to_json(c, decisions) for c in report.skipped],
         "dedup_collisions": [_collision_to_json(c) for c in report.collisions],
     }
+    if report.not_run:
+        doc["not_run"] = [_candidate_to_json(c) for c in report.not_run]
     if report.source_suites:
         doc["source_suites"] = list(report.source_suites)
     if report.test_changes:
@@ -543,6 +548,8 @@ def render_markdown(report: TriageReport) -> str:
         f"| Rejected | {report.rejected_count} |\n"
         f"| Dedup collisions | {len(report.collisions)} |\n"
     )
+    if report.not_run:
+        summary_table += f"| Did not run | {len(report.not_run)} |\n"
 
     ev_urls_by_id = report.evidence_urls_by_test_id or {}
     flaky_by_id = report.flaky_by_test_id or {}
@@ -623,6 +630,16 @@ def render_markdown(report: TriageReport) -> str:
         _section("Flagged", flagged_body),
         _section("Skipped", skipped_body),
         _section("Rejected", rejected_body),
+        *(
+            [
+                _section(
+                    "Did not run",
+                    "\n".join(_candidate_md_block(c) for c in report.not_run),
+                )
+            ]
+            if report.not_run
+            else []
+        ),
         *(
             [
                 _section(
