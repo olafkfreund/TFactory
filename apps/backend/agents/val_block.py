@@ -49,6 +49,7 @@ _LANE_LEVEL = {
     "equivalence": "VAL-2",
 }
 _PASS_VERDICTS = {"accept", "flag"}  # flag = accepted-with-note (still ran+passed)
+_PROVES_NOTHING = ("not_run", "weak")
 
 
 def _qualify_claim_with_flags(
@@ -133,6 +134,21 @@ def _never_executed(v: Any) -> bool:
     )
 
 
+def _label(v: dict[str, Any]) -> str:
+    """The verdict as its level counts it; ``weak`` proves nothing either way.
+
+    A weak test passed against the app and was rejected only because a mutation
+    survived it (#2024). That says something about the test, not about the app.
+    """
+    verdict = str(v.get("verdict") or "").lower()
+    summary = v.get("signals_summary")
+    if verdict == "reject" and isinstance(summary, dict):
+        signals = (summary.get("stability"), summary.get("mutation"))
+        if signals == ("stable", "survived"):
+            return "weak"
+    return verdict
+
+
 def _level_status(verdicts: list[str]) -> str:
     """passed only if a lane ran and every verdict is a pass; else failed/not_run.
 
@@ -143,7 +159,7 @@ def _level_status(verdicts: list[str]) -> str:
     verdicts are ``not_run`` is itself ``not_run``, so the gate downgrades it
     honestly rather than recording a false AC failure.
     """
-    ran = [v for v in verdicts if v != "not_run"]
+    ran = [v for v in verdicts if v not in _PROVES_NOTHING]
     if not ran:
         return "not_run"
     return "passed" if all(v in _PASS_VERDICTS for v in ran) else "failed"
@@ -179,7 +195,7 @@ def build_verification_block(
         level = _level_for_verdict(v)
         if level is None:
             continue
-        by_level.setdefault(level, []).append(str(v.get("verdict") or "").lower())
+        by_level.setdefault(level, []).append(_label(v))
 
     levels: list[dict[str, Any]] = []
 
@@ -214,7 +230,12 @@ def build_verification_block(
         if status == "not_run":
             # Distinguish "no lane ran at all" from "the lane's tests couldn't
             # execute against a running app" (all verdicts not_run — infra).
-            if lane_verdicts:
+            if "weak" in lane_verdicts:
+                entry["reason"] = (
+                    f"{lane_name} lane: no test proved the behaviour; "
+                    f"{lane_verdicts.count('weak')} weak test(s) were rejected"
+                )
+            elif lane_verdicts:
                 entry["reason"] = (
                     f"{lane_name} lane did not execute against a running "
                     "app-under-test (infra not_run, not an acceptance failure)"
@@ -225,12 +246,15 @@ def build_verification_block(
             # A ran-but-failed level MUST carry a reason (the gate flags a gap
             # with no explanation as its own violation, missing_reason:<level>).
             # not_run ACs are infra, not failures — exclude them from the count.
-            n_fail = sum(
-                1 for v in lane_verdicts if v not in _PASS_VERDICTS and v != "not_run"
-            )
-            n_ran = sum(1 for v in lane_verdicts if v != "not_run")
+            ran = [v for v in lane_verdicts if v not in _PROVES_NOTHING]
+            n_fail = sum(1 for v in ran if v not in _PASS_VERDICTS)
+            n_ran = len(ran)
             entry["reason"] = (
                 f"{lane_name} lane: {n_fail}/{n_ran} test verdict(s) did not pass"
+            )
+        elif "weak" in lane_verdicts:
+            entry["reason"] = (
+                f"{lane_verdicts.count('weak')} weak test(s) were rejected and not counted"
             )
         levels.append(entry)
 

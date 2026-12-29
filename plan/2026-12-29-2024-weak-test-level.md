@@ -62,5 +62,10 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest tests/test_val_block.py and the 189 tests that use the level block` → 189 passed
+- 1 red: `pytest tests/test_val_block.py before the change` → 3 failed, 19 passed
+- O1: tests/test_val_block.py
+- O2: tests/test_val_block.py
+
 ## Review triage
 

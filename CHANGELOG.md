@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A generated test that passes against the app, but checks too little, no longer marks its verification
+  level as failed. It stays rejected and proves nothing (#2024).
 - Deploy lane: the server dry run gets its own Job. Only that Job has the service account, and it holds
   only the manifests. `TFACTORY_DEPLOY_DRYRUN_SA` still does not reach verify Jobs (#2014, #2015).
 - The warning that the shared token was used (`authz.legacy_token_bypass`) is logged at most once an hour
