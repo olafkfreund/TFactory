@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2019
 tiers:
   1: "standard — one rule moved into a shared function, with a regression test"
