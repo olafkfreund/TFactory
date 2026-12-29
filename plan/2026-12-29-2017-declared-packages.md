@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2017
 tiers:
   1: "standard — one more check before a generated test is kept, with regression tests"
