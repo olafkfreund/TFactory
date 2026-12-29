@@ -187,7 +187,7 @@ _OUTCOME_COUNT_KEYS = (
 )
 
 
-def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
+def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, str]:
     """``outcome`` (and ``halt_reason``) of a finished task; ``{}`` when unknown."""
     # The portal must colour by the envelope's rule, not by raw status (#1706).
     # Non-terminal statuses are skipped: `_status_verdict` maps them to failure.
@@ -204,6 +204,7 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
             _TERMINAL_STATUSES,
             _completion_evidence,
             _status_verdict,
+            gated_outcome,
         )
         from agents.verify_workspace import (  # noqa: PLC0415 - backend path
             recorded_ceiling,
@@ -223,6 +224,7 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
     # A run stopped at the token ceiling (#1510) says so, whatever it judged.
     if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
         outcome, halt_reason = "failure", ceiling
+    outcome, halt_reason = gated_outcome(spec_dir, outcome, halt_reason)
     derived = {"outcome": outcome}
     if halt_reason is not None:
         derived["halt_reason"] = halt_reason
@@ -289,7 +291,7 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
         if isinstance(aifactory_src, dict)
         else {},
         **extra,
-        **_derived_outcome(status_doc),
+        **_derived_outcome(spec_dir, status_doc),
     }
 
 
@@ -455,7 +457,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
         "project_id": project_id,
         "spec_id": spec_id,
         "status_json": status_doc,
-        **_derived_outcome(status_doc),
+        **_derived_outcome(spec_dir, status_doc),
         # The commit the spec's worktree was pinned to, i.e. what was tested.
         # AIFactory's merge gate compares it to the PR head (AIFactory#1766).
         "source_sha": source_doc.get("source_sha") or None,

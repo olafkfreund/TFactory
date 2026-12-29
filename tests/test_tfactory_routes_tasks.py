@@ -1117,6 +1117,51 @@ def test_summary_row_omits_outcome_for_an_infinite_count(tmp_path: Path) -> None
     assert "outcome" not in _summary_row(spec_dir / "status.json")
 
 
+@pytest.mark.parametrize(
+    ("finding", "block", "outcome", "reason"),
+    [
+        (
+            "dependency_review",
+            {"status": "fail", "reason": "'fastapi' has no version constraint"},
+            "human_review",
+            "dependency_review: 'fastapi' has no version constraint",
+        ),
+        (
+            "criterion_conflict",
+            {"gating": True, "reason": "AC#1 against AC#2"},
+            "human_review",
+            "criterion_conflict: AC#1 against AC#2",
+        ),
+        ("dependency_review", {"status": "pass"}, "success", None),
+    ],
+)
+def test_list_detail_and_event_agree_on_a_gated_run(  # noqa: PLR0913 - one per column
+    workspace_root: Path,
+    finding: str,
+    block: dict[str, Any],
+    outcome: str,
+    reason: str | None,
+) -> None:
+    """#2019: a gate that needs a person showed on the event only."""
+    from agents.triager import _build_completion_envelope  # noqa: PLC0415 - heavy
+
+    spec_dir = _make_task(
+        workspace_root,
+        project_id="p",
+        spec_id="001-x",
+        status="triaged",
+        extra_status={"verdicts_count": 1, "accepted_count": 1, "committed_count": 1},
+    )
+    (spec_dir / "findings").mkdir(exist_ok=True)
+    (spec_dir / "findings" / f"{finding}.json").write_text(json.dumps(block))
+    event = _build_completion_envelope(
+        spec_dir, json.loads((spec_dir / "status.json").read_text())
+    )
+
+    for got in (event, _summary_row(spec_dir / "status.json"), get_task("001-x")):
+        assert (got["outcome"], got.get("halt_reason")) == (outcome, reason)
+
+
 def test_get_task_carries_the_outcome(workspace_root: Path) -> None:
     """#1706: the detail response has the same derived outcome as the list."""
     _make_task(
