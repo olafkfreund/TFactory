@@ -521,25 +521,29 @@ def _normalise_same_test_names(plan: Any, project_dir: Path) -> bool:
     second ``test_summary.py`` of a project whose test folders are no packages.
     True when anything changed."""
     taken = _python_test_files(project_dir)
+    subtasks = [st for phase in plan.phases for st in phase.subtasks]
+    planned = {Path(rel).name for st in subtasks for rel in st.files_to_create or []}
     changed = False
-    for phase in plan.phases:
-        for st in phase.subtasks:
-            new = []
-            for rel in st.files_to_create or []:
-                path = Path(rel)
-                n = 1
-                while path.suffix == ".py" and taken.get(path.name, set()) - {
-                    path.as_posix()
-                }:
-                    stem = Path(rel).stem.removeprefix("test_")
-                    extra = f"_{n}" if n > 1 else ""
-                    path = path.with_name(f"test_{path.parent.name}_{stem}{extra}.py")
-                    n += 1
-                taken.setdefault(path.name, set()).add(path.as_posix())
-                new.append(path.as_posix() if path != Path(rel) else rel)
-            if new != (st.files_to_create or []):
-                st.files_to_create = new
-                changed = True
+    for st in subtasks:
+        new = []
+        for rel in st.files_to_create or []:
+            path, n = Path(rel), 1
+            while path.suffix == ".py" and (
+                taken.get(path.name, set()) - {path.as_posix()}
+                or (n > 1 and path.name in planned)
+            ):
+                # "_tf": never the name of a test the project wrote itself, and the
+                # same name when the test is planned again.
+                stem = Path(rel).stem.removeprefix("test_")
+                number = n if n > 1 else ""
+                path = path.with_name(f"test_{path.parent.name}_{stem}_tf{number}.py")
+                n += 1
+            taken.setdefault(path.name, set()).add(path.as_posix())
+            planned.add(path.name)
+            new.append(path.as_posix() if path != Path(rel) else rel)
+        if new != (st.files_to_create or []):
+            st.files_to_create = new
+            changed = True
     return changed
 
 

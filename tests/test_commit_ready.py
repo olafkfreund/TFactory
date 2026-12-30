@@ -47,6 +47,10 @@ def test_a_test_of_the_running_app_is_skipped_without_it(tmp_path):
         "import os\n\nBASE = os.environ['TFACTORY_TARGET_URL']\n",
         "from __future__ import annotations\nimport os as o\n\nB = o.environ['TFACTORY_TARGET_URL']\n",
         "BASE = __import__('os').environ['TFACTORY_TARGET_URL']\n",
+        # an unrelated skip, and a client the project does not have
+        "import os\nimport sys\n\nimport pytest\n\nif sys.platform == 'win32':\n"
+        "    pytest.skip('no', allow_module_level=True)\n"
+        "B = os.environ['TFACTORY_TARGET_URL']\n",
     ],
 )
 def test_reading_the_address_at_import_is_skipped_too(tmp_path, source):
@@ -87,10 +91,40 @@ def test_a_broken_config_does_not_lose_the_test(tmp_path, config):
     assert commit_ready(tmp_path, "test_a.py", "def test_a(): pass\n")
 
 
-def test_a_missing_ruff_does_not_lose_the_test(tmp_path, monkeypatch):
+def test_a_missing_ruff_keeps_the_skip(tmp_path, monkeypatch):
     (tmp_path / "ruff.toml").write_text("")
     monkeypatch.setattr(mod.sys, "executable", "/nonexistent/python")
-    assert commit_ready(tmp_path, "test_page.py", API) == API
+    ready = commit_ready(tmp_path, "test_page.py", API)
+    assert "allow_module_level" in ready and "re.I)" in ready
+
+
+def test_a_ruff_module_of_the_project_does_not_run(tmp_path):
+    (tmp_path / "ruff.toml").write_text("")
+    (tmp_path / "ruff.py").write_text("open('ran', 'w').close()")
+    assert "import re" not in commit_ready(
+        tmp_path, "test_a.py", "import re\n\nA = 1\n"
+    )
+    assert not (tmp_path / "ran").exists()
+
+
+def test_unsafe_fixes_of_the_project_stay_off(tmp_path):
+    source = "def test_a():\n    x = 1\n    assert True\n"
+    (tmp_path / "ruff.toml").write_text('unsafe-fixes = true\n[lint]\nselect=["F"]\n')
+    assert commit_ready(tmp_path, "test_a.py", source) == source
+
+
+def test_ruff_with_its_default_rules_counts(tmp_path):
+    flow = tmp_path / ".github" / "workflows"
+    flow.mkdir(parents=True)
+    (flow / "ci.yml").write_text("run: ruff check .\n")
+    assert "import re" not in commit_ready(
+        tmp_path, "test_a.py", "import re\n\nA = 1\n"
+    )
+
+
+def test_a_second_pass_changes_nothing(tmp_path):
+    once = commit_ready(tmp_path, "test_page.py", API)
+    assert commit_ready(tmp_path, "test_page.py", once) == once
 
 
 @pytest.mark.parametrize(
@@ -98,3 +132,12 @@ def test_a_missing_ruff_does_not_lose_the_test(tmp_path, monkeypatch):
 )
 def test_other_files_are_left_alone(tmp_path, rel, source):
     assert commit_ready(tmp_path, rel, source) == source
+
+
+def test_a_client_the_project_lacks_does_not_stop_the_suite(tmp_path):
+    source = (
+        "import os\n\nimport no_such_client\n\nB = os.environ['TFACTORY_TARGET_URL']\n"
+    )
+    path = tmp_path / "test_x.py"
+    path.write_text(commit_ready(tmp_path, "test_x.py", source))
+    assert "1 skipped" in _pytest(path)

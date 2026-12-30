@@ -77,7 +77,8 @@ Revert the commits.
 
 ## Deviations
 
-None yet.
+- After the review a renamed file ends in `_tf` (`test_api_summary_tf.py`), so it cannot be a test the project wrote.
+- The skip stands before the other imports, not after them: the project may lack the test's HTTP client.
 
 ## Evidence
 
@@ -88,3 +89,12 @@ None yet.
 - O3: the project's own `ruff check .` with ruff 0.17.8 on both sides → all checks passed; with 0.15.17 here, 4 findings of newer default rules stay
 
 ## Review triage
+
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 [blocker] a ruff.py in the project runs in TFactory => fixed (this change)
+- codex-diff r1 F2 [blocker] two tests can get one new name, or the name of a project's file => fixed (this change)
+- codex-diff r1 F3 [blocker] unsafe fixes of the project's config apply => fixed (this change)
+- codex-diff r1 F4 [blocker] the skip comes after an import the project may lack => fixed (this change)
+- codex-diff r1 F5 [blocker] another module skip hides the missing guard => fixed (this change)
+- codex-diff r1 F6 [blocker] a failed lint step loses the skip => fixed (this change)
+- codex-diff r1 F7 [blocker] ruff with its default rules is not seen => fixed (this change)

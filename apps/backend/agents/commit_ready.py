@@ -10,6 +10,7 @@ import ast
 import logging
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 from agents.nix_env import _reads_target_url
@@ -17,65 +18,74 @@ from core.child_env import child_env
 
 _log = logging.getLogger(__name__)
 
-_GUARD = """
+_OWN_IMPORTS = ("import os", "import pytest")
+
+_REASON = "needs the running app: set TFACTORY_TARGET_URL"
+_GUARD = f"""import os
+
+import pytest
+
 if not os.environ.get("TFACTORY_TARGET_URL"):
     pytest.skip(
-        "needs the running app: set TFACTORY_TARGET_URL", allow_module_level=True
+        "{_REASON}", allow_module_level=True
     )
+
 """
 
 
 def _skip_without_app(source: str) -> str:
-    """``source`` with a module-level skip after its imports, if it calls the app."""
-    if "allow_module_level" in source or not _reads_target_url(source):
+    """``source`` with a module-level skip at its top, if it calls the app.
+
+    Before the other imports: the project may not have the test's HTTP client.
+    """
+    if _REASON in source or not _reads_target_url(source):
         return source
     body = ast.parse(source).body
     docstring = bool(body) and ast.get_docstring(ast.Module(body, [])) is not None
-    imports = []
+    at = (body[0].end_lineno or 0) if docstring else 0
     for node in body[docstring:]:
-        if not isinstance(node, ast.Import | ast.ImportFrom):
+        if not (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
             break
-        imports.append(node)
-    names = {
-        a.name
-        for n in imports
-        if isinstance(n, ast.Import)
-        for a in n.names
-        if not a.asname
+        at = node.end_lineno or at
+    # The guard imports these two itself.
+    again = {
+        node.lineno
+        for node in body
+        if isinstance(node, ast.Import) and ast.unparse(node) in _OWN_IMPORTS
     }
-    missing = "".join(f"import {m}\n" for m in ("os", "pytest") if m not in names)
-    before = imports[-1:] or (body[:1] if docstring else [])
-    at = before[0].end_lineno or 0 if before else 0
     lines = source.splitlines(keepends=True)
     head = "".join(lines[:at])
-    if head and not head.endswith("\n"):
-        head += "\n"
-    return head + missing + _GUARD + "".join(lines[at:])
+    rest = [line for i, line in enumerate(lines[at:], at + 1) if i not in again]
+    return (head.rstrip("\n") + "\n\n" if head else "") + _GUARD + "".join(rest)
 
 
-def _uses_ruff(project_dir: Path) -> bool:
-    if any((project_dir / f).is_file() for f in ("ruff.toml", ".ruff.toml")):
-        return True
-    try:
-        text = (project_dir / "pyproject.toml").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    return "[tool.ruff" in text
-
-
-def _formats_with_ruff(project_dir: Path) -> bool:
-    return any(
-        "ruff format" in f.read_text(encoding="utf-8", errors="ignore")
+def _workflows(project_dir: Path) -> str:
+    return "".join(
+        f.read_text(encoding="utf-8", errors="ignore")
         for f in (project_dir / ".github" / "workflows").glob("*.y*ml")
         if f.is_file()
     )
 
 
+def _uses_ruff(project_dir: Path) -> bool:
+    if any((project_dir / f).is_file() for f in ("ruff.toml", ".ruff.toml")):
+        return True
+    pyproject = project_dir / "pyproject.toml"
+    if pyproject.is_file() and "[tool.ruff" in pyproject.read_text(
+        encoding="utf-8", errors="ignore"
+    ):
+        return True
+    return "ruff check" in _workflows(project_dir)
+
+
 def _ruff(project_dir: Path, rel: str, source: str, *args: str) -> str:
-    """ruff over stdin: the project's config applies, and no file is written."""
+    """ruff over stdin: the project's config applies, and no file is written.
+
+    ``-I``: a ``ruff.py`` in the project must not run here.
+    """
     done = subprocess.run(  # noqa: S603 - fixed argv, no shell
         [
-            *(sys.executable, "-m", "ruff", *args, "--no-cache"),
+            *(sys.executable, "-I", "-m", "ruff", *args, "--no-cache"),
             *("--stdin-filename", str(project_dir / rel), "-"),
         ],
         cwd=project_dir,
@@ -94,18 +104,26 @@ def _ruff(project_dir: Path, rel: str, source: str, *args: str) -> str:
     return done.stdout
 
 
+def _linted(project_dir: Path, rel: str, source: str) -> str:
+    if not _uses_ruff(project_dir):
+        return source
+    # Safe fixes only, whatever the project's config says: the test is judged already.
+    ready = _ruff(project_dir, rel, source, "check", "--fix", "--no-unsafe-fixes")
+    if "ruff format" in _workflows(project_dir):
+        ready = _ruff(project_dir, rel, ready, "format")
+    return ready
+
+
 def commit_ready(project_dir: Path, rel: str, source: str) -> str:
-    """The copy of a generated test to commit; ``source`` itself when this fails."""
+    """The copy of a generated test to commit; a step that fails is left out."""
     if not rel.endswith(".py"):
         return source
-    try:
-        ready = _skip_without_app(source)
-        if _uses_ruff(project_dir):
-            ready = _ruff(project_dir, rel, ready, "check", "--fix")
-            if _formats_with_ruff(project_dir):
-                ready = _ruff(project_dir, rel, ready, "format")
-        ast.parse(ready)
-    except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as exc:
-        _log.warning("%s is committed as it was generated: %s", rel, exc)
-        return source
+    ready = source
+    for step in (_skip_without_app, partial(_linted, project_dir, rel)):
+        try:
+            result = step(ready)
+            ast.parse(result)
+            ready = result
+        except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as exc:
+            _log.warning("%s: a step before the commit failed: %s", rel, exc)
     return ready
