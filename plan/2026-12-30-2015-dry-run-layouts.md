@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2015
 spec: spec/2026-12-30-2015-dry-run-layouts.md
 tiers:
