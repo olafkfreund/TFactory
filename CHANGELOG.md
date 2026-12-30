@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The tests TFactory commits no longer break the project's own test suite: each file has its own name, a test
+  that needs the running app is skipped without it, and the project's ruff rules are applied (#2041).
 - A test job no longer dies with "builder failed due to signal 9" when another Nix build runs on the same
   node (#2039).
 

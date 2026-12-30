@@ -336,6 +336,7 @@ def _validate_emitted_plan(  # noqa: PLR0911 - distinct validation errors
     # TFactory#1616: a framework with exactly one lane (jest: unit) declared on
     # another lane is unambiguous, so the lane is rewritten rather than rejected.
     changed = _normalise_js_test_paths(plan, registry, project_dir)
+    changed = _normalise_same_test_names(plan, project_dir) or changed
     if _normalise_single_lane(plan, registry) or changed:
         plan.save(plan_file)
 
@@ -498,6 +499,51 @@ def _normalise_js_test_paths(plan: Any, registry: Any, project_dir: Path) -> boo
             if new != (st.files_to_create or []):
                 st.files_to_create = new
                 changed = True
+    return changed
+
+
+def _python_test_files(project_dir: Path) -> dict[str, set[str]]:
+    """File name -> paths of the project's Python tests, dependencies left out."""
+    found: dict[str, set[str]] = {}
+    for folder, dirs, files in os.walk(project_dir):
+        dirs[:] = [
+            d for d in dirs if d[0] != "." and d not in ("node_modules", "venv", "env")
+        ]
+        for name in files:
+            if name.endswith(".py") and ("test_" in name or "_test" in name):
+                rel = Path(folder, name).relative_to(project_dir).as_posix()
+                found.setdefault(name, set()).add(rel)
+    return found
+
+
+def _normalise_same_test_names(plan: Any, project_dir: Path) -> bool:
+    """Give each planned Python test its own file name (#2041): pytest stops at the
+    second ``test_summary.py`` of a project whose test folders are no packages.
+    True when anything changed."""
+    taken = _python_test_files(project_dir)
+    subtasks = [st for phase in plan.phases for st in phase.subtasks]
+    planned = {Path(rel).name for st in subtasks for rel in st.files_to_create or []}
+    changed = False
+    for st in subtasks:
+        new = []
+        for rel in st.files_to_create or []:
+            path, n = Path(rel), 1
+            while path.suffix == ".py" and (
+                taken.get(path.name, set()) - {path.as_posix()}
+                or (n > 1 and path.name in planned)
+            ):
+                # "_tf": never the name of a test the project wrote itself, and the
+                # same name when the test is planned again.
+                stem = Path(rel).stem.removeprefix("test_")
+                number = n if n > 1 else ""
+                path = path.with_name(f"test_{path.parent.name}_{stem}_tf{number}.py")
+                n += 1
+            taken.setdefault(path.name, set()).add(path.as_posix())
+            planned.add(path.name)
+            new.append(path.as_posix() if path != Path(rel) else rel)
+        if new != (st.files_to_create or []):
+            st.files_to_create = new
+            changed = True
     return changed
 
 
