@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- The tests TFactory commits no longer break the project's own test suite: each file has its own name, a test
+  that needs the running app is skipped without it, and the project's ruff rules are applied (#2041).
+
 ## 0.15.5 - 2026-12-30
 
 ### Fixed

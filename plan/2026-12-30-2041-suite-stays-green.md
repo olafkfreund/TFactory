@@ -81,4 +81,10 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest` of all tests that use the planner or the triager, with both new files → 1721 passed
+- 2: `pytest tests/test_commit_ready.py` → passed, part of the 1721
+- O1: the 19 files of the Pulseboard run → one renamed, no name twice, the project's suite is collected
+- O2: the project's own `pytest -q` with these files → 144 passed, 11 skipped (the API files); before, it stopped at collection
+- O3: the project's own `ruff check .` with ruff 0.17.8 on both sides → all checks passed; with 0.15.17 here, 4 findings of newer default rules stay
+
 ## Review triage
