@@ -47,7 +47,10 @@ export function projectsForBareSlug(projects: Project[], ref: string): Project[]
 export function isBareSlugChooser(projects: Project[], ref: string): boolean {
   const slug = ref.toLowerCase();
   if (ID_SHAPED.test(slug)) return false;
-  if (projects.filter((project) => baseSlug(project) === slug).length > 1) return true;
+  const holders = projects.filter((project) => baseSlug(project) === slug);
+  if (holders.length > 1) return true;
+  // A server slug is decided by the list alone, never by memory.
+  if (holders[0]?.slug) return projectsForBareSlug(projects, slug).length > 1;
   const owner = reservations()[slug];
   // An issued link stays with its project; an old name never overrides it.
   if (typeof owner === 'string') return false;
@@ -68,8 +71,14 @@ export function projectSlugs(projects: Project[]): Map<string, string> {
     projects.some((other) => other.id !== id && hasAlias(other, slug));
   for (const [base, group] of groups) {
     if (group.length > 1) history[base] = null;
-    // A contested slug is not reserved just because the list was loaded.
-    else if (!(base in history)) history[base] = oldNameOfAnother(base, group[0].id) ? null : group[0].id;
+    else {
+      const { id, slug } = group[0];
+      const contested = oldNameOfAnother(base, id);
+      // A contested slug is not reserved just because the list was loaded.
+      // A server slug is the same in every browser, so it wins over memory (#3869),
+      // but a clash does not erase the link's earlier owner.
+      if (!(base in history) || (slug && (!contested || history[base] === id))) history[base] = contested ? null : id;
+    }
   }
   for (const project of [...projects].sort((a, b) => a.id.localeCompare(b.id))) {
     const base = baseSlug(project);
@@ -101,7 +110,8 @@ export function findProjectByRef(projects: Project[], ref: string): Project | un
   const owner = reservations()[normalized];
   if (owner) return projects.find((project) => project.id === owner);
   const renamed = projects.filter((project) => hasAlias(project, normalized));
-  return renamed.length === 1 ? renamed[0] : undefined;
+  if (renamed.length) return renamed.length === 1 ? renamed[0] : undefined;
+  return projects.find((project) => `${baseSlug(project)}-${project.id}`.toLowerCase() === normalized);
 }
 
 export function parseRoute(pathname: string): AppRoute {
