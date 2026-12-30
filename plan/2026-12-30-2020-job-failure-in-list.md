@@ -165,9 +165,23 @@ ignored.
 
 ## Deviations
 
-None yet.
+- Step 2: `_derived_outcome` also names `identity_mismatch` for a `triager_failed` result with that
+  phase, as the event does. The design missed this reason; without it O1 is false for a failed Job
+  whose archive was refused. A refused archive of a Job that succeeded gets the reason too.
 
 ## Evidence
+
+- 1 red: `t2.sh venv-tf <out> tests/test_verify_workspace.py` (old code) → 2 failed, 169 passed: `KeyError: 'restored_job_failed'`; `'restored_job_failed' not in status` false
+- 1: `t2.sh venv-tf <out> tests/test_verify_workspace.py tests/test_replay_ceiling.py` → 192 passed
+- 2 red: `t2.sh venv-tf <out> tests/test_verify_workspace.py` (after step 1) → 3 failed, 170 passed: owed test `'success' == 'failure'`; list test says `success` / `human_review` where the event says `failure`
+- 2: `MINE= t2.sh venv-tf <out> tests/test_verify_workspace.py tests/test_replay_ceiling.py tests/test_gate_honesty.py` → 207 passed
+- O1: `test_the_task_list_names_a_failed_job_as_the_event_does` (both cases) → passed in the 207 run
+- O2: `test_a_restore_without_a_webhook_records_the_failed_job` → passed in the 207 run
+- O3: `test_a_restore_drops_an_earlier_failed_job` and the rerun part of the O2 test → passed in the 207 run
+- tests: `t2.sh venv-tf <out> tests/test_verify_dispatch.py tests/test_tfactory_routes_tasks.py` → 264 passed
+- review round red: `t2.sh venv-tf <out> tests/test_verify_workspace.py` with the new `identity` case → 1 failed, 173 passed: the list has no `halt_reason`, the event says `identity_mismatch`
+- after the review fix: `t2.sh venv-tf <out> tests/test_verify_workspace.py tests/test_replay_ceiling.py tests/test_gate_honesty.py` → 208 passed; `tests/test_verify_dispatch.py tests/test_tfactory_routes_tasks.py` → 264 passed
+- lint: `ruff check` and `ruff format --check` on the changed Python files → clean, except I001 in `tfactory_tasks.py` line 61, which `HEAD` has too
 
 ## Review triage
 
@@ -178,3 +192,5 @@ None yet.
 - codex-plan r1 F4 `keep_unfinished` with a bad timestamp would get the key => rejected: the Job did fail and the status is final, so `failure` is right
 - codex-plan r1 F5 store `true` and pop it in `owe_completion` instead => rejected: same result and size, but it changes a shared writer with four callers
 - codex-plan r1 F6 the fail-before and pass-after claims are not yet proven => rejected: nothing is built yet; each step's verify line proves them
+- codex-diff r1: 1 findings
+- codex-diff r1 F1 the list and detail omit `identity_mismatch` for a failed Job whose archive was refused, the event names it => fixed (this change)

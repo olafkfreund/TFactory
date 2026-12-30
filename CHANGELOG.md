@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- The task list and task detail say `failure` with `verify_job_failed` when a verify Job failed after it
+  wrote a good verdict, as the completion event does (#2020).
+  They also name `identity_mismatch` when the control plane refused the returned result for that reason.
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed

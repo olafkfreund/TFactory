@@ -204,12 +204,14 @@ def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, st
             _TERMINAL_STATUSES,
             _completion_evidence,
             _status_verdict,
+            failed_job_outcome,
             gated_outcome,
             read_gates,
         )
         from agents.verify_workspace import (  # noqa: PLC0415 - backend path
             recorded_ceiling,
             restored_ceiling,
+            restored_job_failed,
         )
     except ImportError:
         return {}
@@ -225,6 +227,13 @@ def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, st
     # A run stopped at the token ceiling (#1510) says so, whatever it judged.
     if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
         outcome, halt_reason = "failure", ceiling
+    if restored_job_failed(status_doc):
+        outcome, halt_reason = failed_job_outcome(outcome, halt_reason)
+    # A refused identity (#1825) is named last, as in the event.
+    if status_value == "triager_failed" and status_doc.get("phase") == (
+        "identity_mismatch"
+    ):
+        outcome, halt_reason = "failure", "identity_mismatch"
     if outcome == "success":  # no other outcome is changed; the list has many rows
         outcome, halt_reason = gated_outcome(read_gates(spec_dir), outcome, halt_reason)
     derived = {"outcome": outcome}

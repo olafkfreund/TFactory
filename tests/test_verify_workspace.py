@@ -1583,6 +1583,106 @@ def test_a_ceiling_stop_restored_without_a_webhook_is_named_on_replay(
     assert event["halt_reason"] == "token_ceiling: run used 500 tokens, ceiling 100"
 
 
+def test_a_restore_without_a_webhook_records_the_failed_job(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+) -> None:
+    from agents import triager  # noqa: PLC0415
+    from agents import workspace_status as ws  # noqa: PLC0415
+
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server.routes.tfactory_tasks import _derived_outcome  # noqa: PLC0415
+
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    sent: list = []
+    monkeypatch.setattr(triager, "_deliver_completion", sent.append)
+    uri = _pack(data_root)
+    archived = {**_TERMINAL, "completion_id": "owed-1", "correlation_key": 42}
+    _job_runs(tmp_path, uri, status=json.dumps(archived))
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref, "stuck")) == 1
+
+    spec = data_root / _SPEC_REL
+    status = json.loads((spec / "status.json").read_text())
+    assert status["restored_job_failed"] == "owed-1"
+
+    ws.replay_completions(data_root)
+
+    (event,) = sent
+    assert event["id"] == "owed-1"
+    assert event["outcome"] == "failure"
+    assert event["halt_reason"].startswith("verify_job_failed: ")
+    listed = _derived_outcome(spec, ws.read_status(spec))
+    assert listed == {"outcome": "failure", "halt_reason": event["halt_reason"]}
+
+    # a rerun of the same task
+    ws.write_status_patch(spec, "triager", notify=False, status="pending")
+    ws.write_status_patch(spec, "triager", notify=False, status="triaged")
+    assert _derived_outcome(spec, ws.read_status(spec))["outcome"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("plain", "verify_job_failed: "),
+        ("conflict", "verify_job_failed: "),
+        ("identity", "identity_mismatch"),
+    ],
+)
+def test_the_task_list_names_a_failed_job_as_the_event_does(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    packed_completion: Path,
+    case: str,
+    reason: str,
+) -> None:
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server.routes.tfactory_tasks import _derived_outcome  # noqa: PLC0415
+
+    spec = _ingested(data_root)
+    if case == "conflict":
+        finding = {"gating": True, "reason": "AC1 contradicts AC2"}
+        _write(spec / "findings" / "criterion_conflict.json", json.dumps(finding))
+    uri = _pack(data_root)
+    source = _FORGED if case == "identity" else None
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL), source=source)
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref, "stuck"), publish=True) == 1
+
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == "failure"
+    assert entry.envelope["halt_reason"].startswith(reason)
+    status = json.loads((spec / "status.json").read_text())
+    assert _derived_outcome(spec, status) == {
+        "outcome": "failure",
+        "halt_reason": entry.envelope["halt_reason"],
+    }
+
+
+def test_a_restore_drops_an_earlier_failed_job(
+    fake_s3: _FakeS3, data_root: Path, tmp_path: Path, packed_completion: Path
+) -> None:
+    uri = _pack(data_root)
+    archived = {**_TERMINAL, "restored_job_failed": None}
+    _job_runs(tmp_path, uri, status=json.dumps(archived))
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
+
+    status = json.loads((data_root / _SPEC_REL / "status.json").read_text())
+    assert "restored_job_failed" not in status
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == "success"
+
+
 # ── A reaped Job that had already pushed back its result (#1718, O3) ─────────
 
 
