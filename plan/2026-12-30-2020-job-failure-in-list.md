@@ -193,4 +193,4 @@ ignored.
 - codex-plan r1 F5 store `true` and pop it in `owe_completion` instead => rejected: same result and size, but it changes a shared writer with four callers
 - codex-plan r1 F6 the fail-before and pass-after claims are not yet proven => rejected: nothing is built yet; each step's verify line proves them
 - codex-diff r1: 1 findings
-- codex-diff r1 F1 the list and detail omit `identity_mismatch` for a failed Job whose archive was refused, the event names it => fixed (this change)
+- codex-diff r1 F1 the list and detail omit `identity_mismatch` for a failed Job whose archive was refused, the event names it => fixed (60b827a5)
