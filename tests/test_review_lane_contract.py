@@ -22,6 +22,7 @@ def test_prompt_starts_with_vendored_contract(tmp_path: Path) -> None:
     assert "Claims are testimony" in contract
     assert "The verdict starts at NOT READY" in contract
 
+    (tmp_path / "spec.md").write_text("x")
     prompt = review_lane._build_prompt(tmp_path, tmp_path)
     assert prompt.startswith(contract)
     rest = prompt[len(contract) :]

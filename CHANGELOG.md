@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The code reviewer of a task handed over by AIFactory reads its requirements. It looked for a file the task
+  does not have, and reported "NOT READY" for that reason (#2035).
 - The task list and task detail say `failure` with `verify_job_failed` when a verify Job failed after it
   wrote a good verdict, as the completion event does (#2020).
   They also name `identity_mismatch` when the control plane refused the returned result for that reason.
