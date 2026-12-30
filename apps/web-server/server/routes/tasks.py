@@ -24,6 +24,7 @@ from server.database.engine import get_db
 from ._specpath import safe_component, safe_spec_dir
 from .project_authz import (
     authorized_task_ref,
+    guarded_by,
     require_project_role,
     require_task_access,
     resolve_task_project,
@@ -1197,6 +1198,7 @@ def task_to_dict(task: Task) -> dict:
 
 
 @router.get("", response_model=TaskList)
+@guarded_by(require_project_role, visible_project_ids)
 async def list_tasks(
     project_id: str | None = Query(None, description="Filter by project ID"),
     status: TaskStatus | None = Query(None, description="Filter by status"),
@@ -1282,6 +1284,7 @@ async def get_task(task_id: str):
 
 
 @router.post("", response_model=Task, status_code=status.HTTP_201_CREATED)
+@guarded_by(require_project_role)
 async def create_task(
     task: TaskCreate,
     request: Request = None,  # type: ignore[assignment]

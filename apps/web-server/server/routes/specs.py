@@ -44,6 +44,7 @@ from ._tenancy import resolve_tenant
 from .project_authz import (
     check_project_access,
     creator_org,
+    guarded_by,
     is_id_shaped,
     is_service_principal,
     project_matches,
@@ -507,6 +508,7 @@ async def _live_work(
 @router.post(
     "/ingest", summary="Create a TFactory task from a raw spec (no AIFactory branch)"
 )
+@guarded_by(require_project_role, creator_org)
 async def ingest_spec(  # noqa: PLR0912,PLR0915 - handoff stages share authorization
     req: SpecIngestRequest,
     x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
@@ -806,6 +808,7 @@ def _writing(spec_dir: Path) -> Iterator[None]:
     "/{project_id}/{spec_id}/pr",
     summary="Attach the opened PR to an ingested spec so the verdict posts back",
 )
+@guarded_by(require_project_role)
 async def attach_pr(  # noqa: PLR0915 - refusals precede the writes they guard
     project_id: str,
     spec_id: str,

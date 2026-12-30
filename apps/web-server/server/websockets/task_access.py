@@ -12,7 +12,7 @@ from server.auth import (
     authenticate_websocket,
 )
 from server.database.engine import async_session_factory
-from server.routes.project_authz import require_project_role
+from server.routes.project_authz import project_guard, require_project_role
 
 _KEY_RECHECK_SECONDS = 300
 
@@ -22,6 +22,7 @@ async def _authorize_project(principal: dict[str, Any] | None, project_id: str) 
         await require_project_role(principal, project_id, "viewer", db)
 
 
+@project_guard
 class TaskSocketAccess:
     def __init__(self, websocket: WebSocket, task_id: str):
         self.websocket = websocket
@@ -80,6 +81,7 @@ class TaskSocketAccess:
         return True
 
 
+@project_guard
 class AllTaskSocketAccess:
     def __init__(self, websocket: WebSocket):
         self.websocket = websocket

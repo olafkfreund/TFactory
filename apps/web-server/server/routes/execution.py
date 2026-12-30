@@ -32,6 +32,8 @@ from ..websockets.events import emit_task_status
 from ._specpath import safe_component
 from .project_authz import (
     authorized_task_ref,
+    guarded_by,
+    project_guard_for,
     require_project_role,
     require_task_access,
     resolve_project_id,
@@ -106,6 +108,7 @@ class RunningTasksResponse(BaseModel):
 
 
 @router.get("/running", response_model=RunningTasksResponse)
+@guarded_by(visible_project_ids)
 async def get_running_tasks(
     request: Request = None,  # type: ignore[assignment]
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -170,6 +173,9 @@ def _ingest_path(task_id: str, visible: set[str] | None = None) -> Path | None:
     return path if path.is_file() else None
 
 
+# Returns normally when `ingest_missing` is set: a handler using this must check
+# that flag.
+@project_guard_for("task_id")
 async def _status_access(
     task_id: str,
     request: Request,
@@ -1120,6 +1126,7 @@ async def apply_correction(task_id: str, request: Request) -> None:
 
 
 @router.post("/create-and-run")
+@guarded_by(require_project_role)
 async def create_and_run_task(
     project_id: str,
     title: str,

@@ -28,6 +28,7 @@ from server.routes.project_authz import (
     ProjectAccessChecker,
     contains_id,
     creator_org,
+    guarded_by,
     is_id_shaped,
     is_service_principal,
     require_deployment_admin,
@@ -499,6 +500,7 @@ async def _resolve_git_credential(
 
 
 @router.get("")
+@guarded_by(visible_project_ids)
 async def list_projects(
     request: Request = None,  # type: ignore[assignment]
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -544,6 +546,7 @@ class ScanProjectsRequest(BaseModel):
 
 
 @router.post("/scan", dependencies=ADMIN_ONLY)
+@guarded_by(creator_org)
 async def scan_for_projects(
     request: ScanProjectsRequest,
     http_request: Request = None,  # type: ignore[assignment]
@@ -689,6 +692,7 @@ async def scan_for_projects(
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
+@guarded_by(creator_org)
 async def add_project(
     project: ProjectCreate,
     request: Request,
