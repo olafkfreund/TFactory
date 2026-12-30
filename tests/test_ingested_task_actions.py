@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -18,7 +19,14 @@ if str(_WEB_SERVER) not in sys.path:
 
 from agents import verify_dispatch  # noqa: E402
 from server.database.engine import get_db  # noqa: E402
-from server.routes import execution, project_authz, tasks_worktree  # noqa: E402
+from server.routes import (  # noqa: E402
+    execution,
+    project_authz,
+    tasks_worktree,
+)
+
+# Loaded before the fixture fakes the guards: its routes register the real ones.
+importlib.import_module("server.routes.tfactory_tasks")
 
 
 @pytest.fixture

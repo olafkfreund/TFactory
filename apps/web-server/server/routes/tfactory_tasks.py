@@ -40,6 +40,8 @@ from server.error_ref import InputRejectedError, client_error
 from ._specpath import safe_component, safe_slug
 from .project_authz import (
     _load_projects,
+    guarded_by,
+    project_guard,
     require_project_role,
     resolve_project_id,
     resolve_task_project,
@@ -127,6 +129,7 @@ def _find_spec_dir(
     return None
 
 
+@project_guard
 async def _authorize_spec_request(
     request: Request | None,
     spec_id: str,
@@ -421,6 +424,7 @@ def list_tasks(
 
 
 @router.get("")
+@guarded_by(visible_project_ids)
 async def _list_tasks_route(
     request: Request,
     project_id: str | None = None,
@@ -477,6 +481,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
 
 
 @router.get("/{spec_id}")
+@guarded_by(_authorize_spec_request)
 async def _get_task_route(
     spec_id: str,
     request: Request,
@@ -536,6 +541,7 @@ def get_verdicts(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/verdicts.json")
+@guarded_by(_authorize_spec_request)
 async def _get_verdicts_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -554,6 +560,7 @@ def get_ac_fidelity_json(spec_id: str, visible: set[str] | None = None) -> Respo
 
 
 @router.get("/{spec_id}/ac-fidelity.json")
+@guarded_by(_authorize_spec_request)
 async def _get_ac_fidelity_json_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -572,6 +579,7 @@ def get_ac_fidelity_md(spec_id: str, visible: set[str] | None = None) -> Respons
 
 
 @router.get("/{spec_id}/ac-fidelity.md")
+@guarded_by(_authorize_spec_request)
 async def _get_ac_fidelity_md_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -590,6 +598,7 @@ def get_triage_report_json(spec_id: str, visible: set[str] | None = None) -> Res
 
 
 @router.get("/{spec_id}/triage-report.json")
+@guarded_by(_authorize_spec_request)
 async def _get_triage_report_json_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -608,6 +617,7 @@ def get_triage_report_md(spec_id: str, visible: set[str] | None = None) -> Respo
 
 
 @router.get("/{spec_id}/triage-report.md")
+@guarded_by(_authorize_spec_request)
 async def _get_triage_report_md_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -616,6 +626,7 @@ async def _get_triage_report_md_route(
 
 
 @router.get("/{spec_id}/previous-run/verdicts.json")
+@guarded_by(_authorize_spec_request)
 async def _get_previous_verdicts_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -627,6 +638,7 @@ async def _get_previous_verdicts_route(
 
 
 @router.get("/{spec_id}/previous-run/triage-report.md")
+@guarded_by(_authorize_spec_request)
 async def _get_previous_triage_report_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -648,6 +660,7 @@ def get_test_plan(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/test-plan.json")
+@guarded_by(_authorize_spec_request)
 async def _get_test_plan_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -667,6 +680,7 @@ def get_pr_comment_body(spec_id: str, visible: set[str] | None = None) -> Respon
 
 
 @router.get("/{spec_id}/pr-comment-body.md")
+@guarded_by(_authorize_spec_request)
 async def _get_pr_comment_body_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -772,6 +786,7 @@ def tail_log_payload(
 
 
 @router.websocket("/{spec_id}/logs/stream")
+@guarded_by(require_project_role)
 async def websocket_logs(
     websocket: WebSocket, spec_id: str, project_id: str | None = None
 ) -> None:
@@ -869,6 +884,7 @@ def get_catalog(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/catalog")
+@guarded_by(_authorize_spec_request)
 async def _get_catalog_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -1020,6 +1036,7 @@ def get_evidence_artifact(
 
 
 @router.get("/{spec_id}/evidence/{test_id}/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_evidence_artifact_route(
     spec_id: str,
     test_id: str,
@@ -1106,6 +1123,7 @@ def get_screenshot(
 
 
 @router.get("/{spec_id}/screenshots/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_screenshot_route(
     spec_id: str,
     artifact: str,
@@ -1124,6 +1142,7 @@ def get_video(spec_id: str, artifact: str, visible: set[str] | None = None) -> R
 
 
 @router.get("/{spec_id}/videos/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_video_route(
     spec_id: str,
     artifact: str,
@@ -1346,6 +1365,7 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
 
 
 @router.post("/{spec_id}/merge")
+@guarded_by(_authorize_spec_request)
 async def _merge_accepted_tests_route(
     spec_id: str,
     body: MergeRequest,
@@ -1389,6 +1409,7 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
 
 
 @router.post("/{spec_id}/dismiss")
+@guarded_by(_authorize_spec_request)
 async def _dismiss_run_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> dict[str, Any]:
@@ -1397,6 +1418,7 @@ async def _dismiss_run_route(
 
 
 @router.post("/{spec_id}/rerun")
+@guarded_by(_authorize_spec_request)
 async def _rerun_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> dict[str, Any]:
@@ -1546,6 +1568,7 @@ def list_visual_baselines(
 
 
 @router.get("/{spec_id}/visual-baselines")
+@guarded_by(_authorize_spec_request)
 async def _list_visual_baselines_route(
     spec_id: str,
     target: str,
@@ -1587,6 +1610,7 @@ def get_visual_baseline(
 
 
 @router.get("/{spec_id}/visual-baselines/{target}/{snapshot}")
+@guarded_by(_authorize_spec_request)
 async def _get_visual_baseline_route(
     spec_id: str,
     target: str,
@@ -1646,6 +1670,7 @@ def accept_visual_baseline(
 
 
 @router.post("/{spec_id}/visual-baselines/{target}/{snapshot}/accept")
+@guarded_by(_authorize_spec_request)
 async def _accept_visual_baseline_route(  # noqa: PLR0913 - FastAPI route parameters
     spec_id: str,
     target: str,

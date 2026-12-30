@@ -13,7 +13,11 @@ from typing import Any, cast
 from server.database import engine
 from server.routes import project_authz
 from server.routes._specpath import contained_path
-from server.routes.project_authz import is_service_principal, require_project_role
+from server.routes.project_authz import (
+    is_service_principal,
+    project_guard,
+    require_project_role,
+)
 
 
 def _projects() -> dict[str, Any]:
@@ -46,6 +50,7 @@ async def _deployment_admin(user: dict[str, Any]) -> bool:
         return False
 
 
+@project_guard
 async def may_use(
     user: dict[str, Any] | None, session: Any, role: str = "viewer"
 ) -> bool:
