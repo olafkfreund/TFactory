@@ -54,7 +54,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.auth import WebSocketAuthError, authenticate_websocket
 from server.database.engine import async_session_factory, get_db
 from server.routes import project_authz
-from server.routes.project_authz import ADMIN_ONLY, ProjectAccessChecker
+from server.routes.project_authz import ADMIN_ONLY, ProjectAccessChecker, guarded_by
 
 from ..services.audit_service import log_audit_event
 from .session import SessionState, get_registry
@@ -150,6 +150,7 @@ class AttachRequest(BaseModel):
 
 
 @router.post("/{spec_id}/agent-console/attach", dependencies=ADMIN_ONLY)
+@guarded_by(ProjectAccessChecker)
 async def attach(
     spec_id: str,
     body: AttachRequest,
@@ -215,6 +216,7 @@ async def attach(
 
 
 @router.post("/{spec_id}/agent-console/detach")
+@guarded_by(ProjectAccessChecker)
 async def detach(
     spec_id: str,
     body: AttachRequest,
@@ -300,6 +302,7 @@ async def _authorize_ws(websocket: WebSocket, spec_id: str) -> dict[str, Any] | 
 
 
 @router.websocket("/{spec_id}/agent-console/ws")
+@guarded_by(ProjectAccessChecker)
 async def agent_console_ws(websocket: WebSocket, spec_id: str):  # noqa: PLR0915 - auth checks pushed it over; splitting the relay is out of scope
     """Stream pane bytes FIFO→browser; accept browser keys when attached.
 

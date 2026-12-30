@@ -25,7 +25,12 @@ from server.auth import (
     _ws_extract_token,
     authenticate_websocket,
 )
-from server.routes.project_authz import is_service_principal, require_project_role
+from server.routes.project_authz import (
+    guarded_by,
+    is_service_principal,
+    project_guard,
+    require_project_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +226,7 @@ def update_client_orgs(user_id: str, org_ids: set[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+@project_guard
 async def _load_org_ids(
     client: ConnectedClient, user_info: dict[str, Any] | None
 ) -> bool:
@@ -251,6 +257,7 @@ async def _load_org_ids(
 
 
 @router.websocket("/ws/events")
+@guarded_by(_load_org_ids)
 async def events_websocket(websocket: WebSocket):  # noqa: PLR0912 - already branchy; #312 adds guards
     """WebSocket endpoint for global events."""
     await websocket.accept()

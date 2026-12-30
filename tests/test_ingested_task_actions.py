@@ -18,7 +18,12 @@ if str(_WEB_SERVER) not in sys.path:
 
 from agents import verify_dispatch  # noqa: E402
 from server.database.engine import get_db  # noqa: E402
-from server.routes import execution, project_authz, tasks_worktree  # noqa: E402
+from server.routes import (  # noqa: E402
+    execution,
+    project_authz,
+    tasks_worktree,
+    tfactory_tasks,  # noqa: F401 - loaded before the guards below are faked
+)
 
 
 @pytest.fixture

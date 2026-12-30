@@ -30,6 +30,7 @@ from server.routes.project_authz import (
     ProjectAccessChecker,
     canonical_project_path,
     creator_org,
+    guarded_by,
     is_service_principal,
     require_admin_principal,
     require_project_role,
@@ -94,6 +95,7 @@ def run_git_command(args: list[str], cwd: str) -> dict:
 
 
 @router.get("/branches")
+@guarded_by(require_project_role)
 async def get_git_branches(
     path: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -119,6 +121,7 @@ async def get_git_branches(
 
 
 @router.get("/current-branch")
+@guarded_by(require_project_role)
 async def get_current_git_branch(
     path: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -143,6 +146,7 @@ async def get_current_git_branch(
 
 
 @router.get("/main-branch")
+@guarded_by(require_project_role)
 async def detect_main_branch(
     path: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -176,6 +180,7 @@ async def detect_main_branch(
 
 
 @router.get("/status")
+@guarded_by(require_project_role)
 async def check_git_status(
     path: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -226,6 +231,7 @@ class InitGitRequest(BaseModel):
 
 
 @router.post("/init")
+@guarded_by(require_project_role)
 async def initialize_git(
     request: InitGitRequest,
     http_request: Request = None,  # type: ignore[assignment]
@@ -371,6 +377,7 @@ def check_ollama_running(base_url: str | None = None) -> bool:
 
 
 @ollama_router.get("/status")
+@guarded_by(require_held_address)
 async def check_ollama_status(
     request: Request,
     baseUrl: str | None = Query(None),
@@ -404,6 +411,7 @@ async def install_ollama():
 
 
 @ollama_router.get("/models")
+@guarded_by(require_held_address)
 async def list_ollama_models(
     request: Request,
     baseUrl: str | None = Query(None),
@@ -426,6 +434,7 @@ async def list_ollama_models(
 
 
 @ollama_router.get("/embedding-models")
+@guarded_by(require_held_address)
 async def list_ollama_embedding_models(
     request: Request,
     baseUrl: str | None = Query(None),

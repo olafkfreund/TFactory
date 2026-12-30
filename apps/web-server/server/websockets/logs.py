@@ -8,6 +8,8 @@ import asyncio
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from server.routes.project_authz import guarded_by
+
 from ..services.agent_service import TaskLog, get_agent_service
 from .task_access import AllTaskSocketAccess, TaskSocketAccess
 
@@ -15,6 +17,7 @@ router = APIRouter()
 
 
 @router.websocket("/ws/tasks/{task_id}/logs")
+@guarded_by(TaskSocketAccess)
 async def task_logs_websocket(websocket: WebSocket, task_id: str):
     """WebSocket endpoint for streaming task logs.
 
@@ -82,6 +85,7 @@ async def task_logs_websocket(websocket: WebSocket, task_id: str):
 
 
 @router.websocket("/ws/logs")
+@guarded_by(AllTaskSocketAccess)
 async def all_logs_websocket(websocket: WebSocket):
     """WebSocket endpoint for streaming logs from ALL running tasks.
 

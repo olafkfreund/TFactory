@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Security
+
+- The route authorization test now needs a registered guard or a listed reason for every route. Who may do
+  what does not change. (#1875)
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed

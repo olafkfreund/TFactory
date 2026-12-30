@@ -148,7 +148,30 @@ Revert the commit. Nothing is stored and no behaviour depends on the registry.
 
 ## Deviations
 
+- Step 1: `NON_PROJECT_ROUTES` holds 91 routes, not 92. Two handlers did not match their planned reason; the manager decided both:
+  - `POST /api/auth/register` is for administrators, not "public or pre-login". Its dependency `_admin_only` only calls `require_deployment_admin`, so `project_authz.py` registers it for `"*"` too. The route now counts as guarded and is not listed.
+  - `POST /api/logs/frontend` is listed as "browser error log: accepted without a session", which is what `PUBLIC_PATHS` says.
+- Step 1 (codex-diff r1): the walk also takes `HEAD` and `OPTIONS` handlers; a mount or plain route must be named in `OTHER_ROUTES`; the refresh routes and `/metrics` have their own true reasons; both lists need a non-empty reason; `_depends_on` takes only a registered closure from the factory's own module.
+- Step 2 (codex-diff r1 F3): `dependency_guard_params` credits the exact registered class, not a subclass. Unlike AIFactory's version, which this plan otherwise follows.
+- Step 3: `tests/test_ingested_task_actions.py` (not in `files:`) imports `tfactory_tasks` at the top. It replaced `visible_project_ids` with a fake before that module was first loaded, so `guarded_by` refused the fake when the file ran alone. Only tests replace guards.
+- Step 2: the comment on `_status_access` stands above the decorator, on two lines.
+- `mcp_stdio/router.py` and `routes/tfactory_tasks.py` each keep one `I001` that `dev` already has under ruff 0.15.17. The unrelated imports were left alone.
+
 ## Evidence
+
+- 1 red: `pytest tests/test_project_authz_route_table.py` (new test file, old code) → 3 failed, 27 passed: no attribute `ENDPOINT_GUARDS` / `guarded_by`
+- 1: all listed handlers were read against their reason → 90 match, 2 do not (see Deviations)
+- 2: `pytest tests/test_project_authz_route_table.py -k route_guard_rules` → 1 passed (failed in "1 red")
+- 3 red: `pytest tests/test_project_authz_route_table.py` (registry in place, every `@guarded_by` removed in a scratch copy) → 1 failed, 29 passed: `test_every_route_is_guarded_or_listed`, unguarded routes
+- 3: `pytest tests/test_project_authz_route_table.py` → 1 failed, 29 passed: only the two reported routes. With both listed as planned: 30 passed
+- 3: declarations compared with the step 3 list by script → 91 of 91 match, none extra
+- 4 red: `grep -c "(#1875)" CHANGELOG.md` → 0
+- 4: `grep -c "(#1875)" CHANGELOG.md` → 1
+- after the manager's decision and codex-diff r1, red: `pytest tests/test_project_authz_route_table.py` (tests changed, `project_authz.py` not) → 2 failed, 28 passed: a subclass that checks nothing was credited; `/openapi.json` and the frontend mount were not looked at
+- O1, O3: `pytest tests/test_project_authz_route_table.py` → 30 passed, `test_every_route_is_guarded_or_listed` included
+- O2: `test_route_guard_rules`, `test_declared_guards_are_referenced_by_their_handler` → passed
+- O4: `pytest` on the nine authz test files under Tests → 579 passed; the `apps/` diff holds only imports, registrations, declarations, the registry and comments
+- lint: `ruff check` on the changed files → 2 `UP041`, 2 `I001`, all four also on the base commit; `ruff format --check` → 26 files already formatted
 
 ## Review triage
 
@@ -161,3 +184,11 @@ Revert the commit. Nothing is stored and no behaviour depends on the registry.
 - codex-plan r1 F6 socket classes credited by constructor name => rejected: tests/test_ws_all_task_access.py fails when filtering is removed
 - codex-plan r1 F7 `require_held_address` could let a future `{spec_id}` route pass => fixed (spec/2026-12-23-1875-route-guard-registry.md)
 - codex-plan r1 F8 create-and-run refusal could come from token scope => rejected: the test key has `task:write` and a viewer membership, so the 403 is from the project role
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 a HEAD-only or OPTIONS-only handler is never looked at => fixed (this change)
+- codex-diff r1 F2 a mount or plain Starlette route is skipped silently => fixed (this change)
+- codex-diff r1 F3 a subclass that overrides the check still counts as a guard => fixed (this change)
+- codex-diff r1 F4 a closure with the name of `require_acw_access` counts without registration => fixed (this change)
+- codex-diff r1 F5 the refresh routes are not "served without a session" => fixed (this change)
+- codex-diff r1 F6 `/metrics` can need a bearer => fixed (this change)
+- codex-diff r1 F7 an empty reason in the second list passes => fixed (this change)

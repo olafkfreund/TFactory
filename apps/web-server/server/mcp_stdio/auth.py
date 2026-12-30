@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.auth import _is_legacy_api_token
 from server.database.engine import get_db
 from server.error_ref import InputRejectedError, client_error
-from server.routes.project_authz import require_project_role
+from server.routes.project_authz import project_guard, require_project_role
 
 from ..mcp_remote import auth as mcp_remote_auth
 
@@ -108,6 +108,7 @@ def require_acw_principal(
     return _check
 
 
+@project_guard
 def require_acw_access(
     scope: str, min_role: str = "viewer"
 ) -> Callable[..., Awaitable[mcp_remote_auth.AuthenticatedKey | _LegacyAdminKey]]:
@@ -137,7 +138,7 @@ def require_acw_access(
         await require_project_role(acw_principal(key), project_id, min_role, db)
         return key
 
-    return _check
+    return project_guard(_check, path_params=("project_id", "task_id"))
 
 
 def _strip_bearer(authorization: str | None) -> str | None:
