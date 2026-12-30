@@ -8,6 +8,10 @@
   and the checkout is never changed. Before, the Job's folder was empty. This needs `S3_ENDPOINT`. A command
   that could not run, or whose result was lost, is now `not_run`, not failed (#1920).
 
+### Security
+
+- The image carries `tar` 8.1.5 inside npm instead of 8.0.2 (CVE-2026-162048, CVE-2026-162092).
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed
