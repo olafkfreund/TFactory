@@ -185,10 +185,10 @@ Revert the commit. Nothing is stored and no behaviour depends on the registry.
 - codex-plan r1 F7 `require_held_address` could let a future `{spec_id}` route pass => fixed (spec/2026-12-23-1875-route-guard-registry.md)
 - codex-plan r1 F8 create-and-run refusal could come from token scope => rejected: the test key has `task:write` and a viewer membership, so the 403 is from the project role
 - codex-diff r1: 7 findings
-- codex-diff r1 F1 a HEAD-only or OPTIONS-only handler is never looked at => fixed (this change)
-- codex-diff r1 F2 a mount or plain Starlette route is skipped silently => fixed (this change)
-- codex-diff r1 F3 a subclass that overrides the check still counts as a guard => fixed (this change)
-- codex-diff r1 F4 a closure with the name of `require_acw_access` counts without registration => fixed (this change)
-- codex-diff r1 F5 the refresh routes are not "served without a session" => fixed (this change)
-- codex-diff r1 F6 `/metrics` can need a bearer => fixed (this change)
-- codex-diff r1 F7 an empty reason in the second list passes => fixed (this change)
+- codex-diff r1 F1 a HEAD-only or OPTIONS-only handler is never looked at => fixed (1301bfdd)
+- codex-diff r1 F2 a mount or plain Starlette route is skipped silently => fixed (1301bfdd)
+- codex-diff r1 F3 a subclass that overrides the check still counts as a guard => fixed (1301bfdd)
+- codex-diff r1 F4 a closure with the name of `require_acw_access` counts without registration => fixed (1301bfdd)
+- codex-diff r1 F5 the refresh routes are not "served without a session" => fixed (1301bfdd)
+- codex-diff r1 F6 `/metrics` can need a bearer => fixed (1301bfdd)
+- codex-diff r1 F7 an empty reason in the second list passes => fixed (1301bfdd)
