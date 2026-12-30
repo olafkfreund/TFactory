@@ -199,7 +199,7 @@ run rejects valid manifests of common layouts, #2015, so VAL-2 kubectl stays
 `not_run`); settings
 for work the control plane does (intake, planning, first generation, review
 lane, completion webhook and outbox, hand-back send); `TFACTORY_VAL3_*` (the
-target gets no workspace and no time budget inside the Job yet, so VAL-3 stays
+target has no time budget inside the Job yet, so VAL-3 stays
 `not_run`); `TFACTORY_TRIAGER_GIT_SIGN` (the Job has no signing key, so its
 commits are unsigned); `TFACTORY_TRIAGER_HARVEST_GLOBAL` (its output would be
 lost with the Job); `TFACTORY_DOCS_*` (docs emission does not run in verify

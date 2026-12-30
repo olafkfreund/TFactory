@@ -208,8 +208,9 @@ def attempt_val3(
 ) -> Val3Outcome:
     """Gate → provision → run VAL-3 commands → guaranteed teardown → outcome.
 
-    Returns ``Val3Outcome(ran=False, reason=...)`` whenever the gate is closed or
-    no target could be provisioned (the honest default — VAL-3 stays not_run).
+    Returns ``Val3Outcome(ran=False, reason=...)`` whenever the gate is closed,
+    no target could be provisioned, or a command never ran on it or gave no
+    result (the honest default — VAL-3 stays not_run).
     Only when a real disposable target ran every VAL-3 command does it return
     ``ran=True`` with the pass/fail truth. Teardown is guaranteed by the context
     manager even if a command raises.
@@ -230,9 +231,32 @@ def attempt_val3(
             )
         outputs: list[str] = []
         for cmd in commands:
-            passed, out = target.run(str(cmd))
+            try:
+                passed, out = target.run(str(cmd))
+            except Exception as exc:  # noqa: BLE001 — a command without a result is not_run
+                # The Job may have started: a lost status poll raises too.
+                logger.warning("VAL-3 command gave no result: %s", exc)
+                # Only the type name: the reason is stored, an API error can be long.
+                return Val3Outcome(
+                    ran=False,
+                    reason=(
+                        f"VAL-3 command gave no result on {target.name}, "
+                        f"it may have run: {cmd} ({type(exc).__name__})"
+                    ),
+                    output="\n".join(outputs),
+                )
             outputs.append(out)
             if not passed:
+                from tools.runners.kube_sandbox import (  # noqa: PLC0415 - lazy
+                    lane_never_ran,
+                )
+
+                if lane_never_ran(out):
+                    return Val3Outcome(
+                        ran=False,
+                        reason=f"VAL-3 command did not run on {target.name}: {cmd}",
+                        output="\n".join(outputs),
+                    )
                 return Val3Outcome(
                     ran=True,
                     passed=False,
@@ -248,15 +272,22 @@ def record_val3(
     access: dict[str, Any] | None,
     *,
     env: Mapping[str, str] | None = None,
+    project_dir: Path | str | None = None,
 ) -> Val3Outcome:
     """Run VAL-3 once (gated) and persist the outcome to findings/val3_outcome.json.
 
     The single VAL-3 provisioning point for a verify run: the verify path calls
     it once (best-effort), so ``agents.val_block.read_verification_block`` can
     read a pure outcome later without re-provisioning. Returns the outcome and
-    writes it (sans large output) for the block reader. Never raises.
+    writes it (sans large output) for the block reader. ``project_dir`` is the
+    checkout the target gets a copy of. Never raises.
     """
-    outcome = attempt_val3(profile, access, env=env)
+    outcome = attempt_val3(
+        profile,
+        access,
+        spec={"workspace": str(project_dir)} if project_dir else None,
+        env=env,
+    )
     try:
         fdir = Path(spec_dir) / "findings"
         fdir.mkdir(parents=True, exist_ok=True)
