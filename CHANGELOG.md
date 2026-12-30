@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A test job no longer dies with "builder failed due to signal 9" when another Nix build runs on the same
+  node (#2039).
+
 ## 0.15.5 - 2026-12-30
 
 ### Fixed
