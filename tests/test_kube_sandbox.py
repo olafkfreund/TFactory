@@ -197,6 +197,9 @@ def test_no_services_preserves_literal_manifest_baseline(mode):
                             "image": "img",
                             "imagePullPolicy": "IfNotPresent",
                             "command": ["bash", "-c", "true"],
+                            "env": [
+                                {"name": "NIX_CONFIG", "value": "build-users-group ="}
+                            ],
                             "resources": {
                                 "requests": {
                                     "cpu": "2",
@@ -237,7 +240,7 @@ def test_no_services_preserves_literal_manifest_baseline(mode):
         kwargs["workspace_uri"] = "s3://bucket/workspace.tgz"
         lane["workingDir"] = "/work"
         lane["volumeMounts"] = [{"name": "repo", "mountPath": "/work"}]
-        lane["env"] = [{"name": "WORKSPACE_URI", "value": kwargs["workspace_uri"]}]
+        lane["env"].append({"name": "WORKSPACE_URI", "value": kwargs["workspace_uri"]})
         pod["volumes"] = [{"name": "repo", "emptyDir": {}}]
     elif mode == "warm-store":
         kwargs["nix_store_pvc"] = "warm"
@@ -906,15 +909,16 @@ def test_nix_github_secret_is_a_secret_ref_never_a_literal():
         "key": "token",
     }
     assert env["NIX_CONFIG"]["value"] == (
-        "access-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)"
+        "build-users-group =\naccess-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)"
     )
 
 
-def test_no_nix_github_secret_adds_no_env():
+def test_without_a_github_secret_only_the_build_users_are_off():
+    """#2039: with build users, a Nix build on the node kills the job's build."""
     c = build_job_manifest("j1617b", "img", ["true"])["spec"]["template"]["spec"][
         "containers"
     ][0]
-    assert "env" not in c
+    assert c["env"] == [{"name": "NIX_CONFIG", "value": "build-users-group ="}]
 
 
 def test_nix_runner_from_env_reads_the_github_secret(monkeypatch):
