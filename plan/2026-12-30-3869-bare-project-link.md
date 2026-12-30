@@ -192,7 +192,7 @@ Revert the commit. The browser memory keeps the same key and shape.
 - codex-plan r1 F8 [minor] test claims hold; AIFactory needs no change => no change; vitest, typecheck and a browser were not run in review
 - F1 and F5 concern PFactory and are recorded in its plan
 - codex-diff r1: 4 findings
-- codex-diff r1 F1 [major] a passing clash with an old name erased the remembered owner, so that browser asked where a new one opened the project => fixed (this change)
+- codex-diff r1 F1 [major] a passing clash with an old name erased the remembered owner, so that browser asked where a new one opened the project => fixed (1c9aa52a)
 - codex-diff r1 F2 [minor] a console link whose name is ambiguous says "not found" and offers no choice => rejected: `ConsolePage.tsx` is outside this plan and never had a chooser; needs its own issue
-- codex-diff r1 F3 [major] the `full storage` test did not refuse writes => fixed (this change)
+- codex-diff r1 F3 [major] the `full storage` test did not refuse writes => fixed (1c9aa52a)
 - codex-diff r1 F4 [minor] the suffix fallback also serves projects without a server slug => rejected: the approved step prescribes this line, the server always sends a slug, and the full id in the link names one project
