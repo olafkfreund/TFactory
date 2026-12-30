@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -22,8 +23,10 @@ from server.routes import (  # noqa: E402
     execution,
     project_authz,
     tasks_worktree,
-    tfactory_tasks,  # noqa: F401 - loaded before the guards below are faked
 )
+
+# Loaded before the fixture fakes the guards: its routes register the real ones.
+importlib.import_module("server.routes.tfactory_tasks")
 
 
 @pytest.fixture
