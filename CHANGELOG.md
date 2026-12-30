@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.5 - 2026-12-30
+
 ### Fixed
 
 - The code reviewer of a task handed over by AIFactory reads its requirements. It looked for a file the task
