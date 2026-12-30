@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.6 - 2026-12-30
+
 ### Fixed
 
 - The tests TFactory commits no longer break the project's own test suite: each file has its own name, a test
