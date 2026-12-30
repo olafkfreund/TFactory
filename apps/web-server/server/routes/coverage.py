@@ -41,7 +41,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
-from server.routes.project_authz import require_project_role, visible_project_ids
+from server.routes.project_authz import (
+    guarded_by,
+    require_project_role,
+    visible_project_ids,
+)
 
 # apps/backend carries the regression store helpers.
 _BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
@@ -192,6 +196,7 @@ def _coverage_for_commit(project_id: str, sha: str) -> dict[str, Any] | None:
 
 
 @router.get("/api/coverage")
+@guarded_by(require_project_role)
 async def get_coverage(
     repo: str = Query(..., description="owner/name of the repository"),
     sha: str = Query("", description="commit to report coverage for"),
@@ -258,6 +263,7 @@ class CoverageReport(BaseModel):
 
 
 @router.post("/api/coverage", status_code=status.HTTP_201_CREATED)
+@guarded_by(require_project_role)
 async def record_commit_coverage(
     report: CoverageReport,
     request: Request = None,  # type: ignore[assignment]

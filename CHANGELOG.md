@@ -14,6 +14,8 @@
 
 ### Security
 
+- The route authorization test now needs a registered guard or a listed reason for every route. Who may do
+  what does not change. (#1875)
 - The image carries `tar` 8.1.5 inside npm instead of 8.0.2 (CVE-2026-162048, CVE-2026-162092).
 
 ## 0.15.4 - 2026-12-29

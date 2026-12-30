@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
 from server.pty.access import project_id_for_path
-from server.routes.project_authz import require_project_role
+from server.routes.project_authz import guarded_by, require_project_role
 
 from ._specpath import safe_join
 
@@ -252,6 +252,7 @@ def get_terminal_command(terminal: str, path: str) -> list[str]:
 
 
 @router.post("/worktree/open-in-ide")
+@guarded_by(require_project_role)
 async def open_worktree_in_ide(
     request: OpenInIDERequest,
     http_request: Request = None,  # type: ignore[assignment]
@@ -303,6 +304,7 @@ async def open_worktree_in_ide(
 
 
 @router.post("/worktree/open-in-terminal")
+@guarded_by(require_project_role)
 async def open_worktree_in_terminal(
     request: OpenInTerminalRequest,
     http_request: Request = None,  # type: ignore[assignment]
