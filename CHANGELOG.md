@@ -8,6 +8,10 @@
   wrote a good verdict, as the completion event does (#2020).
   They also name `identity_mismatch` when the control plane refused the returned result for that reason.
 
+### Security
+
+- The image carries `tar` 8.1.5 inside npm instead of 8.0.2 (CVE-2026-162048, CVE-2026-162092).
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed
