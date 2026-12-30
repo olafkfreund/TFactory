@@ -2147,6 +2147,7 @@ def _restore_current_packed_spec(  # noqa: PLR0913 - keyword-only restore option
         if publish
         else None,
         keep_unfinished=keep_unfinished,
+        job_succeeded=job_succeeded,
     )
 
 

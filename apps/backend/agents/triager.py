@@ -908,6 +908,7 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
     from agents.verify_workspace import (  # noqa: PLC0415
         pushed_back_ceiling,
         recorded_ceiling,
+        restored_job_failed,
     )
 
     if archived:
@@ -916,6 +917,13 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
         ceiling = recorded_ceiling(status) or ceiling_exceeded(spec_dir)
     if ceiling:
         outcome, halt_reason = "failure", ceiling
+    # Not for an archived event: its dict was read before the restore cleaned it.
+    job_failed = not archived and restored_job_failed(status)
+    outcome, halt_reason = (
+        failed_job_outcome(outcome, halt_reason)
+        if job_failed
+        else (outcome, halt_reason)
+    )
     # #1825: a rewritten workspace never reports success.
     try:
         source_identity.check(spec_dir, record_of=identity_spec_dir)
@@ -1032,6 +1040,17 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
     return envelope
 
 
+def failed_job_outcome(outcome: str, halt_reason: str | None) -> tuple[str, str | None]:
+    """The outcome of a run whose verify Job failed (#2020).
+
+    A terminal Job can fail after writing its spec verdict (e.g. token ceiling).
+    """
+    if outcome == "failure":
+        return outcome, halt_reason
+    halt_reason = "verify_job_failed: Job ended without a valid verdict"
+    return "failure", halt_reason
+
+
 def build_archived_completion(
     spec_dir: Path,
     status: dict[str, Any],
@@ -1046,10 +1065,12 @@ def build_archived_completion(
     if not payload.get("correlation_key"):
         _triage_log.warning("completion event has no correlation key; not sent")
         return None
-    if not job_succeeded and payload["outcome"] != "failure":
-        # A terminal Job can fail after writing its spec verdict (e.g. token ceiling).
-        payload["outcome"] = "failure"
-        payload["halt_reason"] = "verify_job_failed: Job ended without a valid verdict"
+    if not job_succeeded:
+        payload["outcome"], halt_reason = failed_job_outcome(
+            payload["outcome"], payload.get("halt_reason")
+        )
+        if halt_reason is not None:
+            payload["halt_reason"] = halt_reason
     payload["id"] = event_id
     return payload
 
