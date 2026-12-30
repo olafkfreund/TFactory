@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2035
 tiers:
   1: "light - one path lookup and two prompt lines, with a test"
