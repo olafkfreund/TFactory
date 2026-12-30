@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A project link such as `/p/demo` opens the same project in every browser, also after a project with the same name was removed (Factory#3869).
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed

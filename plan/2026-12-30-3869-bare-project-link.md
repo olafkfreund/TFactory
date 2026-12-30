@@ -163,9 +163,23 @@ Revert the commit. The browser memory keeps the same key and shape.
 
 ## Deviations
 
-None yet.
+- The hoisted dependencies live in the main clone's root `node_modules`, not in `apps/frontend-web/node_modules` (caches only), so the root directory was linked for the run and the link removed afterwards. Vitest was run through that binary; the command is otherwise the plan's.
+- After the diff review, a clash with another project's old name no longer erases the link's remembered owner, and step 1's `full storage` test spies on the storage prototype: jsdom ignores a spy on the storage object, so writes were not refused.
 
 ## Evidence
+
+- 1: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → 20 passed (20), old tests unchanged
+- 1: `npm run typecheck` → exit 0
+- 1 red: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → 5 failed, 15 passed: the five new tests
+- 2: `git diff --stat` → `CHANGELOG.md` entry added under `## Unreleased` / `### Fixed`
+- O1: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → `removed twin`, `old collision` and `full storage` tests pass
+- O1 red: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → all of them fail
+- O2: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → `asks in every browser when another project used the name before` passes
+- O2 red: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → fails, a project was returned instead of `undefined`
+- O3: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → `opens a collision link in a new browser after the twin is removed` passes
+- O3 red: `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → fails, got `undefined`
+- 1 (after review): `../../node_modules/.bin/vitest run src/lib/__tests__/project-route.test.ts` → 21 passed (21), old tests unchanged; `npm run typecheck` → exit 0; `eslint` on both files → 0 errors
+- 1 red (after review): same vitest command before the owner fix → 1 failed: `opens the old name again once the project that clashed with it is removed`
 
 ## Review triage
 
@@ -177,3 +191,8 @@ None yet.
 - codex-plan r1 F7 [major] a remembered owner of `demo-<full id>` hides the new fallback => refuted: the server refuses names that hold an id (`projects.py` 254-256, 278, 740)
 - codex-plan r1 F8 [minor] test claims hold; AIFactory needs no change => no change; vitest, typecheck and a browser were not run in review
 - F1 and F5 concern PFactory and are recorded in its plan
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [major] a passing clash with an old name erased the remembered owner, so that browser asked where a new one opened the project => fixed (this change)
+- codex-diff r1 F2 [minor] a console link whose name is ambiguous says "not found" and offers no choice => rejected: `ConsolePage.tsx` is outside this plan and never had a chooser; needs its own issue
+- codex-diff r1 F3 [major] the `full storage` test did not refuse writes => fixed (this change)
+- codex-diff r1 F4 [minor] the suffix fallback also serves projects without a server slug => rejected: the approved step prescribes this line, the server always sends a slug, and the full id in the link names one project
