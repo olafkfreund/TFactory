@@ -73,4 +73,4 @@ None yet.
 
 - codex-diff r1: 2 findings
 - codex-diff r1 F1 [blocker] root builders can write a shared Nix store => rejected: the lane already runs the app's code as root with the same store mounted, so a build gets no new access
-- codex-diff r1 F2 [blocker] the two-build check is not recorded => fixed (this change)
+- codex-diff r1 F2 [blocker] the two-build check is not recorded => fixed (8c47e23d)
