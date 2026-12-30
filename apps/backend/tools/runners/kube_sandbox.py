@@ -304,6 +304,7 @@ def build_job_manifest(
         # always-correct (a new build gets a new tag, so no staleness).
         "imagePullPolicy": "IfNotPresent",
         "command": ["bash", "-c", command],
+        "env": [],
         "resources": {
             "requests": {
                 "cpu": cpus,
@@ -339,22 +340,18 @@ def build_job_manifest(
     }
     if service_account:
         pod_spec["serviceAccountName"] = service_account
+    env = container["env"]
+    # Build as the container's root: with build users, any Nix build on the node
+    # kills ours, because both use uid 30001 (#2039).
+    nix_config = "build-users-group ="
     if nix_github_secret:
         # secretKeyRef keeps the token out of the manifest; $(VAR) is expanded by
         # the kubelet from the entry above it, so the order matters.
         name_, key_ = nix_github_secret
-        container.setdefault("env", []).extend(
-            [
-                {
-                    "name": "TF_NIX_GITHUB_TOKEN",
-                    "valueFrom": {"secretKeyRef": {"name": name_, "key": key_}},
-                },
-                {
-                    "name": "NIX_CONFIG",
-                    "value": "access-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)",
-                },
-            ]
-        )
+        ref = {"secretKeyRef": {"name": name_, "key": key_}}
+        env.append({"name": "TF_NIX_GITHUB_TOKEN", "valueFrom": ref})
+        nix_config += "\naccess-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)"
+    env.append({"name": "NIX_CONFIG", "value": nix_config})
     volumes: list[dict[str, Any]] = []
     mounts: list[dict[str, Any]] = []
     if workspace_uri:

@@ -1742,6 +1742,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
             "reason": "no ingest identity record; nothing is pushed",
         }
 
+    from agents.commit_ready import commit_ready  # noqa: PLC0415 - as below
     from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
     # AIFactory's handoff writes the feature branch under `source_branch`
@@ -1749,7 +1750,9 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
     # accepted tests actually commit back to the PR branch (#964).
     branch = source_meta.get("branch") or source_meta.get("source_branch") or ""
     files_to_commit = tuple(
-        (c.test_file, c.source) for c in (*committed, *flagged) if c.source.strip()
+        (c.test_file, commit_ready(Path(project_dir), c.test_file, c.source))
+        for c in (*committed, *flagged)
+        if c.source.strip()
     )
     if not (branch and files_to_commit):
         return {
