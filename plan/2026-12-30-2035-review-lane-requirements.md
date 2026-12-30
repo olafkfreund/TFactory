@@ -69,4 +69,9 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest tests/test_review_lane.py tests/test_review_lane_contract.py` → 12 passed
+- 1 red: `pytest tests/test_review_lane.py` with the new tests and the old code → 2 failed, 7 passed
+- O1: tests/test_review_lane.py
+- O2: tests/test_review_lane.py
+
 ## Review triage

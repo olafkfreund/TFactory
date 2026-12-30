@@ -43,10 +43,10 @@ axes (correctness, security), never added structure for its own sake.
 The reviewer contract above applies here. This lane has no `plan/` file or
 diff, so read its terms as:
 
-- **The plan** is the task spec, `spec.md` in the spec dir: its acceptance
-  criteria. **The diff** is the code under test in the project dir.
+- **The plan** is the task's requirements: the acceptance criteria in the files the
+  review context above names. **The diff** is the code under test in the project dir.
 - **`verdict`** starts at `"NOT READY"`. It becomes `"READY"` only when
-  **every** acceptance criterion in `spec.md` has cited evidence (`file:line`,
+  **every** acceptance criterion there has cited evidence (`file:line`,
   or a command and its output) that the code meets it. A criterion with no
   evidence, or one the code does not implement, keeps it `"NOT READY"`.
 - **`claims_checked`** lists each claim from the spec, task notes or build
