@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2020
 tiers:
   1: "standard - new status key written by the restore, with regression tests"
