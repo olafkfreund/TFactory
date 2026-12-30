@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 1875
 spec: spec/2026-12-23-1875-route-guard-registry.md
 tiers:
