@@ -65,4 +65,12 @@ None yet.
 
 ## Evidence
 
+- 1: `pytest` of all tests that use the job builder, then `tests/test_kube_sandbox.py` again → 431 passed and the 4 that pin the old manifest, then 42 passed
+- 1: `nix config show` in `factory-runner-nix:sha-47900d1` with both lines set → no build users, the token setting is read
+- O1: a 30 s uncached build in the image while a second one starts in the same process space → signal 9 with build users, both finish without
+
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] root builders can write a shared Nix store => rejected: the lane already runs the app's code as root with the same store mounted, so a build gets no new access
+- codex-diff r1 F2 [blocker] the two-build check is not recorded => fixed (this change)
