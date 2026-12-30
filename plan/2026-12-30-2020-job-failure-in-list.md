@@ -168,6 +168,8 @@ ignored.
 - Step 2: `_derived_outcome` also names `identity_mismatch` for a `triager_failed` result with that
   phase, as the event does. The design missed this reason; without it O1 is false for a failed Job
   whose archive was refused. A refused archive of a Job that succeeded gets the reason too.
+- Step 2: the check in `_build_completion_envelope` is a conditional expression, not an `if`: the lint ratchet allows no
+  further branch there. Same behaviour.
 
 ## Evidence
 

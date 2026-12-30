@@ -918,8 +918,12 @@ def _build_completion_envelope(  # noqa: PLR0915 - one field per line of the eve
     if ceiling:
         outcome, halt_reason = "failure", ceiling
     # Not for an archived event: its dict was read before the restore cleaned it.
-    if not archived and restored_job_failed(status):
-        outcome, halt_reason = failed_job_outcome(outcome, halt_reason)
+    job_failed = not archived and restored_job_failed(status)
+    outcome, halt_reason = (
+        failed_job_outcome(outcome, halt_reason)
+        if job_failed
+        else (outcome, halt_reason)
+    )
     # #1825: a rewritten workspace never reports success.
     try:
         source_identity.check(spec_dir, record_of=identity_spec_dir)
