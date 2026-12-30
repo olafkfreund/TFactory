@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- The task list and task detail say `failure` with `verify_job_failed` when a verify Job failed after it
+  wrote a good verdict, as the completion event does (#2020).
+  They also name `identity_mismatch` when the control plane refused the returned result for that reason.
 - Deploy lane: the server dry run gets only manifests. A Kustomize folder is built first, in a Job without
   the service account, and its result is checked; Helm chart files get no kubectl step. An answer about the
   test cluster (name exists, no right, other namespace, kind not installed, not reachable) is `not_run` with
