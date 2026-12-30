@@ -144,3 +144,45 @@ describe('old names', () => {
     expect(findProjectByRef([a], 'constructor')).toBe(a);
   });
 });
+
+// #3869: an old browser and a new one open the same project for the same address.
+describe('a unique server slug wins over browser memory (#3869)', () => {
+  const A = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const B = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const demo = (id: string) => project(id, 'Demo', '2026-01-01', 'demo');
+  beforeEach(() => localStorage.clear());
+  it.each([['removed twin', [demo(A)]], ['old collision', [demo(A), demo(B)]]])('%s', (_label, before) => {
+    projectSlugs(before);
+    expect(findProjectByRef([demo(B)], 'demo')?.id).toBe(B);
+    expect(projectSlug([demo(B)], demo(B))).toBe('demo');
+    expect(isBareSlugChooser([demo(B)], 'demo')).toBe(false);
+  });
+  it('ignores stale memory when the browser has full storage', () => {
+    projectSlugs([demo(A), demo(B)]);
+    // On the prototype: jsdom ignores a spy on the storage object itself.
+    const write = vi.spyOn(Object.getPrototypeOf(localStorage) as Storage, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    try {
+      expect(findProjectByRef([demo(B)], 'demo')?.id).toBe(B);
+      expect(isBareSlugChooser([demo(B)], 'demo')).toBe(false);
+      expect(write).toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+    }
+  });
+  it('asks in every browser when another project used the name before', () => {
+    projectSlugs([demo(A)]);
+    const now = [{ ...project(A, 'Other', '2026-01-01', 'other'), aliases: ['demo'] } as Project, demo(B)];
+    expect(findProjectByRef(now, 'demo')).toBeUndefined();
+    expect(isBareSlugChooser(now, 'demo')).toBe(true);
+  });
+  it('opens the old name again once the project that clashed with it is removed', () => {
+    projectSlugs([demo(A)]);
+    const renamed = { ...project(A, 'Other', '2026-01-01', 'other'), aliases: ['demo'] } as Project;
+    projectSlugs([renamed, demo(B)]);
+    expect(findProjectByRef([renamed], 'demo')?.id).toBe(A);
+    expect(isBareSlugChooser([renamed], 'demo')).toBe(false);
+  });
+  it('opens a collision link in a new browser after the twin is removed', () => {
+    expect(findProjectByRef([demo(B)], `demo-${B}`)?.id).toBe(B);
+  });
+});
