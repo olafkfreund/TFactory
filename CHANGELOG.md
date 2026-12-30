@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- The VAL-3 Job gets the project: its commands work in a temporary copy without `.git`, `.env` and `.env.*`,
+  and the checkout is never changed. Before, the Job's folder was empty. This needs `S3_ENDPOINT`. A command
+  that could not run, or whose result was lost, is now `not_run`, not failed (#1920).
+
 ### Security
 
 - The route authorization test now needs a registered guard or a listed reason for every route. Who may do
