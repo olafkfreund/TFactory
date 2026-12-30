@@ -35,7 +35,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2309,7 +2309,8 @@ def _run_deploy_job(
     for i, step in enumerate(steps):
         argv = " ".join(_shquote(a) for a in step.argv)
         body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
-        body.append(f"{argv}; echo __DEPLOY_STEP_{i}_EXIT=$?")
+        # 2>&1: the error lines must stay between the step's markers.
+        body.append(f"{argv} 2>&1; echo __DEPLOY_STEP_{i}_EXIT=$?")
     (workdir / _JOB_SCRIPT).write_text(
         "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
     )
@@ -2327,10 +2328,12 @@ def _run_deploy_job(
     lost = lane_not_collected(out)  # last line only: step output cannot forge it
     results: dict[tuple[str, ...], StepResult] = {}
     for i, step in enumerate(steps):
-        code = _parse_exit_marker(out, f"__DEPLOY_STEP_{i}_EXIT=")
-        seg = _slice_marked_segment(
-            out, f"__DEPLOY_STEP_{i}_BEGIN", f"__DEPLOY_STEP_{i}_EXIT="
-        )
+        exit_marker = f"__DEPLOY_STEP_{i}_EXIT="
+        code = _parse_exit_marker(out, exit_marker)
+        # Not exactly one with a code: the log is cut, or a step printed the marker.
+        exits = [ln for ln in out.splitlines() if ln.startswith(exit_marker)]
+        exact = len(exits) == 1 and exits[0] == f"{exit_marker}{code}"
+        seg = _slice_marked_segment(out, f"__DEPLOY_STEP_{i}_BEGIN", exit_marker)
         status = "passed" if code == 0 else "failed"
         reason = None if status == "passed" else f"exit {code}"
         if lost:
@@ -2339,11 +2342,69 @@ def _run_deploy_job(
             name=step.name,
             level=step.level,
             status=status,
-            returncode=None if lost else code,
+            returncode=code if exact and not lost else None,
             reason=reason,
             output=seg,
         )
     return results
+
+
+def _build_kustomizations(
+    sandbox: ExecutionSandbox,
+    project_dir: Path,
+    planned: list[DeployStep],
+    dest: Path,
+    timeout: int,
+) -> tuple[list[tuple[DeployStep, DeployStep]], dict[tuple[str, ...], StepResult]]:
+    """Build the folders of the ``-k`` steps in one Job without the account (#2015).
+
+    A build reads the whole checkout, which the Job with the account never gets: only
+    the built files are copied to ``dest``. The Job gets a temporary copy, because a
+    built file can hold a Secret and must never lie in the checkout. Returns each
+    planned step with the ``-f`` step that checks its built file, and the results of the
+    folders that were not built, by planned argv.
+    """
+    # A new folder, so no file of the project is overwritten. Not the flake folder: Nix
+    # copies that into its store.
+    stage = f".tf_built-{uuid.uuid4().hex[:12]}"
+    builds = []
+    for n, step in enumerate(planned):
+        folder, out = step.argv[-1], f"{stage}/built-{n}.yaml"
+        builds.append(replace(step, argv=("kubectl", "kustomize", folder, "-o", out)))
+    with tempfile.TemporaryDirectory(prefix="tf-build-") as tmp:
+        # A subfolder: copytree gives it the checkout's mode, the one around it is private.
+        copy = Path(tmp) / "project"
+        shutil.copytree(
+            project_dir,
+            copy,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git", _DEPLOY_STAGE, _JOB_SCRIPT),
+        )
+        # The Job's files are unpacked over the copy, read-only ones included.
+        for path in (copy, *copy.rglob("*")):
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode | stat.S_IWUSR)
+        (copy / stage).mkdir()
+        results = _run_deploy_job(sandbox, copy, builds, timeout)
+        built = [
+            replace(b, argv=("-f", b.argv[-1]))
+            for b in builds
+            if results[b.argv].status == "passed"
+        ]
+        _copy_manifests(copy, built, dest)
+    checks, unbuilt = [], {}
+    for step, build in zip(planned, builds, strict=True):
+        res = results[build.argv]
+        if res.status == "passed":
+            argv = (*step.argv[:-2], "-f", build.argv[-1])
+            checks.append((step, replace(step, argv=argv)))
+        elif res.status == "failed":
+            # No returncode: a failed build is never an answer of the cluster.
+            reason = f"kustomize build: {res.reason}"
+            unbuilt[step.argv] = replace(res, reason=reason, returncode=None)
+        else:
+            unbuilt[step.argv] = res
+    return checks, unbuilt
 
 
 def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lane knobs
@@ -2363,7 +2424,8 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     deploy flake into a dedicated ``.tf_deploy`` dir in the co-mounted worktree
     (never clobbering an app-owned ``flake.nix``), runs the available-tool deploy
     steps in ONE Nix Job against the IaC at the worktree root (the kubectl dry run
-    in its own Job with only the manifests, #2014), recovers each
+    in its own Job with only the manifests, #2014; Kustomize folders are built in a
+    Job before it, on a temporary copy), recovers each
     step's exit code from a marker line, then feeds the results to
     :func:`run_deploy_lane` so the honest, gate-normalized VAL block is built by
     the same code the local path uses (a tool absent from the flake stays an
@@ -2409,12 +2471,21 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
         # in it (#2014). It runs first: another step could change the manifests.
         with tempfile.TemporaryDirectory(prefix="tf-dry-run-") as tmp:
             _copy_manifests(Path(project_dir), kubectl, Path(tmp))
-            precomputed |= _run_deploy_job(
-                with_kw(service_account=deploy_sa, network_none=False),
-                Path(tmp),
-                kubectl,
-                timeout,
-            )
+            checks = [(s, s) for s in kubectl if "-k" not in s.argv]
+            if folders := [s for s in kubectl if "-k" in s.argv]:
+                built, results = _build_kustomizations(
+                    sandbox, Path(project_dir), folders, Path(tmp), timeout
+                )
+                precomputed |= results
+                checks += built
+            if checks:
+                answers = _run_deploy_job(
+                    with_kw(service_account=deploy_sa, network_none=False),
+                    Path(tmp),
+                    [step for _, step in checks],
+                    timeout,
+                )
+                precomputed |= {plan.argv: answers[step.argv] for plan, step in checks}
     if others:
         precomputed |= _run_deploy_job(sandbox, Path(project_dir), others, timeout)
 

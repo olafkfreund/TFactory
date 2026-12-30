@@ -7,6 +7,10 @@
 - The task list and task detail say `failure` with `verify_job_failed` when a verify Job failed after it
   wrote a good verdict, as the completion event does (#2020).
   They also name `identity_mismatch` when the control plane refused the returned result for that reason.
+- Deploy lane: the server dry run gets only manifests. A Kustomize folder is built first, in a Job without
+  the service account, and its result is checked; Helm chart files get no kubectl step. An answer about the
+  test cluster (name exists, no right, other namespace, kind not installed, not reachable) is `not_run` with
+  that answer; a rejected manifest stays `failed`. `TFACTORY_DEPLOY_DRYRUN_SA` stays off (#2015, #1920).
 - A project link such as `/p/demo` opens the same project in every browser, also after a project with the same name was removed (Factory#3869).
 - The VAL-3 Job gets the project: its commands work in a temporary copy without `.git`, `.env` and `.env.*`,
   and the checkout is never changed. Before, the Job's folder was empty. This needs `S3_ENDPOINT`. A command
