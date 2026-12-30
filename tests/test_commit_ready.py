@@ -21,6 +21,16 @@ def test_page():
     assert re.search("a", os.environ["TFACTORY_TARGET_URL"], re.I)
 '''
 
+UNRELATED_SKIP = """import os
+import sys
+
+import pytest
+
+if sys.platform == "win32":
+    pytest.skip("no", allow_module_level=True)
+B = os.environ["TFACTORY_TARGET_URL"]
+"""
+
 
 def _pytest(path, **env):
     return subprocess.run(
@@ -47,10 +57,7 @@ def test_a_test_of_the_running_app_is_skipped_without_it(tmp_path):
         "import os\n\nBASE = os.environ['TFACTORY_TARGET_URL']\n",
         "from __future__ import annotations\nimport os as o\n\nB = o.environ['TFACTORY_TARGET_URL']\n",
         "BASE = __import__('os').environ['TFACTORY_TARGET_URL']\n",
-        # an unrelated skip, and a client the project does not have
-        "import os\nimport sys\n\nimport pytest\n\nif sys.platform == 'win32':\n"
-        "    pytest.skip('no', allow_module_level=True)\n"
-        "B = os.environ['TFACTORY_TARGET_URL']\n",
+        UNRELATED_SKIP,
     ],
 )
 def test_reading_the_address_at_import_is_skipped_too(tmp_path, source):
