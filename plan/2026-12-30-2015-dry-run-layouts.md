@@ -256,13 +256,13 @@ Revert the commit. No data changes.
 - codex-plan r1 F11 a failed kustomize build went through the classifier => fixed (step 3, returncode None)
 - codex-plan r1 F12 a first server error stops kubectl create before later objects => rejected: not true for kubectl 1.37.4 against a local fake API
 - codex-diff r1: 4 findings
-- codex-diff r1 F1 [blocker] built files in the flake folder are copied into the Nix store => fixed (this change)
-- codex-diff r1 F2 a project file `.tf_deploy/built-0.yaml` was overwritten and deleted => fixed (this change)
-- codex-diff r1 F3 a log cut inside the EXIT marker could become not_run => fixed (this change)
-- codex-diff r1 F4 a bad YAML tag in one kustomization stopped the whole deploy lane => fixed (this change)
+- codex-diff r1 F1 [blocker] built files in the flake folder are copied into the Nix store => fixed (b8928fb8)
+- codex-diff r1 F2 a project file `.tf_deploy/built-0.yaml` was overwritten and deleted => fixed (b8928fb8)
+- codex-diff r1 F3 a log cut inside the EXIT marker could become not_run => fixed (b8928fb8)
+- codex-diff r1 F4 a bad YAML tag in one kustomization stopped the whole deploy lane => fixed (b8928fb8)
 - codex-diff r2: 5 findings
-- codex-diff r2 F1 built files were written into the checkout and stayed there after a kill => fixed (this change)
+- codex-diff r2 F1 built files were written into the checkout and stayed there after a kill => fixed (b8928fb8)
 - codex-diff r2 F2 a misspelled API group with a dot gives not_run => rejected: this is the approved rule of the spec, and not_run is never a pass
-- codex-diff r2 F3 the local path built a Kustomize folder without the isolated runner => fixed (this change)
-- codex-diff r2 F4 a kubectl step ended by a signal or a timeout could become not_run => fixed (this change)
-- codex-diff r2 F5 a base behind a folder link was also built alone => fixed (this change)
+- codex-diff r2 F3 the local path built a Kustomize folder without the isolated runner => fixed (b8928fb8)
+- codex-diff r2 F4 a kubectl step ended by a signal or a timeout could become not_run => fixed (b8928fb8)
+- codex-diff r2 F5 a base behind a folder link was also built alone => fixed (b8928fb8)
