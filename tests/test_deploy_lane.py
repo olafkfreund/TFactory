@@ -10,11 +10,12 @@ they exercise the full dispatch without any real terraform/helm installed.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 from agents.deploy_lane import _discover_deploy_files, maybe_run_deploy_lane
-from tools.runners.deploy_runner import StepResult
+from tools.runners.deploy_runner import StepResult, plan_deploy_steps
 
 
 def _write_contract(spec_dir: Path, deployment: dict | None) -> None:
@@ -316,3 +317,169 @@ def test_discover_deploy_files_matches_iac(tmp_path: Path) -> None:
     assert "chart/Chart.yaml" in found
     assert "k8s/deploy.yaml" in found
     assert "app.py" not in found
+
+
+def test_local_run_does_not_build_a_kustomize_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the Nix runner the build could read files outside the checkout."""
+    monkeypatch.delenv("TFACTORY_NIX_RUNNER_IMAGE", raising=False)
+    spec_dir, project = tmp_path / "spec", tmp_path / "project"
+    _write_contract(spec_dir, {"risk_class": "high"})
+    _found(project, {"app/kustomization.yaml": "", "k8s/web.yaml": ""})
+    ran: list[list[str]] = []
+
+    def run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("agents.deploy_lane.subprocess.run", run)
+    result = maybe_run_deploy_lane(spec_dir, project, tool_available=lambda _t: True)
+
+    kubectl = [argv[3:] for argv in ran if argv[0] == "kubectl"]
+    assert kubectl == [["-f", "k8s/web.yaml"]]
+    val2 = next(lv for lv in result["levels"] if lv["level"] == "VAL-2")
+    assert val2["status"] == "not_run"
+    assert "needs the isolated runner" in val2["reason"]
+
+
+# ── which files are manifests (#2015) ───────────────────────────────────
+
+
+def _found(root: Path, files: dict[str, str]) -> set[str]:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    return set(_discover_deploy_files(root))
+
+
+def _kubectl(files: set[str]) -> set[tuple[str, ...]]:
+    return {s.argv[3:] for s in plan_deploy_steps(sorted(files)) if s.tool == "kubectl"}
+
+
+@pytest.mark.parametrize("name", ["kustomization.yaml", "kustomization.yml"])
+@pytest.mark.parametrize("field", ["resources", "bases", "components"])
+def test_only_the_overlay_is_built(tmp_path: Path, name: str, field: str) -> None:
+    found = _found(
+        tmp_path,
+        {
+            f"k8s/overlays/prod/{name}": f"{field}: [../../base/, web.yaml]",
+            "k8s/overlays/prod/patch.yaml": "kind: Deployment",
+            "k8s/base/Kustomization": "resources: [deploy.yaml]",
+            "k8s/base/deploy.yaml": "kind: Deployment",
+            "k8s/base/more/app.k8s.yaml": "kind: Deployment",
+        },
+    )
+    assert found == {f"k8s/overlays/prod/{name}"}
+    assert _kubectl(found) == {("-k", "./k8s/overlays/prod")}
+
+
+def test_base_of_a_base_is_left_out_and_a_component_too(tmp_path: Path) -> None:
+    found = _found(
+        tmp_path,
+        {
+            "a/kustomization.yaml": "resources: [../b]",
+            "b/kustomization.yaml": "resources: [../c]",
+            "c/kustomization.yaml": "",
+            "d/kustomization.yaml": "kind: Component\nresources: [../e]",
+            "e/kustomization.yaml": "",
+        },
+    )
+    # Nothing builds the component, so nothing else covers e.
+    assert found == {"a/kustomization.yaml", "e/kustomization.yaml"}
+
+
+def test_base_behind_a_folder_link_is_left_out(tmp_path: Path) -> None:
+    (tmp_path / "shared").symlink_to("bases", target_is_directory=True)
+    found = _found(
+        tmp_path,
+        {
+            "a/kustomization.yaml": "resources: [../shared/b]",
+            "bases/b/kustomization.yaml": "",
+        },
+    )
+    assert found == {"a/kustomization.yaml"}
+
+
+def test_kustomizations_that_name_each_other_are_all_built(tmp_path: Path) -> None:
+    found = _found(
+        tmp_path,
+        {
+            "a/kustomization.yaml": "resources: [../b]",
+            "b/kustomization.yaml": "resources: [../a]",
+        },
+    )
+    assert _kubectl(found) == {("-k", "./a"), ("-k", "./b")}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "resources: [",
+        "- ../b",
+        "resources: ../b",
+        "\x00",
+        "resources: [!!bool maybe]",  # KeyError in PyYAML
+        "resources: [!!timestamp x]",  # AttributeError
+        'resources: ["\\0"]',  # no path at all
+    ],
+)
+def test_unreadable_kustomization_names_nothing(tmp_path: Path, text: str) -> None:
+    files = {"a/kustomization.yaml": text, "b/kustomization.yaml": ""}
+    assert _found(tmp_path, files) == set(files)
+
+
+def test_kustomization_linked_out_of_the_checkout_is_not_read(tmp_path: Path) -> None:
+    root = tmp_path / "checkout"
+    (root / "a").mkdir(parents=True)
+    (tmp_path / "outside.yaml").write_text("resources: [../b]")
+    (root / "a/kustomization.yaml").symlink_to(tmp_path / "outside.yaml")
+    assert "b/kustomization.yaml" in _found(root, {"b/kustomization.yaml": ""})
+
+
+_CHART = {
+    "Chart.yaml": "name: app",
+    "values.yaml": "",
+    "values-prod.yaml": "",
+    "values.dev.yml": "",
+    "templates/deploy.yaml": "{{ x }}",
+    "templates/web.k8s.yaml": "{{ x }}",
+    "templates/kustomization.yaml": "",
+    "crds/crd.yml": "",
+    "charts/sub/Chart.yaml": "name: sub",
+    "charts/sub/values.yaml": "",
+    "charts/sub/templates/svc.yaml": "{{ x }}",
+    "ci/test-values.yaml": "",
+}
+
+
+@pytest.mark.parametrize("folder", ["", "k8s/", "k8s/app/"])
+def test_chart_alone_has_no_kubectl_step(tmp_path: Path, folder: str) -> None:
+    found = _found(tmp_path, {folder + name: text for name, text in _CHART.items()})
+    assert found == {
+        folder + name
+        for name in _CHART
+        if name.endswith(("Chart.yaml", "values.yaml")) and not name.startswith("ci/")
+    }
+    assert _kubectl(found) == set()
+
+
+def test_manifests_beside_a_root_chart_keep_their_steps(tmp_path: Path) -> None:
+    found = _found(
+        tmp_path,
+        {
+            **_CHART,
+            "k8s/deploy.yaml": "kind: Deployment",
+            "deploy/web.k8s.yaml": "kind: Deployment",
+            "overlay/kustomization.yaml": "",
+        },
+    )
+    assert _kubectl(found) == {
+        ("-f", "deploy/web.k8s.yaml", "-f", "k8s/deploy.yaml"),
+        ("-k", "./overlay"),
+    }
+
+
+def test_chart_below_a_kustomization_keeps_the_helm_step(tmp_path: Path) -> None:
+    found = _found(tmp_path, {"kustomization.yaml": "", "app/Chart.yaml": ""})
+    assert found == {"kustomization.yaml", "app/Chart.yaml"}
