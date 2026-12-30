@@ -42,7 +42,7 @@ NOT_FORWARDED = {
     "TFACTORY_COMPLETION_WEBHOOK": _COMPLETION,
     "TFACTORY_COMPLETION_WEBHOOK_TIMEOUT": _COMPLETION,
     "TFACTORY_DATA_ROOT": "a control-plane path; a packed Job does not get it (#1391)",
-    "TFACTORY_DEPLOY_DRYRUN_SA": "held: the dry run rejects valid manifests of common layouts (#2015)",
+    "TFACTORY_DEPLOY_DRYRUN_SA": "held until #1920 turns the server dry run on",
     "TFACTORY_DOCS_BACKSTAGE": _DOCS,
     "TFACTORY_DOCS_CONFLUENCE": _DOCS,
     "TFACTORY_DOCS_DIR": _DOCS,

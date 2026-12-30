@@ -170,9 +170,75 @@ Revert the commit. No data changes.
 
 ## Deviations
 
-None yet.
+- Step 2: `Chart.yaml` and `values.yaml` also stay below a folder with a kustomization, not only below a
+  chart. Else a root kustomization would drop the Helm step of a chart beside it; the spec keeps them.
+- Step 2: a `kind: Component` that nobody names does not count as "one that nobody names". It is never
+  built, so what only it uses would be checked by nothing; that is now built on its own.
+- Step 2: `Kustomization` (no suffix) in a chart's `templates`, `crds`, `charts` or `ci` is left out like the
+  `.yaml` names: it is a chart file too.
+- Step 3: the build Job runs on a temporary copy of the project, not in the checkout. A built file can hold a
+  Secret: a killed run would leave it in the checkout, where a later Job and trivy would read it. The copy leaves
+  out `.git` and the lane's own `.tf_deploy` and `_tf_nix_job.sh`; its files are made writable, because the
+  results of the Job are unpacked over them.
+- Step 3: in the copy, the built files are in a new folder `.tf_built-<random>/`, not in `.tf_deploy/`. Nix copies
+  the flake folder `.tf_deploy` into its store. The new name also keeps a file of the project from being
+  overwritten.
+- Step 2: a reference through a folder link inside the checkout counts too; paths are compared with links
+  followed.
+- Step 2: without the Nix runner (the local path) a `-k` step is `not_run`: its build needs the isolated runner.
+- Step 1: only `returncode` 1, the normal kubectl error exit, can become `not_run`; a signal or a timeout stays
+  `failed`.
+- Step 1: `returncode` is also `None` when the one EXIT line has no number (a log cut inside the marker).
+- Step 2: any error of `yaml.safe_load` means no references; PyYAML raises `KeyError` and `AttributeError` for
+  some bad values.
+- Step 3: when no build passed and there is no plain manifest, there is no Job with the account.
+- The cluster run of the manager is not done here, so the real answer lines are still to be added.
 
 ## Evidence
+
+`t2` is the test command of `## Steps`. Local kubectl is 1.37.4; the cluster was used only for the manager's runs.
+
+- 1 red: `t2 tests/test_deploy_runner.py tests/test_deploy_dry_run_job.py` → 16 failed, 47 passed: every
+  answer is `failed` instead of `not_run`; a passed step hides one without an answer
+- 1 red: `t2 tests/test_deploy_dry_run_job.py` → 3 failed: `returncode` is 1, not `None`, for a log without the
+  EXIT line and for one with two
+- 1: `t2 tests/test_deploy_runner.py tests/test_deploy_dry_run_job.py` → 63 passed
+- 1: `kubectl create --dry-run=server -f plain.yaml -f .tf_deploy/built-0.yaml` against the closed port
+  `127.0.0.1:1` → two `failed to download openapi` lines without `error: `; `cluster_answer` returns them
+- 2 red: `t2 tests/test_deploy_runner.py tests/test_deploy_lane.py tests/test_lane_not_packed.py` → 16 failed,
+  98 passed: `-f .` for a chart, bases and patches listed, no step or scan for the other two names
+- 2: the same command → 114 passed
+- 3 red: `t2 tests/test_deploy_dry_run_job.py tests/test_nix_env.py` → 4 failed, 108 passed: no build Job, and
+  the account Job runs with nothing built
+- 3: the same command → 112 passed
+- 3: `kubectl kustomize ./overlay -o .tf_deploy/built-0.yaml` (overlay with patch and base), and the same with
+  `./.` → exit 0, the patched manifest is in the file; a folder without a kustomization → exit 1
+- 4: `t2 tests/test_verify_job_settings.py` → 3 passed (text only, so no red run)
+- O1, O2, O3, O4: `t2` with the seven files of `## Tests` → 245 passed
+- lint: `ruff check` and `ruff format --check` on the seven changed Python files → clean; `mypy --strict` on the
+  three backend files → 14 errors, as before the change
+- codex-diff r1 red: `t2 tests/test_deploy_dry_run_job.py tests/test_deploy_lane.py` → 5 failed, 42 passed: a
+  cut marker is `not_run`, built files are in the flake folder, a project's `.tf_deploy/built-0.yaml` is
+  deleted, `KeyError` and `AttributeError` leave the discovery
+- codex-diff r1: `t2` with the seven files of `## Tests` → 248 passed; `ruff check` and `ruff format` → clean;
+  `kubectl kustomize ./app -o .tf_built-x/built-0.yaml` → exit 0
+- codex-diff r1: the three deploy test files against the code of `HEAD` → 37 failed, 68 passed; the new ones that
+  pass there guard a rejection that must stay `failed` or a mistake only the new code could make
+- codex-diff r2 red: `t2 tests/test_deploy_dry_run_job.py tests/test_deploy_lane.py tests/test_deploy_runner.py`
+  → 6 failed, 106 passed: the build Job writes into the checkout, the local path runs `-k`, a base behind a
+  folder link is built alone, exit 137, 124 and -9 are `not_run`
+- codex-diff r2: `t2` with the seven files of `## Tests` → 255 passed; `ruff check` and `ruff format --check` →
+  clean; `mypy --strict` → 14 errors, as before
+- codex-diff r2: `kubectl kustomize ./a` with a base behind a folder link → exit 0, the base is in the file
+- codex-diff r2: `test_folder_without_a_build_gets_no_dry_run` failed once: `built-0` also matched a random folder
+  name that starts with 0; it now looks for `/built-0.yaml`
+- cluster run (manager), `kubectl create --dry-run=server` with the dry-run account on 14 inputs: the seven of the
+  issue, a rejected manifest beside an existing object, a `Role` and a `ClusterRole` with more rights, a wrong
+  built-in version, an unknown field, two valid ones → every answer classified as designed; nothing was created. The 13
+  error answers are now `test_real_answers_of_an_api_server`
+- cluster run (manager), the whole lane on an overlay with base and patch, a chart and a plain manifest → both kubectl
+  steps passed; with a broken base → `failed`; with an existing object → `not_run`, and the other step too. The build Job
+  has no account, the account Job holds only the plain and the built file, and nothing built stays in the checkout
 
 ## Review triage
 
@@ -189,3 +255,14 @@ None yet.
 - codex-plan r1 F10 discovery could read a link out of the checkout => fixed (step 2)
 - codex-plan r1 F11 a failed kustomize build went through the classifier => fixed (step 3, returncode None)
 - codex-plan r1 F12 a first server error stops kubectl create before later objects => rejected: not true for kubectl 1.37.4 against a local fake API
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] built files in the flake folder are copied into the Nix store => fixed (this change)
+- codex-diff r1 F2 a project file `.tf_deploy/built-0.yaml` was overwritten and deleted => fixed (this change)
+- codex-diff r1 F3 a log cut inside the EXIT marker could become not_run => fixed (this change)
+- codex-diff r1 F4 a bad YAML tag in one kustomization stopped the whole deploy lane => fixed (this change)
+- codex-diff r2: 5 findings
+- codex-diff r2 F1 built files were written into the checkout and stayed there after a kill => fixed (this change)
+- codex-diff r2 F2 a misspelled API group with a dot gives not_run => rejected: this is the approved rule of the spec, and not_run is never a pass
+- codex-diff r2 F3 the local path built a Kustomize folder without the isolated runner => fixed (this change)
+- codex-diff r2 F4 a kubectl step ended by a signal or a timeout could become not_run => fixed (this change)
+- codex-diff r2 F5 a base behind a folder link was also built alone => fixed (this change)

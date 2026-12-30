@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Deploy lane: the server dry run gets only manifests. A Kustomize folder is built first, in a Job without
+  the service account, and its result is checked; Helm chart files get no kubectl step. An answer about the
+  test cluster (name exists, no right, other namespace, kind not installed, not reachable) is `not_run` with
+  that answer; a rejected manifest stays `failed`. `TFACTORY_DEPLOY_DRYRUN_SA` stays off (#2015, #1920).
+
 ## 0.15.4 - 2026-12-29
 
 ### Fixed
