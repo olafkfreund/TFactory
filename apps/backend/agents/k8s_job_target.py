@@ -31,8 +31,12 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import stat
+import tempfile
 import uuid
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from agents.disposable_target import register_provisioner
@@ -59,26 +63,50 @@ class K8sJobTarget:
 
     A thin adapter over :class:`~tools.runners.kube_sandbox.KubeJobSandbox`.
     Each :meth:`run` call dispatches a single ephemeral Job; the Job's own
-    ``finally`` block deletes it, so :meth:`teardown` is a logged no-op (the
-    guarantee is already provided by the sandbox). Idempotent: safe to call
-    :meth:`teardown` more than once.
+    ``finally`` block deletes it, so :meth:`teardown` only removes the local
+    copy of the project. Idempotent: safe to call :meth:`teardown` more than
+    once.
 
     Implements the :class:`~agents.disposable_target.DisposableTarget` protocol
     exactly — same ``.name``, ``.run(command, *, timeout)``, ``.teardown()``.
     """
 
-    def __init__(self, sandbox: Any, *, name: str | None = None) -> None:
+    def __init__(
+        self, sandbox: Any, *, name: str | None = None, workspace: str | None = None
+    ) -> None:
         """
         Args:
             sandbox: A :class:`~tools.runners.kube_sandbox.KubeJobSandbox` (or
-                     any object with a compatible ``.run(commands, *, timeout)``
-                     method returning a result with ``.ok: bool`` and
+                     any object with a compatible ``.run(commands, *, workdir,
+                     timeout)`` method returning a result with ``.ok: bool`` and
                      ``.output: str``).  Injected for testability.
             name:    Human-readable target identifier.  Defaults to a short UUID.
+            workspace: Project folder. The commands share one temporary copy of
+                     it, without git and env files. A failed copy raises.
         """
         self._sandbox = sandbox
         self.name: str = name or f"k8s-job-{uuid.uuid4().hex[:8]}"
         self._torn_down: bool = False
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._workdir: str | None = None
+        if workspace:
+            self._tmp = tempfile.TemporaryDirectory(prefix="tf-val3-")
+            # A subfolder: copytree gives its target the project's mode, and the
+            # folder around it must stay private.
+            copy = Path(self._tmp.name) / "project"
+            # Real copies, not hard links: the sandbox writes the Job's results
+            # back into this folder, and that must not reach the checkout.
+            shutil.copytree(
+                workspace,
+                copy,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".git", ".env", ".env.*"),
+            )
+            # The results are unpacked over the copy, read-only files included.
+            for path in (copy, *copy.rglob("*")):
+                if not path.is_symlink():
+                    path.chmod(path.stat().st_mode | stat.S_IWUSR)
+            self._workdir = str(copy)
 
     # ------------------------------------------------------------------
     # DisposableTarget protocol
@@ -97,15 +125,19 @@ class K8sJobTarget:
         """
         # Clamp: int() floors, and a 0/negative activeDeadlineSeconds downstream
         # would kill the Job immediately.
-        result = self._sandbox.run([command], timeout=max(1, int(timeout)))
+        result = self._sandbox.run(
+            [command],
+            workdir=self._workdir,
+            timeout=max(1, int(timeout)),
+        )
         return result.ok, result.output
 
     def teardown(self) -> None:
-        """Idempotent teardown — a no-op because each Job auto-deletes itself.
+        """Idempotent teardown — remove the copy of the project.
 
         The KubeJobSandbox ``_run_async`` method deletes the Job in its own
-        ``finally`` block, so there is nothing left to destroy here.  Logging
-        on the first call, silent on subsequent calls.
+        ``finally`` block, so the copy is all that is left to destroy here.
+        Acts and logs on the first call, silent on subsequent calls.
         """
         if not self._torn_down:
             logger.debug(
@@ -113,6 +145,8 @@ class K8sJobTarget:
                 self.name,
             )
             self._torn_down = True
+            if self._tmp:
+                self._tmp.cleanup()
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +167,7 @@ def _make_provisioner(
     """
     _env = os.environ if env is None else env
 
-    def _provision(_spec: dict[str, Any]) -> K8sJobTarget | None:
+    def _provision(spec: dict[str, Any]) -> K8sJobTarget | None:
         image = (_env.get(ENV_IMAGE) or "").strip()
         if not image:
             logger.warning(
@@ -144,7 +178,7 @@ def _make_provisioner(
         from tools.runners.kube_sandbox import KubeJobSandbox  # noqa: PLC0415 - lazy
 
         sandbox = KubeJobSandbox(image)
-        return K8sJobTarget(sandbox)
+        return K8sJobTarget(sandbox, workspace=spec.get("workspace"))
 
     return _provision
 

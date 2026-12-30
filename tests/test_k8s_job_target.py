@@ -17,6 +17,8 @@ Coverage:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from agents import disposable_target as dt
 from agents.disposable_target import disposable_target, select_backend
@@ -24,8 +26,10 @@ from agents.k8s_job_target import (
     ENV_ENABLE,
     ENV_IMAGE,
     K8sJobTarget,
+    _make_provisioner,
     auto_register,
 )
+from tools.runners.artifact_store import _safe_extract, _tar_workspace
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -50,6 +54,7 @@ class _MockSandbox:
         self._ok = ok
         self._output = output
         self.calls: list[tuple[list[str], int]] = []
+        self.workdirs: list[str | None] = []
 
     def run(
         self,
@@ -59,6 +64,7 @@ class _MockSandbox:
         timeout: int = 900,
     ) -> _MockResult:
         self.calls.append((commands, timeout))
+        self.workdirs.append(workdir)
         return _MockResult(ok=self._ok, output=self._output)
 
 
@@ -138,7 +144,7 @@ def test_run_uses_full_output() -> None:
 
 
 # ---------------------------------------------------------------------------
-# K8sJobTarget.teardown() — idempotent no-op
+# K8sJobTarget.teardown() — idempotent
 # ---------------------------------------------------------------------------
 
 
@@ -160,6 +166,95 @@ def test_teardown_does_not_call_sandbox() -> None:
     target.teardown()
 
     assert sandbox.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Workspace — the Job gets a throwaway copy of the project (#1920)
+# ---------------------------------------------------------------------------
+
+
+def test_job_gets_a_copy_of_the_project(tmp_path, monkeypatch) -> None:
+    """Commands share a copy without git and env files; the checkout stays as it was."""
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / ".git" / "config").write_text("[remote]")
+    (project / "sub").mkdir()
+    (project / "app.py").write_text("original")
+    (project / ".env").write_text("A=1")
+    (project / "sub" / ".env.local").write_text("B=2")
+    seen: list[tuple[str | None, dict[str, str]]] = []
+
+    class _WritingSandbox:
+        def __init__(self, image: str) -> None:
+            pass
+
+        def run(self, commands, *, workdir=None, timeout=900) -> _MockResult:
+            root = Path(workdir) if workdir else None
+            files = (
+                {
+                    str(f.relative_to(root)): f.read_text()
+                    for f in root.rglob("*")
+                    if f.is_file()
+                }
+                if root
+                else {}
+            )
+            seen.append((workdir, files))
+            if root:
+                (root / "app.py").write_text("changed by the job")
+                (root / "built.txt").write_text("artifact")
+            return _MockResult()
+
+    monkeypatch.setattr("tools.runners.kube_sandbox.KubeJobSandbox", _WritingSandbox)
+    target = _make_provisioner(_K8S_ENV_WITH_IMAGE)({"workspace": str(project)})
+    target.run("build")
+    target.run("deploy")
+
+    (workdir, first), (second_workdir, second) = seen
+    assert workdir and Path(workdir) != project
+    assert first == {"app.py": "original"}
+    assert second_workdir == workdir
+    assert second == {"app.py": "changed by the job", "built.txt": "artifact"}
+    assert (project / "app.py").read_bytes() == b"original"
+    assert not (project / "built.txt").exists()
+
+    target.teardown()
+    assert not Path(workdir).exists()
+    target.teardown()  # still idempotent
+
+
+def test_copy_is_private_and_takes_results_over_read_only_files(tmp_path) -> None:
+    """The copy sits in a 0700 folder, and results unpack over read-only files."""
+    project, job = tmp_path / "project", tmp_path / "job"
+    for root in (project, job):
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "tool").write_text(root.name)
+    (job / "sub" / "built.txt").write_text("artifact")
+    (project / "sub" / "tool").chmod(0o444)
+    (project / "sub").chmod(0o555)
+    project.chmod(0o755)
+    sandbox = _MockSandbox()
+    target = K8sJobTarget(sandbox, workspace=str(project))
+    target.run("deploy")
+    workdir = Path(sandbox.workdirs[0])
+
+    private = [p for p in (workdir, *workdir.parents) if p.name.startswith("tf-val3-")]
+    assert private and private[0].stat().st_mode & 0o777 == 0o700
+    _safe_extract(_tar_workspace(job), workdir)
+    assert (workdir / "sub" / "tool").read_text() == "job"
+    assert (workdir / "sub" / "built.txt").read_text() == "artifact"
+    assert (project / "sub" / "tool").stat().st_mode & 0o777 == 0o444
+    (project / "sub").chmod(0o755)  # so the test folder can be removed
+
+    target.teardown()
+    assert not private[0].exists()
+
+
+def test_missing_workspace_yields_no_target(tmp_path) -> None:
+    """A project that cannot be copied means no target, so VAL-3 stays not_run."""
+    spec = {"workspace": str(tmp_path / "gone")}
+    with disposable_target(spec, env=_K8S_ENV_WITH_IMAGE) as t:
+        assert t is None
 
 
 # ---------------------------------------------------------------------------

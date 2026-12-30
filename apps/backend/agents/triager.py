@@ -2117,7 +2117,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # RFC-0006 #75 VAL-3 lane + #650 dependency review (6th verdict
         # signal) — both best-effort side-effects recorded to findings/ before
         # the verification block / completion envelope are read.
-        _record_val3_side_effect(spec_dir)
+        _record_val3_side_effect(spec_dir, project_dir)
         _run_dependency_review_side_effect(spec_dir, project_dir)
         refs = required_suites(spec_dir)
         source_suites = _source_suite_evidence(spec_dir, verdicts, refs)
@@ -2314,7 +2314,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         return False
 
 
-def _record_val3_side_effect(spec_dir: Path) -> None:
+def _record_val3_side_effect(spec_dir: Path, project_dir: Path) -> None:
     """RFC-0006 #75: run the VAL-3 disposable-target lane ONCE (gated — a no-op
     until a contract declares effectful VAL-3 commands AND a target backend is
     configured), recording findings/val3_outcome.json before the verification
@@ -2334,6 +2334,7 @@ def _record_val3_side_effect(spec_dir: Path) -> None:
             spec_dir,
             _vprofile,
             getattr(_prof, "access", None) if _prof else None,
+            project_dir=project_dir,
         )
     except Exception:  # noqa: BLE001 - VAL-3 lane must never break triage
         pass
