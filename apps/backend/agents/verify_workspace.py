@@ -415,6 +415,17 @@ def restored_ceiling(status: dict[str, Any]) -> str | None:
     return _ceiling_sentence(status.get("restored_ceiling"))
 
 
+def restored_job_failed(status: dict[str, Any]) -> bool:
+    """Whether the restore saw the Job fail after writing this result (#2020).
+
+    The key holds the ``completion_id`` the result still carried, so a later
+    result, which owes a new one, is not affected.
+    """
+    return "restored_job_failed" in status and status[
+        "restored_job_failed"
+    ] == status.get("completion_id")
+
+
 def _ceiling_sentence(reason: object) -> str | None:
     # The archive comes from the sandbox and this text goes to the webhook, so
     # only the exact sentence of ``run_guard.ceiling_exceeded`` is taken.
@@ -571,27 +582,32 @@ def _marker_refusal(
     return None
 
 
-def _leave_one_announcer(src: Path, stage_completion: object) -> None:
+def _leave_one_announcer(
+    src: Path, stage_completion: object, *, job_succeeded: bool = True
+) -> None:
     """The restoring side announces this result, so the owed send must not.
 
     With no announcement the send stays owed. The marker is not restored, so its
     ceiling reason moves into the status first (#1889): for the owed send, or
-    for the task routes once announced (#1927).
+    for the task routes once announced (#1927). A failed Job is recorded the
+    same way (#2020).
     """
     doc = _read_json(src / "status.json")
-    stale = doc.pop("restored_ceiling", None)  # an earlier restore's
+    read = dict(doc)
+    doc.pop("restored_job_failed", None)  # an earlier restore's, or the Job's own
+    doc.pop("restored_ceiling", None)  # an earlier restore's
     reason = pushed_back_ceiling(src)
     if stage_completion is not None:
-        dropped = (doc.pop("completion_id", None), doc.pop("completion_ceiling", None))
+        doc.pop("completion_id", None)
+        doc.pop("completion_ceiling", None)
         if reason:
             doc["restored_ceiling"] = reason
-        elif not any((stale, *dropped)):
-            return
     elif reason and not recorded_ceiling(doc):
         doc["completion_ceiling"] = {"id": doc.get("completion_id"), "reason": reason}
-    elif stale is None:
-        return
-    write_json_atomic(src / "status.json", doc)
+    if not job_succeeded and str(doc.get("status")) in FINAL_STATUSES:
+        doc["restored_job_failed"] = doc.get("completion_id")
+    if doc != read:
+        write_json_atomic(src / "status.json", doc)
 
 
 def _rerun_count(spec_dir: Path) -> int:
@@ -635,6 +651,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
     ]
     | None = None,
     keep_unfinished: bool = False,
+    job_succeeded: bool = True,
 ) -> bool | None:
     """Control plane: bring a packed Job's spec tree back onto the PVC (#1160).
 
@@ -708,7 +725,7 @@ def restore_spec_from_workspace(  # noqa: PLR0911, PLR0913 - distinct restore ou
                     return False
                 _keep_loop_state(src, spec_dir)
                 _refuse_archived_identity(src, spec_dir, status)
-                _leave_one_announcer(src, stage_completion)
+                _leave_one_announcer(src, stage_completion, job_succeeded=job_succeeded)
                 # Built before the copy: an error here leaves the spec untouched.
                 stage = stage_completion(src, status) if stage_completion else None
                 copied = _copy_spec_tree(src, spec_dir, skip)

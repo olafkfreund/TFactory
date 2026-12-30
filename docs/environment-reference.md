@@ -150,7 +150,7 @@ the per-task Nix Kubernetes Job (RFC-0005 / RFC-0016). See
 | `TFACTORY_NIX_IN_IMAGE` | off | No | Default OFF | The Nix store is baked into the runner image (node-agnostic); skip mounting the Nix store PVC. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_NIX_STORE_PVC` | unset | No | — | PVC name holding the shared Nix store (ignored when `TFACTORY_NIX_IN_IMAGE` is set). | `agents/nix_env.py`, `agents/verify_dispatch.py` |
 | `TFACTORY_SANDBOX_NAMESPACE` | `factory` | No | — | Kubernetes namespace the Nix/verify Jobs are created in. | `agents/nix_env.py`, `agents/verify_dispatch.py` |
-| `TFACTORY_DEPLOY_DRYRUN_SA` | unset | No | — | ServiceAccount of the Job that runs `kubectl create --dry-run=server` (VAL-2); that Job holds only the manifests. Unset: the kubectl step does not run. Not in verify Jobs yet. | `agents/nix_env.py` |
+| `TFACTORY_DEPLOY_DRYRUN_SA` | unset | No | — | ServiceAccount of the Job that runs `kubectl create --dry-run=server` (VAL-2); that Job holds only the manifests, and a Kustomize folder is built first in a Job without the account. Unset: the kubectl step does not run. Not in verify Jobs until #1920 turns it on. | `agents/nix_env.py` |
 | `TFACTORY_NIX_JOB_CONCURRENCY` | `4` | No | — | Max Nix verify Jobs dispatched in parallel in the image-local regime (the fan-out is `S x (3 + M)` Jobs per spec). Clamped to a minimum of 1. | `agents/nix_env.py` |
 | `TFACTORY_DATA_ROOT` | unset | No | — | Data-root path used to derive the Nix Job's co-mount subPath. | `agents/nix_env.py` |
 | `TFACTORY_VERIFY_EXEC` | `inpod` | No | — | Verify execution mode: `kubejob` dispatches a separate verify Job, and a task whose Job cannot be created fails and can be rerun; anything else, or no runner image, runs in-pod. | `agents/verify_dispatch.py` |
@@ -194,12 +194,11 @@ A verify Job has no container engine. Leave `TFACTORY_VERIFY_BACKEND` unset or
 set `nixjob`, do not set `TFACTORY_RUNNER_MODE=docker`, and give the
 equivalence lane `TFACTORY_EQUIVALENCE_BACKEND=kube` (not tried in a Job).
 
-These do not reach the Job: `TFACTORY_DEPLOY_DRYRUN_SA` (held: the server dry
-run rejects valid manifests of common layouts, #2015, so VAL-2 kubectl stays
-`not_run`); settings
+These do not reach the Job: `TFACTORY_DEPLOY_DRYRUN_SA` (held until #1920
+turns it on, so VAL-2 kubectl stays `not_run`); settings
 for work the control plane does (intake, planning, first generation, review
 lane, completion webhook and outbox, hand-back send); `TFACTORY_VAL3_*` (the
-target gets no workspace and no time budget inside the Job yet, so VAL-3 stays
+target has no time budget inside the Job yet, so VAL-3 stays
 `not_run`); `TFACTORY_TRIAGER_GIT_SIGN` (the Job has no signing key, so its
 commits are unsigned); `TFACTORY_TRIAGER_HARVEST_GLOBAL` (its output would be
 lost with the Job); `TFACTORY_DOCS_*` (docs emission does not run in verify

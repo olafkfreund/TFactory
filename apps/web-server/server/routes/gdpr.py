@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.error_ref import InputRejectedError, client_error
+from server.routes.project_authz import guarded_by
 
 from ..database.engine import get_db
 from ..services.gdpr import erase_user
@@ -35,6 +36,7 @@ router = APIRouter(prefix="/api/users", tags=["GDPR"], dependencies=KEY_GUARD)
     "/{user_id}/gdpr-erasure",
     summary="Irreversibly erase a user's PII (GDPR Art. 17)",
 )
+@guarded_by(require_deployment_admin)
 async def trigger_gdpr_erasure(
     user_id: str,
     request: Request,

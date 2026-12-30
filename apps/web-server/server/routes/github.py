@@ -26,6 +26,7 @@ from server.routes.project_authz import (
     ProjectAccessChecker,
     canonical_project_path,
     creator_org,
+    guarded_by,
     is_service_principal,
     require_admin_principal,
     require_project_role,
@@ -450,6 +451,7 @@ async def get_github_user():
 
 
 @router.get("/repos", dependencies=ADMIN_ONLY)
+@guarded_by(visible_project_ids, creator_org)
 async def list_github_user_repos(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -522,6 +524,7 @@ async def list_github_orgs():
 
 
 @router.get("/detect-repo")
+@guarded_by(require_project_role, require_admin_principal)
 async def detect_github_repo(
     path: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -554,6 +557,7 @@ async def detect_github_repo(
 
 
 @router.get("/branches")
+@guarded_by(visible_project_ids, require_admin_principal)
 async def get_github_branches(
     repo: str = Query(...),
     request: Request = None,  # type: ignore[assignment]
@@ -596,6 +600,7 @@ async def get_github_branches(
 
 
 @router.post("/repos", dependencies=ADMIN_ONLY)
+@guarded_by(creator_org)
 async def create_github_repo(
     request: CreateRepoRequest,
     http_request: Request,
@@ -632,6 +637,7 @@ async def create_github_repo(
 
 
 @router.post("/remote")
+@guarded_by(require_project_role, require_admin_principal)
 async def add_git_remote(
     request: AddRemoteRequest,
     http_request: Request = None,  # type: ignore[assignment]
@@ -1607,6 +1613,7 @@ async def create_github_release(projectId: str, request: CreateReleaseRequest):
 
 
 @router.get("/fork-info")
+@guarded_by(require_project_role)
 async def get_fork_info(
     project_path: str = Query(..., description="Absolute path to the project"),
     request: Request = None,  # type: ignore[assignment]

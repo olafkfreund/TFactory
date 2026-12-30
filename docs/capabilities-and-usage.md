@@ -92,12 +92,25 @@ ephemeral Kubernetes Job (create → watch → logs → delete), and is env-gate
   provisioning time; with the flag unset nothing changes and VAL-3 stays an
   honest `not_run`).
 - `TFACTORY_VAL3_K8S_JOB_IMAGE` — the runner image the Job uses (e.g. the
-  tfactory-runner-nix image); required at provision time.
+  tfactory-runner-nix image); required at provision time. The image needs
+  `bash`, `curl`, `tar` with gzip, `timeout` and `find`.
+- `S3_ENDPOINT` — the object store that carries the project to the Job and back;
+  without it VAL-3 is `not_run`.
+
+The commands work in a temporary copy of the project, without `.git`, `.env` and
+`.env.*`. Other files in the project, including untracked ones, are sent to the
+object store and the Job. What a command writes is there for the next command and
+stays in that copy: the checkout is never changed. A file that a command deletes
+or renames is back for the next one. Each command gets 480 seconds.
 
 What a VAL-3 run produces: the plan's effectful commands execute inside the
 Job, their logs become the run's evidence, the `val_block` records VAL-3 as
 achieved (or failed) on that evidence, and the Job is torn down on every path
-— including failure. No credentials are placed in the Job env or argv, and
+— including failure. A command that could not run (for example the project could not
+be sent) is `not_run`, not a failure. So is one whose result was lost (an error from
+the cluster); it may have run, and the reason says so. No
+credentials are placed in the Job argv. The Job env holds two short-lived
+presigned URLs, only for the run's own workspace archives, and
 `automountServiceAccountToken` is false. Proven live (Factory#257) with a real
 cross-node Job on the factory cluster, full teardown included.
 
