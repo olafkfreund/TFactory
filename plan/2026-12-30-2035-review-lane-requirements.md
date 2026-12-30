@@ -10,6 +10,7 @@ files:
   - apps/backend/agents/review_lane.py
   - apps/backend/prompts/review_lane.md
   - tests/test_review_lane.py
+  - tests/test_review_lane_contract.py   # expected spec.md without the file being there
   - CHANGELOG.md
 dependencies: []
 ---
