@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2041
 tiers:
   1: "standard - the planner gives each Python test file its own name, with tests"
