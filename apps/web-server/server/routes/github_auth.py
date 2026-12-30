@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
-from server.routes.project_authz import require_project_role
+from server.routes.project_authz import guarded_by, require_project_role
 
 from .github import (
     PersistTokenRequest,
@@ -182,6 +182,7 @@ async def check_github_auth():
 
 
 @router.get("/auto-detect", dependencies=ADMIN_ONLY)
+@guarded_by(require_project_role)
 async def auto_detect_github(
     projectId: str | None = Query(None),
     request: Request = None,  # type: ignore[assignment]
@@ -440,6 +441,7 @@ async def get_github_token():
 
 
 @router.post("/persist-token", dependencies=ADMIN_ONLY)
+@guarded_by(require_project_role)
 async def persist_github_token(
     request: PersistTokenRequest,
     http_request: Request = None,  # type: ignore[assignment]

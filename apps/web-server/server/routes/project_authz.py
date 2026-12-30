@@ -8,9 +8,11 @@ import logging
 import os
 import re
 import time
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, TypeVar, cast
 
 from factory_common.logsafe import sanitize_log
 from fastapi import Depends, HTTPException, Request, status
@@ -25,6 +27,7 @@ from server.routes.organizations import ROLE_LEVELS
 from server.services.project_store import get_project_store
 
 from ._specpath import contained_path, safe_component, trusted_project_root
+from .auth_routes import _admin_only
 from .key_guard import ADMIN_SCOPE
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,61 @@ SCOPE_CEILING = {
     "task:merge": "admin",
     "api:full": "admin",
 }
+
+
+_T = TypeVar("_T")
+
+# Registry read by the route-table authz test (#1875); nothing here runs on a request.
+_PROJECT_GUARDS: weakref.WeakKeyDictionary[object, frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
+ENDPOINT_GUARDS: dict[object, tuple[object, ...]] = {}
+
+
+def project_guard(obj: _T, *, path_params: tuple[str, ...] = ()) -> _T:
+    """Register a project-access guard (function, class or dependency closure)."""
+    _PROJECT_GUARDS[obj] = frozenset(path_params)
+    return obj
+
+
+def project_guard_for(*path_params: str) -> Callable[[_T], _T]:
+    """Register a dependency for the route parameters it authorizes."""
+
+    def register(obj: _T) -> _T:
+        return project_guard(obj, path_params=path_params)
+
+    return register
+
+
+def dependency_guard_params(obj: object) -> frozenset[str]:
+    """A class dependency constructs a checker without running its check."""
+    if not isinstance(obj, type):
+        for guard, params in _PROJECT_GUARDS.items():
+            if obj is guard:
+                return params
+        # The exact class: a subclass may override the check.
+        return _PROJECT_GUARDS.get(type(obj), frozenset())
+    return frozenset()
+
+
+def is_project_guard(obj: object) -> bool:
+    return any(
+        obj is guard or (isinstance(guard, type) and isinstance(obj, guard))
+        for guard in _PROJECT_GUARDS
+    )
+
+
+def guarded_by(*guards: object) -> Callable[[_T], _T]:
+    """Declare the registered guard(s) a route handler calls in its body, or runs as
+    a dependency the route-table test cannot credit (it reads the raw Request)."""
+    if not guards or not all(is_project_guard(g) for g in guards):
+        raise ValueError("guarded_by needs registered project guards")
+
+    def mark(endpoint: _T) -> _T:
+        ENDPOINT_GUARDS[endpoint] = guards
+        return endpoint
+
+    return mark
 
 
 @dataclass(frozen=True)
@@ -127,6 +185,7 @@ async def is_deployment_admin(
     )
 
 
+@project_guard_for("*")
 async def require_deployment_admin(
     request: Request, db: Annotated[AsyncSession, Depends(get_db)]
 ) -> None:
@@ -134,6 +193,11 @@ async def require_deployment_admin(
     await require_admin_principal(getattr(request.state, "user", None), db)
 
 
+# The register route's dependency: it only calls require_deployment_admin, in its body.
+project_guard(_admin_only, path_params=("*",))
+
+
+@project_guard
 async def require_admin_principal(
     principal: dict[str, Any] | None, db: AsyncSession
 ) -> None:
@@ -280,6 +344,7 @@ def canonical_project_path(path: str, *, allow_unregistered: bool = False) -> Pa
         raise HTTPException(404, "Project not found") from None
 
 
+@project_guard
 async def require_project_role(
     principal: dict[str, Any] | None,
     project_id: str | None,
@@ -351,6 +416,7 @@ async def require_project_role(
         raise
 
 
+@project_guard
 async def visible_project_ids(
     principal: dict[str, Any] | None,
     db: AsyncSession | None = None,
@@ -519,6 +585,7 @@ async def _audit_authz_denial(
         logger.debug("authz audit write failed", exc_info=True)
 
 
+@project_guard_for("project_id", "projectId")
 class ProjectAccessChecker:
     """FastAPI dependency: authorize the caller against a project's owning org.
 
@@ -561,6 +628,7 @@ class ProjectAccessChecker:
         return await self._authorize(project_id, request, db)
 
 
+@project_guard_for("task_id")
 class TaskAccessChecker:
     """Like :class:`ProjectAccessChecker` but keyed on a ``task_id`` path param
     of the form ``project_id:spec_id`` (the form task/execution routes use)."""
@@ -591,6 +659,7 @@ def require_task_access(minimum_role: str = "viewer") -> TaskAccessChecker:
     return TaskAccessChecker(minimum_role)
 
 
+@project_guard
 async def creator_org(
     user: dict[str, Any] | None, db: AsyncSession, *, allow_task_write: bool = False
 ) -> str | None:

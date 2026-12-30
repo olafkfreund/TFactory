@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
 from server.error_ref import client_error
+from server.routes.project_authz import guarded_by, project_guard
 
 from .project_authz import ADMIN_ONLY, require_admin_principal
 from .settings import get_settings_file
@@ -290,6 +291,7 @@ async def detect_local_llm_providers():
     return {"providers": list(results)}
 
 
+@project_guard
 async def require_held_address(
     request: Request | None,
     db: AsyncSession,
@@ -319,6 +321,7 @@ async def require_held_address(
 
 
 @router.get("/ollama/models")
+@guarded_by(require_held_address)
 async def list_ollama_models(
     request: Request,
     ollamaBaseUrl: str = Query(default="http://localhost:11434"),
@@ -371,6 +374,7 @@ async def list_ollama_models(
 
 
 @router.get("/openai-compat/models")
+@guarded_by(require_held_address)
 async def list_openai_compat_models(
     request: Request,
     baseUrl: str = Query(default="http://localhost:8080"),

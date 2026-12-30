@@ -31,6 +31,8 @@ from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
     ADMIN_ONLY,
     ProjectAccessChecker,
+    creator_org,
+    guarded_by,
     require_project_role,
     visible_project_ids,
 )
@@ -278,6 +280,7 @@ class DiscoveredProject(BaseModel):
 
 
 @router.get("/discover", dependencies=ADMIN_ONLY)
+@guarded_by(creator_org)
 async def discover_projects(
     base_path: str = Query(..., description="Base directory to scan for projects"),
     max_depth: int = Query(
@@ -384,6 +387,7 @@ async def discover_projects(
 
 
 @router.get("/list")
+@guarded_by(require_project_role)
 async def list_directory_direct(
     path: str = Query(..., description="Absolute path to directory"),
     show_hidden: bool = Query(False, description="Show hidden files"),
@@ -447,6 +451,7 @@ async def list_directory_direct(
 
 
 @router.get("/read")
+@guarded_by(require_project_role)
 async def read_file_direct(
     path: str = Query(..., description="Absolute path to file"),
     request: Request = None,  # type: ignore[assignment]
@@ -568,6 +573,7 @@ def _resolve_serve_principal(request: Request, token: str) -> dict[str, Any] | N
 
 
 @router.get("/serve")
+@guarded_by(require_project_role)
 async def serve_project_file(
     request: Request,
     path: str = Query(..., description="Absolute path to the file to serve"),

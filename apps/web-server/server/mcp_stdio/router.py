@@ -47,6 +47,8 @@ from server.routes import specs as specs_routes, tfactory_tasks as tfactory_task
 from server.routes._specpath import allowed_project_path, safe_component
 from server.routes.project_authz import (
     creator_org,
+    guarded_by,
+    project_guard,
     require_project_role,
     resolve_project_id,
     resolve_task_project,
@@ -139,6 +141,7 @@ async def _audit_mcp_write(
 # =============================================================================
 
 
+@project_guard
 async def _authorize_key(
     key: AuthenticatedKey | _LegacyAdminKey,
     project_id: str,
@@ -155,6 +158,7 @@ def _authorized_key(
 
 
 @router.get("/projects")
+@guarded_by(visible_project_ids)
 async def proxy_list_projects(
     request: FastAPIRequest,
     key: AuthenticatedKey | _LegacyAdminKey = Depends(
@@ -172,6 +176,7 @@ async def proxy_list_projects(
 
 
 @router.get("/tasks")
+@guarded_by(visible_project_ids, require_project_role)
 async def proxy_list_tasks(
     project_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -189,6 +194,7 @@ async def proxy_list_tasks(
 
 
 @router.get("/tasks/running")
+@guarded_by(visible_project_ids)
 async def proxy_get_running_tasks(
     key: AuthenticatedKey | _LegacyAdminKey = Depends(
         require_acw_scope(MCP_READ_SCOPE)
@@ -254,6 +260,7 @@ async def proxy_get_worktree_diff(
 
 
 @router.post("/projects", status_code=201)
+@guarded_by(creator_org)
 async def proxy_add_project(
     request: FastAPIRequest,
     key=Depends(require_acw_scope(PROJECT_WRITE_SCOPE)),
@@ -313,6 +320,7 @@ async def proxy_add_project(
 
 
 @router.post("/tasks/create-and-run")
+@guarded_by(require_acw_access)
 async def proxy_create_and_run_task(
     request: FastAPIRequest,
     project_id: str = Query(...),
@@ -350,6 +358,7 @@ _Tenant = Annotated[str | None, Header(alias="X-Tenant-Id")]
 
 
 @router.post("/specs/ingest")
+@guarded_by(_authorize_key)
 async def proxy_ingest_spec(
     req: SpecIngestRequest,
     request: FastAPIRequest,
@@ -378,6 +387,7 @@ async def proxy_ingest_spec(
 
 
 @router.get("/spec-tasks")
+@guarded_by(_authorize_key, visible_project_ids)
 async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
     key: _ReadKey,
     db: _Db,
@@ -417,6 +427,7 @@ async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
 
 
 @router.get("/spec-tasks/{project_id}/{spec_id}")
+@guarded_by(_authorize_key)
 async def proxy_get_spec_task(
     project_id: str,
     spec_id: str,
@@ -472,6 +483,7 @@ async def proxy_get_spec_task(
 
 
 @router.post("/spec-tasks/{project_id}/{spec_id}/rerun")
+@guarded_by(_authorize_key)
 async def proxy_rerun_spec_task(
     project_id: str,
     spec_id: str,
@@ -504,6 +516,7 @@ async def proxy_rerun_spec_task(
 
 
 @router.post("/projects/{project_id}/tasks/archive")
+@guarded_by(_authorize_key)
 async def proxy_archive_tasks(
     project_id: str,
     body: ArchiveTasksRequest,
