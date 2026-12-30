@@ -360,21 +360,31 @@ def _kubectl_step(output: str, returncode: int | None = 1) -> StepResult:
     "answer",
     [
         _EXISTS,
-        f'Error from server (Forbidden): error when creating "a.yaml": deployments.apps '
-        f'is forbidden: User "{_SA}" cannot create resource "deployments" in API group '
-        '"apps" in the namespace "factory"',
-        f'Error from server (Forbidden): namespaces "a" is forbidden: User "{_SA}" cannot '
-        'create resource "namespaces" in API group "" at the cluster scope',
+        (
+            f'Error from server (Forbidden): error when creating "a.yaml": deployments.apps '
+            f'is forbidden: User "{_SA}" cannot create resource "deployments" in API group '
+            '"apps" in the namespace "factory"'
+        ),
+        (
+            f'Error from server (Forbidden): namespaces "a" is forbidden: User "{_SA}" cannot '
+            'create resource "namespaces" in API group "" at the cluster scope'
+        ),
         f"{_ESCALATION}\n{_RULE}\n{_RULE}; resolution errors: [x]",
-        'Error from server (NotFound): error when creating "a.yaml": namespaces "a" not '
-        "found",
-        'error: the namespace from the provided object "a" does not match the namespace '
-        "\"factory\". You must pass '--namespace=a' to perform this operation.",
+        (
+            'Error from server (NotFound): error when creating "a.yaml": namespaces "a" not '
+            "found"
+        ),
+        (
+            'error: the namespace from the provided object "a" does not match the namespace '
+            "\"factory\". You must pass '--namespace=a' to perform this operation."
+        ),
         f"error: {_NO_OPENAPI}",
         _NO_OPENAPI,
         "Unable to connect to the server: dial tcp: lookup kubernetes: no such host",
-        "The connection to the server 127.0.0.1:1 was refused - did you specify the "
-        "right host or port?",
+        (
+            "The connection to the server 127.0.0.1:1 was refused - did you specify the "
+            "right host or port?"
+        ),
         _no_match("example.com/v1"),
     ],
 )
@@ -399,13 +409,19 @@ def test_answers_are_joined_and_cut():
         f"{_EXISTS}\n{_INVALID}",
         f'{_EXISTS}\nThe Deployment "a" is invalid: \n* spec.selector: Required value',
         f"{_EXISTS}\n* spec.selector: Required value",
-        'Error from server (Forbidden): error when creating "a.yaml": pods "a" is '
-        'forbidden: violates PodSecurity "restricted:latest": privileged',
-        'Error from server (Forbidden): error when creating "a.yaml": pods "a" is '
-        "forbidden: exceeded quota: q, requested: cpu=2, used: cpu=1, limited: cpu=2",
-        'Error from server (Forbidden): error when creating "a.yaml": admission webhook '
-        '"w" denied the request: configmaps is forbidden: User "x" cannot create resource '
-        '"configmaps" in API group "" in the namespace "factory"',
+        (
+            'Error from server (Forbidden): error when creating "a.yaml": pods "a" is '
+            'forbidden: violates PodSecurity "restricted:latest": privileged'
+        ),
+        (
+            'Error from server (Forbidden): error when creating "a.yaml": pods "a" is '
+            "forbidden: exceeded quota: q, requested: cpu=2, used: cpu=1, limited: cpu=2"
+        ),
+        (
+            'Error from server (Forbidden): error when creating "a.yaml": admission webhook '
+            '"w" denied the request: configmaps is forbidden: User "x" cannot create resource '
+            '"configmaps" in API group "" in the namespace "factory"'
+        ),
         _no_match("v1"),
         _no_match("apps/v1"),
         _no_match("networking.k8s.io/v1"),
