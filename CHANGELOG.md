@@ -7,6 +7,7 @@
 - The task list and task detail say `failure` with `verify_job_failed` when a verify Job failed after it
   wrote a good verdict, as the completion event does (#2020).
   They also name `identity_mismatch` when the control plane refused the returned result for that reason.
+- A project link such as `/p/demo` opens the same project in every browser, also after a project with the same name was removed (Factory#3869).
 - The VAL-3 Job gets the project: its commands work in a temporary copy without `.git`, `.env` and `.env.*`,
   and the checkout is never changed. Before, the Job's folder was empty. This needs `S3_ENDPOINT`. A command
   that could not run, or whose result was lost, is now `not_run`, not failed (#1920).
