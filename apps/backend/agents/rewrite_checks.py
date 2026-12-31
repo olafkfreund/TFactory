@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 
 @dataclass
@@ -140,21 +141,77 @@ _JS_TOKEN = re.compile(
     re.S | re.X,
 )
 _JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
-_BEFORE_REGEX = frozenset("( , = : [ ! & | ? { } ; => && || ?? return".split())
+_BEFORE_REGEX = frozenset(
+    {
+        "(",
+        ",",
+        "=",
+        ":",
+        "[",
+        "!",
+        "&",
+        "|",
+        "?",
+        "{",
+        "}",
+        ";",
+        "=>",
+        "&&",
+        "||",
+        "??",
+        "return",
+    }
+)
 _CLOSERS = {"(": ")", "[": "]", "{": "}"}
 _BUILDERS = frozenset(
-    "locator getByRole getByText getByLabel getByPlaceholder getByTestId getByTitle "
-    "getByAltText filter first last nth and or frameLocator".split()
+    {
+        "locator",
+        "getByRole",
+        "getByText",
+        "getByLabel",
+        "getByPlaceholder",
+        "getByTestId",
+        "getByTitle",
+        "getByAltText",
+        "filter",
+        "first",
+        "last",
+        "nth",
+        "and",
+        "or",
+        "frameLocator",
+    }
 )
 _TEXT_BUILDERS = frozenset(
-    "getByText getByLabel getByPlaceholder getByTestId getByTitle getByAltText".split()
+    {
+        "getByText",
+        "getByLabel",
+        "getByPlaceholder",
+        "getByTestId",
+        "getByTitle",
+        "getByAltText",
+    }
 )
 # Matchers a wrong element cannot satisfy by being absent. Everything else
 # (``.not``, toBeHidden, toHaveCount, …) keeps its locator as written.
 _PRESENCE_MATCHERS = frozenset(
-    "toBeVisible toBeAttached toBeEnabled toBeDisabled toBeChecked toBeEditable "
-    "toBeFocused toBeInViewport toHaveText toContainText toHaveValue toHaveAttribute "
-    "toHaveClass toHaveCSS toHaveAccessibleName".split()
+    {
+        "toBeVisible",
+        "toBeAttached",
+        "toBeEnabled",
+        "toBeDisabled",
+        "toBeChecked",
+        "toBeEditable",
+        "toBeFocused",
+        "toBeInViewport",
+        "toHaveText",
+        "toContainText",
+        "toHaveValue",
+        "toHaveAttribute",
+        "toHaveClass",
+        "toHaveCSS",
+        "toHaveAccessibleName",
+    }
 )
 
 
@@ -177,12 +234,12 @@ def _tokens(source: str) -> list[str]:
         at = found.end()
         if found["skip"] is not None:
             continue
-        token = found[0]
-        if token[0] == '"' and "'" not in token:
-            token = f"'{token[1:-1]}'"
-        if token in (")", "]", "}") and out and out[-1] == ",":
+        word = found[0]
+        if word[0] == '"' and "'" not in word:
+            word = f"'{word[1:-1]}'"
+        if word in (")", "]", "}") and out and out[-1] == ",":
             out.pop()  # a formatter's trailing comma
-        out.append(token)
+        out.append(word)
     return out
 
 
@@ -220,11 +277,11 @@ def _locator_texts(arg: list[str]) -> Counter[str] | None:
     if not calls:
         return None
     texts: Counter[str] = Counter()
-    for i, token in enumerate(arg):
-        if token in ("name", "hasText"):
+    for i, word in enumerate(arg):
+        if word in ("name", "hasText"):
             colon = arg[i + 1 : i + 2] == [":"]
-            texts[f"{token} {_value(arg, i + 2) if colon else token}"] += 1
-        elif token in _TEXT_BUILDERS and arg[i + 1 : i + 2] == ["("]:
+            texts[f"{word} {_value(arg, i + 2) if colon else word}"] += 1
+        elif word in _TEXT_BUILDERS and arg[i + 1 : i + 2] == ["("]:
             texts[f"text {_value(arg, i + 2)}"] += 1
     return texts
 
@@ -286,36 +343,36 @@ def _javascript(source: str, pinned: set[str]) -> _Read:
     expected: set[str] = set()
     blocks: list[str] = []  # the control header of each open "{"
     pending = ""
-    for i, token in enumerate(tokens):
-        if token in ("if", "for", "while", "switch"):
+    for i, word in enumerate(tokens):
+        if word in ("if", "for", "while", "switch"):
             start = i + 1 + (tokens[i + 1 : i + 2] == ["await"])
-            pending = " ".join([token, *tokens[start : _end(tokens, start)]])
+            pending = " ".join([word, *tokens[start : _end(tokens, start)]])
             read.fixed[pending] += 1
-        elif token in ("try", "catch", "return", "else", "finally"):
-            read.fixed[token] += 1
-            if token != "return":
-                pending = token
-        elif token == "{":
+        elif word in ("try", "catch", "return", "else", "finally"):
+            read.fixed[word] += 1
+            if word != "return":
+                pending = word
+        elif word == "{":
             blocks.append(pending)
             pending = ""
-        elif token == "}" and blocks:
+        elif word == "}" and blocks:
             blocks.pop()
-        elif token == ";":
+        elif word == ";":
             pending = ""
-        elif token in ("test", "it"):
+        elif word in ("test", "it"):
             j = i + 1
             while tokens[j : j + 1] == ["."]:
                 j += 2
             if tokens[j : j + 1] == ["("] and tokens[j + 1][:1] in "'\"`":
                 read.tests[tokens[j + 1]] += 1
-        elif token in ("expect", "assert") and tokens[i - 1 : i] != ["."]:
+        elif word in ("expect", "assert") and tokens[i - 1 : i] != ["."]:
             if tokens[i + 1 : i + 2] not in (["("], ["."]):
                 continue
             around = tuple(h for h in (*blocks, pending) if h)
             expected.update(_js_check(read, tokens, i, around))
     values = [
         (name, _value(tokens, i + 2))
-        for i, (name, sign) in enumerate(zip(tokens, tokens[1:], strict=False))
+        for i, (name, sign) in enumerate(pairwise(tokens))
         if sign == "="
     ]
     pinned |= {n for n, v in values if n in expected and v[:1] in "'\"`[{0123456789-"}
@@ -362,14 +419,12 @@ def lost_checks(original: str, rewrite: str, name: str) -> str | None:
         return "no checks found in the original: the replacement cannot be compared"
     tests = {n for n, _ in (*old.decorators, *new.decorators) if n.startswith("test")}
     added = [d for d in new.decorators - old.decorators if d[0] in tests]
-    if old.tests - new.tests:
-        return "replacement dropped or renamed a test"
-    if _missing_check(old, new):
-        return "replacement dropped or changed a check"
-    if old.decorators - new.decorators or added:
-        return "replacement changed a test's decorators"
-    if old.fixed != new.fixed:
-        return "replacement changed an expected value or the control flow"
-    if len(_SKIP_RE.findall(rewrite)) > len(_SKIP_RE.findall(original)):
-        return "replacement skips a test"
-    return None
+    skips = len(_SKIP_RE.findall(rewrite)) - len(_SKIP_RE.findall(original))
+    problems = (
+        (old.tests - new.tests, "dropped or renamed a test"),
+        (_missing_check(old, new), "dropped or changed a check"),
+        (old.decorators - new.decorators or added, "changed a test's decorators"),
+        (old.fixed != new.fixed, "changed an expected value or the control flow"),
+        (skips > 0, "skips a test"),
+    )
+    return next((f"replacement {why}" for bad, why in problems if bad), None)

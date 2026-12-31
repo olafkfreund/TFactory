@@ -191,8 +191,8 @@ def _vote_fault(doc: Mapping[str, Any] | None, test_id: str, shown: str) -> str 
         if isinstance(r, dict) and r.get("test_id") == test_id
     ]
     if len(rows) != 1 or rows[0].get("judged") is False:
-        return None
-    if rows[0].get("verdict") != "reject":
+        rows = []
+    if not rows or rows[0].get("verdict") != "reject":
         return None
     fault = rows[0].get("test_fault")
     if not isinstance(fault, dict):
