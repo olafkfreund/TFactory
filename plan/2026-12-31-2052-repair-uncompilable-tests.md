@@ -80,4 +80,27 @@ Revert the commit: such a test counts as not run again.
 
 ## Evidence
 
+- 1: `pytest tests/test_repair_uncompilable.py` → all pass; 20 of its tests failed before the review fixes
+- 1 red: `pytest tests/test_repair_uncompilable.py` → failed at import before the code
+- 2: CHANGELOG.md
+- O1: `real lane runs on samples` → two Go, one Rust and one vitest test are repaired and pass on the second run
+- O2: `pytest tests/test_repair_uncompilable.py` → a repair that drops a check, a test function or an expected value is thrown away
+- O3: `pytest tests/test_repair_uncompilable.py` → a broken app starts no session
+
 ## Review triage
+
+- codex r1: 14 findings
+- codex r1 F1 [blocker] a repair session could change the app => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F2 the judges did not see what a repair changed => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F3 white space inside a string was ignored => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F4 a testing parameter with another name than t was not seen => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F5 a load error of an app file with the same name was taken for the test's => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F6 each round added a run to the flaky history => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F7 a user's own file could be removed as ours => rejected: the workspace is a fresh clone, a comment says so
+- codex r1 F8 a sibling was staged twice under two names => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F9 the local Docker fallback has the same step => rejected: the fallback stays as it is
+- codex r1 F10 replacement tests get no repair => rejected: known limit, see Deviations
+- codex r1 F11 a round could start two sessions => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F12 an app that was not shown to build counted as building => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F13 a repair ran the whole lane again => fixed (tests/test_repair_uncompilable.py)
+- codex r1 F14 an app could print our markers => fixed (tests/test_repair_uncompilable.py)

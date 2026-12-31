@@ -87,7 +87,7 @@ class TriageReport:
     skipped: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     not_run: tuple[TriageCandidate, ...] = field(default_factory=tuple)  # #2018
     # #2050: test_file → why it stays in the report and is not committed.
-    not_committed: dict = field(default_factory=dict)
+    not_committed: dict[str, str] = field(default_factory=dict)
     collisions: tuple[DedupCollision, ...] = field(default_factory=tuple)
     dedup_input_count: int = 0
     decisions: dict = field(default_factory=dict)  # test_id → CandidateDecision

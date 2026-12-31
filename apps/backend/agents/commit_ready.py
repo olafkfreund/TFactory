@@ -127,7 +127,9 @@ def cannot_load(project_dir: Path, rel: str, source: str) -> str | None:
     A Playwright spec committed into a project that does not depend on Playwright
     breaks its ``npm test``. No package.json: not a node project, nothing to break.
     """
-    if not _PLAYWRIGHT_RE.search(source):
+    lines = source.splitlines()
+    code = "\n".join(x for x in lines if not x.lstrip().startswith(("//", "*")))
+    if not _PLAYWRIGHT_RE.search(code):
         return None
     root = project_dir.resolve()
     manifests = [
