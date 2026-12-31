@@ -73,6 +73,10 @@ Revert the commit: such a test counts as not run again.
 
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 - Implemented by a Claude agent of the manager's team, reviewed by the manager.
+- Known limit: a replacement test from the regeneration pass gets no repair.
+- A text check cannot see a check that is kept but never executed, so the judges get the diff of a repair and
+  reject one that no longer runs a check.
+- An assertion may change on a line the compiler names, if it still calls the same thing.
 
 ## Evidence
 

@@ -131,9 +131,10 @@ def _token_assertions(source: str) -> list[str]:
 _COMMENT_RE = re.compile(
     r"(\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S
 )
-_STRING_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
+_STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
 _ASSERTION_STARTS = {
-    ".go": r"\bif\b|\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
+    # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
+    ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
     r"|(?:assert|require)\.\w+)\s*\(",
     ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
 }
@@ -147,12 +148,14 @@ _JS_NAMES = r"\b(?:it|test)(?:\.each\([^\n]*?\))?\(\s*(['\"`].*?['\"`])"
 # What turns a test off without removing it.
 _OFF_RE = re.compile(
     r"\.Skip(?:f|Now)?\(|\bos\.Exit\(|func\s+TestMain\b|#\[ignore|\.(?:skip|only|todo)\b"
-    r"|\bx(?:it|describe)\(|#\[cfg\(|//go:build|\breturn\b|\bif\s+false\b"
+    r"|\bx(?:it|describe)\(|#\[cfg\(|//go:build|\bif\s+false\b"
+    # Only what leaves a test early: a helper's `return x` is an ordinary repair.
+    r"|\breturn\b(?=[ \t]*(?:[;}\r\n]|$))|\breturn[ \t]+Ok\(\(\)\)"
 )
 
 
-def _statement(code: str, start: int, stop_at_brace: bool) -> str:
-    """The text from ``start`` to the end of its statement (or its ``{``)."""
+def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
+    """The text from ``start`` to the end of its statement (or its ``{``), and where."""
     depth, i = 0, start
     while i < len(code):
         if string := _STRING_RE.match(code, i):
@@ -174,30 +177,77 @@ def _statement(code: str, start: int, stop_at_brace: bool) -> str:
         ):
             break
         i += 1
-    return re.sub(r",(?=[)\]}])", "", re.sub(r"\s+", "", code[start:i]))
+    return _squeeze(code[start:i]), i
 
 
-def _repair_facts(suffix: str, source: str) -> tuple[Counter, Counter, Counter]:
-    """(test names, assertions, ways a test is turned off) in ``source``."""
-    code = _COMMENT_RE.sub(lambda m: m.group(1) or "", source)
+def _squeeze(statement: str) -> str:
+    """Without layout: white space and trailing commas outside string literals."""
+    for layout in (r"\s+", r",(?=[)\]}])"):
+        statement = re.sub(
+            rf"({_STRING_RE.pattern})|{layout}", lambda m: m.group(1) or "", statement
+        )
+    return statement
+
+
+def _repair_facts(
+    suffix: str, source: str
+) -> tuple[Counter[str], list[tuple[str, str, range]], Counter[str]]:
+    """(test names, assertions, ways a test is turned off) in ``source``.
+
+    Each assertion is (what it calls, its whole text, its lines).
+    """
+    code = _COMMENT_RE.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), source)
     if suffix == ".go" and "//go:build" in source:
         code += "\n//go:build"
-    starts = re.finditer(_ASSERTION_STARTS.get(suffix, _JS_STARTS), code)
+    pattern = _ASSERTION_STARTS.get(suffix, _JS_STARTS)
+    if suffix == ".go":
+        names = re.findall(r"(\w+)\s+\*?testing\.(?:TB|T|B|F)\b", code)
+        pattern = pattern.replace("NAMES", "|".join(sorted({"t", *names})))
+    asserts = []
+    for m in re.finditer(pattern, code):
+        text, end = _statement(code, m.start(), m.group() == "if")
+        first = code.count("\n", 0, m.start()) + 1
+        lines = range(first, first + code.count("\n", m.start(), end) + 1)
+        asserts.append((re.sub(r"[\s(\[{]", "", m.group()), text, lines))
     return (
         Counter(re.findall(_TEST_NAMES.get(suffix, _JS_NAMES), code)),
-        Counter(_statement(code, m.start(), m.group() == "if") for m in starts),
+        asserts,
         Counter(m.group() for m in _OFF_RE.finditer(code)),
     )
 
 
-def lost_in_repair(suffix: str, before: str, after: str) -> str | None:
-    """What a repaired test no longer checks, or None when it lost nothing."""
+def _named_lines(compiler_output: str, file_name: str) -> set[int]:
+    """The lines of ``file_name`` (or its staged copy) the compiler points at."""
+    if not file_name:
+        return set()
+    name = re.escape(file_name)
+    if file_name.endswith("_test.go"):
+        stem = re.escape(file_name.removesuffix("_test.go"))
+        name = rf"{stem}(?:_tfgen\d*)?_test\.go"
+    found = re.findall(rf"(?<![\w.-]){name}:(\d+)", compiler_output)
+    return {int(line) for line in found}
+
+
+def lost_in_repair(
+    suffix: str, before: str, after: str, compiler_output: str = "", file_name: str = ""
+) -> str | None:
+    """What a repaired test no longer checks, or None when it lost nothing.
+
+    An assertion may change only where ``compiler_output`` names one of its lines
+    in ``file_name``, and then still has to call the same thing.
+    shortcut: what it compares is not checked here (the caller keeps the expected
+    values); ``assert_eq!(a, a)`` on a named line passes.
+    """
     names, asserts, off = _repair_facts(suffix, before)
     names_now, asserts_now, off_now = _repair_facts(suffix, after)
     if gone := names - names_now:
         return f"test functions removed: {sorted(gone)}"
-    if gone := asserts - asserts_now:
-        return f"{sum(gone.values())} assertion(s) removed or changed"
+    named = _named_lines(compiler_output, file_name)
+    fixed = Counter(text for _, text, lines in asserts if named.isdisjoint(lines))
+    if changed := fixed - Counter(text for _, text, _ in asserts_now):
+        return f"{sum(changed.values())} assertion(s) removed or changed"
+    if Counter(a[0] for a in asserts) - Counter(a[0] for a in asserts_now):
+        return "assertions removed or replaced by another kind"
     if added := off_now - off:
         return f"a test is turned off: {sorted(added)}"
     return None

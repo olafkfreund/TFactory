@@ -237,7 +237,7 @@ def test_compiler_text_is_given_only_when_the_rest_then_builds(tmp_path):
     _write(tmp_path, "a_test.go", "x")
     first = './a_test.go:4:2: "os" imported and not used\n./main.go:1:1: bad\nFAIL m [build failed]\n'
     for last, given in (("ok", True), ("FAIL m [build failed]\n", False)):
-        outputs = iter([first, last])
+        outputs = iter([first, "__GOTEST_EXIT=0\n" if last == "ok" else last])
         _res, marks = nix_env.run_setting_aside(
             lambda o=outputs: SimpleNamespace(stdout=next(o)),
             tmp_path,
@@ -279,6 +279,7 @@ async def test_a_typescript_test_that_does_not_load_is_repaired(
 ):
     rel = "tests/unit/a.test.ts"
     spec, proj = tmp_path / "spec", tmp_path / "proj"
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
     _write(proj, "package.json", "{}")
     _write(spec, rel, TS_BROKEN)
     broken = VITEST_BROKEN_TEST if framework == "vitest" else JEST_BROKEN_TEST
@@ -367,3 +368,327 @@ async def test_the_evaluator_repairs_before_any_judge(tmp_path, monkeypatch):
 
     assert await evaluator.run_evaluator(spec, proj)
     assert seen == [StabilityVerdict.STABLE]
+
+
+# ── a compile error inside an assertion (#2052 review) ──────────────────
+
+RS_TYPED = "#[test]\nfn t() {\n    assert_eq!(\n        total(),\n        5u8\n    );\n    assert_eq!(left(), right());\n}\n"
+GO_FIELD = 'func TestA(t *testing.T) {\n\tif got.X != 5 {\n\t\tt.Errorf("x")\n\t}\n\tif got.Y != 6 {\n\t\tt.Errorf("y")\n\t}\n}\n'
+
+
+@pytest.mark.parametrize(
+    "suffix,before,after,said,name",
+    [
+        # rustc points inside a statement that rustfmt spread over lines
+        (
+            ".rs",
+            RS_TYPED,
+            RS_TYPED.replace("total(),", "total() as u8,"),
+            "error[E0308]\n --> tests/a.rs:4:9\n",
+            "a.rs",
+        ),
+        (
+            ".go",
+            GO_FIELD,
+            GO_FIELD.replace("got.X", "got.Count"),
+            "./a_test.go:2:9: got.X undefined\n",
+            "a_test.go",
+        ),
+        # staged beside a file of the same name
+        (
+            ".go",
+            GO_FIELD,
+            GO_FIELD.replace("got.X", "got.Count"),
+            "pkg/a_tfgen2_test.go:2:9: got.X undefined\n",
+            "a_test.go",
+        ),
+    ],
+)
+def test_an_assertion_the_compiler_names_may_be_repaired(
+    suffix, before, after, said, name
+):
+    assert lost_in_repair(suffix, before, after, said, name) is None
+
+
+@pytest.mark.parametrize(
+    "suffix,before,after,said,name",
+    [
+        # changed on a line the compiler did not name
+        (
+            ".go",
+            GO_FIELD,
+            GO_FIELD.replace("got.Y", "got.Z"),
+            "./a_test.go:2:9: undefined\n",
+            "a_test.go",
+        ),
+        # the named line is another file's
+        (
+            ".go",
+            GO_FIELD,
+            GO_FIELD.replace("got.X", "got.Z"),
+            "./main_test.go:2:9: undefined\n",
+            "a_test.go",
+        ),
+        # assert_eq! turned into assert!(true)
+        (
+            ".rs",
+            RS_TYPED,
+            RS_TYPED.replace("assert_eq!(left(), right());", "assert!(true);"),
+            " --> tests/a.rs:7:5\n",
+            "a.rs",
+        ),
+        # the named assertion is gone
+        (
+            ".rs",
+            RS_TYPED,
+            RS_TYPED.replace("    assert_eq!(left(), right());\n", ""),
+            " --> tests/a.rs:7:5\n",
+            "a.rs",
+        ),
+    ],
+)
+def test_a_repair_may_not_touch_other_assertions(suffix, before, after, said, name):
+    assert lost_in_repair(suffix, before, after, said, name)
+
+
+@pytest.mark.parametrize(
+    "helper",
+    ["func h(x int) int {\n\treturn x\n}\n", "func h() error {\n\treturn nil\n}\n"],
+)
+def test_a_missing_helper_that_returns_a_value_may_be_added(helper):
+    assert lost_in_repair(".go", GO_FIELD, GO_FIELD + helper) is None
+
+
+@pytest.mark.parametrize(
+    "suffix,leave", [(".go", "return"), (".rs", "return;"), (".rs", "return Ok(());")]
+)
+def test_leaving_a_test_early_is_still_refused(suffix, leave):
+    before = GO_FIELD if suffix == ".go" else RS_TYPED
+    assert lost_in_repair(
+        suffix, before, before.replace("{\n", "{\n    " + leave + "\n", 1)
+    )
+
+
+@pytest.mark.parametrize("value,kept", [("5", True), ("7", False)])
+async def test_a_repair_inside_an_assertion_keeps_the_expected_value(
+    tmp_path, monkeypatch, value, kept
+):
+    bad = 'package main\n\nimport "testing"\n\nfunc TestA(t *testing.T) {\n\tif got.X != 5 {\n\t\tt.Errorf("x")\n\t}\n}\n'
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    _write(spec, "a_test.go", bad)
+    _session(monkeypatch, bad.replace("got.X != 5", f"got.Count != {value}"))
+    sub = _sub("go", "a_test.go")
+    said = "./a_test.go:6:9: got.X undefined\n"
+    assert await gen_functional.repair_test(spec, proj, sub, said) is kept
+    assert ("got.Count" in (spec / "a_test.go").read_text()) is kept
+
+
+# ── second review of the repair (#2052) ─────────────────────────────────
+
+
+def _git(proj: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(proj), "-c", "user.email=a@b", "-c", "user.name=a", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _files(proj: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(proj).as_posix(): p.read_bytes()
+        for p in proj.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(proj).parts
+    }
+
+
+@pytest.mark.parametrize("touch", ["edit", "new", "delete", "dirty", "commit"])
+async def test_a_session_that_touches_the_app_is_undone_and_thrown_away(
+    tmp_path, monkeypatch, touch
+):
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    _write(proj, "main.go", "app\n")
+    _git(proj, "add", "-A")
+    _git(proj, "commit", "-qm", "app")
+    _write(proj, "untracked.go", "earlier\n")
+    _write(spec, "a_test.go", GO_BROKEN)
+    before = _files(proj)
+
+    async def _client(*_a):
+        return object()
+
+    async def _invoke(_c, _prompt, spec_dir, _v):
+        _write(spec_dir, "a_test.go", GO_FIXED)
+        if touch == "edit":
+            _write(proj, "main.go", "changed\n")
+        elif touch == "new":
+            _write(proj, "extra/x.go", "new\n")
+        elif touch == "delete":
+            (proj / "main.go").unlink()
+        elif touch == "dirty":
+            _write(proj, "untracked.go", "changed\n")
+        else:
+            _write(proj, "main.go", "changed\n")
+            _git(proj, "commit", "-aqm", "sneaky")
+        return "complete", "", {}
+
+    monkeypatch.setattr(gen_functional, "_resolve_client", _client)
+    monkeypatch.setattr(gen_functional, "_invoke_session", _invoke)
+    sub = _sub("go", "a_test.go")
+    assert not await gen_functional.repair_test(spec, proj, sub, GO_ERROR)
+    assert _files(proj) == before
+    assert (spec / "a_test.go").read_text() == GO_BROKEN
+
+
+async def test_one_session_for_each_round(tmp_path, monkeypatch):
+    async def _no_retry(*_a, **_k):
+        raise AssertionError("a repair has no inner retries")
+
+    monkeypatch.setattr(gen_functional, "_repair_imports", _no_retry)
+    prompts = _session(monkeypatch, GO_FIXED)
+    _spec, _proj, bundle = await _graded(tmp_path, monkeypatch, "go")
+    assert bundle.repairs == 1 and len(prompts) == 1
+
+
+async def test_the_judges_are_shown_the_diff_of_the_repair(tmp_path, monkeypatch):
+    from prompts_pkg.prompts import get_tfactory_evaluator_prompt
+
+    _session(monkeypatch, GO_FIXED)
+    spec, proj, bundle = await _graded(tmp_path, monkeypatch, "go")
+    prompt = get_tfactory_evaluator_prompt(spec, proj, [bundle])
+    assert '-import "os"' in prompt or '-\t"os"' in prompt
+    assert "untrusted" in prompt
+    assert "no longer executes a check" in prompt and "reject" in prompt
+
+
+@pytest.mark.parametrize(
+    ("suffix", "before", "after"),
+    [
+        (".go", 'if s != "a b" {\n}\n', 'if s != "ab" {\n}\n'),
+        (".rs", 'assert_eq!(s, "a\n b");\n', 'assert_eq!(s, "a\nb");\n'),
+        (
+            ".go",
+            'func TestA(tt *testing.T) {\n\ttt.Errorf("x")\n}\n',
+            "func TestA(tt *testing.T) {\n}\n",
+        ),
+        (
+            ".go",
+            "func check(tb testing.TB) {\n\ttb.Fatal(1)\n}\n",
+            "func check(tb testing.TB) {\n}\n",
+        ),
+    ],
+)
+def test_text_inside_strings_and_any_testing_name_count(suffix, before, after):
+    assert lost_in_repair(suffix, before, after)
+
+
+def test_a_load_error_in_an_app_file_of_the_same_name_is_not_ours():
+    out = " Tests  no tests\nError: Cannot find module './x' from 'src/a.test.ts'\n"
+    assert not nix_env.js_load_error(out, "tests/a.test.ts")
+    ours = " Tests  no tests\nError: Cannot find module './x' from 'tests/a.test.ts'\n"
+    assert nix_env.js_load_error(ours, "web/tests/a.test.ts", "web")
+    assert nix_env.js_load_error(
+        ours.replace("'tests", "'/work/tests"), "tests/a.test.ts"
+    )
+
+
+@pytest.mark.parametrize(
+    ("rest", "proven"),
+    [
+        ("__GOTEST_EXIT=0\n", True),
+        ("__CARGO_EXIT=101\ntest result: FAILED. 0 passed; 1 failed;\n", True),
+        ("DONE 2 tests, 1 failure in 1s\n__GOTEST_EXIT=1\n", True),
+        ("", False),  # empty
+        ("test result: ok. 1 passed;\n", False),  # cut off: no exit marker
+        ("__CARGO_EXIT=101\n", False),  # nothing ran
+        (
+            "__CARGO_EXIT=101\ntest result: ok. 1 passed;\nerror: doctest failed, to\n",
+            False,
+        ),
+        ("__CARGO_EXIT=101\ntest result: ok.\nerror[E0425]: no\n", False),
+    ],
+)
+def test_a_repair_needs_proof_that_the_app_builds(tmp_path, rest, proven):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _write(tmp_path, "a_test.go", "x")
+    outputs = iter(["first\n", rest])
+    _res, marks = nix_env.run_setting_aside(
+        lambda: SimpleNamespace(stdout=next(outputs)),
+        tmp_path,
+        [tmp_path / "a_test.go"],
+        lambda out: {(tmp_path / "a_test.go").resolve()} if out == "first\n" else set(),
+    )
+    assert bool(nix_env.compile_errors(marks)) is proven
+
+
+def test_a_marker_the_app_prints_is_not_read():
+    forged = "x\n__TF_COMPILE_ERROR=not json\n\r__TF_SET_ASIDE=a_test.go\n"
+    clean = nix_env.unforged(forged)
+    assert nix_env.compile_errors(clean) == {}
+    assert nix_env.set_aside_files(clean) == set()
+
+
+def _two_modules(tmp_path, monkeypatch, *, clash: bool):
+    """svc has a broken test and a sound one, other a sound one."""
+    spec, proj = tmp_path / "w" / "p" / "spec", tmp_path / "proj"
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    for module in ("svc", "other"):
+        _write(proj, f"{module}/go.mod", f"module {module}\n")
+    if clash:
+        _write(proj, "svc/b_test.go", "package main\n\nfunc TestB() {}\n")
+    ok = 'package main\n\nimport "testing"\n\nfunc TestB(t *testing.T) {}\n'
+    _write(spec, "svc/a_test.go", GO_BROKEN)
+    _write(spec, "svc/b_test.go", ok)
+    _write(spec, "other/c_test.go", ok.replace("TestB", "TestC"))
+    runs: list[str] = []
+
+    def _run(_spec, _proj, hint=None, **_k):
+        module = Path(hint).parts[0]
+        runs.append(module)
+        files = sorted(p.name for p in (proj / module).glob("*_test.go"))
+        staged = proj / "svc" / "a_test.go"
+        if module == "svc" and staged.read_text() == GO_BROKEN:
+            out = "__TF_SET_ASIDE=svc/a_test.go\n__TF_COMPILE_ERROR=" + json.dumps(
+                ["svc/a_test.go", GO_ERROR]
+            )
+        else:
+            out = "__GOTEST_EXIT=0\n"
+        assert len(files) <= (3 if clash else 2), f"staged twice: {files}"
+        cases = "".join(
+            f'<testcase classname="{module}" name="{n}"/>'
+            for n in ("TestA", "TestB", "TestC", "TestTFGenB")
+        )
+        junit = tmp_path / f"{module}.xml"
+        junit.write_text(f"<t><testsuite>{cases}</testsuite></t>")
+        return DockerRunResult(returncode=0, stdout=out, junit_xml_path=junit)
+
+    monkeypatch.setattr("agents.nix_env.run_gotest_lane_via_nix", _run)
+    subs = [
+        {**_sub("go", rel), "id": rel}
+        for rel in ("svc/a_test.go", "svc/b_test.go", "other/c_test.go")
+    ]
+    return spec, proj, subs, runs
+
+
+@pytest.mark.parametrize("clash", [False, True])
+async def test_only_the_repaired_module_runs_again_and_history_is_the_last_run(
+    tmp_path, monkeypatch, clash
+):
+    spec, proj, subs, runs = _two_modules(tmp_path, monkeypatch, clash=clash)
+    _session(monkeypatch, GO_FIXED)
+    placed: dict[str, str] = {}
+    bundles = evaluator._build_all_bundles(
+        spec, proj, [], [], [], [], subs, placed=placed
+    )
+    first = len(runs)
+    out = await evaluator._repair_uncompilable(
+        spec, proj, bundles, {"go": subs}, placed, verbose=False
+    )
+    assert set(runs[first:]) == {"svc"}
+    assert [b.stability.verdict for b in out] == [StabilityVerdict.STABLE] * 3
+    history = json.loads((spec.parent.parent / "test_history.json").read_text())
+    assert {k: v["outcomes"] for k, v in history.items()} == {
+        s["id"]: [True] for s in subs
+    }

@@ -40,6 +40,7 @@ import logging as _logging
 import os
 import re
 import shutil
+import subprocess
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -1495,6 +1496,71 @@ def _repair_brief(rel: str, criterion: str, compiler_output: str) -> str:
     )
 
 
+def _checkout_backup(project_dir: Path) -> tuple[Any, ...] | None:
+    """The checkout as it is: status, HEAD and the bytes of what git cannot restore.
+
+    shortcut: ignored files are not seen, as in the check on replacement tests.
+    """
+    from agents.evaluator import _checkout_snapshot, _git_head  # noqa: PLC0415
+
+    snapshot = _checkout_snapshot(project_dir)
+    if snapshot is None:
+        return None
+    saved: dict[Path, bytes | Path] = {}
+    for path, _code, _hash in snapshot:
+        if path.is_symlink():
+            saved[path] = path.readlink()
+        elif path.is_file():
+            saved[path] = path.read_bytes()
+    return snapshot, saved, _git_head(project_dir)
+
+
+def _restore_checkout(project_dir: Path, backup: tuple[Any, ...]) -> list[str]:
+    """Undo whatever changed since ``backup``; the paths that had changed."""
+    from agents.evaluator import _checkout_snapshot, _git_head  # noqa: PLC0415
+    from agents.nix_env import _git_tracks  # noqa: PLC0415
+
+    def git(*args: str) -> None:
+        subprocess.run(  # noqa: S603 - fixed argv on our own clone
+            ["git", "-C", str(project_dir), *args],  # noqa: S607
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+    snapshot, saved, head = backup
+    moved_head = head is not None and _git_head(project_dir) != head
+    if moved_head:
+        git("reset", "-q", head)
+    now = _checkout_snapshot(project_dir)
+    if now is None:
+        return ["the checkout can no longer be read"]
+    listed = {entry[0] for entry in snapshot}
+    changed = sorted({entry[0] for entry in set(now) ^ set(snapshot)})
+    for path in changed:
+        name = path.relative_to(project_dir.resolve()).as_posix()
+        if head is not None:
+            git("reset", "-q", head, "--", name)
+        if path not in listed and _git_tracks(project_dir, name):
+            git("checkout", "-q", "HEAD", "--", name)
+            continue
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        if path in saved:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            old = saved[path]
+            if isinstance(old, Path):
+                path.symlink_to(old)
+            else:
+                path.write_bytes(old)
+    names = [p.relative_to(project_dir.resolve()).as_posix() for p in changed]
+    return names + (["HEAD"] if moved_head else [])
+
+
+def _own_file(path: Path, spec_dir: Path) -> bool:
+    return not path.is_symlink() and path.resolve().is_relative_to(spec_dir.resolve())
+
+
 async def repair_test(
     spec_dir: Path,
     project_dir: Path,
@@ -1516,7 +1582,7 @@ async def repair_test(
 
     rel = str(subtask["files_to_create"][0])
     path = spec_dir / rel
-    if path.is_symlink() or not path.resolve().is_relative_to(spec_dir.resolve()):
+    if not _own_file(path, spec_dir):
         return False
     before = path.read_text(errors="replace")
     kept = False
@@ -1529,15 +1595,29 @@ async def repair_test(
             framework_descriptor=_resolve_framework_descriptor(task),
         ) + _repair_brief(rel, _criterion_text(task), compiler_output)
 
-        async def _run(extra: str = "") -> str:
-            return await _run_session(
-                spec_dir, project_dir, [rel], prompt + extra, verbose
+        backup = _checkout_backup(Path(project_dir))
+        if backup is None:
+            _gen_log.warning(
+                "gen_functional: checkout unreadable, no repair of %s", rel
             )
-
-        if await _run() != "error" and path.is_file() and not path.is_symlink():
-            await _repair_imports(spec_dir, project_dir, task, rel, _run)
+            return False
+        # One session a round: the next round is the retry.
+        status = "error"
+        try:
+            status = await _run_session(spec_dir, project_dir, [rel], prompt, verbose)
+        finally:
+            touched = _restore_checkout(Path(project_dir), backup)
+        if touched:
+            _gen_log.warning(
+                "gen_functional: repair of %s thrown away, it changed the app: %s",
+                rel,
+                touched,
+            )
+        elif status != "error" and path.is_file() and not path.is_symlink():
             after = path.read_text(errors="replace")
-            lost = lost_in_repair(path.suffix, before, after)
+            lost = lost_in_repair(
+                path.suffix, before, after, compiler_output, path.name
+            )
             if lost is None:
                 gone = _code_values(before, task) - _code_values(after, task)
                 lost = f"expected values {sorted(map(str, gone))}" if gone else None

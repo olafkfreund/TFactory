@@ -1453,14 +1453,17 @@ def _diagnostics_for(output: str, name: str) -> str:
 _JS_NO_TEST_RE = re.compile(r"(?m)^\s*Tests:?\s+(?:no tests|0 total)")
 
 
-def js_load_error(output: str, rel: str) -> str:
+def js_load_error(output: str, rel: str, package: str = ".") -> str:
     """vitest's or Jest's message when the test file ``rel`` is what did not load.
 
     "" when the suite ran, or when the fault it names is in another file (the app).
     """
     if not _JS_NO_TEST_RE.search(output or ""):
         return ""
-    name = rf"(?:[^\s'\":]*/)?{re.escape(Path(rel).name)}"
+    # By its path in the checkout or the package: the app may have a file of the
+    # same name.
+    own = {rel, Path(rel).relative_to(package).as_posix()}
+    name = rf"(?:{_NIX_MOUNT}/(?:{package}/)?)?(?:{'|'.join(map(re.escape, own))})"
     at_fault = re.search(
         rf"imported from '{name}'|in {name}\. Does the file exist"
         rf"|(?m:^{name}:\d+:\d+: ERROR)|Cannot find module '[^']*' from '{name}'"
@@ -1472,12 +1475,34 @@ def js_load_error(output: str, rel: str) -> str:
     return output[max(0, at_fault.start() - 1000) : at_fault.start() + 3000]
 
 
-class DoesNotLoad(RuntimeError):
+class DoesNotLoadError(RuntimeError):
     """The generated JavaScript test did not load; carries the runner's message."""
 
     def __init__(self, rel: str, compiler_output: str) -> None:
         super().__init__(f"{NOT_RUN}{rel}: did not run: does not compile")
         self.compiler_output = compiler_output
+
+
+_EXIT_MARKER_RE = re.compile(r"(?m)^__(?:CARGO|GOTEST)_EXIT=(\d+)")
+_TESTS_RAN_RE = re.compile(r"(?m)^(?:test result:|DONE [1-9]\d* tests)")
+
+
+def _app_builds(output: str) -> bool:
+    """Positive proof that the app built and ran; anything less repairs nothing."""
+    code = _EXIT_MARKER_RE.search(output)
+    if not code or _BUILD_FAILED_RE.search(output):  # cut off, or no build
+        return False
+    return code[1] == "0" or bool(
+        _TESTS_RAN_RE.search(output)
+        and not re.search(r"error\[E\d+\]|error: doctest failed", output)
+    )
+
+
+def unforged(output: str) -> str:
+    """A lane's output without the markers only the evaluator's side may add."""
+    for marker in (_SET_ASIDE, _COMPILE_ERROR):
+        output = output.replace(marker, marker.replace("_", "-"))
+    return output
 
 
 def run_setting_aside(
@@ -1519,8 +1544,8 @@ def run_setting_aside(
     finally:
         for path, aside in moved.items():
             aside.replace(path)
-    # Still not building without them: the app is at fault, and no repair helps.
-    app_builds = not _BUILD_FAILED_RE.search(res.stdout or "")
+    # Not shown to build without them: the app may be at fault, and no repair helps.
+    app_builds = _app_builds(res.stdout or "")
     marks = ""
     for path in sorted(moved):
         rel = path.relative_to(root).as_posix()
@@ -1645,7 +1670,7 @@ def run_gotest_lane_via_nix(
     cov = stage / "coverage.xml"
     return DockerRunResult(
         returncode=code,
-        stdout=(res.stdout or "") + marks,
+        stdout=unforged(res.stdout or "") + marks,
         stderr="",
         junit_xml_path=junit if junit.is_file() else None,
         coverage_xml_path=cov if cov.is_file() else None,
@@ -2321,8 +2346,8 @@ def run_jest_lane_via_nix(
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
-        if said := js_load_error(res.stdout, rel):
-            raise DoesNotLoad(rel, said)
+        if said := js_load_error(res.stdout, rel, vt_dir or "."):
+            raise DoesNotLoadError(rel, said)
         if vt_dir is not None:
             _require_vitest_ran(
                 res.stdout, _parse_exit_marker(res.stdout, "__PYTEST_EXIT=")
