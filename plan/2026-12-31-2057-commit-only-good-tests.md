@@ -78,6 +78,10 @@ Revert the merge commit.
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 - `tools/runners/docker_runner.py` (not in `files`): `DockerRunResult.type_errors` carries tsc's report beside the output, so it never enters a run's captured output.
 - Held back by the evaluator or by stability: an accepted test also no longer counts for its criterion. A browser spec left out because the project has no Playwright still counts, as before.
+- Known limit: the Docker fallback (no Nix sandbox) runs no type check.
+- A solution `tsconfig.json` (`references`, `files: []`) is checked project by project with `tsc -p`, not `tsc -b`: build mode refuses
+  `--noEmit` on TS 5.4 and writes `out/` and `.tsbuildinfo` on 5.6 and 5.9. `-p --noEmit --incremental --tsBuildInfoFile /tmp/...`
+  reported the error on 4.0, 4.7, 5.4, 5.6 and 5.9 and left nothing behind.
 
 ## Evidence
 
@@ -87,5 +91,18 @@ Revert the merge commit.
 - Samples (real evaluator, triager and vitest/Go lanes in local Docker, judges and author stubbed), fresh clone after the commit:
   Go build and test pass; TypeScript with an always failing test (now rejected, not committed): `npm run build`, `npm test` pass;
   with a type error that stays: not committed, build and test pass; repaired: committed, build and test pass (3 tests).
+- Review round 1: 11 of the new tests red first. A Vite-style sample (`build: tsc -b`, error in `src/`) in the real vitest lane:
+  error found, checkout clean, not committed; after a repair committed; a fresh clone builds and tests in both.
 
 ## Review triage
+
+- codex r1: 9 findings
+- codex r1 F1 [blocker] the Docker fallback checks no types => rejected: production runs the Nix lane; noted as a known limit under Deviations
+- codex r1 F2 [blocker] only a tsconfig at the run directory was used, not the one that owns the test => fixed (e46cf56f)
+- codex r1 F3 [blocker] a solution tsconfig with `references` and `files: []` checks nothing => fixed (e46cf56f)
+- codex r1 F4 [blocker] two script-mode test files can collide in global scope when built together => rejected: generated tests import the app, so they are modules
+- codex r1 F5 [blocker] dedup could keep the copy that is held back and drop the good one => fixed (e46cf56f)
+- codex r1 F6 [blocker] an unavailable lane was rejected as a failed test => fixed (e46cf56f)
+- codex r1 F7 [blocker] runs that all failed with different exit codes passed as flaky => fixed (e46cf56f)
+- codex r1 F8 [blocker] a batched run that raised left no stability and was committed => fixed (e46cf56f)
+- codex r1 F9 [blocker] a judge's `not_committed` field would hold a file back => fixed (e46cf56f)
