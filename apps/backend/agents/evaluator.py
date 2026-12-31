@@ -2085,7 +2085,6 @@ def _browser_evidence_stability(
     except Exception:  # noqa: BLE001
         return None
     files = subtask.get("files_to_create") or []
-    spec_name = Path(files[0]).name if files else ""
     # Match by path (#2057). The junit names a suite by the spec's path below
     # testDir, so `tests/e2e/x.spec.ts` is `e2e/x.spec.ts` there, or a shorter
     # tail of it (TFactory#1176). Two specs of one name never share a result.
