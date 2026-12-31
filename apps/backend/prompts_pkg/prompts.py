@@ -1601,6 +1601,9 @@ def _format_signal_value(obj: Any, *keys: str, default: Any = "?") -> Any:
     return default
 
 
+_MAX_REPAIR_DIFF = 6000
+
+
 def _format_evaluator_per_test_block(bundle) -> str:
     """Render one per-test signal sub-block for the EVALUATOR CONTEXT.
 
@@ -1740,8 +1743,8 @@ def _format_evaluator_per_test_block(bundle) -> str:
     repaired = ""
     if diff := _format_signal_value(bundle, "repair_diff", default=""):
         # A fence inside the diff must not end ours.
-        shown = diff[:6000].replace("```", "~~~")
-        cut = "\n(diff cut: read the file)" if len(diff) > 6000 else ""
+        shown = diff[:_MAX_REPAIR_DIFF].replace("```", "~~~")
+        cut = "\n(diff cut: read the file)" if len(diff) > _MAX_REPAIR_DIFF else ""
         repaired = (
             "- repaired: this test did not compile and was rewritten. If the change "
             "below means it no longer executes a check it did before (a closure "
