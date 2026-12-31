@@ -1,0 +1,375 @@
+"""Whether a rewrite of a faulty test still checks what the original did (#2054).
+
+The rewrite gate's safety line: strict, and it refuses when unsure.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+
+@dataclass
+class _Read:
+    """One test file. ``checks`` maps a check as written to the visible texts its
+    locators look for, one entry per occurrence."""
+
+    tests: Counter[str] = field(default_factory=Counter)
+    checks: dict[object, list[Counter[str]]] = field(default_factory=dict)
+    # What must be identical: pinned values, and in JavaScript the control flow.
+    fixed: Counter[object] = field(default_factory=Counter)
+    decorators: Counter[tuple[str, str]] = field(default_factory=Counter)
+
+    def add(self, key: object, texts: Counter[str] | None = None) -> None:
+        self.checks.setdefault(key, []).append(texts or Counter())
+
+
+# ─── Python ──────────────────────────────────────────────────────────────
+
+# Dropping these is the repair for a missing async plugin.
+_ASYNC_MARKS = frozenset(f"pytest.mark.{m}" for m in ("asyncio", "anyio", "trio"))
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_EXITS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+def _context(node: ast.AST) -> str | None:
+    """What an enclosing statement does to whether a check runs or counts."""
+    if isinstance(node, ast.If | ast.While):
+        return f"{type(node).__name__} {ast.unparse(node.test)}"
+    if isinstance(node, ast.For | ast.AsyncFor):
+        return f"for {ast.unparse(node.target)} in {ast.unparse(node.iter)}"
+    if isinstance(node, ast.With | ast.AsyncWith):
+        return "with " + ", ".join(ast.unparse(item) for item in node.items)
+    if isinstance(node, ast.Try | ast.ExceptHandler | ast.Match):
+        return type(node).__name__
+    return None
+
+
+def _check_text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Assert):
+        return ast.unparse(node.test)
+    if isinstance(node, ast.Call):
+        name = ast.unparse(node.func)
+        if name in ("pytest.raises", "pytest.warns", "pytest.fail") or name.split(".")[
+            -1
+        ].startswith("assert"):
+            return ast.unparse(node)
+    return None
+
+
+def _placed(
+    node: ast.AST, parents: dict[ast.AST, ast.AST], loaded: set[str]
+) -> tuple[object, ...]:
+    """Where a check sits: its conditions, and the ways out of its test."""
+    around: list[str] = []
+    functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    while node in parents:
+        node = parents[node]
+        if (context := _context(node)) is not None:
+            around.append(context)
+        if isinstance(node, _DEFS):
+            functions.append(node)
+    exits = 0
+    if functions:
+        exits = sum(isinstance(n, _EXITS) for n in ast.walk(functions[-1]))
+    if any(f.name not in loaded for f in functions[:-1]):
+        around.append("in a function nothing calls")
+    return (*around, exits)
+
+
+def _literal(node: ast.expr | None) -> bool:
+    try:
+        ast.literal_eval(node) if node is not None else None
+    except (ValueError, TypeError):
+        return False
+    return node is not None
+
+
+def _assignments(tree: ast.Module) -> Iterator[tuple[str, ast.expr | None]]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield target.id, node.value
+        elif isinstance(node, ast.AnnAssign | ast.AugAssign) and isinstance(
+            node.target, ast.Name
+        ):
+            yield node.target.id, node.value
+
+
+def _python(source: str, pinned: set[str]) -> _Read:
+    """Read one file; ``pinned`` collects the names whose values must not change."""
+    tree = ast.parse(source)
+    parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    loaded = {
+        n.id
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+    read = _Read()
+    used: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (*_DEFS, ast.ClassDef)):
+            if isinstance(node, _DEFS) and node.name.startswith("test"):
+                read.tests[node.name] += 1
+            for decorator in node.decorator_list:
+                if ast.unparse(decorator) not in _ASYNC_MARKS:
+                    read.decorators[(node.name, ast.unparse(decorator))] += 1
+                    used.append(decorator)
+        if (text := _check_text(node)) is not None:
+            read.add((text, _placed(node, parents, loaded)))
+            used.append(node)
+    names = {n.id for u in used for n in ast.walk(u) if isinstance(n, ast.Name)}
+    values = list(_assignments(tree))
+    pinned |= {name for name, value in values if name in names and _literal(value)}
+    for name, value in values:
+        if name in pinned and value is not None:
+            read.fixed[(name, ast.unparse(value))] += 1
+    return read
+
+
+# ─── JavaScript / TypeScript ─────────────────────────────────────────────
+
+_JS_TOKEN = re.compile(
+    r"""(?P<skip>\s+|//[^\n]*|/\*.*?\*/)
+    |'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`
+    |=>|&&|\|\||\?\?|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|.""",
+    re.S | re.X,
+)
+_JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
+_BEFORE_REGEX = frozenset("( , = : [ ! & | ? { } ; => && || ?? return".split())
+_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_BUILDERS = frozenset(
+    "locator getByRole getByText getByLabel getByPlaceholder getByTestId getByTitle "
+    "getByAltText filter first last nth and or frameLocator".split()
+)
+_TEXT_BUILDERS = frozenset(
+    "getByText getByLabel getByPlaceholder getByTestId getByTitle getByAltText".split()
+)
+# Matchers a wrong element cannot satisfy by being absent. Everything else
+# (``.not``, toBeHidden, toHaveCount, …) keeps its locator as written.
+_PRESENCE_MATCHERS = frozenset(
+    "toBeVisible toBeAttached toBeEnabled toBeDisabled toBeChecked toBeEditable "
+    "toBeFocused toBeInViewport toHaveText toContainText toHaveValue toHaveAttribute "
+    "toHaveClass toHaveCSS toHaveAccessibleName".split()
+)
+
+
+def _tokens(source: str) -> list[str]:
+    out: list[str] = []
+    at = 0
+    while at < len(source):
+        if (
+            source[at] == "/"
+            and source[at + 1 : at + 2] not in ("/", "*")
+            and (not out or out[-1] in _BEFORE_REGEX)
+            and (found := _JS_REGEX.match(source, at))
+        ):
+            out.append(found[0])
+            at = found.end()
+            continue
+        found = _JS_TOKEN.match(source, at)
+        if found is None:  # unreachable: "." matches anything
+            raise ValueError("unreadable source")
+        at = found.end()
+        if found["skip"] is not None:
+            continue
+        token = found[0]
+        if token[0] == '"' and "'" not in token:
+            token = f"'{token[1:-1]}'"
+        if token in (")", "]", "}") and out and out[-1] == ",":
+            out.pop()  # a formatter's trailing comma
+        out.append(token)
+    return out
+
+
+def _end(tokens: list[str], at: int) -> int:
+    """The index after the bracket group that opens at ``at``."""
+    open_: list[str] = []
+    for i in range(at, len(tokens)):
+        if tokens[i] in _CLOSERS:
+            open_.append(_CLOSERS[tokens[i]])
+        elif tokens[i] in _CLOSERS.values():
+            if not open_ or open_.pop() != tokens[i]:
+                break
+            if not open_:
+                return i + 1
+    raise ValueError("unbalanced brackets")
+
+
+def _value(tokens: list[str], at: int) -> str:
+    """The expression that starts at ``at``, up to its comma or closing bracket."""
+    i = at
+    while i < len(tokens) and tokens[i] not in (",", ";", ")", "]", "}"):
+        i = _end(tokens, i) if tokens[i] in _CLOSERS else i + 1
+    return " ".join(tokens[at:i]) or tokens[at - 1]
+
+
+def _locator_texts(arg: list[str]) -> Counter[str] | None:
+    """The visible texts a locator chain looks for, or None if it is not one."""
+    i, calls = 1, 0
+    while i < len(arg):
+        if arg[i] != "." or arg[i + 1 : i + 2] == [] or arg[i + 1] not in _BUILDERS:
+            return None
+        if arg[i + 2 : i + 3] != ["("]:
+            return None
+        i, calls = _end(arg, i + 2), calls + 1
+    if not calls:
+        return None
+    texts: Counter[str] = Counter()
+    for i, token in enumerate(arg):
+        if token in ("name", "hasText"):
+            colon = arg[i + 1 : i + 2] == [":"]
+            texts[f"{token} {_value(arg, i + 2) if colon else token}"] += 1
+        elif token in _TEXT_BUILDERS and arg[i + 1 : i + 2] == ["("]:
+            texts[f"text {_value(arg, i + 2)}"] += 1
+    return texts
+
+
+def _expect(tokens: list[str], at: int) -> tuple[list[str], list[str], list[str], int]:
+    """(modifiers, argument, matcher chain, end) of the ``expect`` at ``at``."""
+    i = at + 1
+    modifiers: list[str] = []
+    while tokens[i : i + 1] == ["."]:
+        modifiers.append(tokens[i + 1])
+        i += 2
+    if tokens[i : i + 1] != ["("]:
+        return modifiers, [], [], i
+    end = _end(tokens, i)
+    arg, i, chain = tokens[i + 1 : end - 1], end, []
+    while tokens[i : i + 1] == ["."]:
+        chain += tokens[i : i + 2]
+        i += 2
+        if tokens[i : i + 1] == ["("]:
+            end = _end(tokens, i)
+            chain += tokens[i:end]
+            i = end
+    return modifiers, arg, chain, i
+
+
+def _js_check(
+    read: _Read, tokens: list[str], at: int, around: tuple[str, ...]
+) -> list[str]:
+    """Record the check at ``at``; return the tokens its expected values are in."""
+    before = tokens[max(at - 2, 0) : at]
+    awaited = before[-1:] == ["await"]
+    if awaited:
+        before = before[:-1]
+    guard = before[-1] if before[-1:] and before[-1] in _BEFORE_GUARDS else ""
+    if tokens[at] == "assert":
+        i = at + 1
+        while tokens[i : i + 1] == ["."]:
+            i += 2
+        end = _end(tokens, i) if tokens[i : i + 1] == ["("] else i
+        read.add((" ".join(tokens[at:end]), awaited, guard, around))
+        return tokens[at:end]
+    modifiers, arg, chain, _ = _expect(tokens, at)
+    names = chain[1::2][:1]
+    texts = None
+    if names and names[0] in _PRESENCE_MATCHERS:
+        texts = _locator_texts(arg)
+    shown = "<locator>" if texts is not None else " ".join(arg)
+    key = (" ".join(modifiers), shown, " ".join(chain), awaited, guard, around)
+    read.add(key, texts)
+    return chain
+
+
+_BEFORE_GUARDS = frozenset(("&&", "||", "??", "?", ":", "=>"))
+
+
+def _javascript(source: str, pinned: set[str]) -> _Read:
+    tokens = _tokens(source)
+    read = _Read()
+    expected: set[str] = set()
+    blocks: list[str] = []  # the control header of each open "{"
+    pending = ""
+    for i, token in enumerate(tokens):
+        if token in ("if", "for", "while", "switch"):
+            start = i + 1 + (tokens[i + 1 : i + 2] == ["await"])
+            pending = " ".join([token, *tokens[start : _end(tokens, start)]])
+            read.fixed[pending] += 1
+        elif token in ("try", "catch", "return", "else", "finally"):
+            read.fixed[token] += 1
+            if token != "return":
+                pending = token
+        elif token == "{":
+            blocks.append(pending)
+            pending = ""
+        elif token == "}" and blocks:
+            blocks.pop()
+        elif token == ";":
+            pending = ""
+        elif token in ("test", "it"):
+            j = i + 1
+            while tokens[j : j + 1] == ["."]:
+                j += 2
+            if tokens[j : j + 1] == ["("] and tokens[j + 1][:1] in "'\"`":
+                read.tests[tokens[j + 1]] += 1
+        elif token in ("expect", "assert") and tokens[i - 1 : i] != ["."]:
+            if tokens[i + 1 : i + 2] not in (["("], ["."]):
+                continue
+            around = tuple(h for h in (*blocks, pending) if h)
+            expected.update(_js_check(read, tokens, i, around))
+    values = [
+        (name, _value(tokens, i + 2))
+        for i, (name, sign) in enumerate(zip(tokens, tokens[1:], strict=False))
+        if sign == "="
+    ]
+    pinned |= {n for n, v in values if n in expected and v[:1] in "'\"`[{0123456789-"}
+    read.fixed.update(f"{n} = {v}" for n, v in values if n in pinned)
+    return read
+
+
+# ─── the comparison ──────────────────────────────────────────────────────
+
+_SKIP_RE = re.compile(
+    r"\b(?:test|it|describe)(?:\.\w+)*\.(?:skip|fixme|only|fail)\b"
+    r"|\bmark\.(?:skip|skipif|xfail)\b"
+    r"|\bpytest\.(?:skip|xfail|importorskip)\b"
+)
+
+
+def _missing_check(old: _Read, new: _Read) -> bool:
+    """Is a check of the original gone, changed, or looking for less?"""
+    for key, wanted in old.checks.items():
+        found = list(new.checks.get(key, []))
+        for texts in sorted(wanted, key=lambda t: -sum(t.values())):
+            match = next((f for f in found if not texts - f), None)
+            if match is None:
+                return True
+            found.remove(match)
+    return False
+
+
+def lost_checks(original: str, rewrite: str, name: str) -> str | None:
+    """Why a rewrite of a faulty test may not replace it, or None."""
+    if name.endswith(".py"):
+        reader = _python
+    elif re.search(r"\.[cm]?[jt]sx?$", name):
+        reader = _javascript
+    else:
+        return "no checks found: this language cannot be compared"
+    pinned: set[str] = set()
+    try:
+        old = reader(original, pinned)
+        new = reader(rewrite, pinned)
+    except (SyntaxError, ValueError, IndexError, RecursionError):
+        return "replacement or original could not be read for its checks"
+    if not old.tests or not old.checks:
+        return "no checks found in the original: the replacement cannot be compared"
+    tests = {n for n, _ in (*old.decorators, *new.decorators) if n.startswith("test")}
+    added = [d for d in new.decorators - old.decorators if d[0] in tests]
+    if old.tests - new.tests:
+        return "replacement dropped or renamed a test"
+    if _missing_check(old, new):
+        return "replacement dropped or changed a check"
+    if old.decorators - new.decorators or added:
+        return "replacement changed a test's decorators"
+    if old.fixed != new.fixed:
+        return "replacement changed an expected value or the control flow"
+    if len(_SKIP_RE.findall(rewrite)) > len(_SKIP_RE.findall(original)):
+        return "replacement skips a test"
+    return None

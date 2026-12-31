@@ -2657,7 +2657,9 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     )
 
 
-def _stage_browser_specs(spec_dir: Path, project_dir: Path) -> int:
+def _stage_browser_specs(
+    spec_dir: Path, project_dir: Path, only: set[Path] | None = None
+) -> int:
     """Copy the GENERATED browser specs from the spec workspace into a clean dir
     in the co-mounted worktree, so the Job runs THOSE — not whatever stale
     *.spec.ts the project repo happens to carry (a real bug found live: the Job
@@ -2695,6 +2697,8 @@ def _stage_browser_specs(spec_dir: Path, project_dir: Path) -> int:
         # testing was correct. The evaluator recorded it as "brittle path
         # resolution" in the generated tests -- the tests were right; the
         # staging moved them.
+        if only is not None and src not in only:
+            continue
         rel = src.relative_to(tests_root)
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2856,7 +2860,12 @@ BROWSER_NOT_RUN = "browser_not_run.txt"
 
 
 def run_browser_evidence(
-    spec_dir: Path, project_dir: Path, *, port: int = 8099, mount: str = "/work"
+    spec_dir: Path,
+    project_dir: Path,
+    *,
+    port: int = 8099,
+    mount: str = "/work",
+    rerun: tuple[Path, set[Path]] | None = None,
 ) -> dict | None:
     """Materialize the flake, dispatch a Nix k8s Job that serves the app + runs
     the GENERATED browser specs, and collect screenshots into
@@ -2867,7 +2876,9 @@ def run_browser_evidence(
     the gap honestly). Proven live 2026-06-17.
     """
     env = environment_from_contract(spec_dir)
-    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    # A rerun has its own evidence folder and runs only the named specs (#2054).
+    findings, only = rerun or (Path(spec_dir) / "findings", None)
+    not_run = findings / BROWSER_NOT_RUN
     not_run.unlink(missing_ok=True)
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
@@ -2881,7 +2892,7 @@ def run_browser_evidence(
         return None
 
     try:
-        n_specs = _stage_browser_specs(spec_dir, project_dir)
+        n_specs = _stage_browser_specs(spec_dir, project_dir, only)
         if n_specs == 0:
             _log.info(
                 "run_browser_evidence: no generated *.spec.{ts,js} to run; skipping"
@@ -2926,7 +2937,6 @@ def run_browser_evidence(
 
         _sh.rmtree(Path(project_dir) / _E2E_STAGE, ignore_errors=True)
 
-    findings = Path(spec_dir) / "findings"
     # Per-spec pass/fail from the Job's junit — this is the REAL browser-lane
     # signal (the in-container DockerRunner path is blocked in k3d). The evaluator
     # turns it into the stability signal so a passing UI test can be ACCEPTED and
@@ -3020,7 +3030,24 @@ def _page_snapshot(shots: Path, attached: str) -> str:
     return f"\nPage at the failure:\n{page}" if page else ""
 
 
-def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
+def _suites_of(root: Any, spec_path: str) -> list[Any]:
+    """The report's suites for one spec file; none when it could be another's."""
+    named = [
+        s
+        for s in root.iter("testsuite")
+        if Path(s.get("name") or "").name == Path(spec_path).name
+    ]
+    names = {s.get("name") for s in named}
+    wanted = spec_path.removeprefix("tests/")  # staged below testDir without it
+    if wanted not in names:
+        only = next(iter(names)) if len(names) == 1 else None
+        if spec_path.startswith("tests/") or not spec_path.endswith(f"/{only}"):
+            return []
+        wanted = only
+    return [s for s in named if s.get("name") == wanted]
+
+
+def browser_failure_messages(junit_path: Path, spec_path: str) -> str:
     """What the failed checks of one spec file printed, and the page they saw,
     shortened. Untrusted text."""
     try:
@@ -3028,9 +3055,7 @@ def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
     except Exception:  # noqa: BLE001 - a broken report is just "no message"
         return ""
     out: list[str] = []
-    for suite in root.iter("testsuite"):
-        if Path(suite.get("name") or "").name != spec_name:
-            continue
+    for suite in _suites_of(root, spec_path):
         for case in suite.iter("testcase"):
             for child in case:
                 if child.tag not in ("failure", "error"):

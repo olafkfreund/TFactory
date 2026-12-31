@@ -211,7 +211,7 @@ def scenario(tmp_path, monkeypatch):
             dict(subtask, id=replacement_id, files_to_create=[test_file]),
         )
 
-    def build(spec_dir, project_dir, *lanes, staged_tests=None):
+    def build(spec_dir, project_dir, *lanes, staged_tests=None, browser_findings=None):
         assert spec_dir == spec and project_dir == project
         subtasks = [subtask for lane in lanes for subtask in lane]
         assert subtasks
@@ -920,21 +920,28 @@ def test_plan_row_resolves_a_replacement_through_its_original() -> None:
 
 
 def test_rewritten_browser_test_runs_again_in_the_browser_lane(tmp_path, monkeypatch):
-    """#2054: with the app started, not only in the in-container runner."""
+    """#2054: with the app started; only the rewrite; the first run's files stay."""
     from agents import nix_env
 
     findings = tmp_path / "findings"
     (findings / "screenshots").mkdir(parents=True)
-    evidence = findings / "browser_evidence.json"
-    evidence.write_text(json.dumps({"a.spec.js": False}))
-    report = findings / "screenshots" / "junit.xml"
-    report.write_text("<first-pass/>")
+    first = {
+        findings / "browser_evidence.json": json.dumps({"a.spec.js": False}),
+        findings / "screenshots" / "junit.xml": "<first-pass/>",
+        findings / "screenshots" / "a__test-failed-1.png": "first picture",
+    }
+    for path, text in first.items():
+        path.write_text(text)
     ran = []
 
-    def lane(spec_dir, project_dir):
-        ran.append((spec_dir, project_dir))
-        evidence.write_text(json.dumps({"a_regen1.spec.js": True}))
-        report.write_text("<rerun/>")
+    def lane(spec_dir, project_dir, *, rerun):
+        findings_dir, only = rerun
+        ran.append(only)
+        assert {p: p.read_text() for p in first} == first  # a kill loses nothing
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        (findings_dir / "browser_evidence.json").write_text(
+            json.dumps({"a_regen1.spec.js": True})
+        )
 
     monkeypatch.setattr(nix_env, "run_browser_evidence", lane)
     subtask = {
@@ -945,10 +952,9 @@ def test_rewritten_browser_test_runs_again_in_the_browser_lane(tmp_path, monkeyp
     }
     [bundle] = evaluator._rerun_browser_lane(tmp_path, tmp_path, [subtask], set())
 
-    assert ran == [(tmp_path, tmp_path)]
+    assert ran == [{tmp_path / "tests/a_regen1.spec.js"}]
     assert bundle.stability.verdict == StabilityVerdict.STABLE
-    assert json.loads(evidence.read_text()) == {"a.spec.js": False}
-    assert report.read_text() == "<first-pass/>"
+    assert {p: p.read_text() for p in first} == first
 
 
 @pytest.mark.parametrize(

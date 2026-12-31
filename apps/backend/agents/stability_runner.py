@@ -146,16 +146,26 @@ _TEST_SETUP_RE = re.compile(
     r"|E\s+fixture '[^'\n]+' not found)$",
     re.M,
 )
-# Any other traceback line or failed test: something in the file really ran.
+# Any other traceback line or failed case: something in the file really ran.
 _OTHER_FAILURE_RE = re.compile(
     r"^E\s+(?!fixture '[^'\n]+' not found$)\S"
-    r"|^FAILED \S+::\S+ - (?!Failed: async def )",
+    r"|^(?:FAILED|ERROR) \S+::\S+ - (?!Failed: async def )",
     re.M,
 )
+# pytest's closing line, e.g. "== 1 failed, 2 passed in 0.1s ==".
+_COUNT_LINE_RE = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b", re.M)
 
 
 def _test_setup_failure(text: str) -> bool:
-    return bool(_TEST_SETUP_RE.search(text)) and not _OTHER_FAILURE_RE.search(text)
+    """Is every failed or errored case one pytest could not start?"""
+    if "chars truncated]" in text or _OTHER_FAILURE_RE.search(text):
+        return False  # cut-off output proves nothing
+    failed = sum(
+        int(n)
+        for line in _COUNT_LINE_RE.findall(text)
+        for n in re.findall(r"(\d+) (?:failed|errors?)\b", line)
+    )
+    return 0 < failed <= len(_TEST_SETUP_RE.findall(text))
 
 
 # The line cut at its end, _clip's marker, and the line cut at its start.

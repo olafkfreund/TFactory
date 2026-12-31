@@ -2029,7 +2029,9 @@ def _resolve_browser_runner_fn(
     return _run
 
 
-def _browser_evidence_stability(spec_dir: Path, subtask: dict):
+def _browser_evidence_stability(
+    spec_dir: Path, subtask: dict, findings: Path | None = None
+):
     """Stability for a browser subtask from the Nix-Job junit (findings/
     browser_evidence.json), or None when there's no evidence.
 
@@ -2046,13 +2048,14 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         StabilityVerdict,
     )
 
-    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    findings = findings or Path(spec_dir) / "findings"
+    not_run = findings / BROWSER_NOT_RUN
     if not_run.is_file():
         lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
         return StabilityResult(
             verdict=StabilityVerdict.ERROR, runs=(lost,), seed=0, rerun_count=1
         )
-    ev_path = Path(spec_dir) / "findings" / "browser_evidence.json"
+    ev_path = findings / "browser_evidence.json"
     if not ev_path.is_file():
         return None
     try:
@@ -2081,8 +2084,8 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
     )
     messages = ""
     if not passed:
-        report = Path(spec_dir) / "findings" / "screenshots" / "junit.xml"
-        messages = browser_failure_messages(report, spec_name)
+        report = findings / "screenshots" / "junit.xml"
+        messages = browser_failure_messages(report, files[0])
     return StabilityResult(
         verdict=verdict,
         runs=(run,),
@@ -2093,12 +2096,16 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
 
 
 def _build_browser_signal_bundle(
-    spec_dir: Path, project_dir: Path, subtask: dict, runner_fn
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: dict,
+    runner_fn,
+    findings: Path | None = None,
 ) -> EvaluatorSignals:
     """Signal bundle for a Browser-lane subtask: stability from the Nix-Job junit
     (the real signal in k3d) when available, else 3× Playwright via the runner;
     coverage skipped (Decision 11), mutation skipped (no TS mutation here)."""
-    stability = _browser_evidence_stability(spec_dir, subtask)
+    stability = _browser_evidence_stability(spec_dir, subtask, findings)
     if stability is None:
         stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
     return EvaluatorSignals(
@@ -3731,6 +3738,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     rust=(),
     *,
     staged_tests: set[Path] | None = None,
+    browser_findings: Path | None = None,
 ) -> list:
     """Compute the per-test signal bundle for every completed subtask.
 
@@ -3767,7 +3775,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
                     url, spec_dir=spec_dir, subtask=st
                 ),
                 make_bundle=lambda runner, st=st: _build_browser_signal_bundle(
-                    spec_dir, project_dir, st, runner
+                    spec_dir, project_dir, st, runner, browser_findings
                 ),
             )
         )
@@ -4405,6 +4413,7 @@ def _prepare_replacement(
     subtask: dict[str, Any],
     candidate: regeneration.Candidate,
     row: dict[str, Any],
+    sources: dict[str, str] | None = None,
 ) -> tuple[Path, str] | None:
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
@@ -4435,6 +4444,8 @@ def _prepare_replacement(
     if original.is_relative_to(root) and original == (spec_dir / files[0]).resolve():
         with contextlib.suppress(FileNotFoundError):
             source = original.read_text()
+            if sources is not None:  # what a rewrite has to keep (#2054)
+                sources[candidate.test_id] = source
     criterion = candidate.ac_text or (
         subtask.get("criterion")
         or subtask.get("rationale")
@@ -4566,19 +4577,6 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
     return doc, docs
 
 
-def _keep_original_source(
-    sources: dict[str, str],
-    candidate: regeneration.Candidate,
-    spec_dir: Path,
-    subtask: dict[str, Any],
-) -> None:
-    """Read before the author runs: what a rewrite has to keep (#2054)."""
-    if candidate.reason_kind == regeneration.REASON_TEST_FAULT:
-        original = spec_dir / subtask["files_to_create"][0]
-        with contextlib.suppress(OSError, UnicodeDecodeError):
-            sources[candidate.test_id] = original.read_text()
-
-
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -4635,7 +4633,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
             status="evaluating",
             phase=f"evaluator_regenerating_{i}_of_{min(cap, len(eligible))}",
         )
-        prepared = _prepare_replacement(spec_dir, subtask, candidate, row)
+        prepared = _prepare_replacement(spec_dir, subtask, candidate, row, sources)
         if prepared is None:
             entry["reason"] = "original test path unavailable"
             continue
@@ -4643,7 +4641,6 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if replacement in attempted:
             raise ValueError(f"duplicate replacement path for {candidate.test_id}")
         attempted[replacement] = entry
-        _keep_original_source(sources, candidate, spec_dir, subtask)
         gen = await gen_functional.regenerate_test(
             spec_dir, subtask, brief, project_dir=project_dir, verbose=verbose
         )
@@ -4845,48 +4842,35 @@ def _rerun_browser_lane(
 ) -> list[EvaluatorSignals]:
     """Run rewritten browser tests in their own lane, with the app started (#2054).
 
-    The lane's findings of the first pass are put back afterwards.
+    Only the rewrites run, and their evidence has its own folder: what the first
+    run left stays where it is.
     """
     if not subtasks:
         return []
     from agents.nix_env import run_browser_evidence  # noqa: PLC0415
 
-    findings = spec_dir / "findings"
-    kept = {
-        path: path.read_bytes() if path.is_file() else None
-        for path in (
-            findings / "browser_evidence.json",
-            findings / BROWSER_NOT_RUN,
-            findings / "screenshots" / "junit.xml",
-        )
-    }
+    findings = spec_dir / "findings" / "browser_rerun"
+    shutil.rmtree(findings, ignore_errors=True)
+    only = {spec_dir / st["files_to_create"][0] for st in subtasks}
     try:
-        for path in kept:
-            path.unlink(missing_ok=True)
-        try:
-            run_browser_evidence(spec_dir, project_dir)
-        except Exception as exc:  # noqa: BLE001 - no result keeps the rejection
-            _eval_log.warning("browser rerun failed: %s", exc)
-        return _build_all_bundles(
-            spec_dir,
-            project_dir,
-            [],
-            subtasks,
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            staged_tests=staged_tests,
-        )
-    finally:
-        for path, content in kept.items():
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(content)
+        run_browser_evidence(spec_dir, project_dir, rerun=(findings, only))
+    except Exception as exc:  # noqa: BLE001 - no result keeps the rejection
+        _eval_log.warning("browser rerun failed: %s", exc)
+    return _build_all_bundles(
+        spec_dir,
+        project_dir,
+        [],
+        subtasks,
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        staged_tests=staged_tests,
+        browser_findings=findings,
+    )
 
 
 async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback snapshot

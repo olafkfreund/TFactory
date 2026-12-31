@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 from agents import confidence, evaluator, regeneration
-from agents.nix_env import browser_failure_messages, collect_screenshots
+from agents.nix_env import (
+    _E2E_STAGE,
+    _stage_browser_specs,
+    browser_failure_messages,
+    collect_screenshots,
+)
 from agents.stability_runner import (
     StabilityResult,
     StabilityRun,
@@ -332,7 +337,7 @@ def test_snapshot_cannot_reach_outside_the_report(tmp_path, attachment):
         )
     )
     assert "hunter2" not in browser_failure_messages(
-        shots / "junit.xml", "dashboard.spec.js"
+        shots / "junit.xml", "tests/e2e/dashboard.spec.js"
     )
 
 
@@ -341,3 +346,207 @@ def test_a_symlinked_snapshot_is_not_collected(tmp_path):
     (tmp_path / "secret").write_text("hunter2")
     (tmp_path / "shots" / "case" / "error-context.md").symlink_to(tmp_path / "secret")
     assert collect_screenshots(tmp_path, tmp_path / "findings") == []
+
+
+# ─── codex review: the checks stay as written ────────────────────────────
+
+JS_MULTI = """
+test('adds', async () => {
+  expect(total).toBe(
+    30);
+});
+"""
+PY_CHECK = """
+import pytest
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_total(n):
+    assert total(n) == 30
+"""
+
+
+@pytest.mark.parametrize(
+    "old,new,name",
+    [
+        # F1: the value is on the next line
+        (JS_MULTI, JS_MULTI.replace("30", "20"), "a.spec.js"),
+        (JS_MULTI, JS_MULTI.replace("expect(total)", "expect(other)"), "a.spec.js"),
+        # F2: a check behind a condition, a return, or a removed case
+        (
+            PY_CHECK,
+            PY_CHECK.replace("    assert", "    if total(n):\n        assert"),
+            "test_a.py",
+        ),
+        (
+            PY_CHECK,
+            PY_CHECK.replace("    assert", "    return\n    assert"),
+            "test_a.py",
+        ),
+        (
+            PY_CHECK,
+            PY_CHECK.replace(
+                "    assert total(n) == 30",
+                "    try:\n        assert total(n) == 30\n    except AssertionError:\n        pass",
+            ),
+            "test_a.py",
+        ),
+        (
+            PY_CHECK,
+            PY_CHECK.replace(
+                "    assert",
+                "    with contextlib.suppress(AssertionError):\n        assert",
+            ),
+            "test_a.py",
+        ),
+        (PY_CHECK, PY_CHECK.replace("[1, 2]", "[1]"), "test_a.py"),
+        (
+            PY_CHECK,
+            PY_CHECK.replace(
+                '@pytest.mark.parametrize("n", [1, 2])\ndef test_total(n):',
+                "def test_total(n=1):",
+            ),
+            "test_a.py",
+        ),
+        (
+            "LIMIT = 30\ndef test_a():\n    assert f() == LIMIT\n",
+            "LIMIT = 20\ndef test_a():\n    assert f() == LIMIT\n",
+            "test_a.py",
+        ),
+        (JS_MULTI, JS_MULTI.replace("  expect", "  if (total) expect"), "a.spec.js"),
+        (JS_MULTI, JS_MULTI.replace("  expect", "  return;\n  expect"), "a.spec.js"),
+        (JS_MULTI, JS_MULTI.replace("  expect", "  total && expect"), "a.spec.js"),
+        (JS, JS.replace("await expect", "expect"), "a.spec.js"),
+        (
+            "const want = 30;\ntest('a', () => { expect(f()).toBe(want); });",
+            "const want = 20;\ntest('a', () => { expect(f()).toBe(want); });",
+            "a.spec.js",
+        ),
+        # F9: a locator may change, what it looks for and what is asked may not
+        (JS, JS.replace("/pause/i", "/resume/i"), "a.spec.js"),
+        (
+            JS,
+            JS.replace(
+                "row.getByRole('button', { name: /pause/i })", "page.locator('body')"
+            ),
+            "a.spec.js",
+        ),
+        (JS, JS.replace("toBeVisible()", "not.toBeVisible()"), "a.spec.js"),
+        (
+            JS.replace("toBeVisible()", "toBeHidden()"),
+            JS.replace("toBeVisible()", "toBeHidden()").replace(
+                "row.getByRole", "page.locator('#x').getByRole"
+            ),
+            "a.spec.js",
+        ),
+        (
+            JS.replace("toBeVisible()", "toHaveCount(2)"),
+            JS.replace("toBeVisible()", "toHaveCount(2)").replace(
+                "row.getByRole", "page.getByRole"
+            ),
+            "a.spec.js",
+        ),
+        (
+            JS,
+            JS.replace("row.getByRole('button', { name: /pause/i })", "true"),
+            "a.spec.js",
+        ),
+    ],
+)
+def test_weakened_rewrite(old, new, name):
+    assert old != new
+    assert regeneration.lost_checks(old, new, name)
+
+
+@pytest.mark.parametrize(
+    "old,new,name",
+    [
+        (
+            JS,
+            JS.replace(
+                "row.getByRole",
+                "page.getByRole('row').filter({ hasText: name }).getByRole",
+            ),
+            "a.spec.js",
+        ),
+        (JS_MULTI, JS_MULTI.replace("toBe(\n    30)", "toBe(30)"), "a.spec.js"),
+        (PY_CHECK, "import sys\n" + PY_CHECK, "test_a.py"),
+    ],
+)
+def test_repaired_rewrite(old, new, name):
+    assert old != new
+    assert regeneration.lost_checks(old, new, name) is None
+
+
+# ─── codex review: the evidence behind a rewrite ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "ERROR tests/x.py::b - RuntimeError: boom\n1 failed, 1 error in 0.1s\n",
+        "ERROR tests/x.py::b\n1 error in 0.1s\n",  # F4: unexplained
+        "\n...[900 chars truncated]...\n",
+    ],
+)
+def test_every_failed_case_needs_a_setup_message(extra):
+    assert _result(ASYNC + extra).failure_kind != "test_setup"
+
+
+def test_cut_off_output_proves_nothing():
+    assert (
+        _result(ASYNC.replace("1 failed in 0.50s\n", "")).failure_kind != "test_setup"
+    )
+
+
+@pytest.mark.parametrize("verdict", ["accept", "flag"])
+def test_only_a_rejecting_judge_blames_the_test(verdict):
+    odd = _vote()
+    odd["verdicts"][0]["verdict"] = verdict
+    assert _eligible([_vote(), _vote(), odd]) == []
+
+
+def _two_dashboards(tmp_path):
+    suite = (
+        '<testsuite name="{0}/dashboard.spec.js"><testcase name="t">'
+        "<failure>{0} broke</failure></testcase></testsuite>"
+    )
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        f"<testsuites>{suite.format('admin')}{suite.format('public')}</testsuites>"
+    )
+    return path
+
+
+def test_failure_text_is_matched_by_path(tmp_path):
+    report = _two_dashboards(tmp_path)
+    text = browser_failure_messages(report, "tests/admin/dashboard.spec.js")
+    assert "admin broke" in text and "public" not in text
+    assert browser_failure_messages(report, "e2e/dashboard.spec.js") == ""
+    assert browser_failure_messages(report, "tests/dashboard.spec.js") == ""
+
+
+def test_only_the_rewritten_specs_are_staged(tmp_path):
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    (spec / "tests").mkdir(parents=True)
+    project.mkdir()
+    for name in ("a.spec.js", "a_regen1.spec.js"):
+        (spec / "tests" / name).write_text("test('a', () => {})")
+    only = {spec / "tests" / "a_regen1.spec.js"}
+    assert _stage_browser_specs(spec, project, only) == 1
+    assert [p.name for p in (project / _E2E_STAGE).iterdir()] == ["a_regen1.spec.js"]
+
+
+def test_original_outside_the_workspace_is_not_read(tmp_path):
+    spec = tmp_path / "spec"
+    (spec / "tests").mkdir(parents=True)
+    (tmp_path / "outside.py").write_text("def test_a():\n    assert 1\n")
+    (spec / "tests" / "test_a.py").symlink_to(tmp_path / "outside.py")
+    sources: dict[str, str] = {}
+    evaluator._prepare_replacement(
+        spec,
+        {"files_to_create": ["tests/test_a.py"]},
+        regeneration.Candidate("a", regeneration.REASON_TEST_FAULT, fault="x"),
+        {"test_file": "tests/test_a.py"},
+        sources,
+    )
+    assert sources == {}
