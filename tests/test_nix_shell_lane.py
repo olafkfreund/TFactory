@@ -55,7 +55,10 @@ def test_shell_verdict(bats, shellcheck, counts, code, reason):
 
 def test_bats_job_script():
     script = bats_job_script("/some path/it's source", {"VALUE": "it's fine"})
-    assert script.startswith("#!/usr/bin/env bash\nset +e\necho __TF_JOB_STARTED__\n")
+    assert script.startswith("#!/usr/bin/env bash\nset +e\n")
+    # Once, and after the switch from root (#2058), which starts the script again.
+    assert script.count("echo __TF_JOB_STARTED__\n") == 1
+    assert script.index('bash "$0"') < script.index("echo __TF_JOB_STARTED__")
     assert "export VALUE='it'\"'\"'s fine'" in script
     assert "cp -r '/some path/it'\"'\"'s source'/." in script
     assert "command -v bats >/dev/null 2>&1" in script

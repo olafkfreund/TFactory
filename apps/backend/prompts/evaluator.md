@@ -161,6 +161,9 @@ override if a *very* strong reason from the other signals justifies it.
 - `no_mutation` — nothing was mutable (rare; flag).
 - `not_run` — the shell could not execute the mutated test; no evidence that
   the test caught the mutation (flag, never treat as killed).
+- `no such step for this language` — the lane has no mutation step at all
+  (Go, Rust, JavaScript/TypeScript, browser, API, JVM, shell). It is
+  **not a reason to flag**: judge from the other signals.
 - `error` — probe couldn't run (flag).
 
 `survived` is the single strongest reject signal in the whole
@@ -243,6 +246,7 @@ coverage: N/A (browser lane)
 coverage)`):
 
 - **DO NOT** factor coverage into the verdict.
+- **DO NOT** flag the test for it: a missing measure is not a finding.
 - **DO NOT** penalise the test for "0% coverage" — the number is
   meaningless; there is no coverage to measure.
 - Base the verdict on **stability + mutation + lint_promotion +
@@ -277,6 +281,7 @@ conflict, use this priority order (top wins):
 |---|---|---|
 | stability | flaky / consistent_fail | reject |
 | mutation | survived | reject |
+| mutation | no such step for this language | skip mutation rule; use other signals |
 | semantic_relevance | low | reject |
 | lint_promotion.should_reject | true | reject |
 | ci_parity | mocked-subject | flag (downgrade accept → flag) |

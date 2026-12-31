@@ -806,6 +806,7 @@ class EvaluatorSignals:
     rewrite_original: str = ""  # #2054: the faulty test this one rewrites
     rewrite_diff: str = ""  # what the rewrite changed, for the judges
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
+    mutation_step: bool = False  # #2058: this language has a mutation step
     source_verdict: dict[str, Any] | None = None
     repairs: int = 0  # #2052: times its author repaired it because it did not build
     repair_diff: str = ""  # what those repairs changed, for the judges
@@ -1747,6 +1748,7 @@ def _assemble_signals(
         coverage_na_reason=na_reason,
         stability=stability,
         mutation=mutation,
+        mutation_step=True,
         lint_promotion=_lint_promotion_for_subtask(spec_dir, subtask),
         flaky_history=_flaky_history_for_subtask(spec_dir, subtask, stability),
         ci_parity=_ci_parity_for_subtask(spec_dir, subtask),
@@ -4390,12 +4392,17 @@ async def _merge_voted_verdicts(
     return doc, summary
 
 
+_NO_MUTATION_STEP = "no such step for this language"
+
+
 def _recorded_signals(spec_dir: Path, bundle: EvaluatorSignals) -> dict[str, Any]:
     """The run signals recorded for one test; "not_run" or None with no record."""
     signals: dict[str, Any] = {}
     for name in ("stability", "mutation"):
         result = getattr(bundle, name, None)
         signals[name] = result.verdict.value if result else "not_run"
+    if not (getattr(bundle, "mutation_step", True) or bundle.mutation):
+        signals["mutation_reason"] = _NO_MUTATION_STEP
     covered, delta_pct = _measured_coverage(
         spec_dir, bundle.test_id, Path(bundle.test_file).stem
     )

@@ -128,6 +128,7 @@ def cargo_job_script(root_dir: str, rel: str, extra_env: dict[str, str]) -> str:
     cd_q = _shquote(f"{_CARGO_SRC_DIR}/{rel}" if rel != "." else _CARGO_SRC_DIR)
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + nix_env.TEST_USER_PREAMBLE
         + exports
         + f"rm -rf {src} && mkdir -p {src} && cp -r {root_q} {src} && cd {cd_q}\n"
         + f"export CARGO_HOME={_shquote(_CARGO_HOME)}\n"

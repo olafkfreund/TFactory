@@ -395,10 +395,12 @@ def _signal_summary_line(c: TriageCandidate) -> str:
         cov_str = f"{float(cov):+.2f}%"
     except (TypeError, ValueError):
         cov_str = "?"
+    reason = summary.get("mutation_reason")
+    why = f" ({_md_text(reason, 80)})" if reason else ""
     line = (
         f"coverage {cov_str}, "
         f"stability={summary.get('stability', '?')}, "
-        f"mutation={summary.get('mutation', '?')}, "
+        f"mutation={summary.get('mutation', '?')}{why}, "
         f"semantic={c.verdict.get('semantic_relevance', '?')}"
     )
     # CI parity (#302) — only when the Evaluator stamped it (Python lanes).
