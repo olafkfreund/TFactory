@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- A generated Go, Rust, vitest or Jest test that does not compile or load goes back to its author before the
+  verdict, with the compiler's message, at most twice in a run. A repair that drops a test function or an
+  assertion is thrown away, and the test counts as not run. A compile error in the app starts no repair (#2052).
 - New Go, Rust and TypeScript apps can be verified (#2050). Each Go and Rust test is graded from its own
   result, and a test without a result counts as not run. A generated test that does not compile is set aside
   and reported as "did not run: does not compile", and the other tests still run. The Go job always has

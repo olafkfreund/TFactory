@@ -235,6 +235,8 @@ class StabilityResult:
     seed: int = DEFAULT_SEED
     rerun_count: int = RERUN_COUNT
     error_message: str | None = None
+    # #2052: what the compiler said when the generated test itself did not build.
+    compiler_output: str = ""
 
     @property
     def is_acceptable(self) -> bool:
@@ -387,6 +389,7 @@ def check_stability(
                     if str(exc).startswith(NOT_RUN)
                     else f"{type(exc).__name__}: {exc}"
                 )[:500],
+                compiler_output=getattr(exc, "compiler_output", ""),
             )
         runs.append(
             StabilityRun(

@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,6 +45,7 @@ __all__ = [
     "check_drift",
     "compute_manifest",
     "diff_manifest",
+    "lost_in_repair",
     "manifest_hash",
     "pin_manifest",
     "read_pinned_manifest",
@@ -121,6 +123,84 @@ def _python_assertions(source: str) -> list[str]:
 def _token_assertions(source: str) -> list[str]:
     """Fallback for non-Python suites: hash each assertion-token line."""
     return [_hash(re.sub(r"\s+", " ", m.strip())) for m in _TOKEN_RE.findall(source)]
+
+
+# ── A repair of a test that did not build (#2052) ──────────────────────
+# Whole statements, not lines: rustfmt and prettier spread one over several.
+
+_COMMENT_RE = re.compile(
+    r"(\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S
+)
+_STRING_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
+_ASSERTION_STARTS = {
+    ".go": r"\bif\b|\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
+    r"|(?:assert|require)\.\w+)\s*\(",
+    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
+}
+_JS_STARTS = r"\b(?:expect|assert(?:\.\w+)?)\s*\("
+_TEST_NAMES = {
+    ".go": r"(?m)^func\s+((?:Test|Fuzz|Example)\w*)\s*\(",
+    ".rs": r"#\[(?:\w+::)*test\b[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?"
+    r"(?:async\s+)?fn\s+(\w+)",
+}
+_JS_NAMES = r"\b(?:it|test)(?:\.each\([^\n]*?\))?\(\s*(['\"`].*?['\"`])"
+# What turns a test off without removing it.
+_OFF_RE = re.compile(
+    r"\.Skip(?:f|Now)?\(|\bos\.Exit\(|func\s+TestMain\b|#\[ignore|\.(?:skip|only|todo)\b"
+    r"|\bx(?:it|describe)\(|#\[cfg\(|//go:build|\breturn\b|\bif\s+false\b"
+)
+
+
+def _statement(code: str, start: int, stop_at_brace: bool) -> str:
+    """The text from ``start`` to the end of its statement (or its ``{``)."""
+    depth, i = 0, start
+    while i < len(code):
+        if string := _STRING_RE.match(code, i):
+            i = string.end()
+            continue
+        char = code[i]
+        if stop_at_brace and depth == 0 and char == "{":
+            break
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif (
+            depth == 0
+            and char in ";\n"
+            and not code[i:].lstrip(";\n \t").startswith(".")
+        ):
+            break
+        i += 1
+    return re.sub(r",(?=[)\]}])", "", re.sub(r"\s+", "", code[start:i]))
+
+
+def _repair_facts(suffix: str, source: str) -> tuple[Counter, Counter, Counter]:
+    """(test names, assertions, ways a test is turned off) in ``source``."""
+    code = _COMMENT_RE.sub(lambda m: m.group(1) or "", source)
+    if suffix == ".go" and "//go:build" in source:
+        code += "\n//go:build"
+    starts = re.finditer(_ASSERTION_STARTS.get(suffix, _JS_STARTS), code)
+    return (
+        Counter(re.findall(_TEST_NAMES.get(suffix, _JS_NAMES), code)),
+        Counter(_statement(code, m.start(), m.group() == "if") for m in starts),
+        Counter(m.group() for m in _OFF_RE.finditer(code)),
+    )
+
+
+def lost_in_repair(suffix: str, before: str, after: str) -> str | None:
+    """What a repaired test no longer checks, or None when it lost nothing."""
+    names, asserts, off = _repair_facts(suffix, before)
+    names_now, asserts_now, off_now = _repair_facts(suffix, after)
+    if gone := names - names_now:
+        return f"test functions removed: {sorted(gone)}"
+    if gone := asserts - asserts_now:
+        return f"{sum(gone.values())} assertion(s) removed or changed"
+    if added := off_now - off:
+        return f"a test is turned off: {sorted(added)}"
+    return None
 
 
 def _assertions_for(path: Path, source: str) -> list[str]:

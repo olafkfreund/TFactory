@@ -800,6 +800,7 @@ class EvaluatorSignals:
     coverage_covered_lines: int | None = None  # measured, no baseline (#1258)
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
     source_verdict: dict[str, Any] | None = None
+    repairs: int = 0  # #2052: times its author repaired it because it did not build
 
 
 # ─── Signal-bundle assembly ─────────────────────────────────────────────
@@ -1559,6 +1560,7 @@ def _stability_for_subtask(
                 seed=DEFAULT_SEED,
                 rerun_count=0,
                 error_message=str(exc),
+                compiler_output=getattr(exc, "compiler_output", ""),
             )
         _eval_log.warning(
             "stability check failed for %s: %s",
@@ -2781,6 +2783,17 @@ _GO_TEST_FUNC_RE = re.compile(r"(?m)^func\s+(Test(?![a-z])\w*)\s*\(")
 _GO_PACKAGE_BROKEN_RE = re.compile(r"(?m)^FAIL\s+\S+\s+\[(?:build|setup) failed\]")
 
 
+def _with_compiler_output(
+    stability: StabilityResult | None, outputs: Iterable[str], staged: str
+) -> StabilityResult | None:
+    from agents.nix_env import compile_errors  # noqa: PLC0415
+
+    said = next((e[staged] for o in outputs if staged in (e := compile_errors(o))), "")
+    if not (stability and said):
+        return stability
+    return replace(stability, compiler_output=said)
+
+
 def _go_outcome(
     record: tuple[str | None, str, int],
     package: str,
@@ -2891,6 +2904,7 @@ def _rust_bundles(
                 outputs,
                 lambda out, rel=rel: _rust_outcome(out, rel, project_dir),
             )
+            stability = _with_compiler_output(stability, outputs, rel)
             bundles.append(
                 _build_go_signal_bundle(
                     spec_dir, project_dir, st, runner_fn, stability=stability
@@ -2982,6 +2996,9 @@ def _go_bundles(
                 lambda r, p=package, f=funcs, rel=rel: _go_outcome(
                     r, p, [n for n in f if n != "TestMain"], rel, placed.get(rel, rel)
                 ),
+            )
+            stability = _with_compiler_output(
+                stability, [r[1] for r in records], placed.get(rel, rel)
             )
             bundles.append(
                 _build_go_signal_bundle(
@@ -3721,6 +3738,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     rust=(),
     *,
     staged_tests: set[Path] | None = None,
+    placed: dict[str, str] | None = None,
 ) -> list:
     """Compute the per-test signal bundle for every completed subtask.
 
@@ -3793,7 +3811,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Stage every generated _test.go into the worktree first, then run the
         # module: `go test ./...` must see all of them on every stability pass.
         generated_go: set[Path] = set()
-        placed: dict[str, str] = {}
+        placed = {} if placed is None else placed
         for st in go:
             placed |= _stage_go_test(spec_dir, project_dir, st, generated_go)
         if staged_tests is not None:
@@ -3931,6 +3949,97 @@ async def _judge_once(
     # The one-vote path reads the file again, so the file is cleaned too.
     verdicts_path.write_text(json.dumps(doc, indent=2))
     return doc, "", ""
+
+
+_REPAIR_ROUNDS = 2  # per run, not per test
+
+
+def _unstage(project_dir: Path, staged: str, source: str) -> None:
+    """Remove the staged copy of a test that was just repaired.
+
+    Left in place, the repaired file would be staged beside it under a new name.
+    Only our own: untracked and still exactly what we staged.
+    """
+    from agents.nix_env import _git_tracks  # noqa: PLC0415
+
+    path = Path(project_dir) / staged
+    if (
+        _git_tracks(Path(project_dir), staged) is not True
+        and path.is_file()
+        and path.read_text(errors="replace") == source
+    ):
+        path.unlink()
+
+
+async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    lanes: Mapping[str, list[dict[str, Any]]],
+    placed: dict[str, str],
+    *,
+    verbose: bool,
+) -> list[EvaluatorSignals]:
+    """Send a generated test that does not build back to its author (#2052).
+
+    ``lanes`` is ``{"go" | "rust" | "jest": subtasks}``. A lane with a repaired
+    file runs again as a whole; nothing of its earlier run is kept.
+    """
+    from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
+
+    repairs: Counter[str] = Counter()
+    for round_no in range(1, _REPAIR_ROUNDS + 1):
+        broken = {
+            b.test_id: b.stability.compiler_output
+            for b in bundles
+            if getattr(b.stability, "compiler_output", "")
+        }
+        todo = [
+            (lane, st)
+            for lane, subs in lanes.items()
+            for st in subs
+            if st["id"] in broken
+        ]
+        repaired: set[str] = set()
+        for i, (lane, st) in enumerate(todo, start=1):
+            _write_status_patch(
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_repairing_{i}_of_{len(todo)}_round_{round_no}",
+            )
+            rel = Path(st["files_to_create"][0]).as_posix()
+            source = (spec_dir / rel).read_text(errors="replace")
+            if await gen_functional.repair_test(
+                spec_dir, project_dir, st, broken[st["id"]], verbose=verbose
+            ):
+                repairs[st["id"]] += 1
+                repaired.add(lane)
+                if lane != "jest":  # the Jest lane stages and removes its own
+                    _unstage(project_dir, placed.get(rel, rel), source)
+        for lane in sorted(repaired):
+            _write_status_patch(
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_rerunning_repaired_{lane}_round_{round_no}",
+            )
+            subs = lanes[lane]
+            again = _build_all_bundles(
+                spec_dir,
+                project_dir,
+                [],
+                [],
+                [],
+                subs if lane == "jest" else [],
+                subs if lane == "go" else [],
+                rust=subs if lane == "rust" else [],
+                placed=placed,
+            )
+            fresh = {b.test_id: b for b in again}
+            bundles = [fresh.get(b.test_id, b) for b in bundles]
+    return [
+        replace(b, repairs=repairs[b.test_id]) if repairs[b.test_id] else b
+        for b in bundles
+    ]
 
 
 async def _collect_judge_docs(
@@ -4186,6 +4295,8 @@ def _stamp_measured_signals(
             # #1929: neither a pass nor a product fault; say why it did not run.
             v["verdict"] = "flag"
             add_system_reason(v, error)
+        if done := getattr(bundle, "repairs", 0):
+            add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
             add_system_reason(
                 v,
@@ -5356,6 +5467,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
         # 3. Per-test signal computation (real primitives; runner_fn seam
         #    mocked in tests so docker isn't required).
+        placed: dict[str, str] = {}
         bundles = _build_all_bundles(
             spec_dir,
             project_dir,
@@ -5368,6 +5480,15 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             java_completed,
             shell_completed,
             rust_completed,
+            placed=placed,
+        )
+        bundles = await _repair_uncompilable(
+            spec_dir,
+            project_dir,
+            bundles,
+            {"go": go_completed, "rust": rust_completed, "jest": jest_completed},
+            placed,
+            verbose=verbose,
         )
 
         # 3b. Persist failing-run output for post-mortem (#1195). The judge

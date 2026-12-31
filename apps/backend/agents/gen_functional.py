@@ -1471,6 +1471,97 @@ def _take_from_checkout(
             _gen_log.info("gen_functional: took %s from the code checkout", name)
 
 
+async def _run_session(
+    spec_dir: Path, project_dir: Path, files: list[str], prompt: str, verbose: bool
+) -> str:
+    """One generation session for ``files``; returns its status."""
+    client = await _resolve_client(spec_dir, project_dir)
+    _end_if_stopped()  # before the paid session
+    before = {f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files}
+    status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+    _end_if_stopped()  # before a rejection can schedule a replan
+    if status != "error":  # a session that broke off may leave half a file
+        _take_from_checkout(spec_dir, Path(project_dir), before)
+    return status
+
+
+def _repair_brief(rel: str, criterion: str, compiler_output: str) -> str:
+    return (
+        f"\n\n## REPAIR {rel}\n"
+        "This file exists and does not compile or load. Read it and write it again "
+        "with only what the compiler message below needs. Keep every test function, "
+        "every assertion and every expected value as they are; do not skip a test.\n\n"
+        f"Criterion: {criterion}\n\nCompiler output:\n```\n{compiler_output}\n```\n"
+    )
+
+
+async def repair_test(
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: Mapping[str, Any],
+    compiler_output: str,
+    *,
+    verbose: bool = False,
+) -> bool:
+    """Have the generation session repair a test that does not build (#2052).
+
+    True when the file was changed and lost nothing. Otherwise the old file is
+    back: a session that failed, timed out or dropped a test or an assertion.
+    """
+    from agents.handback.assertion_manifest import lost_in_repair  # noqa: PLC0415
+    from prompts_pkg.prompts import (  # noqa: PLC0415 - lazy for SDK dependencies
+        get_tfactory_gen_functional_prompt,
+    )
+    from test_plan import Subtask  # noqa: PLC0415 - lazy like the main generator
+
+    rel = str(subtask["files_to_create"][0])
+    path = spec_dir / rel
+    if path.is_symlink() or not path.resolve().is_relative_to(spec_dir.resolve()):
+        return False
+    before = path.read_text(errors="replace")
+    kept = False
+    try:
+        task = Subtask.from_dict(dict(subtask))
+        prompt = get_tfactory_gen_functional_prompt(
+            spec_dir,
+            project_dir,
+            task,
+            framework_descriptor=_resolve_framework_descriptor(task),
+        ) + _repair_brief(rel, _criterion_text(task), compiler_output)
+
+        async def _run(extra: str = "") -> str:
+            return await _run_session(
+                spec_dir, project_dir, [rel], prompt + extra, verbose
+            )
+
+        if await _run() != "error" and path.is_file() and not path.is_symlink():
+            await _repair_imports(spec_dir, project_dir, task, rel, _run)
+            after = path.read_text(errors="replace")
+            lost = lost_in_repair(path.suffix, before, after)
+            if lost is None:
+                gone = _code_values(before, task) - _code_values(after, task)
+                lost = f"expected values {sorted(map(str, gone))}" if gone else None
+            rejection = _source_guardrail_rejection(
+                task, after, project_dir, spec_dir=spec_dir
+            )
+            if after != before and lost is None and rejection is None:
+                kept = True
+            else:
+                _gen_log.warning(
+                    "gen_functional: repair of %s thrown away: %s",
+                    rel,
+                    lost or (rejection[0] if rejection else "nothing changed"),
+                )
+    except Exception as exc:  # noqa: BLE001 - the old file stays, and stays not run
+        _gen_log.warning("gen_functional: repair of %s failed: %s", rel, exc)
+    finally:
+        if not kept:
+            if path.is_symlink():
+                path.unlink()
+            path.write_text(before)
+    return kept
+
+
 async def _generate_and_guard(
     spec_dir: Path,
     project_dir: Path,
@@ -1491,15 +1582,7 @@ async def _generate_and_guard(
     async def _run(prompt: str) -> str:
         if brief:
             prompt += "\n\n" + brief
-        client = await _resolve_client(spec_dir, project_dir)
-        _end_if_stopped()  # before the paid session
-        before = {
-            f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files
-        }
-        status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
-        _end_if_stopped()  # before a rejection can schedule a replan
-        if status != "error":  # a session that broke off may leave half a file
-            _take_from_checkout(spec_dir, Path(project_dir), before)
+        status = await _run_session(spec_dir, project_dir, files, prompt, verbose)
         if replacement_path is not None and (
             test_path.is_symlink() or test_path.resolve() != replacement_path
         ):
