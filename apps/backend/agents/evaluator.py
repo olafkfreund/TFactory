@@ -1577,7 +1577,14 @@ def _stability_for_subtask(
             subtask["id"],
             exc,
         )
-        return None
+        # #2057: not None, which reads as a lane that records no stability.
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR,
+            runs=(),
+            seed=DEFAULT_SEED,
+            rerun_count=0,
+            error_message=str(exc)[:500],
+        )
 
 
 def _flaky_store(spec_dir: Path) -> Path:
@@ -4438,6 +4445,7 @@ def _stamp_measured_signals(
         if path.is_relative_to(spec_dir):
             path = path.relative_to(spec_dir)
         v["test_file"] = path.as_posix()
+        v.pop("not_committed", None)  # only a measured reason holds a file back
         for key in ("rationale", "framework", "language"):
             if subtask.get(key):
                 v[key] = subtask[key]
@@ -4461,7 +4469,7 @@ def _stamp_measured_signals(
             v["verdict"] = "flag"
             add_system_reason(v, error)
         else:
-            _hold_back_bad_test(v, bundle, signals["stability"])
+            _hold_back_bad_test(v, bundle)
         if done := getattr(bundle, "repairs", 0):
             add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
@@ -4474,17 +4482,11 @@ def _stamp_measured_signals(
             )
 
 
-def _hold_back_bad_test(
-    row: dict[str, Any], bundle: EvaluatorSignals, stability: str
-) -> None:
+def _hold_back_bad_test(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
     """A test that would break the project's own run or build (#2057)."""
     if row.get("verdict") not in ("accept", "flag"):
         return
-    kind = getattr(bundle.stability, "failure_kind", None)
-    if stability == "consistent_fail" and kind not in (
-        "environment",
-        "app_not_healthy",
-    ):
+    if getattr(bundle.stability, "never_passed", False):
         row["verdict"] = "reject"
         add_system_reason(row, "failed in every run")
     elif said := getattr(bundle.stability, "compiler_output", ""):

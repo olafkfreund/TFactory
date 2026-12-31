@@ -1529,7 +1529,8 @@ def _dedup_and_rank(keepers: list) -> tuple:
     """
     from agents.triage_dedup import dedup_candidates, rank_candidates
 
-    dedup_result = dedup_candidates(keepers)
+    # Of two equal tests, keep the one that can be committed.
+    dedup_result = dedup_candidates(sorted(keepers, key=lambda c: bool(_held_back(c))))
     ranked = rank_candidates(dedup_result.kept)
     committed = tuple(c for c in ranked if c.verdict_label == "accept")
     flagged = tuple(c for c in ranked if c.verdict_label == "flag")
