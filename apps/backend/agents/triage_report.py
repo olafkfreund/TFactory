@@ -86,6 +86,8 @@ class TriageReport:
     rejected: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     skipped: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     not_run: tuple[TriageCandidate, ...] = field(default_factory=tuple)  # #2018
+    # #2050: test_file → why it stays in the report and is not committed.
+    not_committed: dict[str, str] = field(default_factory=dict)
     collisions: tuple[DedupCollision, ...] = field(default_factory=tuple)
     dedup_input_count: int = 0
     decisions: dict = field(default_factory=dict)  # test_id → CandidateDecision
@@ -125,7 +127,9 @@ class TriageReport:
         run whose ``git_writer.ok`` was false report "5 committed" for work that
         reached no branch.
         """
-        return 0 if self.delivery_error else len(self.committed)
+        if self.delivery_error:
+            return 0
+        return sum(c.test_file not in self.not_committed for c in self.committed)
 
     @property
     def rejected_count(self) -> int:
@@ -184,6 +188,7 @@ def build_report(
     dedup_input_count: int,
     skipped: Sequence[TriageCandidate] = (),
     not_run: Sequence[TriageCandidate] = (),
+    not_committed: dict[str, str] | None = None,
     decisions: dict | None = None,
     spec_dir: Path | None = None,
     component_ref: str | None = None,
@@ -227,6 +232,7 @@ def build_report(
         rejected=tuple(rejected),
         skipped=tuple(skipped),
         not_run=tuple(not_run),
+        not_committed=dict(not_committed or {}),
         collisions=tuple(collisions),
         dedup_input_count=dedup_input_count,
         decisions=dict(decisions) if decisions else {},
@@ -356,6 +362,7 @@ def render_json(report: TriageReport) -> str:
             "skipped_count": report.skipped_count,
             "dedup_collision_count": len(report.collisions),
         },
+        **({"not_committed": report.not_committed} if report.not_committed else {}),
         "committed": [_candidate_to_json(c, decisions) for c in report.committed],
         "flagged": [_candidate_to_json(c, decisions) for c in report.flagged],
         "rejected": [_candidate_to_json(c) for c in report.rejected],
@@ -388,10 +395,12 @@ def _signal_summary_line(c: TriageCandidate) -> str:
         cov_str = f"{float(cov):+.2f}%"
     except (TypeError, ValueError):
         cov_str = "?"
+    reason = summary.get("mutation_reason")
+    why = f" ({_md_text(reason, 80)})" if reason else ""
     line = (
         f"coverage {cov_str}, "
         f"stability={summary.get('stability', '?')}, "
-        f"mutation={summary.get('mutation', '?')}, "
+        f"mutation={summary.get('mutation', '?')}{why}, "
         f"semantic={c.verdict.get('semantic_relevance', '?')}"
     )
     # CI parity (#302) — only when the Evaluator stamped it (Python lanes).
@@ -519,6 +528,16 @@ def _section(title: str, body: str | None) -> str:
     return f"## {title}\n\n{body}\n"
 
 
+def _not_committed_md(report: TriageReport) -> str:
+    kinds = {c.test_file: "accepted, " for c in report.committed}
+    kinds |= {c.test_file: "flagged, " for c in report.flagged}
+    return "\n".join(
+        f"- `{_md_text(path, 200)}` — {kinds.get(path, '')}not committed: "
+        f"{_md_text(why, 200)}"
+        for path, why in report.not_committed.items()
+    )
+
+
 def render_markdown(report: TriageReport) -> str:
     """Render the TriageReport as human-readable Markdown.
 
@@ -561,6 +580,7 @@ def render_markdown(report: TriageReport) -> str:
             flaky=flaky_by_id.get(c.test_id),
         )
         for c in report.committed
+        if c.test_file not in report.not_committed
     )
     flagged_body = "\n".join(
         _candidate_md_block(
@@ -570,6 +590,7 @@ def render_markdown(report: TriageReport) -> str:
             flaky=flaky_by_id.get(c.test_id),
         )
         for c in report.flagged
+        if c.test_file not in report.not_committed
     )
     skipped_body = "\n".join(
         _candidate_md_block(c, show_reasons=False, decisions=decisions)
@@ -628,6 +649,11 @@ def render_markdown(report: TriageReport) -> str:
             committed_body,
         ),
         _section("Flagged", flagged_body),
+        *(
+            [_section("Not committed", _not_committed_md(report))]
+            if report.not_committed
+            else []
+        ),
         _section("Skipped", skipped_body),
         _section("Rejected", rejected_body),
         *(

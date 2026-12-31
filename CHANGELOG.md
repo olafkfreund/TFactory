@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## 0.15.7 - 2026-12-31
+
+### Fixed
+
+- A lost connection to the git server no longer ends a run (#2062). Fetching the build and fetching and pushing the
+  branch for the tests are tried up to three times when the network fails. A refusal is still reported at once.
+- The project's tests no longer run as root (#2058). The verify job still starts as root for Nix, and each
+  lane's script then starts again as an ordinary user (the job script's owner, else 65532), so a right test for a file without permission passes. The
+  browser lane stays root. The judges and the report now say when a language has no mutation step, and that
+  this, like unmeasured coverage, is not a reason to flag a test.
+- A committed test no longer breaks the project's own tests or build (#2057). A test that failed in every run is
+  rejected even when the judges accept it, only a test that passed in every run is committed, and a TypeScript test
+  with a type error (the project's `tsc --noEmit`) goes back to its author and is not committed if the error stays.
+- A generated Go, Rust, vitest or Jest test that does not compile or load goes back to its author before the
+  verdict, with the compiler's message, at most twice in a run. A repair that drops a test function or an
+  assertion is thrown away, and the test counts as not run. A compile error in the app starts no repair (#2052).
+- A wrong generated test is no longer reported as a fault of the app (#2054). A test pytest could not run
+  (missing plugin or fixture) is rewritten by its author. So is an always failing test when every judge (at
+  least three) blames the test and quotes the failure output to prove it. The rewrite must be accepted, keep its tests
+  and checks, and at least three judges who see the change must find it checks nothing less, or the
+  rejection stands. A rewritten browser test runs again with the app
+  started, and the judges see what a failed browser check printed and the page it saw. Test authors use only the plugins the
+  project has and locators that stay unique.
+- New Go, Rust and TypeScript apps can be verified (#2050). Each Go and Rust test is graded from its own
+  result, and a test without a result counts as not run. A generated test that does not compile is set aside
+  and reported as "did not run: does not compile", and the other tests still run. The Go job always has
+  `gotestsum` and `gocover-cobertura`. Go imports are no longer checked as JavaScript. vitest runs a test
+  outside the app's `include`, and the Jest config works in a `"type": "module"` package. A Playwright test
+  is not committed to a project that does not list `@playwright/test`. A started app gets `PORT`. A stable
+  test rejected only by the flake lint is counted as weak, not as a failure of the app.
+
 ## 0.15.6 - 2026-12-30
 
 ### Fixed

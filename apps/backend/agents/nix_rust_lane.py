@@ -18,6 +18,8 @@ from agents.nix_env import _shquote
 from tools.runners.docker_runner import DockerRunResult
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from agents.execution_sandbox import ExecutionSandbox
 
 
@@ -52,24 +54,50 @@ def parse_cargo_test_output(text: str) -> CargoCounts:
     return CargoCounts(*counts)
 
 
-def cargo_ran_targets(text: str) -> set[str]:
-    """Return integration-test files in which Cargo executed at least one test.
+def cargo_target_counts(text: str) -> dict[str, list[CargoCounts]]:
+    """Each integration-test file Cargo launched, with its own result counts.
 
     Cargo prints ``Running tests/<name>.rs`` even for a target whose tests are
     all ``#[ignore]``d or that holds none, so the launch line alone is not
     evidence: the target's own ``test result`` line must show a pass or a fail.
-    Known limit: workspace members with the same ``tests/<name>.rs`` share one
-    key, because Cargo's output carries no package name.
+    Workspace members with the same ``tests/<name>.rs`` share one key, because
+    Cargo's output carries no package name: one entry per launch, never summed.
     """
     starts = [m.start() for m in _RUNNING_RE.finditer(text)] + [len(text)]
-    ran: set[str] = set()
+    found: dict[str, list[CargoCounts]] = {}
     for begin, end in itertools.pairwise(starts):
         segment = text[begin:end]
         target = _TARGET_RE.match(segment)
-        counts = parse_cargo_test_output(segment)
-        if target and counts.passed + counts.failed > 0:
-            ran.add(target.group(1))
-    return ran
+        if target:
+            counts = parse_cargo_test_output(segment)
+            found.setdefault(target.group(1), []).append(counts)
+    return found
+
+
+def cargo_ran_targets(text: str) -> set[str]:
+    """The integration-test files in which Cargo executed at least one test."""
+    return {
+        name
+        for name, launches in cargo_target_counts(text).items()
+        if any(c.passed + c.failed > 0 for c in launches)
+    }
+
+
+_DIAGNOSTIC_RE = re.compile(r"(?m)^(?=(?:error|warning)\b)")
+_LOCATION_RE = re.compile(r"(?m)^\s*--> ([^:\n]+):\d+:\d+")
+
+
+def cargo_uncompilable(text: str, crate_dir: Path) -> set[Path]:
+    """The files the compiler rejects (warnings aside); none if the build ran."""
+    if "error: could not compile" not in text:
+        return set()
+    found = set()
+    for block in _DIAGNOSTIC_RE.split(text):
+        location = _LOCATION_RE.search(block)
+        if block.startswith("error") and location:
+            # Relative to the cargo root that ran (its workspace root).
+            found.add((crate_dir / location.group(1)).resolve())
+    return found
 
 
 def cargo_verdict(exit_code: int, counts: CargoCounts) -> tuple[int, str]:
@@ -100,6 +128,7 @@ def cargo_job_script(root_dir: str, rel: str, extra_env: dict[str, str]) -> str:
     cd_q = _shquote(f"{_CARGO_SRC_DIR}/{rel}" if rel != "." else _CARGO_SRC_DIR)
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + nix_env.TEST_USER_PREAMBLE
         + exports
         + f"rm -rf {src} && mkdir -p {src} && cp -r {root_q} {src} && cd {cd_q}\n"
         + f"export CARGO_HOME={_shquote(_CARGO_HOME)}\n"
@@ -174,7 +203,7 @@ def run_cargo_lane_via_nix(
     *,
     hint: Path | None = None,
     extra_env: dict[str, str] | None = None,
-    timeout: int = 900,
+    generated: Iterable[Path] = (),
 ) -> DockerRunResult | None:
     """Run the crate's tests inside the per-task Nix dev shell (#1578).
 
@@ -211,7 +240,13 @@ def run_cargo_lane_via_nix(
             cargo_job_script(mount, rel, extra_env or {}), encoding="utf-8"
         )
         job_cmd = f"nix develop path:{mount}#default --command bash {mount}/{nix_env._JOB_SCRIPT}"
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+        res, marks = nix_env.run_setting_aside(
+            lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=900),
+            pd,
+            generated,
+            lambda out: cargo_uncompilable(out, crate_dir),
+            "__CARGO_EXIT=",
+        )
     finally:
         with contextlib.suppress(OSError):
             (pd / nix_env._JOB_SCRIPT).unlink(missing_ok=True)
@@ -224,7 +259,7 @@ def run_cargo_lane_via_nix(
     )
     return DockerRunResult(
         returncode=code,
-        stdout=stdout,
+        stdout=nix_env.unforged(stdout) + marks,
         stderr=why,
         junit_xml_path=None,
         coverage_xml_path=None,

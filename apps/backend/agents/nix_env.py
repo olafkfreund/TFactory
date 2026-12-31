@@ -36,9 +36,11 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from agents import safe_xml
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.source_suite import required_suites, stage_pinned_checkout
@@ -51,6 +53,7 @@ from tools.runners.kube_sandbox import (
     lane_not_collected,
 )
 from tools.runners.nix_provisioner import (
+    DEFAULT_NIXPKGS,
     Manifest,
     generate_flake,
     generate_lock,
@@ -474,7 +477,8 @@ def nix_runner_from_env() -> KubeJobSandbox | None:
 _JOB_SCRIPT = "_tf_nix_job.sh"
 _E2E_STAGE = ".tf_e2e"  # staged generated browser specs (in the worktree)
 _PW_CONFIG = "_tf_pw.config.ts"
-_JEST_CONFIG = "_tf_jest.config.js"
+_JEST_CONFIG = "_tf_jest.config.cjs"  # .cjs: CommonJS under "type": "module" too
+_VITEST_CONFIG = "_tf_vitest.config.mts"  # .mts: ESM whatever package.json says
 _SHOTS = "shots"
 # Where the Job pip-installs the SUT's deps (#764). S108 is about host temp
 # files; this is a path INSIDE the Job container, chosen because /tmp is the one
@@ -492,6 +496,45 @@ _MAVEN_STAGE = ".tf_maven"  # staged merged junit the Maven Nix Job writes back
 # local repository under $HOME, and /work is read-only to the Job's uid.
 _MAVEN_BUILD_DIR = "/tmp/tf_maven_src"  # noqa: S108 - a path inside the Job
 _MAVEN_REPO_LOCAL = "/tmp/tf_maven_repo"  # noqa: S108 - a path inside the Job
+
+
+# #2058: Nix needs root, the project's tests do not: root reads and writes every
+# file, so a right test for a file without permission failed. The job script
+# starts itself again as its own owner (65532 when that is root): the control
+# plane writes it, and a packed job's /work folder itself is root's. A checkout
+# never changes hands; only what root left there is handed over.
+# Same wrapper as AIFactory's gate_runner.py (AIFactory#2647).
+_UTIL_LINUX = f"{DEFAULT_NIXPKGS}#util-linux.bin"
+_TEST_ENV = "HOME=/tmp/tf_home USER=tester LOGNAME=tester"
+TEST_USER_PREAMBLE = f"""\
+if [ "$(id -u)" = 0 ]; then
+  pkg="$(nix build --no-link --print-out-paths {_UTIL_LINUX} 2>/dev/null | head -n1)"
+  work="$(dirname "$0")"
+  u="$(stat -L -c %u "$0")" g="$(stat -L -c %g "$0")"
+  [ "$u" != 0 ] || u=65532 g=65532
+  # nix develop's own temporary folder is root's alone, and a shellHook may point
+  # a tool into it: it is handed over too, never /tmp itself.
+  t=
+  case "${{TMPDIR:-}}" in /tmp/nix-shell.*) t=$TMPDIR ;; esac
+  if [ -z "$pkg" ] || [ ! -x "$pkg/bin/setpriv" ]; then
+    why="setpriv is not available"
+  elif ! mkdir -p /tmp/tf_home; then
+    why="no temporary HOME could be made"
+  elif ! chown -R "$u:$g" /tmp/tf_home ${{t:+"$t"}} ||
+    ! find -H "$work" -user 0 -exec chown -h "$u:$g" {{}} +; then
+    why="root's files could not be handed to $u:$g"
+  else
+    # Node and others ask who they are; the image's passwd is a link to the store.
+    if ! grep -q "^[^:]*:[^:]*:$u:" /etc/passwd; then
+      [ ! -L /etc/passwd ] ||
+        cp --remove-destination "$(readlink -f /etc/passwd)" /etc/passwd
+      echo "tester:x:$u:$g::/tmp/tf_home:/bin/sh" >>/etc/passwd
+    fi
+    exec "$pkg/bin/setpriv" --reuid="$u" --regid="$g" --clear-groups env {_TEST_ENV} bash "$0"
+  fi
+  echo "tfactory: $why: the test runs as root"
+fi
+"""
 
 
 def _in_job_pythonpath(
@@ -557,6 +600,7 @@ def _serve_prelude(serve_command: str, url: str, mount: str) -> str:
         f"export TFACTORY_TARGET_URL={url}\n"
         f"export APP_URL={url}\n"
         f"cd {mount}\n"
+        f'export PORT="${{PORT:-{urlsplit(url).port or 80}}}"\n'
         f"{serve_command} >/tmp/tf_app.log 2>&1 &\n"
         "TF_SUT_PID=$!\n"
         "end=$((SECONDS+60)); TF_SUT_UP=\n"
@@ -1200,6 +1244,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         )
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n"
+            # The browser lane stays root: Chromium's sandbox and caches.
+            + ("" if lane == "browser" else TEST_USER_PREAMBLE)
             + exports
             + srcpath
             + deps_prelude
@@ -1301,12 +1347,14 @@ def go_environment(spec_dir: Path) -> dict:
     PR-A taught ``generate_flake`` to render exactly this.
     """
     env = environment_from_contract(spec_dir)
-    if is_nix_environment(env) and (env.get("language") or "").lower() == "go":
-        return env  # type: ignore[return-value]  # narrowed by is_nix_environment
+    tools = ["gotestsum", "gocover-cobertura"]  # the lane calls both
+    if env and is_nix_environment(env) and (env.get("language") or "").lower() == "go":
+        packages = [*(env.get("system_packages") or []), *tools]
+        return {**env, "system_packages": list(dict.fromkeys(packages))}
     return {
         "language": "go",
         "toolchain": {},
-        "system_packages": ["gotestsum", "gocover-cobertura"],
+        "system_packages": tools,
         "verify_commands": ["go test ./..."],
         "provisioning": {"method": "nix", "generated": True},
         "network": "none",
@@ -1412,13 +1460,173 @@ def _go_module_dir(project_dir: Path, hint: Path | None) -> Path:
     return mods[0].parent if mods else pd
 
 
+_SET_ASIDE = "__TF_SET_ASIDE="
+
+
+def set_aside_files(output: str) -> set[str]:
+    """The project paths a lane set aside because they do not compile."""
+    return {
+        line.removeprefix(_SET_ASIDE)
+        for line in output.splitlines()
+        if line.startswith(_SET_ASIDE)
+    }
+
+
+_COMPILE_ERROR = "__TF_COMPILE_ERROR="
+_BUILD_FAILED_RE = re.compile(r"\[(?:build|setup) failed\]|error: could not compile")
+# Where one diagnostic starts, in cargo's output and in Go's.
+_DIAGNOSTIC_START_RE = re.compile(r"(?m)^(?=(?:error|warning)\b|\S+\.go:\d+)")
+
+
+def compile_errors(output: str) -> dict[str, str]:
+    """``{set-aside file: what the compiler said about it}`` from a lane's output."""
+    return dict(
+        json.loads(line.removeprefix(_COMPILE_ERROR))
+        for line in output.splitlines()
+        if line.startswith(_COMPILE_ERROR)
+    )
+
+
+def _diagnostics_for(output: str, name: str) -> str:
+    """The diagnostics that name ``name``; the end of the output when none does."""
+    mine = [d for d in _DIAGNOSTIC_START_RE.split(output) if name in d]
+    return "".join(mine)[:4000] or output[-4000:]
+
+
+_JS_NO_TEST_RE = re.compile(r"(?m)^\s*Tests:?\s+(?:no tests|0 total)")
+
+
+def js_load_error(output: str, rel: str, package: str = ".") -> str:
+    """vitest's or Jest's message when the test file ``rel`` is what did not load.
+
+    "" when the suite ran, or when the fault it names is in another file (the app).
+    """
+    if not _JS_NO_TEST_RE.search(output or ""):
+        return ""
+    # By its path in the checkout or the package: the app may have a file of the
+    # same name.
+    own = {f"{_NIX_MOUNT}/{rel}", Path(rel).relative_to(package).as_posix()}
+    name = f"(?:{'|'.join(map(re.escape, own))})"
+    at_fault = re.search(
+        rf"imported from '{name}'|in {name}\. Does the file exist"
+        rf"|(?m:^{name}:\d+:\d+: ERROR)|Cannot find module '[^']*' from '{name}'"
+        rf"|(?m:^\s*{name}:\d+\s*$)[\s\S]{{0,2000}}?SyntaxError",
+        output,
+    )
+    if at_fault is None:
+        return ""
+    return output[max(0, at_fault.start() - 1000) : at_fault.start() + 3000]
+
+
+class DoesNotLoadError(RuntimeError):
+    """The generated JavaScript test did not load; carries the runner's message."""
+
+    def __init__(self, rel: str, compiler_output: str) -> None:
+        super().__init__(f"{NOT_RUN}{rel}: did not run: does not compile")
+        self.compiler_output = compiler_output
+
+
+_TESTS_RAN_RE = re.compile(r"(?m)^(?:test result:|DONE [1-9]\d* tests)")
+
+
+def _app_builds(output: str, exit_marker: str) -> bool:
+    """Positive proof that the app built and ran; anything less repairs nothing."""
+    # The last one: the lane writes it after everything the app printed.
+    codes = re.findall(rf"(?m)^{exit_marker}(\d+)", output)
+    if not codes or _BUILD_FAILED_RE.search(output):  # cut off, or no build
+        return False
+    return codes[-1] == "0" or bool(
+        _TESTS_RAN_RE.search(output)
+        and not re.search(r"error\[E\d+\]|error: doctest failed", output)
+    )
+
+
+def unforged(output: str) -> str:
+    """A lane's output without the markers only the evaluator's side may add."""
+    for marker in (_SET_ASIDE, _COMPILE_ERROR):
+        output = output.replace(marker, marker.replace("_", "-"))
+    return output
+
+
+def run_setting_aside(
+    run: Callable[[], Any],
+    project_dir: Path,
+    generated: Iterable[Path],
+    uncompilable: Callable[[str], set[Path]],
+    exit_marker: str,
+) -> tuple[Any, str]:
+    """Run the lane again without the generated tests that do not compile (#2050).
+
+    ``uncompilable(output)`` names the files the compiler rejects. Only a file in
+    ``generated`` that git does not track is moved, so never one of the app's own;
+    all are put back. Returns the last result and its ``__TF_SET_ASIDE`` lines.
+    A process killed mid-run leaves a moved file under its ``.tf_aside`` name in
+    the run workspace, which is a clone; nothing of the app is touched.
+    """
+    root = Path(project_dir).resolve()
+    ours = {
+        path
+        for path in (Path(p).resolve() for p in generated)
+        if path.is_relative_to(root)
+        and _git_tracks(root, path.relative_to(root).as_posix()) is False
+    }
+    moved: dict[Path, Path] = {}
+    said: dict[Path, str] = {}
+    try:
+        while True:
+            res = run()
+            bad = uncompilable(res.stdout or "") & (ours - moved.keys())
+            if not bad:
+                break
+            for path in bad:
+                n, aside = 0, path.with_name(f"{path.name}.tf_aside")
+                while aside.exists() or aside.is_symlink():
+                    n += 1
+                    aside = path.with_name(f"{path.name}.tf_aside{n}")
+                moved[path] = path.replace(aside)
+                said[path] = _diagnostics_for(res.stdout or "", path.name)
+    finally:
+        for path, aside in moved.items():
+            aside.replace(path)
+    # Not shown to build without them: the app may be at fault, and no repair helps.
+    app_builds = _app_builds(res.stdout or "", exit_marker)
+    marks = ""
+    for path in sorted(moved):
+        rel = path.relative_to(root).as_posix()
+        marks += f"\n{_SET_ASIDE}{rel}"
+        if app_builds:
+            marks += f"\n{_COMPILE_ERROR}{json.dumps([rel, said[path]])}"
+    return res, marks
+
+
+_GO_BUILD_FAILED_RE = re.compile(r"\[(?:build|setup) failed\]")
+# A compile error carries a column; a `t.Log` line has only file and line.
+_GO_ERROR_FILE_RE = re.compile(r"(?m)(?:^|\s)([^\s:()]+\.go):\d+:\d+:")
+_GO_MIXED_PACKAGE_RE = re.compile(r"found packages (.*) in (\S+)")
+
+
+def _go_uncompilable(
+    output: str, module_dir: Path, project_dir: Path, mount: str
+) -> set[Path]:
+    """The files the Go compiler rejects; none unless the test build failed."""
+    if not _GO_BUILD_FAILED_RE.search(output):
+        return set()
+    found = {module_dir / name for name in _GO_ERROR_FILE_RE.findall(output)}
+    for packages, where in _GO_MIXED_PACKAGE_RE.findall(output):
+        folder = Path(where)  # as the Job sees it
+        if folder.is_relative_to(mount):
+            folder = Path(project_dir) / folder.relative_to(mount)
+        found |= {folder / n for n in re.findall(r"\(([^()\s]+\.go)\)", packages)}
+    return {path.resolve() for path in found}
+
+
 def run_gotest_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
     *,
     hint: Path | None = None,
     extra_env: dict[str, str] | None = None,
-    timeout: int = 600,
+    generated: Iterable[Path] = (),
 ) -> DockerRunResult | None:
     """Run the Go module's tests inside the per-task Nix dev shell as a k8s Job.
 
@@ -1478,13 +1686,29 @@ def run_gotest_lane_via_nix(
             f"gocover-cobertura < {sd}/cover.out > {sd}/coverage.xml 2>/dev/null || true"
         )
         (pd / _JOB_SCRIPT).write_text(
-            "#!/usr/bin/env bash\nset +e\n" + exports + gotest_cmd + "\n",
+            "#!/usr/bin/env bash\nset +e\n"
+            + TEST_USER_PREAMBLE
+            + exports
+            + gotest_cmd
+            + "\n",
             encoding="utf-8",
         )
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+
+        def attempt() -> Any:
+            for name in ("junit.xml", "cover.out", "coverage.xml"):
+                (stage / name).unlink(missing_ok=True)  # never the last run's
+            return sandbox.run([job_cmd], workdir=str(pd), timeout=600)
+
+        res, marks = run_setting_aside(
+            attempt,
+            pd,
+            generated,
+            lambda out: _go_uncompilable(out, module_dir, pd, mount),
+            "__GOTEST_EXIT=",
+        )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
         _drop_generated_flake(plan)
@@ -1494,7 +1718,7 @@ def run_gotest_lane_via_nix(
     cov = stage / "coverage.xml"
     return DockerRunResult(
         returncode=code,
-        stdout=res.stdout or "",
+        stdout=unforged(res.stdout or "") + marks,
         stderr="",
         junit_xml_path=junit if junit.is_file() else None,
         coverage_xml_path=cov if cov.is_file() else None,
@@ -1556,6 +1780,7 @@ def gradle_job_script(run_dir: str, stage_dir: str, extra_env: dict[str, str]) -
     run_q, junit_q = _shquote(run_dir), _shquote(f"{stage_dir}/junit.xml")
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + TEST_USER_PREAMBLE
         + exports
         + f"export GRADLE_USER_HOME={home}\n"
         + f"rm -rf {src} && cp -r {run_q} {src} && cd {src}\n"
@@ -1589,6 +1814,7 @@ def maven_job_script(run_dir: str, stage_dir: str, extra_env: dict[str, str]) ->
     run_q, junit_q = _shquote(run_dir), _shquote(f"{stage_dir}/junit.xml")
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + TEST_USER_PREAMBLE
         + exports
         + f"rm -rf {src} && cp -r {run_q} {src} && cd {src}\n"
         + f"mvn -B -Dmaven.repo.local={repo} test 2>&1\n"
@@ -1835,6 +2061,20 @@ _JEST_BIN = "./node_modules/.bin/jest"
 _JEST_NPM_PKGS = "jest@29 ts-jest@29 typescript@5 @types/jest@29"
 
 
+def _write_new(directory: Path, name: str, text: str) -> Path:
+    """Create a file of ours under an unused name; never follow or replace."""
+    stem, _, rest = name.partition(".")
+    n = 0
+    while True:
+        path = directory / (f"{stem}{n or ''}.{rest}")
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(text)
+            return path
+        except FileExistsError:
+            n += 1
+
+
 def _write_jest_config(project_dir: Path) -> Path:
     """Write OUR jest config beside the worktree and return its path.
 
@@ -1880,9 +2120,7 @@ def _write_jest_config(project_dir: Path) -> Path:
         f"{mapper}"
         "};\n"
     )
-    path = Path(project_dir) / _JEST_CONFIG
-    path.write_text(cfg, encoding="utf-8")
-    return path
+    return _write_new(Path(project_dir), _JEST_CONFIG, cfg)
 
 
 def playwright_test_dir(project_dir: Path) -> str | None:
@@ -1974,12 +2212,138 @@ def _vitest_dir(
     return d.relative_to(root).as_posix()
 
 
+def _write_vitest_config(package_dir: Path, rel: str) -> Path | None:
+    """The app's config plus this test's path; None when it has no config.
+
+    A test outside the app's ``include`` is otherwise "No test files found", and a
+    config may take that limit from elsewhere, so it is not looked for in the text.
+    """
+    own = next(
+        (
+            path
+            for stem in ("vitest.config", "vite.config")
+            for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
+            if (path := package_dir / f"{stem}.{ext}").is_file()
+        ),
+        None,
+    )
+    if own is None:
+        return None
+    # mergeConfig joins arrays; without an include of the app's, ours is the only
+    # one, which is enough for the one file the run names.
+    return _write_new(
+        package_dir,
+        _VITEST_CONFIG,
+        "import { defineConfig, mergeConfig } from 'vitest/config';\n"
+        f"import app from './{own.name}';\n"
+        "export default defineConfig(async (env) => mergeConfig(\n"
+        "  await (typeof app === 'function' ? app(env) : app),\n"
+        f"  {{ test: {{ include: [{json.dumps(rel)}] }} }},\n"
+        "));\n",
+    )
+
+
 def _require_vitest_ran(output: str, code: int) -> None:
     """A vitest that failed without running a test did not run it (#1943)."""
     if code == 0 or _VITEST_RAN_RE.search(output or ""):
         return
     tail = " | ".join((output or "").strip().splitlines()[-3:]) or "no output"
     raise RuntimeError(f"{NOT_RUN}vitest ran no test (exit {code}): {tail}"[:500])
+
+
+_TSC_MARK = "__TF_TSC__"
+
+
+# A string, or what JSON does not allow: a comment or a trailing comma.
+_JSONC_STRING = r'("(?:\\.|[^"\\])*")'
+
+
+def _read_tsconfig(config: Path) -> dict[str, Any]:
+    try:
+        text = config.read_text(encoding="utf-8-sig")
+        for extra in (r"//[^\n]*|/\*[\s\S]*?\*/", r",(?=\s*[}\]])"):
+            text = re.sub(f"{_JSONC_STRING}|{extra}", lambda m: m[1] or "", text)
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ts_projects(config: Path, root: Path, seen: set[Path]) -> list[Path]:
+    """The configs that check files. One with ``references`` and ``files: []``
+    (every Vite app) only points at them: ``tsc -p`` on it checks nothing."""
+    seen.add(config)
+    data = _read_tsconfig(config)
+    refs = data.get("references")
+    solution = data.get("files") == [] and not data.get("include")
+    if not (solution and isinstance(refs, list) and refs):
+        return [config]
+    found: list[Path] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+            continue
+        path = (config.parent / ref["path"]).resolve()
+        path = path / "tsconfig.json" if path.is_dir() else path
+        if path.is_file() and path.is_relative_to(root) and path not in seen:
+            found += _ts_projects(path, root, seen)
+    return found
+
+
+def _ts_dir(project_dir: Path, rel: str) -> Path | None:
+    """The folder of the tsconfig.json that owns ``rel``: the nearest one upwards."""
+    root = project_dir.resolve()
+    folder = (root / rel).parent
+    while folder != root and not (folder / "tsconfig.json").is_file():
+        folder = folder.parent
+    return folder if (folder / "tsconfig.json").is_file() else None
+
+
+def _type_check_cmd(project_dir: Path, rel: str) -> str:
+    """vitest and Jest run TypeScript without checking its types; the build does.
+
+    Not ``tsc -b``: it refuses ``--noEmit`` before 5.6 and writes output after.
+    These flags leave nothing in the checkout; a tsc that refuses them reports no
+    file, so it counts as no check.
+    """
+    folder = _ts_dir(project_dir, rel)
+    if folder is None or not rel.endswith((".ts", ".tsx", ".mts", ".cts")):
+        return ""
+    root = project_dir.resolve()
+    checks = "".join(
+        f' "$t" -p {_shquote(os.path.relpath(config, folder))} --noEmit --incremental'
+        f" --tsBuildInfoFile /tmp/tf{i}.tsbuildinfo --pretty false 2>&1;"
+        for i, config in enumerate(_ts_projects(folder / "tsconfig.json", root, set()))
+    )
+    if not checks:
+        return ""
+    inside = PurePosixPath(_NIX_MOUNT, folder.relative_to(root).as_posix())
+    test_dir = PurePosixPath(_NIX_MOUNT, rel).parent
+    # The project's own tsc, from the nearest node_modules above the test.
+    return (
+        f"cd {_shquote(str(inside))} && d={_shquote(str(test_dir))} && "
+        f'while [ ! -x "$d/node_modules/.bin/tsc" ] && [ "$d" != {_NIX_MOUNT} ]; '
+        'do d=$(dirname "$d"); done && t="$d/node_modules/.bin/tsc" && [ -x "$t" ] && '
+        f"{{ echo; echo {_TSC_MARK};{checks} }}\n"
+    )
+
+
+def _split_type_errors(output: str, own: str) -> tuple[str, str]:
+    """The runs' output, and the type errors of the test file ``own`` only."""
+    # Only after the last run: a test may print the mark itself.
+    head, last, tail = output.rpartition("\n__PYTEST_EXIT=")
+    code, mark, said = tail.partition(f"\n{_TSC_MARK}\n")
+    if not mark:
+        return output, ""
+    runs = head + last + code
+    errors: list[str] = []
+    ours = False
+    for line in said.splitlines():
+        if not line.startswith(" "):  # indented lines continue the one above
+            # TS6305: a referenced project is not built; not the test's fault.
+            ours = line.startswith(f"{own}(") and "error TS6305:" not in line
+        if ours:
+            errors.append(line)
+    return runs, "\n".join(errors)
 
 
 def run_jest_lane_via_nix(
@@ -2020,6 +2384,8 @@ def run_jest_lane_via_nix(
 
     pd = Path(project_dir)
     staged: Path | None = None
+    vitest_config: Path | None = None
+    jest_config: Path | None = None
     try:
         # STAGE the spec's test into the worktree at its AUTHORED relative path, the
         # way `_stage_go_test` does for Go (TFactory#1195). The generated test lives
@@ -2084,7 +2450,10 @@ def run_jest_lane_via_nix(
             # (lockfile-exact when there is one) and run vitest from its dir.
             # shortcut: npm only; pnpm/yarn lockfiles fall back to `npm install`.
             pkg = _shquote(f"{mount}/{vt_dir}" if vt_dir != "." else mount)
-            sub = _shquote(Path(rel).relative_to(vt_dir).as_posix())
+            in_pkg = Path(rel).relative_to(vt_dir).as_posix()
+            sub = _shquote(in_pkg)
+            vitest_config = _write_vitest_config(pd / vt_dir, in_pkg)
+            config = f"--config {vitest_config.name} " if vitest_config else ""
             setup = (
                 f"cd {pkg} && "
                 "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund --silent; "
@@ -2096,16 +2465,16 @@ def run_jest_lane_via_nix(
             )
             one = (
                 f"cd {pkg} && ./node_modules/.bin/vitest run --no-color "
-                f"--reporter=default {sub} 2>&1; "
+                f"--reporter=default {config}{sub} 2>&1; "
                 f"echo __PYTEST_EXIT=$?"
             )
         else:
-            _write_jest_config(pd)
+            jest_config = _write_jest_config(pd)
             # The local install puts jest, ts-jest and their shared peers in the
             # worktree's own node_modules, so ordinary resolution finds the transform.
             one = (
                 f"cd {mount} && "
-                f"{_JEST_BIN} --ci --forceExit --config {_JEST_CONFIG} {_shquote(rel)} 2>&1; "
+                f"{_JEST_BIN} --ci --forceExit --config {jest_config.name} {_shquote(rel)} 2>&1; "
                 f"echo __PYTEST_EXIT=$?"
             )
         jest_cmd = (
@@ -2114,14 +2483,18 @@ def run_jest_lane_via_nix(
             + "".join(
                 f"echo __PYTEST_RUN={i}\n{one}\n" for i in range(1, max(1, reruns) + 1)
             )
+            + _type_check_cmd(pd, rel)
         )
         (pd / _JOB_SCRIPT).write_text(
-            "#!/usr/bin/env bash\nset +e\n" + jest_cmd + "\n", encoding="utf-8"
+            "#!/usr/bin/env bash\nset +e\n" + TEST_USER_PREAMBLE + jest_cmd + "\n",
+            encoding="utf-8",
         )
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
+        if said := js_load_error(res.stdout, rel, vt_dir or "."):
+            raise DoesNotLoadError(rel, said)
         if vt_dir is not None:
             _require_vitest_ran(
                 res.stdout, _parse_exit_marker(res.stdout, "__PYTEST_EXIT=")
@@ -2133,13 +2506,25 @@ def run_jest_lane_via_nix(
         # picked up by the NEXT lane as if the repo shipped it.
         if staged is not None:
             staged.unlink(missing_ok=True)
-        (pd / _JEST_CONFIG).unlink(missing_ok=True)
+        if jest_config is not None:
+            jest_config.unlink(missing_ok=True)
+        if vitest_config is not None:
+            vitest_config.unlink(missing_ok=True)
 
+    return _jest_result(res.stdout or "", pd, rel)
+
+
+def _jest_result(stdout: str, project_dir: Path, rel: str) -> DockerRunResult:
+    # Off the output before anything reads it: the type check is not part of a run.
+    root = project_dir.resolve()
+    own = os.path.relpath(root / rel, _ts_dir(root, rel) or root)
+    output, type_errors = _split_type_errors(stdout, own)
     return DockerRunResult(
-        returncode=_parse_exit_marker(res.stdout, "__PYTEST_EXIT="),
-        stdout=res.stdout or "",
+        returncode=_parse_exit_marker(output, "__PYTEST_EXIT="),
+        stdout=output,
         stderr="",
-        argv=["nix", "develop", f"path:{mount}#default", "--", "jest", rel],
+        type_errors=type_errors,
+        argv=["nix", "develop", f"path:{_NIX_MOUNT}#default", "--", "jest", rel],
     )
 
 
@@ -2512,7 +2897,9 @@ def run_deploy_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only deploy-lan
     )
 
 
-def _stage_browser_specs(spec_dir: Path, project_dir: Path) -> int:
+def _stage_browser_specs(
+    spec_dir: Path, project_dir: Path, only: set[Path] | None = None
+) -> int:
     """Copy the GENERATED browser specs from the spec workspace into a clean dir
     in the co-mounted worktree, so the Job runs THOSE — not whatever stale
     *.spec.ts the project repo happens to carry (a real bug found live: the Job
@@ -2550,6 +2937,8 @@ def _stage_browser_specs(spec_dir: Path, project_dir: Path) -> int:
         # testing was correct. The evaluator recorded it as "brittle path
         # resolution" in the generated tests -- the tests were right; the
         # staging moved them.
+        if only is not None and src not in only:
+            continue
         rel = src.relative_to(tests_root)
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2558,7 +2947,7 @@ def _stage_browser_specs(spec_dir: Path, project_dir: Path) -> int:
     return n
 
 
-def _write_pw_config(project_dir: Path, *, port: int) -> None:
+def _write_pw_config(project_dir: Path, *, port: int, shots: str = _SHOTS) -> None:
     """Force screenshots from the RUNNER, not the generated test. `screenshot:
     'on'` captures one per test into outputDir even when the spec never calls
     page.screenshot (the generated specs don't). baseURL covers specs that read
@@ -2567,8 +2956,8 @@ def _write_pw_config(project_dir: Path, *, port: int) -> None:
     cfg = f"""import {{ defineConfig }} from '@playwright/test';
 export default defineConfig({{
   testDir: '{_E2E_STAGE}',
-  outputDir: '{_SHOTS}',
-  reporter: [['junit', {{ outputFile: '{_SHOTS}/junit.xml' }}], ['list']],
+  outputDir: '{shots}',
+  reporter: [['junit', {{ outputFile: '{shots}/junit.xml' }}], ['list']],
   use: {{
     baseURL: 'http://127.0.0.1:{port}',
     screenshot: 'on',
@@ -2711,7 +3100,12 @@ BROWSER_NOT_RUN = "browser_not_run.txt"
 
 
 def run_browser_evidence(
-    spec_dir: Path, project_dir: Path, *, port: int = 8099, mount: str = "/work"
+    spec_dir: Path,
+    project_dir: Path,
+    *,
+    port: int = 8099,
+    mount: str = "/work",
+    rerun: tuple[Path, set[Path]] | None = None,
 ) -> dict | None:
     """Materialize the flake, dispatch a Nix k8s Job that serves the app + runs
     the GENERATED browser specs, and collect screenshots into
@@ -2722,8 +3116,13 @@ def run_browser_evidence(
     the gap honestly). Proven live 2026-06-17.
     """
     env = environment_from_contract(spec_dir)
-    not_run = Path(spec_dir) / "findings" / BROWSER_NOT_RUN
+    # A rerun has its own evidence folder and runs only the named specs (#2054).
+    findings, only = rerun or (Path(spec_dir) / "findings", None)
+    not_run = findings / BROWSER_NOT_RUN
     not_run.unlink(missing_ok=True)
+    # A rerun writes to a fresh folder: a job that dies early must not hand back
+    # the first run's files, which its user may have left undeletable.
+    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if rerun else _SHOTS
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
     if sandbox is None:
@@ -2736,7 +3135,7 @@ def run_browser_evidence(
         return None
 
     try:
-        n_specs = _stage_browser_specs(spec_dir, project_dir)
+        n_specs = _stage_browser_specs(spec_dir, project_dir, only)
         if n_specs == 0:
             _log.info(
                 "run_browser_evidence: no generated *.spec.{ts,js} to run; skipping"
@@ -2748,7 +3147,7 @@ def run_browser_evidence(
                 "screenshots": [],
                 "specs": 0,
             }
-        _write_pw_config(project_dir, port=port)
+        _write_pw_config(project_dir, port=port, shots=shots_dir)
 
         serve = detect_serve_command(
             project_dir, env, port=port, targets=_browser_targets(spec_dir, project_dir)
@@ -2763,7 +3162,7 @@ def run_browser_evidence(
                 [f"playwright test --config {_PW_CONFIG}"],
                 serve_command=serve,
                 port=port,
-                shots_dir=_SHOTS,
+                shots_dir=shots_dir,
             ),
         ]
         (Path(project_dir) / _JOB_SCRIPT).write_text(
@@ -2781,7 +3180,6 @@ def run_browser_evidence(
 
         _sh.rmtree(Path(project_dir) / _E2E_STAGE, ignore_errors=True)
 
-    findings = Path(spec_dir) / "findings"
     # Per-spec pass/fail from the Job's junit — this is the REAL browser-lane
     # signal (the in-container DockerRunner path is blocked in k3d). The evaluator
     # turns it into the stability signal so a passing UI test can be ACCEPTED and
@@ -2791,10 +3189,10 @@ def run_browser_evidence(
     results = (
         {}
         if never_ran
-        else parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+        else parse_browser_junit(Path(project_dir) / shots_dir / "junit.xml")
     )
-    shots = collect_screenshots(project_dir, findings)
-    videos = collect_videos(project_dir, findings)
+    shots = collect_screenshots(project_dir, findings, shots=shots_dir)
+    videos = collect_videos(project_dir, findings, shots=shots_dir)
     if never_ran:
         findings.mkdir(parents=True, exist_ok=True)
         not_run.write_text(res.stdout, encoding="utf-8")
@@ -2855,6 +3253,73 @@ def parse_browser_junit(junit_path: Path) -> dict[str, bool]:
     return out
 
 
+_ERROR_CONTEXT = "error-context.md"
+_SNAPSHOT_CHARS = 2500
+_ATTACHED_CONTEXT_RE = re.compile(r"\[\[ATTACHMENT\|([^\]\n]*)/error-context\.md\]\]")
+
+
+_PAGE_BLOCK_RE = re.compile(r"^```yaml\n(.*?)^```", re.M | re.S)
+
+
+def _page_snapshot(shots: Path, attached: str) -> str:
+    """The page of one failed check, from the file collect_screenshots flattened."""
+    match = _ATTACHED_CONTEXT_RE.search(attached)
+    if not match:
+        return ""
+    # The attachment is relative to the report's folder, or to the one above it.
+    parts = Path(match[1]).parts
+    for tail in (parts, parts[1:]):
+        path = shots / f"{'__'.join(tail)}__{_ERROR_CONTEXT}"
+        if path.parent == shots and path.is_file() and not path.is_symlink():
+            break
+    else:
+        return ""
+    # Only the page. The rest of the file tells an AI what to do.
+    block = _PAGE_BLOCK_RE.search(path.read_text("utf-8", errors="replace"))
+    page = block[1][:_SNAPSHOT_CHARS].rstrip() if block else ""
+    return f"\nPage at the failure:\n{page}" if page else ""
+
+
+def _suites_of(root: Any, spec_path: str) -> list[Any]:
+    """The report's suites for one spec file; none when it could be another's."""
+    named = [
+        s
+        for s in root.iter("testsuite")
+        if Path(s.get("name") or "").name == Path(spec_path).name
+    ]
+    names = {s.get("name") for s in named}
+    wanted = spec_path.removeprefix("tests/")  # staged below testDir without it
+    if wanted not in names:
+        if spec_path.startswith("tests/") or len(names) != 1:
+            return []
+        wanted = str(next(iter(names)))
+        if not spec_path.endswith(f"/{wanted}"):
+            return []
+    return [s for s in named if s.get("name") == wanted]
+
+
+def browser_failure_messages(junit_path: Path, spec_path: str) -> str:
+    """What the failed checks of one spec file printed, and the page they saw,
+    shortened. Untrusted text."""
+    try:
+        root = safe_xml.parse(junit_path).getroot()
+    except Exception:  # noqa: BLE001 - a broken report is just "no message"
+        return ""
+    out: list[str] = []
+    for suite in _suites_of(root, spec_path):
+        for case in suite.iter("testcase"):
+            for child in case:
+                if child.tag not in ("failure", "error"):
+                    continue
+                text = child.text or child.get("message") or ""
+                text = re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
+                page = _page_snapshot(
+                    junit_path.parent, case.findtext("system-out", "")
+                )
+                out.append(f"{case.get('name')}\n{text[:900]}{page}")
+    return "\n\n".join(out[:3])
+
+
 def build_browser_job_command(
     verify_commands: list[str],
     *,
@@ -2871,7 +3336,10 @@ def build_browser_job_command(
     """
     steps: list[str] = [f"mkdir -p {shots_dir}"]
     if serve_command:
-        steps.append(f"{serve_command} >/tmp/app.log 2>&1 &")
+        steps.append(
+            f'export PORT="${{PORT:-{port}}}"\n'  # an app that reads it
+            f"{serve_command} >/tmp/app.log 2>&1 &"
+        )
         steps.append(
             f"for i in $(seq 1 30); do "
             f"curl -fsS http://127.0.0.1:{port}/ >/dev/null 2>&1 && break; sleep 1; "
@@ -2900,7 +3368,12 @@ def collect_screenshots(
     # outputDir. Flatten into findings/screenshots with a path-derived name so
     # collisions across tests don't clobber.
     for f in sorted(src.rglob("*")):
-        if f.suffix.lower() in (".png", ".xml") and f.is_file():
+        # error-context.md is the page as text (#2054). The app wrote this tree, so
+        # a link is not followed into something the judges would then read.
+        wanted = f.suffix.lower() in (".png", ".xml") or (
+            f.name == _ERROR_CONTEXT and not f.is_symlink()
+        )
+        if wanted and f.is_file():
             rel = f.relative_to(src)
             name = "__".join(rel.parts) if len(rel.parts) > 1 else f.name
             target = dest / name

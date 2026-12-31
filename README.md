@@ -1,36 +1,32 @@
 # TFactory
 
-**Autonomous test generation and execution platform.** Started as a sister
-project to [AIFactory](https://github.com/olafkfreund/AIFactory) — now a
-standalone product you can drive from any tool.
+**Runs its own tests against a built change and shows what the tests proved.**
 
-Hand TFactory a finished feature's acceptance criteria — from AIFactory,
-Claude Code, or anything else, via the MCP control plane or a plain file
-(markdown / Gherkin / EARS, see [`guides/spec-sources.md`](guides/spec-sources.md)).
-It generates tests aligned to those criteria across the lane spine
-(unit / browser / api / integration / mutation), runs them in an isolated
-sandbox, evaluates quality with a five-signal verdict, grades each acceptance
-criterion against a test that actually ran, commits the suite to the feature
-branch, and posts a triage report to the PR — autonomously.
+[Docs](https://tfactory.freundcloud.com/) · [Service page](https://factory.freundcloud.com/tfactory/) · [Get started](https://factory.freundcloud.com/run-locally/)
 
-> **Where we are (July 2026, v0.9.x).** The planner auto-runs on ingest, and the
-> AIFactory handoff carries the signed Task Contract plus the deployed URL — so
-> TFactory tests the *declared* acceptance criteria against the *real*
-> deployment. The verify lane runs in a reproducible per-task **Nix** toolchain
-> inside an ephemeral Kubernetes Job (RFC-0005 Tier A): the runner image now
-> pre-bakes the common Python closure so Jobs stop cold-fetching their toolchain,
-> and the SUT's own `requirements.txt` dependencies install per Job. Each spec's
-> build checkout is isolated in its **own git worktree** (#742) so concurrent
-> verifies can't corrupt a shared clone, a reaped or stalled Job now drives its
-> spec to a terminal verdict instead of stranding it, and the MCP health check
-> blocks cloud-metadata / link-local addresses (**SSRF guard**). Verdicts are
-> **mutation-checked** — a guard that survives its own mutation is not trusted —
-> and the new **deploy dry-run lane** (VAL-2) runs `kubectl apply
-> --dry-run=server` against the detected manifests so a deployment is validated
-> before it is trusted. An acceptance-criteria fidelity ledger reports an honest
-> "verified X/Y" per criterion, and authenticated targets — including ones gated
-> by TOTP two-factor auth — can be tested against a disposable identity provider
-> with zero production credentials.
+<img src="https://factory.freundcloud.com/assets/showcase/tfactory-verdicts.webp" alt="TFactory verdicts: 6 flagged, 13 accepted, 0 rejected tests with their signals" width="880">
+
+<sub>From the run of 30 December 2026: the verdict for each generated test, with the reason for every flag.</sub>
+
+**In:** a branch, tag or commit and its acceptance criteria, from AIFactory, over MCP, or as a file (see [spec sources](guides/spec-sources.md)).<br>
+**Out:** a verdict per test, each requirement next to the tests that ran for it, and the evidence (logs, screenshots, recordings).<br>
+**A person decides:** which of the tests to commit to the branch, or to dismiss the run. Merging the change itself happens in its pull
+request.
+
+## Part of Factory
+
+[Factory](https://factory.freundcloud.com/) is an open, self-hosted pipeline that takes a card on a board through a
+reviewed plan, code and independently run tests, with a person approving at the gates.
+[One run](https://factory.freundcloud.com/one-run/) follows a real card from start to end, with what worked and what did
+not.
+
+| Service | Its job |
+|---|---|
+| [PFactory](https://github.com/olafkfreund/PFactory) | Plans. Turns a brief into a plan with tasks, reviews it and waits for a person to approve. |
+| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and can open a pull request. |
+| **TFactory** | Tests. Writes and runs its own tests against the build, apart from the coder. |
+| [CFactory](https://github.com/olafkfreund/CFactory) | The cockpit. A board of cards; each card shows its plan, code and test stage. |
+| [RFactory](https://github.com/olafkfreund/RFactory) | The voice way in. A bot that joins team calls and runs standups from the board. |
 
 ## Quickstart (NixOS / flake-based)
 
@@ -69,7 +65,7 @@ just makes setup deterministic.
 ## Running the portal
 
 ```bash
-# Backend (FastAPI on :3102)
+# Backend (FastAPI on :3103)
 cd apps/web-server
 source .venv/bin/activate    # if you have a per-app venv
 python -m server.main

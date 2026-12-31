@@ -1456,7 +1456,12 @@ def test_gradle_job_script_runs_and_merges_junit(tmp_path, monkeypatch):
     )
     gradle.chmod(0o755)
     script = tmp_path / "job.sh"
-    script.write_text(nix_env.gradle_job_script(str(module), str(stage), {}))
+    # Without the switch from root (#2058): on a root host it would edit /etc/passwd.
+    script.write_text(
+        nix_env.gradle_job_script(str(module), str(stage), {}).replace(
+            nix_env.TEST_USER_PREAMBLE, ""
+        )
+    )
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
     out = subprocess.run(
         ["bash", str(script)], capture_output=True, text=True, env=env, check=False
@@ -1535,7 +1540,12 @@ def test_gradle_job_script_quotes_a_path_with_a_space(tmp_path, monkeypatch):
     gradle.write_text("#!/usr/bin/env bash\ntest -f marker.txt\n")
     gradle.chmod(0o755)
     script = tmp_path / "job.sh"
-    script.write_text(nix_env.gradle_job_script(str(module), str(stage), {}))
+    # Without the switch from root (#2058): on a root host it would edit /etc/passwd.
+    script.write_text(
+        nix_env.gradle_job_script(str(module), str(stage), {}).replace(
+            nix_env.TEST_USER_PREAMBLE, ""
+        )
+    )
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
     out = subprocess.run(
         ["bash", str(script)], capture_output=True, text=True, env=env, check=False

@@ -68,6 +68,7 @@ from agents.task_contract import validate_task_contract
 from agents.workspace_status import now_iso as _now_iso
 from core.file_utils import atomic_write, write_json_atomic
 from repo_ref import project_of, provider_of
+from tools.git_retry import retry_network
 
 try:
     from claude_agent_sdk import tool
@@ -643,7 +644,9 @@ def _pin_spec_ref_to_sha(
     """Verify ``sha`` exists in ``base_clone`` (fetching if absent) and pin ref."""
     has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
-        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
+        retry_network(
+            lambda: git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
+        )
         has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
         return (
@@ -875,8 +878,10 @@ def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same 
             # Fetch the build branch into a ref scoped to THIS spec, so no two specs
             # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
             # resolve it to the pinned sha the worktree will be added from.
-            fetch = git(
-                "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+            fetch = retry_network(
+                lambda: git(
+                    "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+                )
             )
             wrote_ref = fetch.returncode == 0
             # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
@@ -938,14 +943,16 @@ def _default_branch(
     env.update(git_env or {})
     argv = ["git", "-C", str(base_clone), "ls-remote", "--symref", "origin", "HEAD"]
     try:
-        out = subprocess.run(  # noqa: S603 — fixed argv, no request data
-            argv,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=str(base_clone),
-            env=env,
+        out = retry_network(
+            lambda: subprocess.run(  # noqa: S603 — fixed argv, no request data
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(base_clone),
+                env=env,
+            )
         )
     except Exception as exc:  # noqa: BLE001 — reported as a failed ingest
         return f"could not ask origin for its default branch: {exc}", ""
@@ -989,13 +996,15 @@ def _snapshot_quality_gate(
     # a project must not fight over one ref.
     ref = f"refs/tfactory/gate/{context_dir.parent.name}"
     try:
-        fetch = _git(
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "origin",
-            f"+refs/heads/{name}:{ref}",
+        fetch = retry_network(
+            lambda: _git(
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "origin",
+                f"+refs/heads/{name}:{ref}",
+            )
         )
         if fetch.returncode != 0:
             return f"quality gate policy not read: {fetch.stderr.strip()[:200]}"
