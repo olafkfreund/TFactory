@@ -192,7 +192,7 @@ async def test_it_is_repaired_and_run_again(tmp_path, monkeypatch, language):
     assert any("repaired 1 time" in r for r in row["reasons"])
     # The run that did not compile is no outcome: it must not read as a flip.
     history = json.loads((spec.parent.parent / "test_history.json").read_text())
-    assert "false" not in json.dumps(history).lower()
+    assert "false" not in json.dumps(history["a"]).lower()  # other tests share the file
 
 
 @pytest.mark.parametrize(

@@ -72,6 +72,25 @@ Revert the merge commit.
 
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 
+- Gradle, Maven and bats use the wrapper too ("every lane that runs project code"). The browser lane stays root.
+- The wrapper also adds a passwd entry for uid 65532: without it Node's `os.userInfo()` fails.
+- `test_it_is_repaired_and_run_again` failed in a parallel run also without this change (it read a history file that
+  other tests share); it now reads its own entry.
+
 ## Evidence
+
+Real containers, image `factory-runner-nix:sha-47900d1`, the capabilities and limits of the job manifest. Each test
+expects "permission denied" for a mode 000 file.
+
+| Lane | before (root) | with the change (65532) |
+|---|---|---|
+| pytest, api (app writes a db file), source suite | fail | pass, junit and coverage written |
+| Go (with a downloaded module) | fail | pass, junit and coverage written |
+| Rust (with downloaded crates) | fail | pass |
+| Jest, vitest (`npm` install) | fail (Jest; vitest not run as root) | pass |
+| bats | fail | pass |
+| Maven, Gradle | not run as root | pass, junit written |
+
+Getting `setpriv` took 2 s in a job that already had the pinned nixpkgs.
 
 ## Review triage

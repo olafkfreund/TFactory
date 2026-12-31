@@ -1707,8 +1707,10 @@ def _format_evaluator_per_test_block(bundle) -> str:
         m_op = _format_signal_value(mutation, "mutation", default=None)
         op_str = _format_signal_value(m_op, "operator", default="?") if m_op else "?"
         mutation_line = f"mutation: {m_verdict_str} (op={op_str})"
-    else:
+    elif _format_signal_value(bundle, "mutation_step", default=True):
         mutation_line = "mutation: not computed"
+    else:
+        mutation_line = "mutation: no such step for this language; not a reason to flag"
 
     lint = _format_signal_value(bundle, "lint_promotion", "promotion", default=None)
     if lint is not None:

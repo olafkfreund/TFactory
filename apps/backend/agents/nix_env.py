@@ -53,6 +53,7 @@ from tools.runners.kube_sandbox import (
     lane_not_collected,
 )
 from tools.runners.nix_provisioner import (
+    DEFAULT_NIXPKGS,
     Manifest,
     generate_flake,
     generate_lock,
@@ -495,6 +496,34 @@ _MAVEN_STAGE = ".tf_maven"  # staged merged junit the Maven Nix Job writes back
 # local repository under $HOME, and /work is read-only to the Job's uid.
 _MAVEN_BUILD_DIR = "/tmp/tf_maven_src"  # noqa: S108 - a path inside the Job
 _MAVEN_REPO_LOCAL = "/tmp/tf_maven_repo"  # noqa: S108 - a path inside the Job
+
+
+# #2058: Nix needs root, the project's tests do not: root reads and writes every
+# file, so a right test for a file without permission failed. The job script
+# starts itself again as the owner of the shared worktree.
+_AS_UID = "--reuid=65532 --regid=65532 --clear-groups"
+_UTIL_LINUX = f"{DEFAULT_NIXPKGS}#util-linux.bin"
+_TEST_USER_LINE = "tester:x:65532:65532::/tmp/tf_home:/bin/sh"
+_TEST_ENV = (
+    "HOME=/tmp/tf_home USER=tester LOGNAME=tester "
+    "TMPDIR=/tmp TMP=/tmp TEMP=/tmp TEMPDIR=/tmp"
+)
+TEST_USER_PREAMBLE = f"""\
+if [ "$(id -u)" = 0 ]; then
+  pkg="$(nix build --no-link --print-out-paths {_UTIL_LINUX} 2>/dev/null | head -n1)"
+  as_test_user=("$pkg/bin/setpriv" {_AS_UID})
+  # Node and others ask who they are; the image's passwd is a read-only link.
+  grep -q ':65532:' /etc/passwd || {{
+    {{ cat /etc/passwd; echo '{_TEST_USER_LINE}'; }} >/tmp/tf_passwd &&
+    mv -f /tmp/tf_passwd /etc/passwd
+  }}
+  if "${{as_test_user[@]}}" true 2>/dev/null && mkdir -p /tmp/tf_home &&
+     chown -R 65532:65532 /tmp/tf_home "$(dirname "$0")"; then
+    exec "${{as_test_user[@]}}" env {_TEST_ENV} bash "$0"
+  fi
+  echo 'tfactory: setpriv is not available, the test runs as root'
+fi
+"""
 
 
 def _in_job_pythonpath(
@@ -1204,6 +1233,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         )
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n"
+            # The browser lane stays root: Chromium's sandbox and caches.
+            + ("" if lane == "browser" else TEST_USER_PREAMBLE)
             + exports
             + srcpath
             + deps_prelude
@@ -1644,7 +1675,11 @@ def run_gotest_lane_via_nix(
             f"gocover-cobertura < {sd}/cover.out > {sd}/coverage.xml 2>/dev/null || true"
         )
         (pd / _JOB_SCRIPT).write_text(
-            "#!/usr/bin/env bash\nset +e\n" + exports + gotest_cmd + "\n",
+            "#!/usr/bin/env bash\nset +e\n"
+            + TEST_USER_PREAMBLE
+            + exports
+            + gotest_cmd
+            + "\n",
             encoding="utf-8",
         )
         job_cmd = (
@@ -1734,6 +1769,7 @@ def gradle_job_script(run_dir: str, stage_dir: str, extra_env: dict[str, str]) -
     run_q, junit_q = _shquote(run_dir), _shquote(f"{stage_dir}/junit.xml")
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + TEST_USER_PREAMBLE
         + exports
         + f"export GRADLE_USER_HOME={home}\n"
         + f"rm -rf {src} && cp -r {run_q} {src} && cd {src}\n"
@@ -1767,6 +1803,7 @@ def maven_job_script(run_dir: str, stage_dir: str, extra_env: dict[str, str]) ->
     run_q, junit_q = _shquote(run_dir), _shquote(f"{stage_dir}/junit.xml")
     return (
         "#!/usr/bin/env bash\nset +e\n"
+        + TEST_USER_PREAMBLE
         + exports
         + f"rm -rf {src} && cp -r {run_q} {src} && cd {src}\n"
         + f"mvn -B -Dmaven.repo.local={repo} test 2>&1\n"
@@ -2342,7 +2379,8 @@ def run_jest_lane_via_nix(
             )
         )
         (pd / _JOB_SCRIPT).write_text(
-            "#!/usr/bin/env bash\nset +e\n" + jest_cmd + "\n", encoding="utf-8"
+            "#!/usr/bin/env bash\nset +e\n" + TEST_USER_PREAMBLE + jest_cmd + "\n",
+            encoding="utf-8",
         )
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
