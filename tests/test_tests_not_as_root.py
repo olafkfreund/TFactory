@@ -26,7 +26,7 @@ def _start(tmp_path: Path, uid: str, *, owner: str = "1234", broken: str = "") -
         folder.mkdir(parents=True)
     _fake(bin_dir, "id", f'echo "${{FAKE_UID:-{uid}}}"')
     _fake(bin_dir, "nix", "exit 1" if broken == "nix" else f"echo {store}")
-    _fake(bin_dir, "stat", f"echo {owner}")
+    _fake(bin_dir, "stat", f'echo "$4" >> {tmp_path}/asked\necho {owner}')
     _fake(bin_dir, "chown", f'echo "$@" >> {tmp_path}/owned')
     if broken == "mkdir":
         _fake(bin_dir, "mkdir", "exit 1")
@@ -57,13 +57,16 @@ def _start(tmp_path: Path, uid: str, *, owner: str = "1234", broken: str = "") -
 
 
 @pytest.mark.parametrize(("owner", "runs_as"), [("1234", "1234"), ("0", "65532")])
-def test_root_starts_the_script_again_as_the_worktree_owner(tmp_path, owner, runs_as):
+def test_root_starts_the_script_again_as_its_owner(tmp_path, owner, runs_as):
     out = _start(tmp_path, "0", owner=owner)
     assert out == f"as {runs_as} HOME={tmp_path / 'tf_home'} TMPDIR=/tmp/nix-shell.x\n"
     # nix's own temporary folder goes to the user, /tmp itself does not.
     owned = (tmp_path / "owned").read_text().split()
     assert "/tmp/nix-shell.x" in owned and "/tmp" not in owned
     assert f":{runs_as}:" in (tmp_path / "passwd").read_text()
+    # The script's owner, not the folder's: a packed job's /work is root's.
+    asked = (tmp_path / "asked").read_text().split()
+    assert set(asked) == {str(tmp_path / "work" / "job.sh")}
     # Only what root left in the worktree changes hands.
     handed = (tmp_path / "handed").read_text()
     assert handed.startswith(f"-H {tmp_path / 'work'} -user 0 -exec chown -h ")
@@ -130,8 +133,6 @@ def test_every_lane_that_runs_project_code_starts_with_the_preamble(
     LANES[lane](*_project(tmp_path))
     assert sandbox.scripts
     head = "#!/usr/bin/env bash\nset +e\n" + nix_env.TEST_USER_PREAMBLE
-    if lane == "bats":  # its "the job started" marker stays first
-        head = head.replace("set +e\n", "set +e\necho __TF_JOB_STARTED__\n")
     assert all(script.startswith(head) for script in sandbox.scripts)
 
 

@@ -129,8 +129,8 @@ def bats_job_script(run_dir: str, extra_env: dict[str, str]) -> str:
     run_q = _shquote(run_dir)
     return (
         "#!/usr/bin/env bash\nset +e\n"
-        + "echo __TF_JOB_STARTED__\n"
         + nix_env.TEST_USER_PREAMBLE
+        + "echo __TF_JOB_STARTED__\n"  # after it, so printed once
         + exports
         + "missing=0\n"
         + "command -v bats >/dev/null 2>&1 || { echo 'bats is missing'; missing=1; }\n"

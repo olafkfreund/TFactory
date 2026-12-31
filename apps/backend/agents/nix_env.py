@@ -500,8 +500,9 @@ _MAVEN_REPO_LOCAL = "/tmp/tf_maven_repo"  # noqa: S108 - a path inside the Job
 
 # #2058: Nix needs root, the project's tests do not: root reads and writes every
 # file, so a right test for a file without permission failed. The job script
-# starts itself again as the owner of the worktree, so a checkout never changes
-# hands (65532 when that is root); only what root left there is handed over.
+# starts itself again as its own owner (65532 when that is root): the control
+# plane writes it, and a packed job's /work folder itself is root's. A checkout
+# never changes hands; only what root left there is handed over.
 # Same wrapper as AIFactory's gate_runner.py (AIFactory#2647).
 _UTIL_LINUX = f"{DEFAULT_NIXPKGS}#util-linux.bin"
 _TEST_ENV = "HOME=/tmp/tf_home USER=tester LOGNAME=tester"
@@ -509,7 +510,7 @@ TEST_USER_PREAMBLE = f"""\
 if [ "$(id -u)" = 0 ]; then
   pkg="$(nix build --no-link --print-out-paths {_UTIL_LINUX} 2>/dev/null | head -n1)"
   work="$(dirname "$0")"
-  u="$(stat -L -c %u "$work")" g="$(stat -L -c %g "$work")"
+  u="$(stat -L -c %u "$0")" g="$(stat -L -c %g "$0")"
   [ "$u" != 0 ] || u=65532 g=65532
   # nix develop's own temporary folder is root's alone, and a shellHook may point
   # a tool into it: it is handed over too, never /tmp itself.

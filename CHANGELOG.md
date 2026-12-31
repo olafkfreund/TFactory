@@ -5,7 +5,7 @@
 ### Fixed
 
 - The project's tests no longer run as root (#2058). The verify job still starts as root for Nix, and each
-  lane's script then starts again as the worktree's owner (65532 when that is root), so a right test for a file without permission passes. The
+  lane's script then starts again as an ordinary user (the job script's owner, else 65532), so a right test for a file without permission passes. The
   browser lane stays root. The judges and the report now say when a language has no mutation step, and that
   this, like unmeasured coverage, is not a reason to flag a test.
 - A generated Go, Rust, vitest or Jest test that does not compile or load goes back to its author before the

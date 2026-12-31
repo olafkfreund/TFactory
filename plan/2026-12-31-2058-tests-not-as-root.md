@@ -73,7 +73,7 @@ Revert the merge commit.
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 
 - Gradle, Maven and bats use the wrapper too ("every lane that runs project code"). The browser lane stays root.
-- The tests run as the worktree's owner (65532 when that is root), and only what root left there changes hands, not
+- The tests run as the job script's owner, which the control plane writes (65532 when that is root), and only what root left there changes hands, not
   `chown -R` of the worktree: the same wrapper as AIFactory#2647. It adds a passwd entry for that uid: without it
   Node's `os.userInfo()` fails.
 - `test_it_is_repaired_and_run_again` failed in a parallel run also without this change (it read a history file that
@@ -104,3 +104,12 @@ with `EACCES`.
 Getting `setpriv` took 2 s in a job that already had the pinned nixpkgs.
 
 ## Review triage
+
+Codex, round 1, on 65e4289a (4 findings, none about the design):
+
+- F1 fixed: a packed job's `/work` folder is root's, so the uid and gid come from the job script.
+- F2 rejected: packages that a repository's own hook installs with `pip install --user` into root's home are no
+  supported setup. uv's part was measured on AIFactory#2647 (root's folders are 755, a downloaded interpreter runs as
+  the user); the older loader fault is AIFactory#2649.
+- F3 fixed: the two tests that run the Gradle script on the host take the switch from root out.
+- F4 fixed: bats prints `__TF_JOB_STARTED__` once, after the switch.
