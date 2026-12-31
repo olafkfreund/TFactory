@@ -608,12 +608,13 @@ async def test_a_repair_too_long_to_show_whole_is_thrown_away(
 
 
 def test_the_judge_is_shown_the_whole_diff(tmp_path):
-    from prompts_pkg.prompts import get_tfactory_evaluator_prompt
+    from prompts_pkg.prompts import MAX_REPAIR_DIFF, get_tfactory_evaluator_prompt
 
-    diff = "+" + "x" * 20000 + "\n+the end"
+    end = "\n+the end"  # the longest diff a kept repair can have
+    diff = "+" + "x" * (MAX_REPAIR_DIFF - 1 - len(end)) + end
     bundle = {"test_id": "a", "repair_diff": diff}
     prompt = get_tfactory_evaluator_prompt(tmp_path, tmp_path, [bundle])
-    assert diff in prompt and "diff cut" not in prompt
+    assert diff in prompt and "(cut:" not in prompt
 
 
 async def test_a_history_that_cannot_be_written_does_not_end_the_run(
