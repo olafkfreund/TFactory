@@ -106,3 +106,13 @@ Revert the merge commit.
 - codex r1 F7 [blocker] runs that all failed with different exit codes passed as flaky => fixed (e46cf56f)
 - codex r1 F8 [blocker] a batched run that raised left no stability and was committed => fixed (e46cf56f)
 - codex r1 F9 [blocker] a judge's `not_committed` field would hold a file back => fixed (e46cf56f)
+- codex r2: 9 findings
+- codex r2 F1 [blocker] a tsconfig that does not include the test folder leaves it unchecked => rejected: the project's build does not read the file either, so it cannot break it
+- codex r2 F2 [blocker] a composite project with unbuilt references (TS6305) is not checked => rejected: counts as no check, known limit
+- codex r2 F3 [blocker] the Jest bootstrap brings TypeScript 5 into a 4.9 project without installed packages => rejected: rare, the file is only left out and the report says why
+- codex r2 F4 [blocker] a runner that did not install was a rejected test => fixed (32155a26)
+- codex r2 F5 [blocker] a Go pass was lost when another package did not build => fixed (32155a26)
+- codex r2 F6 [blocker] a passing .bats file was rejected for ShellCheck findings elsewhere => fixed (32155a26)
+- codex r2 F7 [blocker] browser specs of one name got each other's result => fixed (32155a26)
+- codex r2 F8 [blocker] `references` that is not a list raised TypeError => fixed (32155a26)
+- codex r2 F9 [blocker] a test that printed the type-check mark lost its exit marker => fixed (32155a26)
