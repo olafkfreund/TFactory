@@ -201,7 +201,9 @@ def _vote_fault(doc: Mapping[str, Any] | None, test_id: str, shown: str) -> str 
     cause, quote = fault.get("cause"), fault.get("quote")
     if not isinstance(cause, str) or cause not in FAULT_CAUSES:
         return None
-    wanted = normalize_quote(quote) if isinstance(quote, str) else ""
+    if not isinstance(quote, str):
+        return None
+    wanted = normalize_quote(quote)
     if len(wanted) < MIN_QUOTE_CHARS or wanted not in shown:
         return None
     return f"{cause}: {' '.join(quote.split())[:200]}"
