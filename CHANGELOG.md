@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- New Go, Rust and TypeScript apps can be verified (#2050). Each Go and Rust test is graded from its own
+  result, and a test without a result counts as not run. A generated test that does not compile is set aside
+  and reported as "did not run: does not compile", and the other tests still run. The Go job always has
+  `gotestsum` and `gocover-cobertura`. Go imports are no longer checked as JavaScript. vitest runs a test
+  outside the app's `include`, and the Jest config works in a `"type": "module"` package. A Playwright test
+  is not committed to a project that does not list `@playwright/test`. A started app gets `PORT`. A stable
+  test rejected only by the flake lint is counted as weak, not as a failure of the app.
+
 ## 0.15.6 - 2026-12-30
 
 ### Fixed

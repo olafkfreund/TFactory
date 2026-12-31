@@ -246,7 +246,9 @@ def test_go_module_stability_computed_once_and_shared(tmp_path, monkeypatch):
     for i in range(3):
         rel = f"greet_{i}_test.go"
         (spec_dir / rel).parent.mkdir(parents=True, exist_ok=True)
-        (spec_dir / rel).write_text("package main\n")
+        (spec_dir / rel).write_text(
+            f"package main\n\nfunc TestGreet{i}(t *testing.T) {{}}\n"
+        )
         subtasks.append(
             {
                 "id": f"st-go-{i}",
@@ -261,9 +263,18 @@ def test_go_module_stability_computed_once_and_shared(tmp_path, monkeypatch):
 
     def _fake(spec, proj, *, hint=None, **k):
         calls.append(hint)
-        return DockerRunResult(returncode=0, stdout="PASS", argv=["go", "test"])
+        junit = tmp_path / "junit.xml"
+        cases = "".join(
+            f'<testcase classname="x" name="TestGreet{i}"></testcase>' for i in range(3)
+        )
+        junit.write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
+        return DockerRunResult(
+            returncode=0, stdout="PASS", argv=["go", "test"], junit_xml_path=junit
+        )
 
     monkeypatch.setattr("agents.nix_env.run_gotest_lane_via_nix", _fake)
+    project_dir.mkdir()
+    (project_dir / "go.mod").write_text("module x\n")
 
     go = _completed_go_subtasks(
         {"phases": [{"phase": 1, "name": "m", "subtasks": subtasks}]}
@@ -274,6 +285,5 @@ def test_go_module_stability_computed_once_and_shared(tmp_path, monkeypatch):
     # not 3× per subtask (which would be 9 calls for 3 subtasks).
     assert len(bundles) == 3
     assert len(calls) == 3  # 3 reruns of the single shared module stability
-    # Every bundle shares the SAME stability object (computed once).
-    stabilities = {id(b.stability) for b in bundles}
-    assert len(stabilities) == 1
+    # One shared run, and each file graded from its own result in the report.
+    assert {b.stability.verdict.value for b in bundles} == {"stable"}
