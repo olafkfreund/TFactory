@@ -307,6 +307,8 @@ class StabilityResult:
     seed: int = DEFAULT_SEED
     rerun_count: int = RERUN_COUNT
     error_message: str | None = None
+    # #2052: what the compiler said when the generated test itself did not build.
+    compiler_output: str = ""
     # A browser report's failure text. Kept apart from the runs: the app writes
     # it, and it must never decide failure_kind (#2054).
     failure_messages: str = ""
@@ -461,6 +463,7 @@ def check_stability(
                     if str(exc).startswith(NOT_RUN)
                     else f"{type(exc).__name__}: {exc}"
                 )[:500],
+                compiler_output=getattr(exc, "compiler_output", ""),
             )
         runs.append(
             StabilityRun(

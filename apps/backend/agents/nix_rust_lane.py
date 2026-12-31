@@ -244,6 +244,7 @@ def run_cargo_lane_via_nix(
             pd,
             generated,
             lambda out: cargo_uncompilable(out, crate_dir),
+            "__CARGO_EXIT=",
         )
     finally:
         with contextlib.suppress(OSError):
@@ -257,7 +258,7 @@ def run_cargo_lane_via_nix(
     )
     return DockerRunResult(
         returncode=code,
-        stdout=stdout + marks,
+        stdout=nix_env.unforged(stdout) + marks,
         stderr=why,
         junit_xml_path=None,
         coverage_xml_path=None,

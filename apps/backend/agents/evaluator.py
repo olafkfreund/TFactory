@@ -806,6 +806,8 @@ class EvaluatorSignals:
     rewrite_diff: str = ""  # what the rewrite changed, for the judges
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
     source_verdict: dict[str, Any] | None = None
+    repairs: int = 0  # #2052: times its author repaired it because it did not build
+    repair_diff: str = ""  # what those repairs changed, for the judges
 
 
 # ─── Signal-bundle assembly ─────────────────────────────────────────────
@@ -1565,6 +1567,7 @@ def _stability_for_subtask(
                 seed=DEFAULT_SEED,
                 rerun_count=0,
                 error_message=str(exc),
+                compiler_output=getattr(exc, "compiler_output", ""),
             )
         _eval_log.warning(
             "stability check failed for %s: %s",
@@ -1572,6 +1575,10 @@ def _stability_for_subtask(
             exc,
         )
         return None
+
+
+def _flaky_store(spec_dir: Path) -> Path:
+    return spec_dir.parent.parent / "test_history.json"
 
 
 def _flaky_history_for_subtask(spec_dir: Path, subtask: dict, stability):
@@ -1609,7 +1616,7 @@ def _flaky_history_for_subtask(spec_dir: Path, subtask: dict, stability):
         return None
 
     try:
-        store = spec_dir.parent.parent / "test_history.json"
+        store = _flaky_store(spec_dir)
         passed = verdict == StabilityVerdict.STABLE
         return record_outcome(store, subtask["id"], passed)
     except Exception as exc:  # noqa: BLE001
@@ -2409,6 +2416,25 @@ def _go_top_level_names(text: str, *, funcs_only: bool = False) -> set[str]:
     return names
 
 
+def _still_staged(
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: dict[str, Any],
+    placed: Mapping[str, str],
+) -> bool:
+    """Whether every file of the subtask is where it was staged, unchanged."""
+    for rel in subtask.get("files_to_create") or []:
+        staged = placed.get(Path(rel).as_posix())
+        if not staged:
+            return False
+        copy, source = Path(project_dir) / staged, spec_dir / rel
+        if not (copy.is_file() and source.is_file()):
+            return False
+        if copy.read_bytes() != source.read_bytes():
+            return False
+    return True
+
+
 def _stage_go_test(
     spec_dir: Path,
     project_dir: Path,
@@ -2823,6 +2849,17 @@ _GO_TEST_FUNC_RE = re.compile(r"(?m)^[ \t]*func\s+(Test(?![a-z])\w*)\s*\(")
 _GO_PACKAGE_BROKEN_RE = re.compile(r"(?m)^FAIL\s+\S+\s+\[(?:build|setup) failed\]")
 
 
+def _with_compiler_output(
+    stability: StabilityResult | None, outputs: Iterable[str], staged: str
+) -> StabilityResult | None:
+    from agents.nix_env import compile_errors  # noqa: PLC0415
+
+    said = next((e[staged] for o in outputs if staged in (e := compile_errors(o))), "")
+    if not (stability and said):
+        return stability
+    return replace(stability, compiler_output=said)
+
+
 def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
     record: tuple[str | None, str, int],
     package: str,
@@ -2946,6 +2983,7 @@ def _rust_bundles(
                     cargo_root=cargo_root,
                 ),
             )
+            stability = _with_compiler_output(stability, outputs, rel)
             bundles.append(
                 _build_go_signal_bundle(
                     spec_dir, project_dir, st, runner_fn, stability=stability
@@ -3039,6 +3077,9 @@ def _go_bundles(
                     rel=rel,
                     staged=placed[rel],
                 ),
+            )
+            stability = _with_compiler_output(
+                stability, [r[1] for r in records], placed.get(rel, rel)
             )
             bundles.append(
                 _build_go_signal_bundle(
@@ -3776,6 +3817,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     rust=(),
     *,
     staged_tests: set[Path] | None = None,
+    placed: dict[str, str] | None = None,
     browser_findings: Path | None = None,
 ) -> list:
     """Compute the per-test signal bundle for every completed subtask.
@@ -3849,9 +3891,11 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Stage every generated _test.go into the worktree first, then run the
         # module: `go test ./...` must see all of them on every stability pass.
         generated_go: set[Path] = set()
-        placed: dict[str, str] = {}
+        placed = {} if placed is None else placed
         for st in go:
-            placed |= _stage_go_test(spec_dir, project_dir, st, generated_go)
+            # A second pass (#2052) must not stage a sibling under a second name.
+            if not _still_staged(spec_dir, project_dir, st, placed):
+                placed |= _stage_go_test(spec_dir, project_dir, st, generated_go)
         if staged_tests is not None:
             staged_tests |= generated_go
         # Also a file an earlier call staged: the lane moves only untracked ones.
@@ -3997,8 +4041,147 @@ async def _judge_once(
     return doc, "", ""
 
 
-def _repair_diff(spec_dir: Path, rel: str, before: str) -> str:
-    after = (spec_dir / rel).read_text(errors="replace")
+_REPAIR_ROUNDS = 2  # per run, not per test
+
+
+def _unstage(project_dir: Path, staged: str, source: str) -> None:
+    """Remove the staged copy of a test that was just repaired.
+
+    Left in place, the repaired file would be staged beside it under a new name.
+    Only our own: untracked and still exactly what we staged.
+    """
+    from agents.nix_env import _git_tracks  # noqa: PLC0415
+
+    path = Path(project_dir) / staged
+    # The workspace is a fresh clone, so an untracked generated file there is ours.
+    if (
+        _git_tracks(Path(project_dir), staged) is not True
+        and path.is_file()
+        and path.read_text(errors="replace") == source
+    ):
+        path.unlink()
+
+
+def _root_of(lane: str, project_dir: Path, subtask: Mapping[str, Any]) -> object:
+    """What has to run again with a repaired file: its module, workspace or itself."""
+    from agents.nix_env import _go_module_dir  # noqa: PLC0415
+    from agents.nix_rust_lane import _cargo_crate_dir  # noqa: PLC0415
+
+    rel = Path(subtask["files_to_create"][0])
+    if lane == "jest":
+        return rel
+    find = _go_module_dir if lane == "go" else _cargo_crate_dir
+    return find(project_dir, rel)
+
+
+def _rerun_lane(  # noqa: PLR0913 - what a second lane run needs
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    lane: str,
+    subs: list[dict[str, Any]],
+    placed: dict[str, str],
+) -> list[EvaluatorSignals]:
+    """``bundles`` with those of ``subs`` measured again."""
+    from agents.flaky_history import drop_last  # noqa: PLC0415
+
+    # Only the last run of a test is its outcome in the history.
+    ids = {st["id"] for st in subs}
+    for b in bundles:
+        if b.test_id in ids and b.flaky_history is not None:
+            try:
+                drop_last(_flaky_store(spec_dir), b.test_id)
+            except Exception as exc:  # noqa: BLE001 - history is best-effort
+                _eval_log.warning("flaky-history not corrected: %s", exc)
+    again = _build_all_bundles(
+        spec_dir,
+        project_dir,
+        [],
+        [],
+        [],
+        subs if lane == "jest" else [],
+        subs if lane == "go" else [],
+        rust=subs if lane == "rust" else [],
+        placed=placed,
+    )
+    fresh = {b.test_id: b for b in again}
+    return [fresh.get(b.test_id, b) for b in bundles]
+
+
+async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    lanes: Mapping[str, list[dict[str, Any]]],
+    placed: dict[str, str],
+    *,
+    verbose: bool,
+) -> list[EvaluatorSignals]:
+    """Send a generated test that does not build back to its author (#2052).
+
+    ``lanes`` is ``{"go" | "rust" | "jest": subtasks}``. A module, workspace or
+    JavaScript file with a repair runs again; nothing of its earlier run is kept.
+    """
+    from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
+
+    repairs: Counter[str] = Counter()
+    originals: dict[str, tuple[str, str]] = {}  # test_id -> (file, before)
+    for round_no in range(1, _REPAIR_ROUNDS + 1):
+        broken = {
+            b.test_id: b.stability.compiler_output
+            for b in bundles
+            if getattr(b.stability, "compiler_output", "")
+        }
+        todo = [
+            (lane, st)
+            for lane, subs in lanes.items()
+            for st in subs
+            if st["id"] in broken
+        ]
+        roots: dict[str, set[object]] = {}
+        for i, (lane, st) in enumerate(todo, start=1):
+            _write_status_patch(
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_repairing_{i}_of_{len(todo)}_round_{round_no}",
+            )
+            rel = Path(st["files_to_create"][0]).as_posix()
+            source = (spec_dir / rel).read_text(errors="replace")
+            if await gen_functional.repair_test(
+                spec_dir, project_dir, st, broken[st["id"]], verbose=verbose
+            ):
+                repairs[st["id"]] += 1
+                originals.setdefault(st["id"], (rel, source))
+                roots.setdefault(lane, set()).add(_root_of(lane, project_dir, st))
+                if lane != "jest":  # the Jest lane stages and removes its own
+                    _unstage(project_dir, placed.get(rel, rel), source)
+        for lane, changed in sorted(roots.items()):
+            _write_status_patch(  # also moves updated_at, so it is not taken for stuck
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_rerunning_repaired_{lane}_round_{round_no}",
+            )
+            subs = [
+                st for st in lanes[lane] if _root_of(lane, project_dir, st) in changed
+            ]
+            bundles = _rerun_lane(spec_dir, project_dir, bundles, lane, subs, placed)
+    return [
+        replace(
+            b,
+            repairs=repairs[b.test_id],
+            repair_diff=_repair_diff(
+                originals[b.test_id][0],
+                originals[b.test_id][1],
+                (spec_dir / originals[b.test_id][0]).read_text(errors="replace"),
+            ),
+        )
+        if repairs[b.test_id]
+        else b
+        for b in bundles
+    ]
+
+
+def _repair_diff(rel: str, before: str, after: str) -> str:
     lines = difflib.unified_diff(
         before.splitlines(), after.splitlines(), rel, rel, lineterm=""
     )
@@ -4264,6 +4447,8 @@ def _stamp_measured_signals(
             # #1929: neither a pass nor a product fault; say why it did not run.
             v["verdict"] = "flag"
             add_system_reason(v, error)
+        if done := getattr(bundle, "repairs", 0):
+            add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
             add_system_reason(
                 v,
@@ -4942,7 +5127,8 @@ def _with_rewrite_diffs(
     for gen, entry, _ in generated:
         before = sources.get(entry["original"]["test_id"])
         if entry["reason_kind"] == regeneration.REASON_TEST_FAULT and before:
-            changed[gen.test_id] = before, _repair_diff(spec_dir, gen.test_file, before)
+            after = (spec_dir / gen.test_file).read_text(errors="replace")
+            changed[gen.test_id] = before, _repair_diff(gen.test_file, before, after)
     return [
         replace(
             b,
@@ -5537,6 +5723,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
         # 3. Per-test signal computation (real primitives; runner_fn seam
         #    mocked in tests so docker isn't required).
+        placed: dict[str, str] = {}
         bundles = _build_all_bundles(
             spec_dir,
             project_dir,
@@ -5549,6 +5736,15 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             java_completed,
             shell_completed,
             rust_completed,
+            placed=placed,
+        )
+        bundles = await _repair_uncompilable(
+            spec_dir,
+            project_dir,
+            bundles,
+            {"go": go_completed, "rust": rust_completed, "jest": jest_completed},
+            placed,
+            verbose=verbose,
         )
 
         # 3b. Persist failing-run output for post-mortem (#1195). The judge

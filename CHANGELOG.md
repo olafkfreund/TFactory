@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- A generated Go, Rust, vitest or Jest test that does not compile or load goes back to its author before the
+  verdict, with the compiler's message, at most twice in a run. A repair that drops a test function or an
+  assertion is thrown away, and the test counts as not run. A compile error in the app starts no repair (#2052).
 - A wrong generated test is no longer reported as a fault of the app (#2054). A test pytest could not run
   (missing plugin or fixture) is rewritten by its author. So is an always failing test when every judge (at
   least three) blames the test and quotes the failure output to prove it. The rewrite must be accepted, keep its tests

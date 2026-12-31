@@ -43,7 +43,10 @@ def test_serve_prelude_under_bash(tmp_path, serve_command, curl_exit, state, log
     assert "SECONDS+60" in prelude
     script = tmp_path / "serve.sh"
     script.write_text(
-        prelude.replace("SECONDS+60", "SECONDS+3")
+        # Its own log: tests run in parallel and the Job's /tmp is not shared.
+        prelude.replace("SECONDS+60", "SECONDS+3").replace(
+            "/tmp/tf_app.log", str(tmp_path / "app.log")
+        )
         + 'kill "$TF_SUT_PID" 2>/dev/null || true\n'
     )
     started = time.monotonic()
@@ -330,7 +333,10 @@ def test_serve_prelude_sets_the_per_run_reason_on_failure(tmp_path):
     curl.chmod(0o755)
     script = tmp_path / "serve.sh"
     script.write_text(
-        _serve_prelude("sh -c 'echo boom >&2; exit 3'", "http://127.0.0.1:8200", "/")
+        # Its own log, as above.
+        _serve_prelude(
+            "sh -c 'echo boom >&2; exit 3'", "http://127.0.0.1:8200", "/"
+        ).replace("/tmp/tf_app.log", str(tmp_path / "app.log"))
         + 'echo "REASON=$TF_REASON"\n'
     )
     out = subprocess.run(
