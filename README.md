@@ -8,9 +8,10 @@
 
 <sub>From the run of 30 December 2026: the verdict for each generated test, with the reason for every flag.</sub>
 
-**In:** a branch or pull request and its acceptance criteria, from AIFactory, over MCP, or as a file (see [spec sources](guides/spec-sources.md)).<br>
+**In:** a branch, tag or commit and its acceptance criteria, from AIFactory, over MCP, or as a file (see [spec sources](guides/spec-sources.md)).<br>
 **Out:** a verdict per test, each requirement next to the tests that ran for it, and the evidence (logs, screenshots, recordings).<br>
-**A person decides:** whether the change is ready to merge. A failed test stage leaves the card blocked.
+**A person decides:** which of the tests to commit to the branch, or to dismiss the run. Merging the change itself happens in its pull
+request.
 
 ## Part of Factory
 
@@ -22,7 +23,7 @@ not.
 | Service | Its job |
 |---|---|
 | [PFactory](https://github.com/olafkfreund/PFactory) | Plans. Turns a brief into a plan with tasks, reviews it and waits for a person to approve. |
-| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and opens a pull request. |
+| [AIFactory](https://github.com/olafkfreund/AIFactory) | Codes. Builds the approved plan on its own branch and can open a pull request. |
 | **TFactory** | Tests. Writes and runs its own tests against the build, apart from the coder. |
 | [CFactory](https://github.com/olafkfreund/CFactory) | The cockpit. A board of cards; each card shows its plan, code and test stage. |
 | [RFactory](https://github.com/olafkfreund/RFactory) | The voice way in. A bot that joins team calls and runs standups from the board. |
