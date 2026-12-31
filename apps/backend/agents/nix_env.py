@@ -504,19 +504,25 @@ _MAVEN_REPO_LOCAL = "/tmp/tf_maven_repo"  # noqa: S108 - a path inside the Job
 # hands (65532 when that is root); only what root left there is handed over.
 # Same wrapper as AIFactory's gate_runner.py (AIFactory#2647).
 _UTIL_LINUX = f"{DEFAULT_NIXPKGS}#util-linux.bin"
-_TEST_ENV = (
-    "HOME=/tmp/tf_home USER=tester LOGNAME=tester "
-    "TMPDIR=/tmp TMP=/tmp TEMP=/tmp TEMPDIR=/tmp"
-)
+_TEST_ENV = "HOME=/tmp/tf_home USER=tester LOGNAME=tester"
 TEST_USER_PREAMBLE = f"""\
 if [ "$(id -u)" = 0 ]; then
   pkg="$(nix build --no-link --print-out-paths {_UTIL_LINUX} 2>/dev/null | head -n1)"
   work="$(dirname "$0")"
   u="$(stat -L -c %u "$work")" g="$(stat -L -c %g "$work")"
   [ "$u" != 0 ] || u=65532 g=65532
-  if [ -n "$pkg" ] && [ -x "$pkg/bin/setpriv" ] && mkdir -p /tmp/tf_home &&
-     chown -R "$u:$g" /tmp/tf_home &&
-     find -H "$work" -user 0 -exec chown -h "$u:$g" {{}} +; then
+  # nix develop's own temporary folder is root's alone, and a shellHook may point
+  # a tool into it: it is handed over too, never /tmp itself.
+  t=
+  case "${{TMPDIR:-}}" in /tmp/nix-shell.*) t=$TMPDIR ;; esac
+  if [ -z "$pkg" ] || [ ! -x "$pkg/bin/setpriv" ]; then
+    why="setpriv is not available"
+  elif ! mkdir -p /tmp/tf_home; then
+    why="no temporary HOME could be made"
+  elif ! chown -R "$u:$g" /tmp/tf_home ${{t:+"$t"}} ||
+    ! find -H "$work" -user 0 -exec chown -h "$u:$g" {{}} +; then
+    why="root's files could not be handed to $u:$g"
+  else
     # Node and others ask who they are; the image's passwd is a link to the store.
     if ! grep -q "^[^:]*:[^:]*:$u:" /etc/passwd; then
       [ ! -L /etc/passwd ] ||
@@ -525,7 +531,7 @@ if [ "$(id -u)" = 0 ]; then
     fi
     exec "$pkg/bin/setpriv" --reuid="$u" --regid="$g" --clear-groups env {_TEST_ENV} bash "$0"
   fi
-  echo 'tfactory: cannot leave root (setpriv or chown failed), the test runs as root'
+  echo "tfactory: $why: the test runs as root"
 fi
 """
 

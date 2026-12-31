@@ -79,6 +79,10 @@ Revert the merge commit.
 - `test_it_is_repaired_and_run_again` failed in a parallel run also without this change (it read a history file that
   other tests share); it now reads its own entry.
 
+- nix develop's own temporary folder (`/tmp/nix-shell.*`) stays TMPDIR and is handed to the user, so a shellHook
+  that points a tool into it works. The log line names what failed (setpriv, temporary HOME, or the hand-over).
+- The switch is only in the lane job scripts, which only the job sandbox runs; there is no host fallback to guard.
+
 ## Evidence
 
 Real containers, image `factory-runner-nix:sha-47900d1`, the capabilities and limits of the job manifest. Each test
@@ -92,6 +96,10 @@ expects "permission denied" for a mode 000 file.
 | Jest, vitest (`npm` install) | fail (Jest; vitest not run as root) | pass |
 | bats | fail | pass |
 | Maven, Gradle | not run as root | pass, junit written |
+
+With the final preamble all ten lane runs passed again, also with a root-owned worktree (pytest, Go, Rust, vitest)
+and with a repository flake whose shellHook sets `GOCACHE="$TMPDIR/go-build"`; without the hand-over that run fails
+with `EACCES`.
 
 Getting `setpriv` took 2 s in a job that already had the pinned nixpkgs.
 

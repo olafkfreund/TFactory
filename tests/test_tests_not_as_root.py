@@ -19,16 +19,21 @@ def _fake(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def _start(tmp_path: Path, uid: str, *, owner: str = "1234", setpriv_ok=True) -> str:
+def _start(tmp_path: Path, uid: str, *, owner: str = "1234", broken: str = "") -> str:
     """Run a job script starting with the preamble, with root's tools faked."""
     bin_dir, work, store = tmp_path / "bin", tmp_path / "work", tmp_path / "store"
     for folder in (bin_dir, work, store / "bin"):
         folder.mkdir(parents=True)
     _fake(bin_dir, "id", f'echo "${{FAKE_UID:-{uid}}}"')
-    _fake(bin_dir, "nix", f"echo {store}" if setpriv_ok else "exit 1")
+    _fake(bin_dir, "nix", "exit 1" if broken == "nix" else f"echo {store}")
     _fake(bin_dir, "stat", f"echo {owner}")
-    _fake(bin_dir, "chown", "exit 0")
-    _fake(bin_dir, "find", f'echo "$@" >> {tmp_path}/handed')
+    _fake(bin_dir, "chown", f'echo "$@" >> {tmp_path}/owned')
+    if broken == "mkdir":
+        _fake(bin_dir, "mkdir", "exit 1")
+    if broken == "find":
+        _fake(bin_dir, "find", "exit 1")
+    if broken != "find":
+        _fake(bin_dir, "find", f'echo "$@" >> {tmp_path}/handed')
     # Takes the uid it is given, drops its other flags and runs the rest.
     _fake(
         store / "bin",
@@ -44,7 +49,7 @@ def _start(tmp_path: Path, uid: str, *, owner: str = "1234", setpriv_ok=True) ->
     script.write_text(
         "set +e\n" + preamble + 'echo "as $(id -u) HOME=$HOME TMPDIR=$TMPDIR"\n'
     )
-    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": "/root/only"}
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": "/tmp/nix-shell.x"}
     done = subprocess.run(
         ["bash", str(script)], env=env, capture_output=True, text=True, timeout=30
     )
@@ -54,21 +59,32 @@ def _start(tmp_path: Path, uid: str, *, owner: str = "1234", setpriv_ok=True) ->
 @pytest.mark.parametrize(("owner", "runs_as"), [("1234", "1234"), ("0", "65532")])
 def test_root_starts_the_script_again_as_the_worktree_owner(tmp_path, owner, runs_as):
     out = _start(tmp_path, "0", owner=owner)
-    assert out == f"as {runs_as} HOME={tmp_path / 'tf_home'} TMPDIR=/tmp\n"
+    assert out == f"as {runs_as} HOME={tmp_path / 'tf_home'} TMPDIR=/tmp/nix-shell.x\n"
+    # nix's own temporary folder goes to the user, /tmp itself does not.
+    owned = (tmp_path / "owned").read_text().split()
+    assert "/tmp/nix-shell.x" in owned and "/tmp" not in owned
     assert f":{runs_as}:" in (tmp_path / "passwd").read_text()
     # Only what root left in the worktree changes hands.
     handed = (tmp_path / "handed").read_text()
     assert handed.startswith(f"-H {tmp_path / 'work'} -user 0 -exec chown -h ")
 
 
-def test_without_setpriv_the_script_runs_as_before(tmp_path):
-    out = _start(tmp_path, "0", setpriv_ok=False)
-    assert "runs as root" in out
+@pytest.mark.parametrize(
+    ("broken", "why"),
+    [
+        ("nix", "setpriv is not available"),
+        ("mkdir", "no temporary HOME could be made"),
+        ("find", "root's files could not be handed to 1234:1234"),
+    ],
+)
+def test_it_runs_as_before_and_says_what_failed(tmp_path, broken, why):
+    out = _start(tmp_path, "0", broken=broken)
+    assert f"tfactory: {why}: the test runs as root" in out
     assert "as 0 " in out
 
 
 def test_a_job_that_is_not_root_is_left_alone(tmp_path):
-    assert _start(tmp_path, "1000") == "as 1000 HOME= TMPDIR=/root/only\n"
+    assert _start(tmp_path, "1000") == "as 1000 HOME= TMPDIR=/tmp/nix-shell.x\n"
 
 
 class _Capture:

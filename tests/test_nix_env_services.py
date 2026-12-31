@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from agents.nix_env import (
+    TEST_USER_PREAMBLE,
     _serve_prelude,
     detect_serve_command,
     parse_pytest_exits,
@@ -210,7 +211,7 @@ def test_unhealthy_dependency_reports_skipped_mutants_not_run(tmp_path, monkeypa
     mutant.write_text("def test_ok(): assert False\n")
     monkeypatch.setattr("agents.nix_env.nix_runner_from_env", lambda: sb)
     run_pytest_lane_via_nix(spec, project, test, reruns=3, mutant_files=[mutant])
-    skip = sb.script.split("else\n")[0]
+    skip = sb.script.split(TEST_USER_PREAMBLE)[-1].split("else\n")[0]
     assert "echo __MUT_RUN=1\necho __MUT_EXIT=127" in skip
     # 127 is a shell not-run code, which the evaluator maps to NOT_RUN, never KILLED
     assert parse_mut_exits("__MUT_RUN=1\n__MUT_EXIT=127\n") == [127]
