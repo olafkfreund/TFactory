@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -550,3 +551,45 @@ def test_original_outside_the_workspace_is_not_read(tmp_path):
         sources,
     )
     assert sources == {}
+
+
+# A real report from the lane's Playwright (1.60.0): no "Page snapshot" heading.
+REAL_REPORT = Path(__file__).parent / "fixtures" / "playwright_failure"
+
+
+@pytest.mark.parametrize("prefix", ["test-results/", ""])
+def test_real_playwright_failure_shows_the_page_only(tmp_path, prefix):
+    case = tmp_path / "shots" / "a-pause-is-offered"
+    case.mkdir(parents=True)
+    (case / "error-context.md").write_text(
+        (REAL_REPORT / "error-context.md").read_text()
+    )
+    (tmp_path / "shots" / "junit.xml").write_text(
+        (REAL_REPORT / "report.xml")
+        .read_text()
+        .replace("[[ATTACHMENT|test-results/", f"[[ATTACHMENT|{prefix}")
+    )
+    collect_screenshots(tmp_path, tmp_path / "findings")
+    text = browser_failure_messages(
+        tmp_path / "findings" / "screenshots" / "junit.xml", "tests/a.spec.js"
+    )
+    page = text.split("Page at the failure:\n")[1]
+    assert page.startswith('- heading "Monitors"') and 'button "Pause"' in page
+    assert page.endswith("- listitem: Broken went down")
+    assert "Explain why" not in text and "# Test" not in text
+
+
+def test_no_yaml_block_means_no_snapshot(tmp_path):
+    (tmp_path / "case__error-context.md").write_text(
+        "# Instructions\n- Provide a snippet of code.\n# Page snapshot\nnothing\n"
+    )
+    (tmp_path / "junit.xml").write_text(
+        JUNIT.replace(
+            "]]></failure>",
+            "]]></failure><system-out>[[ATTACHMENT|case/error-context.md]]</system-out>",
+        )
+    )
+    text = browser_failure_messages(
+        tmp_path / "junit.xml", "tests/e2e/dashboard.spec.js"
+    )
+    assert "Page at the failure" not in text and "snippet" not in text

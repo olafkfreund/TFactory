@@ -3015,18 +3015,25 @@ _SNAPSHOT_CHARS = 2500
 _ATTACHED_CONTEXT_RE = re.compile(r"\[\[ATTACHMENT\|([^\]\n]*)/error-context\.md\]\]")
 
 
+_PAGE_BLOCK_RE = re.compile(r"^```yaml\n(.*?)^```", re.M | re.S)
+
+
 def _page_snapshot(shots: Path, attached: str) -> str:
     """The page of one failed check, from the file collect_screenshots flattened."""
     match = _ATTACHED_CONTEXT_RE.search(attached)
     if not match:
         return ""
-    path = shots / f"{'__'.join(Path(match[1]).parts)}__{_ERROR_CONTEXT}"
-    if path.parent != shots or path.is_symlink() or not path.is_file():
+    # The attachment is relative to the report's folder, or to the one above it.
+    parts = Path(match[1]).parts
+    for tail in (parts, parts[1:]):
+        path = shots / f"{'__'.join(tail)}__{_ERROR_CONTEXT}"
+        if path.parent == shots and path.is_file() and not path.is_symlink():
+            break
+    else:
         return ""
-    text = path.read_text("utf-8", errors="replace")
-    # Only the page: the rest is the error again and instructions to an AI.
-    start = max(text.find("Page snapshot"), 0)
-    page = text[start:].split("# Test source")[0][:_SNAPSHOT_CHARS].strip()
+    # Only the page. The rest of the file tells an AI what to do.
+    block = _PAGE_BLOCK_RE.search(path.read_text("utf-8", errors="replace"))
+    page = block[1][:_SNAPSHOT_CHARS].rstrip() if block else ""
     return f"\nPage at the failure:\n{page}" if page else ""
 
 
