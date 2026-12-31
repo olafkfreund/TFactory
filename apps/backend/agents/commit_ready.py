@@ -116,7 +116,9 @@ def _linted(project_dir: Path, rel: str, source: str) -> str:
     return ready
 
 
-_PLAYWRIGHT_RE = re.compile(r"""(?:from|require\()\s*['"]@playwright/test['"]""")
+_PLAYWRIGHT_RE = re.compile(
+    r"""\b(?:from|import|require)\s*\(?\s*['"`]@playwright/test['"`]"""
+)
 
 
 def cannot_load(project_dir: Path, rel: str, source: str) -> str | None:

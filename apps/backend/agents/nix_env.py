@@ -1440,6 +1440,8 @@ def run_setting_aside(
     ``uncompilable(output)`` names the files the compiler rejects. Only a file in
     ``generated`` that git does not track is moved, so never one of the app's own;
     all are put back. Returns the last result and its ``__TF_SET_ASIDE`` lines.
+    A process killed mid-run leaves a moved file under its ``.tf_aside`` name in
+    the run workspace, which is a clone; nothing of the app is touched.
     """
     root = Path(project_dir).resolve()
     ours = {
@@ -1456,7 +1458,11 @@ def run_setting_aside(
             if not bad:
                 break
             for path in bad:
-                moved[path] = path.replace(path.with_name(path.name + ".tf_aside"))
+                n, aside = 0, path.with_name(f"{path.name}.tf_aside")
+                while aside.exists() or aside.is_symlink():
+                    n += 1
+                    aside = path.with_name(f"{path.name}.tf_aside{n}")
+                moved[path] = path.replace(aside)
     finally:
         for path, aside in moved.items():
             aside.replace(path)
@@ -1469,18 +1475,22 @@ def run_setting_aside(
 _GO_BUILD_FAILED_RE = re.compile(r"\[(?:build|setup) failed\]")
 # A compile error carries a column; a `t.Log` line has only file and line.
 _GO_ERROR_FILE_RE = re.compile(r"(?m)(?:^|\s)([^\s:()]+\.go):\d+:\d+:")
-_GO_MIXED_PACKAGE_RE = re.compile(r"found packages .* in ")
+_GO_MIXED_PACKAGE_RE = re.compile(r"found packages (.*) in (\S+)")
 
 
-def _go_uncompilable(output: str, module_dir: Path) -> set[Path]:
+def _go_uncompilable(
+    output: str, module_dir: Path, project_dir: Path, mount: str
+) -> set[Path]:
     """The files the Go compiler rejects; none unless the test build failed."""
     if not _GO_BUILD_FAILED_RE.search(output):
         return set()
-    names = set(_GO_ERROR_FILE_RE.findall(output))
-    for line in output.splitlines():
-        if _GO_MIXED_PACKAGE_RE.search(line):
-            names |= set(re.findall(r"\(([^()\s]+\.go)\)", line))
-    return {(module_dir / name).resolve() for name in names}
+    found = {module_dir / name for name in _GO_ERROR_FILE_RE.findall(output)}
+    for packages, where in _GO_MIXED_PACKAGE_RE.findall(output):
+        folder = Path(where)  # as the Job sees it
+        if folder.is_relative_to(mount):
+            folder = Path(project_dir) / folder.relative_to(mount)
+        found |= {folder / n for n in re.findall(r"\(([^()\s]+\.go)\)", packages)}
+    return {path.resolve() for path in found}
 
 
 def run_gotest_lane_via_nix(
@@ -1556,11 +1566,17 @@ def run_gotest_lane_via_nix(
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
+
+        def attempt() -> Any:
+            for name in ("junit.xml", "cover.out", "coverage.xml"):
+                (stage / name).unlink(missing_ok=True)  # never the last run's
+            return sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+
         res, marks = run_setting_aside(
-            lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=timeout),
+            attempt,
             pd,
             generated,
-            lambda out: _go_uncompilable(out, module_dir),
+            lambda out: _go_uncompilable(out, module_dir, pd, mount),
         )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
@@ -1912,6 +1928,20 @@ _JEST_BIN = "./node_modules/.bin/jest"
 _JEST_NPM_PKGS = "jest@29 ts-jest@29 typescript@5 @types/jest@29"
 
 
+def _write_new(directory: Path, name: str, text: str) -> Path:
+    """Create a file of ours under an unused name; never follow or replace."""
+    stem, _, rest = name.partition(".")
+    n = 0
+    while True:
+        path = directory / (f"{stem}{n or ''}.{rest}")
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(text)
+            return path
+        except FileExistsError:
+            n += 1
+
+
 def _write_jest_config(project_dir: Path) -> Path:
     """Write OUR jest config beside the worktree and return its path.
 
@@ -1957,9 +1987,7 @@ def _write_jest_config(project_dir: Path) -> Path:
         f"{mapper}"
         "};\n"
     )
-    path = Path(project_dir) / _JEST_CONFIG
-    path.write_text(cfg, encoding="utf-8")
-    return path
+    return _write_new(Path(project_dir), _JEST_CONFIG, cfg)
 
 
 def playwright_test_dir(project_dir: Path) -> str | None:
@@ -2052,10 +2080,10 @@ def _vitest_dir(
 
 
 def _write_vitest_config(package_dir: Path, rel: str) -> Path | None:
-    """The app's config plus this test's path, when the app limits ``include``.
+    """The app's config plus this test's path; None when it has no config.
 
-    A test outside the app's ``include`` is otherwise "No test files found".
-    None when the app sets no such limit: vitest then runs with its own config.
+    A test outside the app's ``include`` is otherwise "No test files found", and a
+    config may take that limit from elsewhere, so it is not looked for in the text.
     """
     own = next(
         (
@@ -2068,21 +2096,18 @@ def _write_vitest_config(package_dir: Path, rel: str) -> Path | None:
     )
     if own is None:
         return None
-    text = own.read_text(encoding="utf-8", errors="replace")
-    if not re.search(r"\binclude\b", text):
-        return None
-    ours = package_dir / _VITEST_CONFIG
-    # mergeConfig joins arrays, so the app's own include stays.
-    ours.write_text(
+    # mergeConfig joins arrays; without an include of the app's, ours is the only
+    # one, which is enough for the one file the run names.
+    return _write_new(
+        package_dir,
+        _VITEST_CONFIG,
         "import { defineConfig, mergeConfig } from 'vitest/config';\n"
         f"import app from './{own.name}';\n"
         "export default defineConfig(async (env) => mergeConfig(\n"
         "  await (typeof app === 'function' ? app(env) : app),\n"
         f"  {{ test: {{ include: [{json.dumps(rel)}] }} }},\n"
         "));\n",
-        encoding="utf-8",
     )
-    return ours
 
 
 def _require_vitest_ran(output: str, code: int) -> None:
@@ -2132,6 +2157,7 @@ def run_jest_lane_via_nix(
     pd = Path(project_dir)
     staged: Path | None = None
     vitest_config: Path | None = None
+    jest_config: Path | None = None
     try:
         # STAGE the spec's test into the worktree at its AUTHORED relative path, the
         # way `_stage_go_test` does for Go (TFactory#1195). The generated test lives
@@ -2199,7 +2225,7 @@ def run_jest_lane_via_nix(
             in_pkg = Path(rel).relative_to(vt_dir).as_posix()
             sub = _shquote(in_pkg)
             vitest_config = _write_vitest_config(pd / vt_dir, in_pkg)
-            config = f"--config {_VITEST_CONFIG} " if vitest_config else ""
+            config = f"--config {vitest_config.name} " if vitest_config else ""
             setup = (
                 f"cd {pkg} && "
                 "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund --silent; "
@@ -2215,12 +2241,12 @@ def run_jest_lane_via_nix(
                 f"echo __PYTEST_EXIT=$?"
             )
         else:
-            _write_jest_config(pd)
+            jest_config = _write_jest_config(pd)
             # The local install puts jest, ts-jest and their shared peers in the
             # worktree's own node_modules, so ordinary resolution finds the transform.
             one = (
                 f"cd {mount} && "
-                f"{_JEST_BIN} --ci --forceExit --config {_JEST_CONFIG} {_shquote(rel)} 2>&1; "
+                f"{_JEST_BIN} --ci --forceExit --config {jest_config.name} {_shquote(rel)} 2>&1; "
                 f"echo __PYTEST_EXIT=$?"
             )
         jest_cmd = (
@@ -2248,7 +2274,8 @@ def run_jest_lane_via_nix(
         # picked up by the NEXT lane as if the repo shipped it.
         if staged is not None:
             staged.unlink(missing_ok=True)
-        (pd / _JEST_CONFIG).unlink(missing_ok=True)
+        if jest_config is not None:
+            jest_config.unlink(missing_ok=True)
         if vitest_config is not None:
             vitest_config.unlink(missing_ok=True)
 

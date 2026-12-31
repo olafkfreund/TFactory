@@ -124,6 +124,8 @@ Revert the commit; no stored data changes.
   every test. That contradicts step 2, so the test now has test functions and a report.
 - `PORT` is exported as `${PORT:-n}`: a `PORT` that is already set wins.
 - `committed_count` leaves out the tests that step 6 does not commit.
+- A test that does not compile gets the verdict `not_run`, so the run ends as `failure: not_run` (rule of #2018). It is
+  never committed to the app. Giving it back to its author first is a separate change (#2052).
 - Known limits: a Go file with only `Example` or `Fuzz` functions counts as not run; a test is set aside only when the
   compiler names its file.
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
@@ -131,23 +133,41 @@ Revert the commit; no stored data changes.
 
 ## Evidence
 
-Tests: `tests/test_new_app_languages.py`. On the untouched code 22 failed and 11 passed (the guard cases).
+Tests: `tests/test_new_app_languages.py`. On the untouched code 22 failed and 11 passed (the guard cases); of the tests
+added after the review 18 failed first. Whole suite: 9712 passed, 93 skipped, without `tests/docker`.
 
-- 1: `pytest tests/test_new_app_languages.py` → 34 passed
-- 2: `pytest tests/test_new_app_languages.py` → 34 passed
+- 1: `pytest tests/test_new_app_languages.py` → 54 passed
+- 2: `pytest tests/test_new_app_languages.py` → 54 passed
 - 3: the real Go and Rust lanes on the samples → pass is stable, fail is consistent_fail, non-compiling "did not run"
-- 4: `pytest tests/test_new_app_languages.py` → 34 passed
+- 4: `pytest tests/test_new_app_languages.py` → 54 passed
 - 5: the real vitest and Jest lanes on the samples → right test exit 0, failing twin exit 1
 - 6: `npm test` on the committed set → exit 0; an app that reads `PORT` answered on 8099
-- 7: `pytest tests/test_new_app_languages.py` → 34 passed
+- 7: `pytest tests/test_new_app_languages.py` → 54 passed
 - 8: CHANGELOG.md
 - O1: a Rust test that starts the program through `CARGO_BIN_EXE_<name>` → passed in the real lane
 - O2: the real lanes with one failing and one non-compiling test → each graded on its own; app file untouched
-- O3: `pytest tests/test_new_app_languages.py` → 34 passed
+- O3: `pytest tests/test_new_app_languages.py` → 54 passed
 - O4: the lane command with a narrow include and `"type": "module"` → exit 0
 - O5: `npm test` on the sample → exit 0
-- O6: `pytest tests/test_new_app_languages.py` → 34 passed
+- O6: `pytest tests/test_new_app_languages.py` → 54 passed
 
 "Real lane": the lane's own functions and `nix develop`, with a local shell in place of the Kubernetes Job.
 
 ## Review triage
+
+- codex r1: 15 findings
+- codex r1 F1 a broken app package next to the tested one was not seen => fixed (tests/test_new_app_languages.py)
+- codex r1 F2 a package that fails outside its tests (TestMain) counted as passed => fixed (tests/test_new_app_languages.py)
+- codex r1 F3 a test function with an unnamed or aliased parameter was not found => fixed (tests/test_new_app_languages.py)
+- codex r1 F4 [blocker] a test that does not compile could be committed => fixed (tests/test_new_app_languages.py)
+- codex r1 F5 workspace members with the same test file name were added up => fixed (tests/test_new_app_languages.py)
+- codex r1 F6 moving a file aside could overwrite another one => fixed (tests/test_new_app_languages.py)
+- codex r1 F7 our vitest or Jest config could overwrite or follow a file of the app => fixed (tests/test_new_app_languages.py)
+- codex r1 F8 a Go test outside every module ended the run with an error => fixed (tests/test_new_app_languages.py)
+- codex r1 F9 files of a mixed Go package were looked for in the wrong folder => fixed (tests/test_new_app_languages.py)
+- codex r1 F10 a renamed copy that was set aside was not recognised => fixed (tests/test_new_app_languages.py)
+- codex r1 F11 an old Go report could be read as the new one => fixed (tests/test_new_app_languages.py)
+- codex r1 F12 the report called tests committed that were left out => fixed (tests/test_new_app_languages.py)
+- codex r1 F13 the flake lint exception also held for a test nobody had judged => fixed (tests/test_new_app_languages.py)
+- codex r1 F14 a vitest config that only re-exports was not wrapped => fixed (tests/test_new_app_languages.py)
+- codex r1 F15 a dynamic or side-effect import of Playwright was not seen => fixed (tests/test_new_app_languages.py)

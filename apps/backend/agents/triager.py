@@ -1550,6 +1550,7 @@ def _render_and_write_report(
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
     not_run: Sequence[Any] = (),
+    not_committed: Sequence[dict[str, str]] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1577,6 +1578,7 @@ def _render_and_write_report(
         rejected=tuple(rejects),
         skipped=tuple(skipped),
         not_run=tuple(not_run),
+        not_committed={e["path"]: e["reason"] for e in not_committed},
         collisions=dedup_result.collisions,
         dedup_input_count=len(keepers),
         decisions=decisions,
@@ -1728,18 +1730,31 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         return {}
 
 
-def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
+def _run_git_side_effect(
+    project_dir, committed, flagged, source_meta, not_run: Sequence[Any] = ()
+) -> dict:
     """Commit accepted+flagged test files to the feature branch (dry-run by default).
 
     Returns a summary dict for status.json. Skips cleanly when there's nothing
     to commit, no branch in source.json, or no readable sources.
     """
+    # Held back by the evaluator, e.g. it does not compile (#2050).
+    held = [
+        {
+            "path": c.test_file,
+            "reason": f"did not run: {why.removeprefix('did not run: ')}",
+        }
+        for c in not_run
+        if (why := c.verdict.get("not_committed"))
+    ]
+    kept_back = {"not_committed": held} if held else {}
     if not (committed or flagged):
-        return {"skipped": True, "reason": "no side-effect path"}
+        return {"skipped": True, "reason": "no side-effect path", **kept_back}
     if source_meta.get("identity_missing"):
         return {
             "skipped": True,
             "reason": "no ingest identity record; nothing is pushed",
+            **kept_back,
         }
 
     from agents.commit_ready import cannot_load, commit_ready  # noqa: PLC0415
@@ -1756,7 +1771,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
         for c in readable
         if (why := cannot_load(Path(project_dir), c.test_file, c.source))
     }
-    not_committed = [{"path": p, "reason": why} for p, why in left_out.items()]
+    not_committed = held + [{"path": p, "reason": w} for p, w in left_out.items()]
     files_to_commit = tuple(
         (c.test_file, commit_ready(Path(project_dir), c.test_file, c.source))
         for c in readable
@@ -1774,6 +1789,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
             "reason": (
                 "no branch in source.json" if not branch else "no readable test sources"
             ),
+            **kept_back,
         }
     request = GitWriteRequest(
         repo_dir=project_dir,
@@ -2191,7 +2207,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # Read before the write-back moves it (#1908).
         tree_sha = _git_head(project_dir)
         git_result_summary = _run_git_side_effect(
-            project_dir, committed, flagged, source_meta
+            project_dir, committed, flagged, source_meta, not_run=not_run
         )
         delivery_error = _delivery_error(git_result_summary)
         # With no ingest record nothing was written, so nothing is "committed".
@@ -2212,6 +2228,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             source_suites=source_suites,
             test_changes=test_changes,
             not_run=not_run,
+            not_committed=git_result_summary.get("not_committed", []),
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).

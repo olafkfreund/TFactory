@@ -138,7 +138,9 @@ def _only_lint(v: dict[str, Any], signals: dict[str, Any]) -> bool:
     """A promoted lint finding is all that speaks against this test."""
     lint = str(signals.get("lint_promotion") or "")
     return (
-        "promoted" in lint
+        v.get("judged") is not False
+        and not v.get("crash_driven")
+        and "promoted" in lint
         and "rejected" not in lint  # a high finding
         and v.get("semantic_relevance") != "low"
         and signals.get("ci_parity") in (None, "yes")

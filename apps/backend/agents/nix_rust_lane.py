@@ -54,24 +54,23 @@ def parse_cargo_test_output(text: str) -> CargoCounts:
     return CargoCounts(*counts)
 
 
-def cargo_target_counts(text: str) -> dict[str, CargoCounts]:
+def cargo_target_counts(text: str) -> dict[str, list[CargoCounts]]:
     """Each integration-test file Cargo launched, with its own result counts.
 
     Cargo prints ``Running tests/<name>.rs`` even for a target whose tests are
     all ``#[ignore]``d or that holds none, so the launch line alone is not
     evidence: the target's own ``test result`` line must show a pass or a fail.
-    Known limit: workspace members with the same ``tests/<name>.rs`` share one
-    key, because Cargo's output carries no package name.
+    Workspace members with the same ``tests/<name>.rs`` share one key, because
+    Cargo's output carries no package name: one entry per launch, never summed.
     """
     starts = [m.start() for m in _RUNNING_RE.finditer(text)] + [len(text)]
-    found: dict[str, CargoCounts] = {}
+    found: dict[str, list[CargoCounts]] = {}
     for begin, end in itertools.pairwise(starts):
         segment = text[begin:end]
         target = _TARGET_RE.match(segment)
         if target:
             counts = parse_cargo_test_output(segment)
-            earlier = found.get(target.group(1), CargoCounts(0, 0, 0))
-            found[target.group(1)] = CargoCounts(*map(sum, zip(earlier, counts)))
+            found.setdefault(target.group(1), []).append(counts)
     return found
 
 
@@ -79,8 +78,8 @@ def cargo_ran_targets(text: str) -> set[str]:
     """The integration-test files in which Cargo executed at least one test."""
     return {
         name
-        for name, counts in cargo_target_counts(text).items()
-        if counts.passed + counts.failed > 0
+        for name, launches in cargo_target_counts(text).items()
+        if any(c.passed + c.failed > 0 for c in launches)
     }
 
 

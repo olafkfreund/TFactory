@@ -526,3 +526,262 @@ def test_rejected_only_by_the_lint_rule_is_weak():
 )
 def test_the_lint_label_needs_nothing_else_against_the_app(against):
     assert _lint(**against) == "reject"
+
+
+# ── review findings ─────────────────────────────────────────────────────
+
+_CASE = '<testcase classname="{0}" name="{1}">{2}</testcase>'
+
+
+def _junit(*cases: tuple[str, str, str]) -> str:
+    rows = "".join(_CASE.format(*c) for c in cases)
+    return f"<testsuites><testsuite>{rows}</testsuite></testsuites>"
+
+
+_PKG_OK = ("example.com/tally", "TestPass", "")
+# Real shapes: TestMain exits 1; a sub-package that cannot be set up.
+GO_TESTMAIN_OUT = (
+    "FAIL . (coverage: 45.5% of statements)\nPASS\n"
+    "FAIL\texample.com/tally\t0.004s\n__GOTEST_EXIT=1\n"
+)
+GO_SUB_SETUP_OUT = """FAIL pkg
+PASS . (coverage: 45.5% of statements)
+FAIL\texample.com/tally/pkg [setup failed]
+found packages pkg (p.go) and other (x_test.go) in {mount}/pkg
+__GOTEST_EXIT=1
+"""
+
+
+def test_an_app_package_that_does_not_build_fails_the_whole_module(
+    tmp_path, monkeypatch
+):
+    out = GO_SUB_SETUP_OUT.format(mount="/work")
+    files = {"pass_test.go": _go_func("TestPass")}
+    got = _grade_go(tmp_path, monkeypatch, files, _junit(_PKG_OK), out, 1)
+    assert got["pass_test.go"].verdict == StabilityVerdict.CONSISTENT_FAIL
+
+
+def test_a_package_that_fails_outside_its_tests_fails_them(tmp_path, monkeypatch):
+    xml = _junit(("", "TestMain", "<failure/>"), _PKG_OK)
+    files = {"pass_test.go": _go_func("TestPass")}
+    got = _grade_go(tmp_path, monkeypatch, files, xml, GO_TESTMAIN_OUT, 1)
+    assert got["pass_test.go"].verdict == StabilityVerdict.CONSISTENT_FAIL
+
+
+def test_go_tests_are_found_by_name_whatever_the_parameter(tmp_path, monkeypatch):
+    source = (
+        "package main\n\nfunc TestMain(m *testing.M) {}\n"
+        "func TestPass(*testing.T) {}\nfunc TestCountWords(x *tt.T) {}\n"
+    )
+    got = _grade_go(
+        tmp_path,
+        monkeypatch,
+        {"pass_test.go": source},
+        GO_PASSFAIL_XML,
+        GO_PASSFAIL_OUT,
+        1,
+    )
+    assert got["pass_test.go"].verdict == StabilityVerdict.STABLE
+
+
+def test_a_renamed_copy_that_is_set_aside_is_recognised(tmp_path, monkeypatch):
+    # The app has its own x_tfgen1_test.go; ours is the one called x_test.go.
+    files = {"x_tfgen1_test.go": _go_func("TestPass")}
+    marker = "__TF_SET_ASIDE=x_tfgen1_test.go\n"
+    got = _grade_go(
+        tmp_path, monkeypatch, files, _junit(_PKG_OK), "__GOTEST_EXIT=0\n" + marker, 0
+    )
+    assert got["x_tfgen1_test.go"].error_message.startswith(NOT_RUN)
+
+
+def test_a_go_test_outside_every_module_did_not_run(tmp_path, monkeypatch):
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    _write(proj, "svc/go.mod", "module svc\n")
+    _write(spec, "other/a_test.go", _go_func("TestA"))
+    monkeypatch.setattr(
+        "agents.nix_env.run_gotest_lane_via_nix",
+        lambda *a, **k: DockerRunResult(returncode=0, stdout="__GOTEST_EXIT=0\n"),
+    )
+    subs = [_sub("a", "go", "other/a_test.go")]
+    (bundle,) = _build_all_bundles(spec, proj, [], [], [], [], subs)
+    assert bundle.stability.verdict == StabilityVerdict.ERROR
+    assert "no Go module" in bundle.stability.error_message
+
+
+def test_members_with_the_same_file_name_never_vouch_for_each_other(
+    tmp_path, monkeypatch
+):
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    for member in ("a", "b"):
+        _write(proj, f"{member}/Cargo.toml", "[package]\n")
+        _write(spec, f"{member}/tests/x.rs", "#[test]\nfn t() {}\n")
+    launch = "     Running tests/x.rs (target/debug/deps/x-1)\n"
+    ok = "test result: ok. 1 passed; 0 failed; 0 ignored;\n"
+    bad = "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+    none = "test result: ok. 0 passed; 0 failed; 0 ignored;\n"
+    for out, want in (
+        (launch + ok + launch + bad, StabilityVerdict.CONSISTENT_FAIL),
+        (launch + ok + launch + none, StabilityVerdict.ERROR),
+        (launch + ok, StabilityVerdict.ERROR),  # one never launched
+        (launch + ok + launch + ok, StabilityVerdict.STABLE),
+    ):
+        res = DockerRunResult(returncode=int("FAILED" in out), stdout=out)
+        monkeypatch.setattr(
+            "agents.nix_rust_lane.run_cargo_lane_via_nix", lambda *a, r=res, **k: r
+        )
+        subs = [_sub(m, "rust", f"{m}/tests/x.rs") for m in ("a", "b")]
+        bundles = _build_all_bundles(spec, proj, [], [], [], [], [], rust=subs)
+        assert {b.stability.verdict for b in bundles} == {want}, out
+
+
+def test_setting_aside_overwrites_nothing(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _write(tmp_path, "g_test.go", "ours")
+    _write(tmp_path, "g_test.go.tf_aside", "theirs")
+    outputs = iter(["bad", "good"])
+    nix_env.run_setting_aside(
+        lambda: SimpleNamespace(stdout=next(outputs)),
+        tmp_path,
+        [tmp_path / "g_test.go"],
+        lambda out: {(tmp_path / "g_test.go").resolve()} if out == "bad" else set(),
+    )
+    assert (tmp_path / "g_test.go.tf_aside").read_text() == "theirs"
+    assert (tmp_path / "g_test.go").read_text() == "ours"
+
+
+@pytest.mark.parametrize(
+    ("framework", "name"),
+    [("vitest", "_tf_vitest.config.mts"), ("jest", "_tf_jest.config.cjs")],
+)
+def test_our_config_never_takes_over_a_file_or_link(
+    tmp_path, monkeypatch, framework, name
+):
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (tmp_path / "wt").mkdir()
+    (tmp_path / "wt" / name).symlink_to(outside)
+    cap = _run_ts(tmp_path, monkeypatch, framework, "export default {}\n")
+    assert outside.read_text() == "keep"
+    assert (tmp_path / "wt" / name).is_symlink()
+    assert cap["left"] == [name]
+
+
+def test_vitest_wraps_a_config_that_only_re_exports(tmp_path, monkeypatch):
+    config = "export { default } from '../shared.config';\n"
+    cap = _run_ts(tmp_path, monkeypatch, "vitest", config)
+    assert list(cap["ours"]) == ["_tf_vitest.config.mts"]
+
+
+def test_the_mixed_package_names_are_read_where_go_says(tmp_path):
+    out = GO_SUB_SETUP_OUT.format(mount="/work")
+    got = nix_env._go_uncompilable(out, tmp_path, tmp_path, "/work")
+    assert (tmp_path / "pkg" / "x_test.go").resolve() in got
+    assert (tmp_path / "x_test.go").resolve() not in got
+
+
+def test_an_old_go_report_is_gone_before_each_attempt(tmp_path, monkeypatch):
+    _repo(tmp_path, "go.mod", "main.go")
+    _write(tmp_path, "x_test.go", "// generated\n")
+    junit = tmp_path / nix_env._GOTEST_STAGE / "junit.xml"
+
+    class _Writes(_Sandbox):
+        def run(self, *a, **k):
+            if not self.seen:
+                junit.write_text("<testsuites/>")
+            return super().run(*a, **k)
+
+    sandbox = _Writes(GO_NOCOMPILE_OUT.replace("nocompile_test", "x_test"), "")
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: sandbox)
+    res = nix_env.run_gotest_lane_via_nix(
+        tmp_path, tmp_path, generated={tmp_path / "x_test.go"}
+    )
+    assert len(sandbox.seen) == 2 and res.junit_xml_path is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "const pw = await import('@playwright/test');\n",
+        "import '@playwright/test';\n",
+    ],
+)
+def test_a_dynamic_or_side_effect_playwright_import_counts(tmp_path, source):
+    from agents.commit_ready import cannot_load
+
+    (tmp_path / "package.json").write_text("{}")
+    assert cannot_load(tmp_path, "tests/p.spec.ts", source)
+
+
+@pytest.mark.parametrize("language", ["go", "rust"])
+def test_a_set_aside_test_reaches_the_report_and_not_the_branch(
+    tmp_path, monkeypatch, language
+):
+    """The real path: grade, stamp the judge's accept, then commit and render."""
+    from agents.evaluator import _stamp_measured_signals
+    from agents.triager import _render_and_write_report
+
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    rel = "a_test.go" if language == "go" else "tests/a.rs"
+    _write(proj, "go.mod", "module m\n")
+    _write(proj, "Cargo.toml", "[package]\n")
+    _write(spec, rel, _go_func("TestA") if language == "go" else "#[test]\n")
+    res = DockerRunResult(returncode=0, stdout=f"__TF_SET_ASIDE={rel}\n")
+    lane = (
+        "agents.nix_env.run_gotest_lane_via_nix"
+        if language == "go"
+        else "agents.nix_rust_lane.run_cargo_lane_via_nix"
+    )
+    monkeypatch.setattr(lane, lambda *a, **k: res)
+    subs = [_sub("a", language, rel)]
+    if language == "go":
+        bundles = _build_all_bundles(spec, proj, [], [], [], [], subs)
+    else:
+        bundles = _build_all_bundles(spec, proj, [], [], [], [], [], rust=subs)
+    doc = {"verdicts": [{"test_id": "a", "verdict": "accept"}]}
+    _stamp_measured_signals(spec, doc, bundles)
+    (row,) = doc["verdicts"]
+    assert row["verdict"] == "not_run"
+
+    held = TriageCandidate("a", rel, row, "x\n")
+    ok = TriageCandidate("b", "tests/e.spec.ts", {"verdict": "accept"}, _PW)
+    (proj / "package.json").write_text("{}")
+    got = _run_git_side_effect(proj, [ok], [], {"branch": "b"}, not_run=[held])
+    left = {e["path"]: e["reason"] for e in got["not_committed"]}
+    assert "does not compile" in left[rel] and "committed_paths" not in got
+
+    report, markdown = _render_and_write_report(
+        spec,
+        "initial",
+        (ok,),
+        (),
+        [],
+        [],
+        SimpleNamespace(collisions=()),
+        [ok],
+        {},
+        not_run=[held],
+        not_committed=got["not_committed"],
+    )
+    assert report.committed_count == 0
+    assert "accepted, not committed: package.json does not list" in markdown
+    assert f"not committed: {left[rel]}" in markdown
+
+
+@pytest.mark.parametrize("flags", [{"judged": False}, {"crash_driven": True}])
+def test_the_lint_label_needs_a_real_judgement(flags):
+    summary = {"stability": "stable", "lint_promotion": "1 promoted"}
+    row = {"verdict": "reject", "signals_summary": summary, **flags}
+    assert val_block._label(row) == "reject"
+
+
+@pytest.mark.parametrize(
+    ("docs", "driven"),
+    [(["accept", None, None], True), (["reject", "reject", None], False)],
+)
+async def test_a_reject_made_by_crashed_judges_is_marked(docs, driven):
+    from agents.evaluator import _merge_voted_verdicts
+
+    runs = [d and {"verdicts": [{"test_id": "a", "verdict": d}]} for d in docs]
+    merged, _ = await _merge_voted_verdicts(runs, {"a": "a_test.go"})
+    assert merged["verdicts"][0]["verdict"] == "reject"
+    assert bool(merged["verdicts"][0].get("crash_driven")) is driven

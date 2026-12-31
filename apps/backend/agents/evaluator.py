@@ -2391,7 +2391,7 @@ def _stage_go_test(
     project_dir: Path,
     subtask: dict,
     staged_tests: set[Path] | None = None,
-) -> None:
+) -> dict[str, str]:
     """Copy a Go subtask's generated ``_test.go`` files from the workspace into
     the worktree at their repo-relative paths, so ``go test ./...`` (which runs
     over the co-mounted worktree) sees them next to the code they exercise.
@@ -2400,11 +2400,14 @@ def _stage_go_test(
     ``*_test.go`` under the project, and when a generated top-level name is
     already declared in the package, rename it (``TFGen`` prefix) in a
     ``*_tfgen_test.go`` copy so the package still compiles.
+
+    Returns ``{source path: path it is staged at}``, both repo-relative.
     """
     import shutil as _sh
 
     is_go = subtask.get("language") == "go"
     root = Path(project_dir).resolve()
+    placed: dict[str, str] = {}
     for rel in subtask.get("files_to_create") or []:
         src = spec_dir / rel
         # Java/Kotlin share this helper: the Go-only rules apply to Go subtasks.
@@ -2414,6 +2417,7 @@ def _stage_go_test(
         if not dst.is_relative_to(root):
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
+        placed[Path(rel).as_posix()] = Path(rel).as_posix()
         if not is_go:
             _sh.copy2(src, dst)
             if staged_tests is not None:
@@ -2441,6 +2445,8 @@ def _stage_go_test(
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
+            placed[Path(rel).as_posix()] = Path(rel).with_name(target.name).as_posix()
+    return placed
 
 
 _GO_LITERAL_OR_NAME = r"\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])+'|//[^\n]*"
@@ -2770,27 +2776,27 @@ def _per_test_stability(
     )
 
 
-_GO_TEST_FUNC_RE = re.compile(
-    r"(?m)^func\s+(Test(?![a-z])\w*)\s*\(\s*\w+\s+\*testing\.T\b"
-)
+# By name only: the parameter may be unnamed or of an aliased import.
+_GO_TEST_FUNC_RE = re.compile(r"(?m)^func\s+(Test(?![a-z])\w*)\s*\(")
+_GO_PACKAGE_BROKEN_RE = re.compile(r"(?m)^FAIL\s+\S+\s+\[(?:build|setup) failed\]")
 
 
 def _go_outcome(
-    record: tuple[str | None, str], package: str, funcs: list[str], rel: str
+    record: tuple[str | None, str, int],
+    package: str,
+    funcs: list[str],
+    rel: str,
+    staged: str,
 ) -> bool | str | None:
     """What one ``gotestsum`` run says about the test file ``rel``."""
     from agents.nix_env import set_aside_files  # noqa: PLC0415
 
-    report, output = record
-    # A clash with the app's names stages the file as <name>_tfgen<n>_test.go.
-    staged = {
-        re.sub(r"_tfgen\d+_test\.go$", "_test.go", p) for p in set_aside_files(output)
-    }
-    if rel in staged:
+    report, output, code = record
+    if staged in set_aside_files(output):
         return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
-    if re.search(
-        rf"(?m)^FAIL\s+{re.escape(package)}\s+\[(?:build|setup) failed\]", output
-    ):
+    # The files that did not compile are out by now: what still does not build is
+    # the app, and then no test of the module has proven anything.
+    if _GO_PACKAGE_BROKEN_RE.search(output):
         return None
     try:
         cases = safe_xml.fromstring(report or "").iter("testcase")
@@ -2803,29 +2809,48 @@ def _go_outcome(
         results = {}
     if not report or "<testcase" not in report:
         return None
+    failed = {name for name, t in results.items() if t & {"failure", "error"}}
+    # TestMain or a teardown: the package failed and none of its tests did.
+    if (
+        code
+        and not failed
+        and re.search(rf"(?m)^FAIL\s+{re.escape(package)}\s", output)
+    ):
+        return False
     tags = [results.get(name) for name in funcs]
-    if any(t is not None and t & {"failure", "error"} for t in tags):
+    if failed & set(funcs):
         return False
     if not funcs or None in tags or all("skipped" in t for t in tags):
         return f"{rel} has no results in the JUnit report: this test did not run"
     return True
 
 
-def _rust_outcome(output: str, rel: str) -> bool | str | None:
+def _rust_outcome(output: str, rel: str, project_dir: Path) -> bool | str | None:
     """What one ``cargo test`` run says about the test file ``rel``."""
     from agents.nix_env import set_aside_files  # noqa: PLC0415
     from agents.nix_rust_lane import cargo_target_counts  # noqa: PLC0415
 
-    if rel in set_aside_files(output):
+    aside = set_aside_files(output)
+    if rel in aside:
         return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
     target = "/".join(Path(rel).parts[-2:])
     counts = cargo_target_counts(output)
     if not counts and "error: could not compile" in output:
         return None
-    mine = counts.get(target)
-    if mine is None or mine.passed + mine.failed == 0:
+    mine = counts.get(target, [])
+    if any(c.failed for c in mine):
+        return False
+    # Cargo names no package: members with the same file name are graded together,
+    # and each file must have its own launch that ran something.
+    twins = [
+        path
+        for path in Path(project_dir).rglob(target)
+        if "target" not in (below := path.relative_to(project_dir)).parts
+        and below.as_posix() not in aside
+    ]
+    if len(mine) < max(1, len(twins)) or not all(c.passed for c in mine):
         return f"{target} was not run by cargo: this test did not run"
-    return mine.failed == 0
+    return True
 
 
 def _rust_bundles(
@@ -2862,7 +2887,9 @@ def _rust_bundles(
         for st in group:
             rel = Path(st["files_to_create"][0]).as_posix()
             stability = _per_test_stability(
-                shared, outputs, lambda out, rel=rel: _rust_outcome(out, rel)
+                shared,
+                outputs,
+                lambda out, rel=rel: _rust_outcome(out, rel, project_dir),
             )
             bundles.append(
                 _build_go_signal_bundle(
@@ -2877,23 +2904,47 @@ def _go_bundles(
     project_dir: Path,
     subtasks: list[dict[str, Any]],
     runner_fn: Callable[[Path, Path, int], DockerRunResult],
+    placed: Mapping[str, str],
 ) -> list[EvaluatorSignals]:
     """One 3x ``go test ./...`` per module, each test graded from the report."""
     from agents.nix_env import _go_module_dir  # noqa: PLC0415
 
+    root = Path(project_dir).resolve()
     groups = _by_root(
         subtasks,
         lambda st: _go_module_dir(project_dir, Path(st["files_to_create"][0])),
     )
     bundles = []
-    for module_dir, group in groups.items():
-        records: list[tuple[str | None, str]] = []
+    for module_dir, members in groups.items():
+        group = []
+        for st in members:
+            rel = Path(st["files_to_create"][0]).as_posix()
+            # Outside only when the module found is elsewhere; with no go.mod at
+            # all the root is used and `go test` itself says what is wrong.
+            if (root / rel).is_relative_to(module_dir):
+                group.append(st)
+                continue
+            outside = StabilityResult(
+                verdict=StabilityVerdict.ERROR,
+                runs=[],
+                seed=0,
+                rerun_count=0,
+                error_message=f"{NOT_RUN}{rel} is in no Go module: it did not run",
+            )
+            bundles.append(
+                _build_go_signal_bundle(
+                    spec_dir, project_dir, st, runner_fn, stability=outside
+                )
+            )
+        if not group:
+            continue
+        records: list[tuple[str | None, str, int]] = []
 
         def recording_runner(
             test_file: Path,
             project: Path,
             seed: int,
-            records: list[tuple[str | None, str]] = records,
+            records: list[tuple[str | None, str, int]] = records,
         ) -> DockerRunResult:
             res = runner_fn(test_file, project, seed)
             path = getattr(res, "junit_xml_path", None)
@@ -2901,7 +2952,8 @@ def _go_bundles(
                 report = Path(path).read_text() if path else None
             except (OSError, UnicodeError):
                 report = None
-            records.append((report, getattr(res, "stdout", "") or ""))
+            output = getattr(res, "stdout", "") or ""
+            records.append((report, output, res.returncode))
             return res
 
         first = next(
@@ -2918,7 +2970,7 @@ def _go_bundles(
         module = found.group(1).strip('"') if found else ""
         for st in group:
             rel = Path(st["files_to_create"][0]).as_posix()
-            below = (Path(project_dir).resolve() / rel).parent.relative_to(module_dir)
+            below = (root / rel).parent.relative_to(module_dir)
             package = "/".join(p for p in (module, *below.parts) if p)
             try:
                 funcs = _GO_TEST_FUNC_RE.findall((spec_dir / rel).read_text())
@@ -2927,7 +2979,9 @@ def _go_bundles(
             stability = _per_test_stability(
                 shared,
                 records,
-                lambda r, p=package, f=funcs, rel=rel: _go_outcome(r, p, f, rel),
+                lambda r, p=package, f=funcs, rel=rel: _go_outcome(
+                    r, p, [n for n in f if n != "TestMain"], rel, placed.get(rel, rel)
+                ),
             )
             bundles.append(
                 _build_go_signal_bundle(
@@ -3739,12 +3793,15 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Stage every generated _test.go into the worktree first, then run the
         # module: `go test ./...` must see all of them on every stability pass.
         generated_go: set[Path] = set()
+        placed: dict[str, str] = {}
         for st in go:
-            _stage_go_test(spec_dir, project_dir, st, generated_go)
+            placed |= _stage_go_test(spec_dir, project_dir, st, generated_go)
         if staged_tests is not None:
             staged_tests |= generated_go
+        # Also a file an earlier call staged: the lane moves only untracked ones.
+        generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
         go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
-        bundles += _go_bundles(spec_dir, project_dir, go, go_runner)
+        bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
     if kotlin:
         # `gradle test` covers a whole build: one 3x pass per build root, and each
         # subtask graded from its own class in the JUnit report (#1341, #1356).
@@ -4014,6 +4071,9 @@ async def _merge_voted_verdicts(
                 "missing votes count as reject (fail-closed)",
             )
             entry["verdict"] = result.majority
+        said = [(_entry_for(d, tid) or {}).get("verdict") for d in docs]
+        if result.majority == "reject" and said.count("reject") * 2 <= len(said):
+            entry["crash_driven"] = True
         entry["vote"] = {
             "votes": list(result.votes),
             "split": result.split,
@@ -4117,7 +4177,12 @@ def _stamp_measured_signals(
                 "accept lowered to flag",
             )
         error = str(getattr(bundle.stability, "error_message", None) or "")
-        if error.startswith(NOT_RUN):
+        if error.startswith(NOT_RUN) and error.endswith(_DOES_NOT_COMPILE):
+            # #2050: a file that does not compile is never committed.
+            v["verdict"] = "not_run"
+            v["not_committed"] = _DOES_NOT_COMPILE
+            add_system_reason(v, error)
+        elif error.startswith(NOT_RUN):
             # #1929: neither a pass nor a product fault; say why it did not run.
             v["verdict"] = "flag"
             add_system_reason(v, error)
