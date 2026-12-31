@@ -552,13 +552,11 @@ __GOTEST_EXIT=1
 """
 
 
-def test_an_app_package_that_does_not_build_fails_the_whole_module(
-    tmp_path, monkeypatch
-):
+def test_another_package_that_does_not_build_takes_no_pass_away(tmp_path, monkeypatch):
     out = GO_SUB_SETUP_OUT.format(mount="/work")
     files = {"pass_test.go": _go_func("TestPass")}
     got = _grade_go(tmp_path, monkeypatch, files, _junit(_PKG_OK), out, 1)
-    assert got["pass_test.go"].verdict == StabilityVerdict.CONSISTENT_FAIL
+    assert got["pass_test.go"].verdict == StabilityVerdict.STABLE  # #2057
 
 
 def test_a_package_that_fails_outside_its_tests_fails_them(tmp_path, monkeypatch):

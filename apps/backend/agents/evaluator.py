@@ -4478,8 +4478,8 @@ def _stamp_measured_signals(
             add_system_reason(v, error)
         else:
             _hold_back_bad_test(v, bundle)
-        if bundle.lane_note:
-            add_system_reason(v, bundle.lane_note)
+        if note := getattr(bundle, "lane_note", ""):
+            add_system_reason(v, note)
         if done := getattr(bundle, "repairs", 0):
             add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
