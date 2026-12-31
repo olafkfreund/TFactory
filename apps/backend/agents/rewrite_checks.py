@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
+from typing import cast
 
 
 @dataclass
@@ -72,11 +73,11 @@ class _Unawaited(ast.NodeTransformer):
     """``await x`` and ``asyncio.run(x)`` read as ``x``: the main repair."""
 
     def visit_Await(self, node: ast.Await) -> ast.AST:
-        return self.visit(node.value)
+        return cast(ast.AST, self.visit(node.value))
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         if ast.unparse(node.func) == "asyncio.run" and len(node.args) == 1:
-            return self.visit(node.args[0])
+            return cast(ast.AST, self.visit(node.args[0]))
         return self.generic_visit(node)
 
 
