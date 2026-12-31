@@ -8,6 +8,9 @@
   lane's script then starts again as an ordinary user (the job script's owner, else 65532), so a right test for a file without permission passes. The
   browser lane stays root. The judges and the report now say when a language has no mutation step, and that
   this, like unmeasured coverage, is not a reason to flag a test.
+- A committed test no longer breaks the project's own tests or build (#2057). A test that failed in every run is
+  rejected even when the judges accept it, only a test that passed in every run is committed, and a TypeScript test
+  with a type error (the project's `tsc --noEmit`) goes back to its author and is not committed if the error stays.
 - A generated Go, Rust, vitest or Jest test that does not compile or load goes back to its author before the
   verdict, with the compiler's message, at most twice in a run. A repair that drops a test function or an
   assertion is thrown away, and the test counts as not run. A compile error in the app starts no repair (#2052).
