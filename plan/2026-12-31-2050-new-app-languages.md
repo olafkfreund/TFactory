@@ -171,3 +171,16 @@ added after the review 18 failed first. Whole suite: 9712 passed, 93 skipped, wi
 - codex r1 F13 the flake lint exception also held for a test nobody had judged => fixed (tests/test_new_app_languages.py)
 - codex r1 F14 a vitest config that only re-exports was not wrapped => fixed (tests/test_new_app_languages.py)
 - codex r1 F15 a dynamic or side-effect import of Playwright was not seen => fixed (tests/test_new_app_languages.py)
+- codex r2: 12 findings
+- codex r2 F1 an indented test function was not found => fixed (tests/test_new_app_languages.py)
+- codex r2 F2 a file that was not staged could be graded => fixed (tests/test_new_app_languages.py)
+- codex r2 F3 files set aside were lost when a later step failed => fixed (tests/test_new_app_languages.py)
+- codex r2 F4 files with the same name were set aside in the whole repository => fixed (tests/test_new_app_languages.py)
+- codex r2 F5 a run whose results were lost could count as passed => fixed (tests/test_new_app_languages.py)
+- codex r2 F6 a Go test outside every module was flagged and not reported as not run => fixed (tests/test_new_app_languages.py)
+- codex r2 F7 a compiler message was resolved in a parent folder => fixed (tests/test_new_app_languages.py)
+- codex r2 F8 leftovers of an earlier run in the workspace => rejected: every run starts from a fresh clone; a comment says so
+- codex r2 F9 an indented module line was not read => fixed (tests/test_new_app_languages.py)
+- codex r2 F10 a tie was marked as caused by a crash => fixed (tests/test_new_app_languages.py)
+- codex r2 F11 the JSON report does not keep accepted and delivered tests apart => deferred: #2053
+- codex r2 F12 a comment that names Playwright made a unit test a browser test => fixed (tests/test_new_app_languages.py)

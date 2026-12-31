@@ -95,9 +95,8 @@ def cargo_uncompilable(text: str, crate_dir: Path) -> set[Path]:
     for block in _DIAGNOSTIC_RE.split(text):
         location = _LOCATION_RE.search(block)
         if block.startswith("error") and location:
-            # Relative to the workspace root, which may be above the crate.
-            for base in (crate_dir, *crate_dir.parents):
-                found.add((base / location.group(1)).resolve())
+            # Relative to the cargo root that ran (its workspace root).
+            found.add((crate_dir / location.group(1)).resolve())
     return found
 
 
@@ -203,7 +202,6 @@ def run_cargo_lane_via_nix(
     *,
     hint: Path | None = None,
     extra_env: dict[str, str] | None = None,
-    timeout: int = 900,
     generated: Iterable[Path] = (),
 ) -> DockerRunResult | None:
     """Run the crate's tests inside the per-task Nix dev shell (#1578).
@@ -242,7 +240,7 @@ def run_cargo_lane_via_nix(
         )
         job_cmd = f"nix develop path:{mount}#default --command bash {mount}/{nix_env._JOB_SCRIPT}"
         res, marks = nix_env.run_setting_aside(
-            lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=timeout),
+            lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=900),
             pd,
             generated,
             lambda out: cargo_uncompilable(out, crate_dir),

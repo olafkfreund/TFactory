@@ -53,6 +53,7 @@ import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -133,7 +134,7 @@ from agents.workspace_status import (
 )
 from core.child_env import child_env
 from core.file_utils import atomic_write
-from tools.runners.kube_sandbox import lane_never_ran
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
@@ -2417,15 +2418,17 @@ def _stage_go_test(
         if not dst.is_relative_to(root):
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        placed[Path(rel).as_posix()] = Path(rel).as_posix()
+        key = Path(rel).as_posix()
         if not is_go:
+            placed[key] = key
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
             continue
         gen = src.read_text(errors="replace")
         if dst.exists() and dst.read_text(errors="replace") == gen:
-            continue  # already staged by an earlier call
+            placed[key] = key  # staged by an earlier call
+            continue
         existing: set[str] = set()
         for f in dst.parent.glob("*.go"):
             existing |= _go_top_level_names(f.read_text(errors="replace"))
@@ -2445,7 +2448,7 @@ def _stage_go_test(
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
-            placed[Path(rel).as_posix()] = Path(rel).with_name(target.name).as_posix()
+            placed[key] = Path(rel).with_name(target.name).as_posix()
     return placed
 
 
@@ -2744,6 +2747,11 @@ def _per_test_stability(
     failed: the run's exit code stands) or why the test did not run. A test
     without a result has not run; it is never counted as passed.
     """
+    # Set aside in any run stays set aside, whatever a later run did.
+    for record in records:
+        said = outcome(record)
+        if isinstance(said, str) and said.endswith(_DOES_NOT_COMPILE):
+            return _did_not_run(said, shared)
     if shared is None or shared.verdict == StabilityVerdict.ERROR or shared.never_ran:
         return shared
     why = None
@@ -2767,21 +2775,33 @@ def _per_test_stability(
         return classify_stability_runs(
             runs, seed=shared.seed, rerun_count=shared.rerun_count
         )
+    return _did_not_run(why, shared)
+
+
+def _did_not_run(why: str, shared: StabilityResult | None = None) -> StabilityResult:
     return StabilityResult(
         verdict=StabilityVerdict.ERROR,
-        runs=shared.runs,
-        seed=shared.seed,
-        rerun_count=shared.rerun_count,
+        runs=shared.runs if shared else (),
+        seed=shared.seed if shared else 0,
+        rerun_count=shared.rerun_count if shared else 0,
         error_message=why,
     )
 
 
+def _not_collected(output: str) -> bool:
+    """The Job's results were lost: what the kept output says is no result."""
+    return lane_not_collected(output.partition("\n__TF_SET_ASIDE=")[0])
+
+
+_RESULTS_LOST = "the run's results were not collected: this test did not run"
+
+
 # By name only: the parameter may be unnamed or of an aliased import.
-_GO_TEST_FUNC_RE = re.compile(r"(?m)^func\s+(Test(?![a-z])\w*)\s*\(")
+_GO_TEST_FUNC_RE = re.compile(r"(?m)^[ \t]*func\s+(Test(?![a-z])\w*)\s*\(")
 _GO_PACKAGE_BROKEN_RE = re.compile(r"(?m)^FAIL\s+\S+\s+\[(?:build|setup) failed\]")
 
 
-def _go_outcome(
+def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
     record: tuple[str | None, str, int],
     package: str,
     funcs: list[str],
@@ -2794,6 +2814,8 @@ def _go_outcome(
     report, output, code = record
     if staged in set_aside_files(output):
         return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    if _not_collected(output):
+        return _RESULTS_LOST
     # The files that did not compile are out by now: what still does not build is
     # the app, and then no test of the module has proven anything.
     if _GO_PACKAGE_BROKEN_RE.search(output):
@@ -2820,12 +2842,15 @@ def _go_outcome(
     tags = [results.get(name) for name in funcs]
     if failed & set(funcs):
         return False
-    if not funcs or None in tags or all("skipped" in t for t in tags):
+    ran = [t for t in tags if t is not None]
+    if not funcs or len(ran) < len(tags) or all("skipped" in t for t in ran):
         return f"{rel} has no results in the JUnit report: this test did not run"
     return True
 
 
-def _rust_outcome(output: str, rel: str, project_dir: Path) -> bool | str | None:
+def _rust_outcome(
+    output: str, rel: str, project_dir: Path, cargo_root: Path
+) -> bool | str | None:
     """What one ``cargo test`` run says about the test file ``rel``."""
     from agents.nix_env import set_aside_files  # noqa: PLC0415
     from agents.nix_rust_lane import cargo_target_counts  # noqa: PLC0415
@@ -2833,6 +2858,8 @@ def _rust_outcome(output: str, rel: str, project_dir: Path) -> bool | str | None
     aside = set_aside_files(output)
     if rel in aside:
         return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    if _not_collected(output):
+        return _RESULTS_LOST
     target = "/".join(Path(rel).parts[-2:])
     counts = cargo_target_counts(output)
     if not counts and "error: could not compile" in output:
@@ -2842,10 +2869,11 @@ def _rust_outcome(output: str, rel: str, project_dir: Path) -> bool | str | None
         return False
     # Cargo names no package: members with the same file name are graded together,
     # and each file must have its own launch that ran something.
+    root = Path(project_dir).resolve()
     twins = [
         path
-        for path in Path(project_dir).rglob(target)
-        if "target" not in (below := path.relative_to(project_dir)).parts
+        for path in cargo_root.rglob(target)
+        if "target" not in (below := path.relative_to(root)).parts
         and below.as_posix() not in aside
     ]
     if len(mine) < max(1, len(twins)) or not all(c.passed for c in mine):
@@ -2866,7 +2894,7 @@ def _rust_bundles(
         lambda st: _cargo_crate_dir(project_dir, Path(st["files_to_create"][0])),
     )
     bundles = []
-    for group in groups.values():
+    for cargo_root, group in groups.items():
         outputs: list[str] = []
 
         def recording_runner(
@@ -2889,7 +2917,12 @@ def _rust_bundles(
             stability = _per_test_stability(
                 shared,
                 outputs,
-                lambda out, rel=rel: _rust_outcome(out, rel, project_dir),
+                partial(
+                    _rust_outcome,
+                    rel=rel,
+                    project_dir=project_dir,
+                    cargo_root=cargo_root,
+                ),
             )
             bundles.append(
                 _build_go_signal_bundle(
@@ -2921,16 +2954,14 @@ def _go_bundles(
             rel = Path(st["files_to_create"][0]).as_posix()
             # Outside only when the module found is elsewhere; with no go.mod at
             # all the root is used and `go test` itself says what is wrong.
-            if (root / rel).is_relative_to(module_dir):
+            if not (root / rel).is_relative_to(module_dir):
+                why = "it is in no Go module"
+            elif rel not in placed:
+                why = "it was not staged as a test file"
+            else:
                 group.append(st)
                 continue
-            outside = StabilityResult(
-                verdict=StabilityVerdict.ERROR,
-                runs=[],
-                seed=0,
-                rerun_count=0,
-                error_message=f"{NOT_RUN}{rel} is in no Go module: it did not run",
-            )
+            outside = _did_not_run(f"{NOT_RUN}{rel}: did not run: {why}")
             bundles.append(
                 _build_go_signal_bundle(
                     spec_dir, project_dir, st, runner_fn, stability=outside
@@ -2963,7 +2994,7 @@ def _go_bundles(
         shared = _stability_for_subtask(spec_dir, project_dir, first, recording_runner)
         try:
             found = re.search(
-                r"(?m)^module\s+(\S+)", (module_dir / "go.mod").read_text()
+                r"(?m)^[ \t]*module\s+(\S+)", (module_dir / "go.mod").read_text()
             )
         except (OSError, UnicodeError):
             found = None
@@ -2979,8 +3010,12 @@ def _go_bundles(
             stability = _per_test_stability(
                 shared,
                 records,
-                lambda r, p=package, f=funcs, rel=rel: _go_outcome(
-                    r, p, [n for n in f if n != "TestMain"], rel, placed.get(rel, rel)
+                partial(
+                    _go_outcome,
+                    package=package,
+                    funcs=[n for n in funcs if n != "TestMain"],
+                    rel=rel,
+                    staged=placed[rel],
                 ),
             )
             bundles.append(
@@ -3799,6 +3834,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         if staged_tests is not None:
             staged_tests |= generated_go
         # Also a file an earlier call staged: the lane moves only untracked ones.
+        # The workspace is a fresh clone, so an untracked *_test.go there is ours.
         generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
         go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
         bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
@@ -4072,7 +4108,12 @@ async def _merge_voted_verdicts(
             )
             entry["verdict"] = result.majority
         said = [(_entry_for(d, tid) or {}).get("verdict") for d in docs]
-        if result.majority == "reject" and said.count("reject") * 2 <= len(said):
+        missing = not all(said)
+        if (
+            missing
+            and result.majority == "reject"
+            and said.count("reject") * 2 <= len(said)
+        ):
             entry["crash_driven"] = True
         entry["vote"] = {
             "votes": list(result.votes),
@@ -4177,10 +4218,11 @@ def _stamp_measured_signals(
                 "accept lowered to flag",
             )
         error = str(getattr(bundle.stability, "error_message", None) or "")
-        if error.startswith(NOT_RUN) and error.endswith(_DOES_NOT_COMPILE):
-            # #2050: a file that does not compile is never committed.
+        _, held, why = error.partition(": did not run: ")
+        if error.startswith(NOT_RUN) and held:
+            # #2050: a file that does not compile or has no place is never committed.
             v["verdict"] = "not_run"
-            v["not_committed"] = _DOES_NOT_COMPILE
+            v["not_committed"] = f"did not run: {why}"
             add_system_reason(v, error)
         elif error.startswith(NOT_RUN):
             # #1929: neither a pass nor a product fault; say why it did not run.
