@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2050
 tiers:
   1: "light — text for the test writer"
