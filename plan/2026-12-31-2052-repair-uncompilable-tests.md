@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2052
 tiers:
   1: "standard — one bounded repair round before the verdict, with tests"
