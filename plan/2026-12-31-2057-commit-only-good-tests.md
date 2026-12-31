@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2057
 coders:
   1: claude   # independent: own files, while the manager merges and releases
