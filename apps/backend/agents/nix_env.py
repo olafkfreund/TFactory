@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -2203,6 +2203,101 @@ def _require_vitest_ran(output: str, code: int) -> None:
     raise RuntimeError(f"{NOT_RUN}vitest ran no test (exit {code}): {tail}"[:500])
 
 
+_TSC_MARK = "__TF_TSC__"
+
+
+# A string, or what JSON does not allow: a comment or a trailing comma.
+_JSONC_STRING = r'("(?:\\.|[^"\\])*")'
+
+
+def _read_tsconfig(config: Path) -> dict[str, Any]:
+    try:
+        text = config.read_text(encoding="utf-8-sig")
+        for extra in (r"//[^\n]*|/\*[\s\S]*?\*/", r",(?=\s*[}\]])"):
+            text = re.sub(f"{_JSONC_STRING}|{extra}", lambda m: m[1] or "", text)
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ts_projects(config: Path, root: Path, seen: set[Path]) -> list[Path]:
+    """The configs that check files. One with ``references`` and ``files: []``
+    (every Vite app) only points at them: ``tsc -p`` on it checks nothing."""
+    seen.add(config)
+    data = _read_tsconfig(config)
+    refs = data.get("references")
+    solution = data.get("files") == [] and not data.get("include")
+    if not (solution and isinstance(refs, list) and refs):
+        return [config]
+    found: list[Path] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+            continue
+        path = (config.parent / ref["path"]).resolve()
+        path = path / "tsconfig.json" if path.is_dir() else path
+        if path.is_file() and path.is_relative_to(root) and path not in seen:
+            found += _ts_projects(path, root, seen)
+    return found
+
+
+def _ts_dir(project_dir: Path, rel: str) -> Path | None:
+    """The folder of the tsconfig.json that owns ``rel``: the nearest one upwards."""
+    root = project_dir.resolve()
+    folder = (root / rel).parent
+    while folder != root and not (folder / "tsconfig.json").is_file():
+        folder = folder.parent
+    return folder if (folder / "tsconfig.json").is_file() else None
+
+
+def _type_check_cmd(project_dir: Path, rel: str) -> str:
+    """vitest and Jest run TypeScript without checking its types; the build does.
+
+    Not ``tsc -b``: it refuses ``--noEmit`` before 5.6 and writes output after.
+    These flags leave nothing in the checkout; a tsc that refuses them reports no
+    file, so it counts as no check.
+    """
+    folder = _ts_dir(project_dir, rel)
+    if folder is None or not rel.endswith((".ts", ".tsx", ".mts", ".cts")):
+        return ""
+    root = project_dir.resolve()
+    checks = "".join(
+        f' "$t" -p {_shquote(os.path.relpath(config, folder))} --noEmit --incremental'
+        f" --tsBuildInfoFile /tmp/tf{i}.tsbuildinfo --pretty false 2>&1;"
+        for i, config in enumerate(_ts_projects(folder / "tsconfig.json", root, set()))
+    )
+    if not checks:
+        return ""
+    inside = PurePosixPath(_NIX_MOUNT, folder.relative_to(root).as_posix())
+    test_dir = PurePosixPath(_NIX_MOUNT, rel).parent
+    # The project's own tsc, from the nearest node_modules above the test.
+    return (
+        f"cd {_shquote(str(inside))} && d={_shquote(str(test_dir))} && "
+        f'while [ ! -x "$d/node_modules/.bin/tsc" ] && [ "$d" != {_NIX_MOUNT} ]; '
+        'do d=$(dirname "$d"); done && t="$d/node_modules/.bin/tsc" && [ -x "$t" ] && '
+        f"{{ echo; echo {_TSC_MARK};{checks} }}\n"
+    )
+
+
+def _split_type_errors(output: str, own: str) -> tuple[str, str]:
+    """The runs' output, and the type errors of the test file ``own`` only."""
+    # Only after the last run: a test may print the mark itself.
+    head, last, tail = output.rpartition("\n__PYTEST_EXIT=")
+    code, mark, said = tail.partition(f"\n{_TSC_MARK}\n")
+    if not mark:
+        return output, ""
+    runs = head + last + code
+    errors: list[str] = []
+    ours = False
+    for line in said.splitlines():
+        if not line.startswith(" "):  # indented lines continue the one above
+            # TS6305: a referenced project is not built; not the test's fault.
+            ours = line.startswith(f"{own}(") and "error TS6305:" not in line
+        if ours:
+            errors.append(line)
+    return runs, "\n".join(errors)
+
+
 def run_jest_lane_via_nix(
     test_file: Path,
     project_dir: Path,
@@ -2340,6 +2435,7 @@ def run_jest_lane_via_nix(
             + "".join(
                 f"echo __PYTEST_RUN={i}\n{one}\n" for i in range(1, max(1, reruns) + 1)
             )
+            + _type_check_cmd(pd, rel)
         )
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n" + jest_cmd + "\n", encoding="utf-8"
@@ -2366,11 +2462,20 @@ def run_jest_lane_via_nix(
         if vitest_config is not None:
             vitest_config.unlink(missing_ok=True)
 
+    return _jest_result(res.stdout or "", pd, rel)
+
+
+def _jest_result(stdout: str, project_dir: Path, rel: str) -> DockerRunResult:
+    # Off the output before anything reads it: the type check is not part of a run.
+    root = project_dir.resolve()
+    own = os.path.relpath(root / rel, _ts_dir(root, rel) or root)
+    output, type_errors = _split_type_errors(stdout, own)
     return DockerRunResult(
-        returncode=_parse_exit_marker(res.stdout, "__PYTEST_EXIT="),
-        stdout=res.stdout or "",
+        returncode=_parse_exit_marker(output, "__PYTEST_EXIT="),
+        stdout=output,
         stderr="",
-        argv=["nix", "develop", f"path:{mount}#default", "--", "jest", rel],
+        type_errors=type_errors,
+        argv=["nix", "develop", f"path:{_NIX_MOUNT}#default", "--", "jest", rel],
     )
 
 

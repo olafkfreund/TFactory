@@ -112,6 +112,10 @@ _ENVIRONMENT_MARKERS = (
     'KeyError: "TFACTORY_TARGET_URL"',
     # #1343: the lane's Nix env failed to build -- no test code ran.
     "Cannot build '/nix/store/",
+    # #2057: no sandbox for the Go, Kotlin, Java, shell or Rust lane.
+    " nix lane unavailable",
+    # #2057: the vitest or Jest runner did not install, so no test ran.
+    "__JEST_SETUP_FAILED",
 )
 
 _ASSERTION_MARKERS = (
@@ -322,6 +326,21 @@ class StabilityResult:
     def never_ran(self) -> bool:
         """No run got its workspace: nothing here says anything about the test."""
         return bool(self.runs) and all(lane_never_ran(r.stdout_tail) for r in self.runs)
+
+    @property
+    def never_passed(self) -> bool:
+        """No run that reported passed, and each failed on the test or the app
+        (#2057). Exit codes 1, 2, 1 read as flaky, but nothing passed."""
+        failing = (StabilityVerdict.FLAKY, StabilityVerdict.CONSISTENT_FAIL)
+        ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
+        if self.verdict not in failing or self.never_ran or not ran:
+            return False
+        return all(
+            r.returncode
+            and _classify(f"{r.stdout_tail}\n{r.stderr_tail}", r.returncode, lost=False)
+            not in ("environment", "app_not_healthy")
+            for r in ran
+        )
 
     @property
     def ran_and_failed(self) -> bool:

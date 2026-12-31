@@ -11,6 +11,7 @@ from agents.evaluator import (
     _completed_go_subtasks,
     _completed_shell_subtasks,
     _resolve_shell_runner_fn,
+    _stamp_measured_signals,
 )
 from agents.stability_runner import StabilityVerdict
 from tools.runners.docker_runner import DockerRunResult
@@ -137,7 +138,9 @@ def test_shell_bundles_grade_each_file_before_output_clipping(
     assert all(run.stdout_tail == "" for run in bundles[1].stability.runs)
 
 
-def test_shellcheck_failure_still_fails_every_file(tmp_path: Path, monkeypatch) -> None:
+def test_shellcheck_findings_elsewhere_do_not_fail_a_passing_file(
+    tmp_path: Path, monkeypatch
+) -> None:
     spec_dir, project_dir = tmp_path / "spec", tmp_path / "project"
     _stage(spec_dir, "tests/one.bats", "tests/two.bats")
     stdout = (
@@ -157,9 +160,13 @@ def test_shellcheck_failure_still_fails_every_file(tmp_path: Path, monkeypatch) 
         spec_dir, project_dir, [], [], [], [], [], (), (), shell
     )
     assert [b.stability.verdict for b in bundles] == [
-        StabilityVerdict.CONSISTENT_FAIL,
-        StabilityVerdict.CONSISTENT_FAIL,
+        StabilityVerdict.STABLE,
+        StabilityVerdict.STABLE,
     ]
+    doc = {"verdicts": [{"test_id": "one", "verdict": "accept"}]}
+    _stamp_measured_signals(spec_dir, doc, bundles[:1])
+    [row] = doc["verdicts"]
+    assert row["verdict"] == "accept" and "shellcheck" in row["reasons"][0]
 
 
 def test_shell_file_without_result_is_error(tmp_path: Path, monkeypatch) -> None:

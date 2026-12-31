@@ -1529,7 +1529,8 @@ def _dedup_and_rank(keepers: list) -> tuple:
     """
     from agents.triage_dedup import dedup_candidates, rank_candidates
 
-    dedup_result = dedup_candidates(keepers)
+    # Of two equal tests, keep the one that can be committed.
+    dedup_result = dedup_candidates(sorted(keepers, key=lambda c: bool(_held_back(c))))
     ranked = rank_candidates(dedup_result.kept)
     committed = tuple(c for c in ranked if c.verdict_label == "accept")
     flagged = tuple(c for c in ranked if c.verdict_label == "flag")
@@ -1731,6 +1732,17 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         return {}
 
 
+def _held_back(candidate: Any) -> str:
+    """Why an accepted or flagged test must not reach the branch (#2057), or ""."""
+    row = getattr(candidate, "verdict", None) or {}
+    if why := row.get("not_committed"):
+        return str(why)
+    stability = (row.get("signals_summary") or {}).get("stability")
+    if stability in (None, "stable", "not_run"):  # a lane that records none
+        return ""
+    return f"did not pass in every run (stability={stability})"
+
+
 def _run_git_side_effect(
     project_dir, committed, flagged, source_meta, not_run: Sequence[Any] = ()
 ) -> dict:
@@ -1748,6 +1760,8 @@ def _run_git_side_effect(
         for c in not_run
         if (why := c.verdict.get("not_committed"))
     ]
+    unfit = {c.test_file: why for c in (*committed, *flagged) if (why := _held_back(c))}
+    held += [{"path": p, "reason": w} for p, w in unfit.items()]
     kept_back = {"not_committed": held} if held else {}
     if not (committed or flagged):
         return {"skipped": True, "reason": "no side-effect path", **kept_back}
@@ -1765,7 +1779,11 @@ def _run_git_side_effect(
     # (task_control.create_spec_ingest_workspace); accept either key so the
     # accepted tests actually commit back to the PR branch (#964).
     branch = source_meta.get("branch") or source_meta.get("source_branch") or ""
-    readable = [c for c in (*committed, *flagged) if c.source.strip()]
+    readable = [
+        c
+        for c in (*committed, *flagged)
+        if c.source.strip() and c.test_file not in unfit
+    ]
     # These stay in the report, with the reason, and are not committed (#2050).
     left_out = {
         c.test_file: why
@@ -1784,6 +1802,8 @@ def _run_git_side_effect(
             "reason": "the project cannot load any of the tests",
             "not_committed": not_committed,
         }
+    if branch and unfit and not files_to_commit:
+        return {"skipped": True, "reason": "no test is fit to commit", **kept_back}
     if not (branch and files_to_commit):
         return {
             "skipped": True,
@@ -1797,7 +1817,9 @@ def _run_git_side_effect(
         branch=branch,
         files=files_to_commit,
         commit_msg=(
-            f"tfactory: add {len(committed)} accepted + {len(flagged)} flagged tests"
+            "tfactory: add "
+            f"{sum(c.test_file in dict(files_to_commit) for c in committed)} accepted + "
+            f"{sum(c.test_file in dict(files_to_commit) for c in flagged)} flagged tests"
         ),
         expected_origin=source_meta.get("origin"),
     )
@@ -2233,8 +2255,14 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
+        # An accepted test that is not committed verifies nothing (#2057).
+        unfit = tuple(c for c in committed if _held_back(c))
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, [*rejects, *not_run], source_suites
+            spec_dir,
+            tuple(c for c in committed if c not in unfit),
+            (*flagged, *unfit),
+            [*rejects, *not_run],
+            source_suites,
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
@@ -2262,16 +2290,17 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         generated_by_task = (
             source_meta.get("spec_id") or source_meta.get("task_id") or "unknown"
         )
+        in_project = [c for c in keepers if not _held_back(c)]
         _persist_catalog_mutation(
             spec_dir,
             catalog,
-            keepers,
+            in_project,
             skipped,
             decisions,
             generated_by_task,
             report.generated_at,
         )
-        _maybe_harvest(spec_dir, project_dir, keepers)
+        _maybe_harvest(spec_dir, project_dir, in_project)
 
         # 7. Record summaries in status.json.
         # #1260: two distinct concepts, two distinct names. `accepted_count` is
