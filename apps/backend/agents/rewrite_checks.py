@@ -21,7 +21,7 @@ class _Read:
 
     tests: Counter[str] = field(default_factory=Counter)
     checks: dict[object, list[Counter[str]]] = field(default_factory=dict)
-    # What must be identical: pinned values, and in JavaScript the control flow.
+    # What must be identical: pinned values.
     fixed: Counter[object] = field(default_factory=Counter)
     decorators: Counter[tuple[str, str]] = field(default_factory=Counter)
 
@@ -34,20 +34,6 @@ class _Read:
 # Dropping these is the repair for a missing async plugin.
 _ASYNC_MARKS = frozenset(f"pytest.mark.{m}" for m in ("asyncio", "anyio", "trio"))
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
-_EXITS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
-
-
-def _context(node: ast.AST) -> str | None:
-    """What an enclosing statement does to whether a check runs or counts."""
-    if isinstance(node, ast.If | ast.While):
-        return f"{type(node).__name__} {ast.unparse(node.test)}"
-    if isinstance(node, ast.For | ast.AsyncFor):
-        return f"for {ast.unparse(node.target)} in {ast.unparse(node.iter)}"
-    if isinstance(node, ast.With | ast.AsyncWith):
-        return "with " + ", ".join(ast.unparse(item) for item in node.items)
-    if isinstance(node, ast.Try | ast.ExceptHandler | ast.Match):
-        return type(node).__name__
-    return None
 
 
 def _check_text(node: ast.AST) -> str | None:
@@ -60,22 +46,6 @@ def _check_text(node: ast.AST) -> str | None:
         ].startswith("assert"):
             return ast.unparse(node)
     return None
-
-
-def _placed(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> tuple[object, ...]:
-    """Where a check sits: its conditions, and the ways out of its test."""
-    around: list[str] = []
-    functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    while node in parents:
-        node = parents[node]
-        if (context := _context(node)) is not None:
-            around.append(context)
-        if isinstance(node, _DEFS):
-            functions.append(node)
-    exits = 0
-    if functions:
-        exits = sum(isinstance(n, _EXITS) for n in ast.walk(functions[-1]))
-    return (*around, exits)
 
 
 def _literal(node: ast.expr | None) -> bool:
@@ -113,7 +83,6 @@ class _Unawaited(ast.NodeTransformer):
 def _python(source: str, pinned: set[str]) -> _Read:
     """Read one file; ``pinned`` collects the names whose values must not change."""
     tree = _Unawaited().visit(ast.parse(source))
-    parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
     read = _Read()
     used: list[ast.AST] = []
     for node in ast.walk(tree):
@@ -125,7 +94,7 @@ def _python(source: str, pinned: set[str]) -> _Read:
                     read.decorators[(node.name, ast.unparse(decorator))] += 1
                     used.append(decorator)
         if (text := _check_text(node)) is not None:
-            read.add((text, _placed(node, parents)))
+            read.add(text)
             used.append(node)
     names = {n.id for u in used for n in ast.walk(u) if isinstance(n, ast.Name)}
     values = list(_assignments(tree))
@@ -368,12 +337,7 @@ def _javascript(source: str, pinned: set[str]) -> _Read:
     read = _Read()
     expected: set[str] = set()
     for i, word in enumerate(tokens):
-        if word in ("if", "for", "while", "switch"):
-            start = i + 1 + (tokens[i + 1 : i + 2] == ["await"])
-            read.fixed[" ".join([word, *tokens[start : _end(tokens, start)]])] += 1
-        elif word in ("try", "catch", "return", "else", "finally"):
-            read.fixed[word] += 1
-        elif word in ("test", "it"):
+        if word in ("test", "it"):
             j = i + 1
             while tokens[j : j + 1] == ["."]:
                 j += 2
@@ -440,7 +404,7 @@ def lost_checks(original: str, rewrite: str, name: str) -> str | None:
         (old.tests - new.tests, "dropped or renamed a test"),
         (_missing_check(old, new), "dropped or changed a check"),
         (old.decorators - new.decorators or added, "changed a test's decorators"),
-        (old.fixed != new.fixed, "changed an expected value or the control flow"),
+        (old.fixed != new.fixed, "changed an expected value"),
         (skips > 0, "skips a test"),
     )
     return next((f"replacement {why}" for bad, why in problems if bad), None)

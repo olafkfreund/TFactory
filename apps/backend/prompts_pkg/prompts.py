@@ -1602,10 +1602,13 @@ def _format_signal_value(obj: Any, *keys: str, default: Any = "?") -> Any:
     return default
 
 
+_BLOCK_CHARS = 6000
+
+
 def _untrusted_block(language: str, text: str) -> str:
     # A fence inside the text must not end ours.
-    shown = text[:6000].replace("```", "~~~")
-    cut = "\n(cut: read the file)" if len(text) > 6000 else ""
+    shown = text[:_BLOCK_CHARS].replace("```", "~~~")
+    cut = "\n(cut: read the file)" if len(text) > _BLOCK_CHARS else ""
     return f"```{language}\n{shown}\n```{cut}\n"
 
 

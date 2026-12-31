@@ -372,33 +372,7 @@ def test_total(n):
         # F1: the value is on the next line
         (JS_MULTI, JS_MULTI.replace("30", "20"), "a.spec.js"),
         (JS_MULTI, JS_MULTI.replace("expect(total)", "expect(other)"), "a.spec.js"),
-        # F2: a check behind a condition, a return, or a removed case
-        (
-            PY_CHECK,
-            PY_CHECK.replace("    assert", "    if total(n):\n        assert"),
-            "test_a.py",
-        ),
-        (
-            PY_CHECK,
-            PY_CHECK.replace("    assert", "    return\n    assert"),
-            "test_a.py",
-        ),
-        (
-            PY_CHECK,
-            PY_CHECK.replace(
-                "    assert total(n) == 30",
-                "    try:\n        assert total(n) == 30\n    except AssertionError:\n        pass",
-            ),
-            "test_a.py",
-        ),
-        (
-            PY_CHECK,
-            PY_CHECK.replace(
-                "    assert",
-                "    with contextlib.suppress(AssertionError):\n        assert",
-            ),
-            "test_a.py",
-        ),
+        # F2: a removed case (where a check sits is the judges' to see)
         (PY_CHECK, PY_CHECK.replace("[1, 2]", "[1]"), "test_a.py"),
         (
             PY_CHECK,
@@ -413,8 +387,6 @@ def test_total(n):
             "LIMIT = 20\ndef test_a():\n    assert f() == LIMIT\n",
             "test_a.py",
         ),
-        (JS_MULTI, JS_MULTI.replace("  expect", "  if (total) expect"), "a.spec.js"),
-        (JS_MULTI, JS_MULTI.replace("  expect", "  return;\n  expect"), "a.spec.js"),
         (JS, JS.replace("await expect", "expect"), "a.spec.js"),
         (
             "const want = 30;\ntest('a', () => { expect(f()).toBe(want); });",
