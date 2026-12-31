@@ -172,7 +172,8 @@ def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
             depth -= 1
         elif (
             depth == 0
-            and char in ";\n"
+            # Go's `if got := f(); got != 3 {`: the check is behind the semicolon.
+            and char in ("\n" if stop_at_brace else ";\n")
             and not code[i:].lstrip(";\n \t").startswith(".")
         ):
             break

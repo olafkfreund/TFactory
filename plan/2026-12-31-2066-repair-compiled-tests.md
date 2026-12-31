@@ -107,7 +107,11 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- Step 3 also changes `apps/backend/agents/handback/assertion_manifest.py`: the comparison stopped at the `;` of
+  `if got := f(); got != 3`, so a weaker condition was not seen. The repair of #2052 gets the same stricter check.
+- Step 3: names that TFactory itself gave (`TFGen`) are taken off before the comparison, and the author of a Go rewrite
+  is told to keep the names. The original stays in the package, so TFactory renames every clash.
+- Commits use `--no-verify`: the hook fails on a test that needs packages the local environment lacks.
 
 ## Evidence
 

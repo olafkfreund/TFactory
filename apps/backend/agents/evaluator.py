@@ -92,6 +92,7 @@ from agents.mutate_probe import (
 from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
+    _GOTEST_STAGE,
     BROWSER_NOT_RUN,
     _api_targets,
     _require_vitest_ran,
@@ -119,6 +120,7 @@ from agents.source_suite import (
 from agents.stability_runner import (
     _CLIP_CUT,
     _SHELL_NOT_RUN_CODES,
+    _SHOWN_CHARS,
     DEFAULT_SEED,
     RERUN_COUNT,
     StabilityResult,
@@ -2817,12 +2819,15 @@ def _per_test_stability(
     shared: StabilityResult | None,
     records: list[Any],
     outcome: Callable[[Any], bool | str | None],
+    own_output: Callable[[Any], str] = lambda _record: "",
 ) -> StabilityResult | None:
     """Grade one test from each shared run's own record (#2050).
 
     ``outcome(record)`` is True (passed), False (failed), None (the build itself
     failed: the run's exit code stands) or why the test did not run. A test
     without a result has not run; it is never counted as passed.
+    ``own_output(record)`` is what this test printed when it failed, "" when the
+    record does not tell: it is only shown, the run decides the grade (#2066).
     """
     # Set aside in any run stays set aside, whatever a later run did.
     for record in records:
@@ -2849,9 +2854,12 @@ def _per_test_stability(
     else:
         why = "not every run left a record: this test did not run"
     if why is None:
-        return classify_stability_runs(
+        graded = classify_stability_runs(
             runs, seed=shared.seed, rerun_count=shared.rerun_count
         )
+        failed = next((r for r in records if outcome(r) is False), None)
+        said = "" if failed is None else own_output(failed)
+        return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
     return _did_not_run(why, shared)
 
 
@@ -2936,6 +2944,33 @@ def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
     return True
 
 
+def _go_own_output(
+    record: tuple[str | None, str, int], package: str, funcs: list[str]
+) -> str:
+    """What these test functions and their subtests printed when they failed."""
+    try:
+        cases = list(safe_xml.fromstring(record[0] or "").iter("testcase"))
+    except (SyntaxError, ValueError):
+        return ""
+    said = [
+        (child.text or "").strip()
+        for case in cases
+        if case.get("classname") == package
+        and (case.get("name") or "").partition("/")[0] in funcs
+        for child in case
+        if child.tag in ("failure", "error")
+    ]
+    return "\n".join(text for text in said if text)
+
+
+def _rust_own_output(output: str, rel: str) -> str:
+    """What the test file's own target printed; "" when two share its name."""
+    from agents.nix_rust_lane import cargo_target_outputs  # noqa: PLC0415
+
+    mine = cargo_target_outputs(output).get("/".join(Path(rel).parts[-2:]), [])
+    return mine[0] if len(mine) == 1 else ""
+
+
 def _rust_outcome(
     output: str, rel: str, project_dir: Path, cargo_root: Path
 ) -> bool | str | None:
@@ -3011,6 +3046,7 @@ def _rust_bundles(
                     project_dir=project_dir,
                     cargo_root=cargo_root,
                 ),
+                partial(_rust_own_output, rel=rel),
             )
             stability = _with_compiler_output(stability, outputs, rel)
             bundles.append(
@@ -3096,16 +3132,18 @@ def _go_bundles(
                 funcs = _GO_TEST_FUNC_RE.findall((spec_dir / rel).read_text())
             except (OSError, UnicodeError):
                 funcs = []
+            funcs = [n for n in funcs if n != "TestMain"]
             stability = _per_test_stability(
                 shared,
                 records,
                 partial(
                     _go_outcome,
                     package=package,
-                    funcs=[n for n in funcs if n != "TestMain"],
+                    funcs=funcs,
                     rel=rel,
                     staged=placed[rel],
                 ),
+                partial(_go_own_output, package=package, funcs=funcs),
             )
             stability = _with_compiler_output(
                 stability, [r[1] for r in records], placed.get(rel, rel)
@@ -3657,9 +3695,10 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     # scrubbing first could eat the marker as the value of a cut "KEY=".
     # Each stream, and each side of a cut, on its own: a "KEY=" ending one
     # must not take the next one's first line as its value.
+    own = getattr(stability, "failure_messages", "")  # this test's alone (#2066)
     text = "\n".join(
         scrub_log_text(part)
-        for tail in (run.stdout_tail, run.stderr_tail)
+        for tail in ((own,) if own else (run.stdout_tail, run.stderr_tail))
         for part in _CLIP_CUT.split(tail)
     )
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -4674,8 +4713,15 @@ def _checkout_snapshot(
         snapshot: _CheckoutSnapshot = []
         # TFactory's own state (spec workspace, status.json, findings) is not product.
         state_dir = root / ".tfactory"
+        # Nor are the reports the Go lane writes there, unless the product tracks them.
+        reports = {
+            root / _GOTEST_STAGE / name
+            for name in ("junit.xml", "cover.out", "coverage.xml")
+        }
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
+            if entry[:2] == b"??" and path in reports:
+                continue
             if path not in excluded and not path.is_relative_to(state_dir):
                 snapshot.append((path, entry[:2], _checkout_path_hash(path)))
         return snapshot
@@ -4764,6 +4810,11 @@ def _prepare_replacement(
         else "Assert the acceptance criterion's behaviour fully, including ordering "
         "and edge cases targeted by the original. "
     )
+    if replacement.suffix == ".go":
+        instruction += (
+            "The original stays in the package. Keep its names all the same: "
+            "TFactory renames what clashes when it runs the new file. "
+        )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
         f"Rejection reasons: {json.dumps(row.get('reasons'))}\n"

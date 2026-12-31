@@ -435,6 +435,12 @@ def replacement_gate(
         return True, False, "stable replacement killed mutation"
     if verdict == "not_run" and lane in ("browser", "api", "integration", "mutation"):
         return True, True, "replacement mutation not run; verdict capped at flag"
+    if (
+        verdict == "not_run"
+        and lane in ("unit", "functional")
+        and getattr(bundle, "mutation_step", True) is False
+    ):
+        return True, False, "stable replacement; its language has no mutation step"
     return False, False, f"replacement mutation ({verdict}) did not meet the lane gate"
 
 

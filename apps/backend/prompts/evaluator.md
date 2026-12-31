@@ -70,7 +70,11 @@ The JSON document MUST validate against this shape:
   "coverage delta is +0% — test exercises no new code").
 - Include the optional `spec_contradiction` field only when you reject a test
   because its own expectation contradicts an acceptance criterion the product
-  follows. Quote that criterion verbatim (max 500 characters). Never include
+  follows. An expectation stricter than the criterion, which refuses what the
+  criterion allows (one exact layout or wording of a text, an order nobody
+  asked for), contradicts it too. Leave the field out when the product also
+  misses something the criterion does ask for.
+  Quote that criterion verbatim (max 500 characters). Never include
   it when the product fails a correct test, when unsure, or for any other reason.
 - Include the optional `test_fault` field only when you reject a
   `consistent_fail` test because the TEST is wrong and the failure output

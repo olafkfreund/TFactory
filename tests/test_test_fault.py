@@ -209,10 +209,39 @@ test('pauses a monitor', async ({ page }) => {
 """
 
 
+GO = """package a_test
+
+import "testing"
+
+func TestSum(t *testing.T) {
+	in := 1
+	if got := Sum(in, 2); got != 3 {
+		t.Errorf("Sum = %d", got)
+	}
+}
+"""
+RUST = """
+#[test]
+fn sums() {
+    let input = 1;
+    assert_eq!(sum(input, 2), 3);
+}
+"""
+
+
 @pytest.mark.parametrize(
     "old,new,name",
     [
         (PY, PY_GOOD, "test_a.py"),
+        (GO, GO.replace("in := 1", "in := 0 + 1"), "a_test.go"),
+        # Staged beside the original, so TFactory renamed what clashed.
+        (GO, GO.replace("TestSum", "TestTFGenSum"), "a_test.go"),
+        (
+            GO.replace("TestSum", "TestTFGenSum"),
+            GO.replace("TestSum", "TestTFGenTFGenSum"),
+            "a_test.go",
+        ),
+        (RUST, RUST.replace("input = 1", "input = 0 + 1"), "a.rs"),
         (JS, JS.replace("'tr, li').last()", "'#monitors tr')"), "a.spec.js"),
     ],
 )
@@ -243,6 +272,12 @@ def test_rewrite_that_keeps_the_checks(old, new, name):
         (JS, JS.replace("test('", "test.skip('"), "a.spec.js"),
         (JS, JS.replace("test('", "test.fixme('"), "a.spec.js"),
         ("print(1)", "print(1)", "a.go"),  # no check found: cannot be verified
+        (GO, GO.replace("got != 3", "got < 3"), "a_test.go"),
+        (GO, GO.replace("TestSum", "TestOther"), "a_test.go"),
+        (GO, GO.replace("in := 1", 't.Skip("later")'), "a_test.go"),
+        (RUST, RUST.replace("assert_eq!(sum(input, 2), 3);", ""), "a.rs"),
+        (RUST, RUST.replace("#[test]", "#[test]\n#[ignore]"), "a.rs"),
+        (RUST, RUST.replace("input = 1", "input = 0 + 1"), "a.java"),
     ],
 )
 def test_rewrite_that_loses_a_check(old, new, name):
