@@ -6,13 +6,14 @@ import os
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agents.source_identity import normalize_remote
 from agents.tools_pkg.tools import task_control
-from tools import git_retry
+from tools import git_retry, git_writer
 from tools.git_retry import retry_network
 from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
@@ -40,13 +41,14 @@ _HOST = "https://github.com/o/r/': "
         "after 130 ms: Couldn't connect to server",
         f"fatal: unable to access '{_HOST}Recv failure: Connection reset by peer",
         f"fatal: unable to access '{_HOST}The requested URL returned error: 503",
+        "client_loop: send disconnect: Broken pipe",
         "ssh: connect to host github.com port 22: Connection timed out",
         "error: RPC failed; curl 56 GnuTLS recv error (-110)\nfatal: early EOF",
     ],
 )
 def test_a_network_failure_is_tried_again(waits, said):
     assert retry_network(_answers((128, said), (128, said), (0, ""))).returncode == 0
-    assert waits == [3, 10]
+    assert waits == [2, 5]
 
 
 @pytest.mark.parametrize(
@@ -75,6 +77,30 @@ def test_it_gives_up_after_three_tries(waits):
     assert len(left) == 1
 
 
+def test_no_new_try_after_a_slow_one(monkeypatch, waits):
+    clock = iter([0, 110])  # ssh gives up after about two minutes
+    monkeypatch.setattr(git_retry.time, "monotonic", lambda: next(clock))
+    result = retry_network(_answers((255, "ssh: connect: Connection timed out")))
+    assert (result.returncode, waits) == (255, [])
+
+
+def test_the_push_target_is_checked_before_every_try(monkeypatch, waits):
+    checked: list[str] = []
+    monkeypatch.setattr(
+        git_writer, "check_push_target", lambda *a: checked.append(a[1])
+    )
+    request = GitWriteRequest(
+        repo_dir=Path("/r"), branch="b", files=(), commit_msg="m", expected_origin="o"
+    )
+    down = SimpleNamespace(returncode=128, stdout="", stderr="Connection refused")
+    retry_network(
+        lambda: git_writer._run_remote(
+            ("git", "-C", "/r", "push"), request, lambda *_a, **_k: down
+        )
+    )
+    assert checked == ["o"] * 3
+
+
 def _git(*args, cwd=None, **env):
     return subprocess.run(
         ["git", *map(str, args)],
@@ -82,7 +108,7 @@ def _git(*args, cwd=None, **env):
         capture_output=True,
         text=True,
         check=False,
-        env={**os.environ, "LC_ALL": "C", **env},
+        env={**os.environ, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, **env},
     )
 
 
@@ -116,6 +142,7 @@ def flaky_server(tmp_path):
                 check=False,
                 env={
                     **os.environ,
+                    "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_PROJECT_ROOT": str(bare.parent),
                     "GIT_HTTP_EXPORT_ALL": "1",
                     "PATH_INFO": path,

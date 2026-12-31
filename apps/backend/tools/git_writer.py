@@ -202,6 +202,21 @@ def _run(
     return runner(list(argv), cwd=cwd, env=git_env(keep=keep))
 
 
+def _run_remote(
+    argv: tuple[str, ...],
+    request: GitWriteRequest,
+    runner: Callable[..., _SubprocessResultLike],
+) -> _SubprocessResultLike:
+    # Before every try: what ran since the last check could have moved the remote.
+    check_push_target(request.repo_dir, request.expected_origin)
+    return _run(
+        runner,
+        _pinned(argv, list(_REMOTE_PINS)),
+        request.repo_dir,
+        keep=_REMOTE_KEEP,
+    )
+
+
 def _write_pins(runner: Callable[..., _SubprocessResultLike], cwd: Path) -> list[str]:
     def probe(argv: list[str]) -> tuple[int, str]:
         result = _run(runner, argv, cwd)
@@ -252,15 +267,7 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
         )
         argv_log.append(fetch_argv)
         if not dry_run:
-            check_push_target(request.repo_dir, request.expected_origin)
-            res = retry_network(
-                lambda: _run(
-                    runner,
-                    _pinned(fetch_argv, list(_REMOTE_PINS)),
-                    request.repo_dir,
-                    keep=_REMOTE_KEEP,
-                )
-            )
+            res = retry_network(lambda: _run_remote(fetch_argv, request, runner))
             if res.returncode != 0:
                 return GitWriteResult(
                     ok=False,
@@ -507,16 +514,7 @@ def write_tests_to_branch(
         )
         argv_log.append(push_argv)
         if not dry_run:
-            # Again: everything since the fetch could have moved the remote.
-            check_push_target(request.repo_dir, request.expected_origin)
-            res = retry_network(
-                lambda: _run(
-                    runner,
-                    _pinned(push_argv, list(_REMOTE_PINS)),
-                    request.repo_dir,
-                    keep=_REMOTE_KEEP,
-                )
-            )
+            res = retry_network(lambda: _run_remote(push_argv, request, runner))
             if res.returncode != 0:
                 return GitWriteResult(
                     ok=False,
