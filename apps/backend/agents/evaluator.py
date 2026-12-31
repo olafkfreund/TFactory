@@ -1369,7 +1369,10 @@ def _nix_batched_stability(
         ]
         if not jruns:
             return None
-        return classify_stability_runs(jruns, seed=DEFAULT_SEED, rerun_count=len(jruns))
+        return replace(
+            classify_stability_runs(jruns, seed=DEFAULT_SEED, rerun_count=len(jruns)),
+            compiler_output=jres.type_errors,
+        )
     res = run_pytest_lane_via_nix(
         spec_dir,
         project_dir,
@@ -2351,7 +2354,17 @@ def _build_jest_signal_bundle(
 ) -> EvaluatorSignals:
     """Signal bundle for a Jest (TypeScript unit) subtask: 3× stability via
     Jest; coverage + mutation skipped in the demo path."""
-    stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
+    type_errors: list[str] = []
+
+    def _noting(test_file: Path, project: Path, seed: int) -> DockerRunResult:
+        res = runner_fn(test_file, project, seed)
+        if said := getattr(res, "type_errors", ""):
+            type_errors.append(said)
+        return res
+
+    stability = _stability_for_subtask(spec_dir, project_dir, subtask, _noting)
+    if stability and type_errors:
+        stability = replace(stability, compiler_output=type_errors[-1])
     return EvaluatorSignals(
         test_id=subtask["id"],
         test_file=spec_dir / subtask["files_to_create"][0],
@@ -4447,6 +4460,8 @@ def _stamp_measured_signals(
             # #1929: neither a pass nor a product fault; say why it did not run.
             v["verdict"] = "flag"
             add_system_reason(v, error)
+        else:
+            _hold_back_bad_test(v, bundle, signals["stability"])
         if done := getattr(bundle, "repairs", 0):
             add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
@@ -4457,6 +4472,24 @@ def _stamp_measured_signals(
                 "not isolated), a product fault on a repeated call, a degraded "
                 "service, or timing",
             )
+
+
+def _hold_back_bad_test(
+    row: dict[str, Any], bundle: EvaluatorSignals, stability: str
+) -> None:
+    """A test that would break the project's own run or build (#2057)."""
+    if row.get("verdict") not in ("accept", "flag"):
+        return
+    kind = getattr(bundle.stability, "failure_kind", None)
+    if stability == "consistent_fail" and kind not in (
+        "environment",
+        "app_not_healthy",
+    ):
+        row["verdict"] = "reject"
+        add_system_reason(row, "failed in every run")
+    elif said := getattr(bundle.stability, "compiler_output", ""):
+        row["not_committed"] = f"type error: {said.splitlines()[0][:300]}"
+        add_system_reason(row, row["not_committed"])
 
 
 def _passed_then_failed(stability: Any) -> bool:

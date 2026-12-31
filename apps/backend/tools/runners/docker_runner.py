@@ -119,6 +119,9 @@ class DockerRunResult:
     junit_xml_path: Path | None = None
     coverage_xml_path: Path | None = None
 
+    # #2057: the project's type checker on the test file; "" when it is fine.
+    type_errors: str = ""
+
     # Full argv that was passed to the container runtime (for debug/logging).
     argv: list[str] = field(default_factory=list)
 

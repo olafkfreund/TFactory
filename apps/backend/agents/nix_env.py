@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -2203,6 +2203,40 @@ def _require_vitest_ran(output: str, code: int) -> None:
     raise RuntimeError(f"{NOT_RUN}vitest ran no test (exit {code}): {tail}"[:500])
 
 
+_TSC_MARK = "__TF_TSC__"
+
+
+def _type_check_cmd(project_dir: Path, vt_dir: str | None, rel: str) -> str:
+    """vitest and Jest run TypeScript without checking its types; the build does."""
+    package = vt_dir or "."
+    if not (
+        rel.endswith((".ts", ".tsx", ".mts", ".cts"))
+        and (project_dir / package / "tsconfig.json").is_file()
+    ):
+        return ""
+    return (
+        f"cd {_shquote(str(PurePosixPath(_NIX_MOUNT, package)))} && "
+        f"[ -x ./node_modules/.bin/tsc ] && {{ echo; echo {_TSC_MARK}; "
+        "./node_modules/.bin/tsc --noEmit --pretty false 2>&1; }\n"
+    )
+
+
+def _split_type_errors(output: str, rel: str, vt_dir: str | None) -> tuple[str, str]:
+    """The runs' output, and the type errors of the test file ``rel`` only."""
+    runs, mark, said = output.rpartition(f"\n{_TSC_MARK}\n")
+    if not mark:
+        return output, ""
+    own = Path(rel).relative_to(vt_dir or ".").as_posix() + "("
+    errors: list[str] = []
+    ours = False
+    for line in said.splitlines():
+        if not line.startswith(" "):  # indented lines continue the one above
+            ours = line.startswith(own)
+        if ours:
+            errors.append(line)
+    return runs, "\n".join(errors)
+
+
 def run_jest_lane_via_nix(
     test_file: Path,
     project_dir: Path,
@@ -2341,6 +2375,7 @@ def run_jest_lane_via_nix(
                 f"echo __PYTEST_RUN={i}\n{one}\n" for i in range(1, max(1, reruns) + 1)
             )
         )
+        jest_cmd += _type_check_cmd(pd, vt_dir, rel)
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n" + jest_cmd + "\n", encoding="utf-8"
         )
@@ -2348,6 +2383,8 @@ def run_jest_lane_via_nix(
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
+        # Off the output before anything reads it: it is not part of a run.
+        output, type_errors = _split_type_errors(res.stdout or "", rel, vt_dir)
         if said := js_load_error(res.stdout, rel, vt_dir or "."):
             raise DoesNotLoadError(rel, said)
         if vt_dir is not None:
@@ -2367,9 +2404,10 @@ def run_jest_lane_via_nix(
             vitest_config.unlink(missing_ok=True)
 
     return DockerRunResult(
-        returncode=_parse_exit_marker(res.stdout, "__PYTEST_EXIT="),
-        stdout=res.stdout or "",
+        returncode=_parse_exit_marker(output, "__PYTEST_EXIT="),
+        stdout=output,
         stderr="",
+        type_errors=type_errors,
         argv=["nix", "develop", f"path:{mount}#default", "--", "jest", rel],
     )
 
