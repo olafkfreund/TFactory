@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2066
 tiers:
   1: "light — one exclusion in the checkout comparison, with a test"
