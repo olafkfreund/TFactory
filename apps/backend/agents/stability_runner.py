@@ -240,7 +240,9 @@ def classify_pytest_failure(stdout: str, returncode: int) -> str:
     return _classify(stdout or "", returncode, lane_not_collected(stdout or ""))
 
 
-def _classify(text: str, returncode: int, lost: bool) -> str:
+def _classify(
+    text: str, returncode: int, lost: bool, runs: tuple[str, ...] = ()
+) -> str:
     if _APP_NOT_HEALTHY_MARKER in text:
         return "app_not_healthy"
     if (
@@ -253,7 +255,10 @@ def _classify(text: str, returncode: int, lost: bool) -> str:
         marker in text for marker in _IMPORT_MARKERS
     ):
         return "import"
-    if returncode == _PYTEST_TEST_FAILURE_CODE and _test_setup_failure(text):
+    # Every run on its own: one complete summary proves nothing for another.
+    if returncode == _PYTEST_TEST_FAILURE_CODE and all(
+        map(_test_setup_failure, runs or (text,))
+    ):
         return "test_setup"
     if returncode == _PYTEST_TEST_FAILURE_CODE and any(
         marker in text for marker in _ASSERTION_MARKERS
@@ -352,10 +357,9 @@ class StabilityResult:
         ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
         if not ran:
             return "environment"
+        texts = tuple(f"{r.stdout_tail}\n{r.stderr_tail}" for r in ran)
         return _classify(
-            "\n".join(f"{r.stdout_tail}\n{r.stderr_tail}" for r in ran),
-            self.runs[0].returncode,
-            lost=False,
+            "\n".join(texts), self.runs[0].returncode, lost=False, runs=texts
         )
 
     @property

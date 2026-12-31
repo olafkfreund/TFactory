@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import hashlib
 import json
 import logging as _logging
@@ -800,6 +801,8 @@ class EvaluatorSignals:
     flaky_history: Any = None  # FlakyHistory | None  (cross-run flip-rate, #37)
     ci_parity: Any = None  # CIParityResult | None  (env-parity + real-imports, #302)
     coverage_covered_lines: int | None = None  # measured, no baseline (#1258)
+    rewrite_original: str = ""  # #2054: the faulty test this one rewrites
+    rewrite_diff: str = ""  # what the rewrite changed, for the judges
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
     source_verdict: dict[str, Any] | None = None
 
@@ -3905,6 +3908,10 @@ def _keep_judge_opinion(doc: dict[str, Any]) -> dict[str, Any]:
         fault = v.get("test_fault")
         if isinstance(fault, dict):
             row["test_fault"] = {k: fault.get(k) for k in ("cause", "quote")}
+        if isinstance(v.get("rewrite_keeps_checks"), bool):
+            row["rewrite_keeps_checks"] = v["rewrite_keeps_checks"]
+        if isinstance(v.get("rewrite_reason"), str):
+            row["rewrite_reason"] = " ".join(v["rewrite_reason"].split())
         # A split-evidence replacement is asked for this on accept (#3985).
         criterion = v.get("acceptance_criterion")
         if v.get("verdict") == "accept" and isinstance(criterion, str):
@@ -3952,6 +3959,14 @@ async def _judge_once(
     # The one-vote path reads the file again, so the file is cleaned too.
     verdicts_path.write_text(json.dumps(doc, indent=2))
     return doc, "", ""
+
+
+def _repair_diff(spec_dir: Path, rel: str, before: str) -> str:
+    after = (spec_dir / rel).read_text(errors="replace")
+    lines = difflib.unified_diff(
+        before.splitlines(), after.splitlines(), rel, rel, lineterm=""
+    )
+    return "\n".join(lines)
 
 
 async def _collect_judge_docs(
@@ -4695,6 +4710,7 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
                 row,
                 (sources or {}).get(entry["original"]["test_id"]),
                 spec_dir / gen.test_file,
+                docs2,
             )
             if refusal is not None:
                 entry["reason"] = refusal
@@ -4873,6 +4889,30 @@ def _rerun_browser_lane(
     )
 
 
+def _with_rewrite_diffs(
+    spec_dir: Path,
+    bundles: list[EvaluatorSignals],
+    generated: list[tuple[GeneratedTest, dict[str, Any], str | None]],
+    sources: Mapping[str, str],
+) -> list[EvaluatorSignals]:
+    """Hand the judges what each rewrite of a faulty test changed (#2054)."""
+    changed: dict[str, tuple[str, str]] = {}
+    for gen, entry, _ in generated:
+        before = sources.get(entry["original"]["test_id"])
+        if entry["reason_kind"] == regeneration.REASON_TEST_FAULT and before:
+            changed[gen.test_id] = before, _repair_diff(spec_dir, gen.test_file, before)
+    return [
+        replace(
+            b,
+            rewrite_original=changed[b.test_id][0],
+            rewrite_diff=changed[b.test_id][1],
+        )
+        if b.test_id in changed
+        else b
+        for b in bundles
+    ]
+
+
 async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback snapshot
     spec_dir: Path,
     project_dir: Path,
@@ -4927,6 +4967,9 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 )
             replacements += await asyncio.to_thread(
                 _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
+            )
+            replacements = _with_rewrite_diffs(
+                spec_dir, replacements, generated, sources
             )
             expected = Counter(gen.test_id for gen, _, _ in generated)
             actual = Counter(bundle.test_id for bundle in replacements)

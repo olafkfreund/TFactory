@@ -991,6 +991,14 @@ def test_faulty_test_rewrite_gate(tmp_path, rewrite, verdict, outcome):
         [bundle],
         {"verdicts": [_row("a-regen1", verdict)]},
         sources={"a": "def test_a():\n    assert 1 == 2\n"},
+        docs2=[
+            {
+                "verdicts": [
+                    dict(_row("a-regen1"), verdict="accept", rewrite_keeps_checks=True)
+                ]
+            }
+        ]
+        * 3,
     )
 
     assert entry["outcome"] == outcome

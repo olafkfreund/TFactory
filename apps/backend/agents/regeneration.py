@@ -238,10 +238,31 @@ def _fault_brief(faults: Sequence[str], output: str) -> str:
     )
 
 
+def _judges_keep(
+    test_id: object, vote_docs: Sequence[Mapping[str, Any] | None]
+) -> bool:
+    """Three or more judges answered, and every one says nothing is checked less."""
+    answers = []
+    for doc in vote_docs:
+        if doc is None:
+            continue
+        rows = [
+            r
+            for r in doc.get("verdicts") or []
+            if isinstance(r, dict) and r.get("test_id") == test_id
+        ]
+        answers.append(len(rows) == 1 and rows[0].get("rewrite_keeps_checks") is True)
+    return len(answers) >= MIN_DISCARD_VOTES and all(answers)
+
+
 def fault_rewrite_refusal(
-    row: Mapping[str, Any], original: str | None, replacement: Path
+    row: Mapping[str, Any],
+    original: str | None,
+    replacement: Path,
+    vote_docs: Sequence[Mapping[str, Any] | None],
 ) -> str | None:
-    """The extra gate for a test_fault rewrite: an accept, and nothing lost."""
+    """The extra gate for a test_fault rewrite: an accept, nothing obviously lost,
+    and the judges' word that nothing is checked less."""
     if row.get("verdict") != "accept":
         return "replacement of a faulty test was not judged accept"
     if original is None:
@@ -250,7 +271,11 @@ def fault_rewrite_refusal(
         rewrite = replacement.read_text()
     except (OSError, UnicodeDecodeError):
         return "replacement unreadable"
-    return lost_checks(original, rewrite, replacement.name)
+    if (lost := lost_checks(original, rewrite, replacement.name)) is not None:
+        return lost
+    if not _judges_keep(row.get("test_id"), vote_docs):
+        return "not all of three or more judges found the rewrite keeps the checks"
+    return None
 
 
 def _candidate(  # noqa: PLR0911 - distinct evidence required per reject class

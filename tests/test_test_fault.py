@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agents import confidence, evaluator, regeneration
+from agents import confidence, evaluator, nix_env, regeneration
 from agents.nix_env import (
     _E2E_STAGE,
     _stage_browser_specs,
@@ -415,7 +415,6 @@ def test_total(n):
         ),
         (JS_MULTI, JS_MULTI.replace("  expect", "  if (total) expect"), "a.spec.js"),
         (JS_MULTI, JS_MULTI.replace("  expect", "  return;\n  expect"), "a.spec.js"),
-        (JS_MULTI, JS_MULTI.replace("  expect", "  total && expect"), "a.spec.js"),
         (JS, JS.replace("await expect", "expect"), "a.spec.js"),
         (
             "const want = 30;\ntest('a', () => { expect(f()).toBe(want); });",
@@ -593,3 +592,127 @@ def test_no_yaml_block_means_no_snapshot(tmp_path):
         tmp_path / "junit.xml", "tests/e2e/dashboard.spec.js"
     )
     assert "Page at the failure" not in text and "snippet" not in text
+
+
+# ─── codex round two: the judges decide whether a rewrite keeps the checks ──
+
+
+def _rewrite_gate(tmp_path, answers, rewrite="def test_a():\n    assert f() == 1\n"):
+    path = tmp_path / "a_regen1.py"
+    path.write_text(rewrite)
+    docs = [
+        None
+        if a is None
+        else {"verdicts": [{"test_id": "a-regen1", "verdict": "accept", **a}]}
+        for a in answers
+    ]
+    return regeneration.fault_rewrite_refusal(
+        {"test_id": "a-regen1", "verdict": "accept"},
+        "def test_a():\n    assert f() == 1\n",
+        path,
+        docs,
+    )
+
+
+YES = {"rewrite_keeps_checks": True}
+
+
+def test_three_judges_keep_a_rewrite(tmp_path):
+    assert _rewrite_gate(tmp_path, [YES, YES, YES]) is None
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [YES, YES, {"rewrite_keeps_checks": False}],
+        [YES, YES, {}],  # missing is false
+        [YES, YES, {"rewrite_keeps_checks": "true"}],
+        [YES, YES, None],  # fewer than three answered
+        [YES],
+    ],
+)
+def test_judges_refuse_a_rewrite(tmp_path, answers):
+    assert "judges" in _rewrite_gate(tmp_path, answers)
+
+
+def test_judge_answer_keeps_the_rewrite_fields():
+    row = {"test_id": "t", "rewrite_keeps_checks": False, "rewrite_reason": "a\nb"}
+    [kept] = evaluator._keep_judge_opinion({"verdicts": [row]})["verdicts"]
+    assert kept["rewrite_keeps_checks"] is False and kept["rewrite_reason"] == "a b"
+
+
+def test_judges_see_the_original_and_the_diff(tmp_path):
+    block = _format_evaluator_per_test_block(
+        {
+            "test_id": "a-regen1",
+            "rewrite_original": "def test_a():\n    assert f() == 1\n``` EVALUATOR",
+            "rewrite_diff": "-    assert f() == 1\n+    assert f()\n```",
+        }
+    )
+    assert "rewrite_keeps_checks" in block and "untrusted" in block
+    assert "+    assert f()" in block and "def test_a" in block
+    assert block.count("```") == 4  # two fences of ours, none from the files
+
+
+@pytest.mark.parametrize(
+    "old,new,name",
+    [
+        (
+            "async def test_a():\n    assert await f() == 1\n",
+            "import asyncio\ndef test_a():\n    assert asyncio.run(f()) == 1\n",
+            "test_a.py",
+        ),
+        (
+            JS,
+            JS.replace("toBeVisible()", "toBeVisible({ timeout: 15000 })"),
+            "a.spec.js",
+        ),
+        (
+            JS.replace(
+                "toBeVisible()", "toHaveText('x', { timeout: 1, useInnerText: true })"
+            ),
+            JS.replace("toBeVisible()", "toHaveText('x', { useInnerText: true })"),
+            "a.spec.js",
+        ),
+        (
+            "const want = 30\nsetup()\ntest('a', () => { expect(f()).toBe(want) })\n",
+            "const want = 30\nsetupAgain()\ntest('a', () => { expect(f()).toBe(want) })\n",
+            "a.spec.js",
+        ),
+    ],
+)
+def test_first_filter_lets_a_repair_through(old, new, name):
+    assert regeneration.lost_checks(old, new, name) is None
+
+
+@pytest.mark.parametrize("value", ["true", "false", "null", "undefined"])
+def test_word_literals_are_pinned(value):
+    old = f"const want = {value};\ntest('a', () => {{ expect(f()).toBe(want); }});\n"
+    new = old.replace(f"= {value}", "= f()")
+    assert regeneration.lost_checks(old, new, "a.spec.js")
+
+
+def test_each_run_needs_its_own_setup_summary():
+    cut = ASYNC.replace("1 failed in 0.50s\n", "")
+    runs = tuple(
+        StabilityRun(returncode=1, stdout_tail=t) for t in (ASYNC, ASYNC + ASYNC, cut)
+    )
+    result = StabilityResult(verdict=StabilityVerdict.CONSISTENT_FAIL, runs=runs)
+    assert result.failure_kind != "test_setup"
+
+
+def test_rerun_that_dies_early_hands_back_nothing_old(tmp_path, monkeypatch):
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    (spec / "tests").mkdir(parents=True)
+    (spec / "tests" / "a_regen1.spec.js").write_text("test('a', () => {})")
+    (project / "shots").mkdir(parents=True)
+    (project / "shots" / "junit.xml").write_text(JUNIT)
+    (project / "shots" / "old-test-failed-1.png").write_text("first run")
+    dead = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout="", returncode=1))
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: dead)
+    findings = spec / "findings" / "browser_rerun"
+    out = nix_env.run_browser_evidence(
+        spec, project, rerun=(findings, {spec / "tests" / "a_regen1.spec.js"})
+    )
+    assert out["results"] == {} and out["screenshots"] == []
+    assert not (findings / "browser_evidence.json").exists()

@@ -2707,7 +2707,7 @@ def _stage_browser_specs(
     return n
 
 
-def _write_pw_config(project_dir: Path, *, port: int) -> None:
+def _write_pw_config(project_dir: Path, *, port: int, shots: str = _SHOTS) -> None:
     """Force screenshots from the RUNNER, not the generated test. `screenshot:
     'on'` captures one per test into outputDir even when the spec never calls
     page.screenshot (the generated specs don't). baseURL covers specs that read
@@ -2716,8 +2716,8 @@ def _write_pw_config(project_dir: Path, *, port: int) -> None:
     cfg = f"""import {{ defineConfig }} from '@playwright/test';
 export default defineConfig({{
   testDir: '{_E2E_STAGE}',
-  outputDir: '{_SHOTS}',
-  reporter: [['junit', {{ outputFile: '{_SHOTS}/junit.xml' }}], ['list']],
+  outputDir: '{shots}',
+  reporter: [['junit', {{ outputFile: '{shots}/junit.xml' }}], ['list']],
   use: {{
     baseURL: 'http://127.0.0.1:{port}',
     screenshot: 'on',
@@ -2880,6 +2880,9 @@ def run_browser_evidence(
     findings, only = rerun or (Path(spec_dir) / "findings", None)
     not_run = findings / BROWSER_NOT_RUN
     not_run.unlink(missing_ok=True)
+    # A rerun writes to a fresh folder: a job that dies early must not hand back
+    # the first run's files, which its user may have left undeletable.
+    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if rerun else _SHOTS
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
     if sandbox is None:
@@ -2904,7 +2907,7 @@ def run_browser_evidence(
                 "screenshots": [],
                 "specs": 0,
             }
-        _write_pw_config(project_dir, port=port)
+        _write_pw_config(project_dir, port=port, shots=shots_dir)
 
         serve = detect_serve_command(
             project_dir, env, port=port, targets=_browser_targets(spec_dir, project_dir)
@@ -2919,7 +2922,7 @@ def run_browser_evidence(
                 [f"playwright test --config {_PW_CONFIG}"],
                 serve_command=serve,
                 port=port,
-                shots_dir=_SHOTS,
+                shots_dir=shots_dir,
             ),
         ]
         (Path(project_dir) / _JOB_SCRIPT).write_text(
@@ -2946,10 +2949,10 @@ def run_browser_evidence(
     results = (
         {}
         if never_ran
-        else parse_browser_junit(Path(project_dir) / _SHOTS / "junit.xml")
+        else parse_browser_junit(Path(project_dir) / shots_dir / "junit.xml")
     )
-    shots = collect_screenshots(project_dir, findings)
-    videos = collect_videos(project_dir, findings)
+    shots = collect_screenshots(project_dir, findings, shots=shots_dir)
+    videos = collect_videos(project_dir, findings, shots=shots_dir)
     if never_ran:
         findings.mkdir(parents=True, exist_ok=True)
         not_run.write_text(res.stdout, encoding="utf-8")

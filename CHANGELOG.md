@@ -6,8 +6,9 @@
 
 - A wrong generated test is no longer reported as a fault of the app (#2054). A test pytest could not run
   (missing plugin or fixture) is rewritten by its author. So is an always failing test when every judge (at
-  least three) blames the test and quotes the failure output to prove it. The rewrite must be accepted and
-  keep every test and check, or the rejection stands. A rewritten browser test runs again with the app
+  least three) blames the test and quotes the failure output to prove it. The rewrite must be accepted, keep its tests
+  and checks, and at least three judges who see the change must find it checks nothing less, or the
+  rejection stands. A rewritten browser test runs again with the app
   started, and the judges see what a failed browser check printed and the page it saw. Test authors use only the plugins the
   project has and locators that stay unique.
 - New Go, Rust and TypeScript apps can be verified (#2050). Each Go and Rust test is graded from its own

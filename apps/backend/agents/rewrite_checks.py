@@ -1,6 +1,7 @@
 """Whether a rewrite of a faulty test still checks what the original did (#2054).
 
-The rewrite gate's safety line: strict, and it refuses when unsure.
+Only the cheap first filter: comparing text can always be fooled. Whether a
+rewrite really checks as much is the judges' decision (``fault_rewrite_refusal``).
 """
 
 from __future__ import annotations
@@ -61,9 +62,7 @@ def _check_text(node: ast.AST) -> str | None:
     return None
 
 
-def _placed(
-    node: ast.AST, parents: dict[ast.AST, ast.AST], loaded: set[str]
-) -> tuple[object, ...]:
+def _placed(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> tuple[object, ...]:
     """Where a check sits: its conditions, and the ways out of its test."""
     around: list[str] = []
     functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
@@ -76,8 +75,6 @@ def _placed(
     exits = 0
     if functions:
         exits = sum(isinstance(n, _EXITS) for n in ast.walk(functions[-1]))
-    if any(f.name not in loaded for f in functions[:-1]):
-        around.append("in a function nothing calls")
     return (*around, exits)
 
 
@@ -101,15 +98,22 @@ def _assignments(tree: ast.Module) -> Iterator[tuple[str, ast.expr | None]]:
             yield node.target.id, node.value
 
 
+class _Unawaited(ast.NodeTransformer):
+    """``await x`` and ``asyncio.run(x)`` read as ``x``: the main repair."""
+
+    def visit_Await(self, node: ast.Await) -> ast.AST:
+        return self.visit(node.value)
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        if ast.unparse(node.func) == "asyncio.run" and len(node.args) == 1:
+            return self.visit(node.args[0])
+        return self.generic_visit(node)
+
+
 def _python(source: str, pinned: set[str]) -> _Read:
     """Read one file; ``pinned`` collects the names whose values must not change."""
-    tree = ast.parse(source)
+    tree = _Unawaited().visit(ast.parse(source))
     parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
-    loaded = {
-        n.id
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
-    }
     read = _Read()
     used: list[ast.AST] = []
     for node in ast.walk(tree):
@@ -121,7 +125,7 @@ def _python(source: str, pinned: set[str]) -> _Read:
                     read.decorators[(node.name, ast.unparse(decorator))] += 1
                     used.append(decorator)
         if (text := _check_text(node)) is not None:
-            read.add((text, _placed(node, parents, loaded)))
+            read.add((text, _placed(node, parents)))
             used.append(node)
     names = {n.id for u in used for n in ast.walk(u) if isinstance(n, ast.Name)}
     values = list(_assignments(tree))
@@ -215,7 +219,8 @@ _PRESENCE_MATCHERS = frozenset(
 )
 
 
-def _tokens(source: str) -> list[str]:
+def _tokens(source: str, breaks: set[int]) -> list[str]:
+    """The words of the source; ``breaks`` collects those that start a line."""
     out: list[str] = []
     at = 0
     while at < len(source):
@@ -233,6 +238,8 @@ def _tokens(source: str) -> list[str]:
             raise ValueError("unreadable source")
         at = found.end()
         if found["skip"] is not None:
+            if "\n" in found[0]:
+                breaks.add(len(out))
             continue
         word = found[0]
         if word[0] == '"' and "'" not in word:
@@ -257,10 +264,13 @@ def _end(tokens: list[str], at: int) -> int:
     raise ValueError("unbalanced brackets")
 
 
-def _value(tokens: list[str], at: int) -> str:
-    """The expression that starts at ``at``, up to its comma or closing bracket."""
+def _value(tokens: list[str], at: int, breaks: set[int] | None = None) -> str:
+    """The expression that starts at ``at``, up to its comma or closing bracket, or
+    to the end of the line when ``breaks`` is given."""
     i = at
     while i < len(tokens) and tokens[i] not in (",", ";", ")", "]", "}"):
+        if i > at and i in (breaks or ()):
+            break
         i = _end(tokens, i) if tokens[i] in _CLOSERS else i + 1
     return " ".join(tokens[at:i]) or tokens[at - 1]
 
@@ -307,58 +317,62 @@ def _expect(tokens: list[str], at: int) -> tuple[list[str], list[str], list[str]
     return modifiers, arg, chain, i
 
 
-def _js_check(
-    read: _Read, tokens: list[str], at: int, around: tuple[str, ...]
-) -> list[str]:
+def _without_timeout(chain: list[str]) -> list[str]:
+    """A matcher's ``timeout`` option is how long it waits, not what it checks."""
+    out = list(chain)
+    while "timeout" in out:
+        at = out.index("timeout")
+        if out[at + 1 : at + 2] != [":"]:
+            break
+        end = at + 2
+        while out[end] not in (",", "}"):
+            end = _end(out, end) if out[end] in _CLOSERS else end + 1
+        del out[at : end + (out[end] == ",")]
+    while "{" in out:
+        at = out.index("{")
+        if out[at + 1 : at + 2] != ["}"]:
+            break
+        del out[at - (out[at - 1] == ",") : at + 2]
+    if out[-2:] == [",", ")"]:
+        del out[-2]
+    return out
+
+
+def _js_check(read: _Read, tokens: list[str], at: int) -> list[str]:
     """Record the check at ``at``; return the tokens its expected values are in."""
-    before = tokens[max(at - 2, 0) : at]
-    awaited = before[-1:] == ["await"]
-    if awaited:
-        before = before[:-1]
-    guard = before[-1] if before[-1:] and before[-1] in _BEFORE_GUARDS else ""
+    awaited = tokens[max(at - 1, 0) : at] == ["await"]
     if tokens[at] == "assert":
         i = at + 1
         while tokens[i : i + 1] == ["."]:
             i += 2
         end = _end(tokens, i) if tokens[i : i + 1] == ["("] else i
-        read.add((" ".join(tokens[at:end]), awaited, guard, around))
+        read.add((" ".join(tokens[at:end]), awaited))
         return tokens[at:end]
     modifiers, arg, chain, _ = _expect(tokens, at)
+    chain = _without_timeout(chain)
     names = chain[1::2][:1]
     texts = None
     if names and names[0] in _PRESENCE_MATCHERS:
         texts = _locator_texts(arg)
     shown = "<locator>" if texts is not None else " ".join(arg)
-    key = (" ".join(modifiers), shown, " ".join(chain), awaited, guard, around)
-    read.add(key, texts)
+    read.add((" ".join(modifiers), shown, " ".join(chain), awaited), texts)
     return chain
 
 
-_BEFORE_GUARDS = frozenset(("&&", "||", "??", "?", ":", "=>"))
+_WORD_LITERALS = frozenset({"true", "false", "null", "undefined"})
 
 
 def _javascript(source: str, pinned: set[str]) -> _Read:
-    tokens = _tokens(source)
+    breaks: set[int] = set()
+    tokens = _tokens(source, breaks)
     read = _Read()
     expected: set[str] = set()
-    blocks: list[str] = []  # the control header of each open "{"
-    pending = ""
     for i, word in enumerate(tokens):
         if word in ("if", "for", "while", "switch"):
             start = i + 1 + (tokens[i + 1 : i + 2] == ["await"])
-            pending = " ".join([word, *tokens[start : _end(tokens, start)]])
-            read.fixed[pending] += 1
+            read.fixed[" ".join([word, *tokens[start : _end(tokens, start)]])] += 1
         elif word in ("try", "catch", "return", "else", "finally"):
             read.fixed[word] += 1
-            if word != "return":
-                pending = word
-        elif word == "{":
-            blocks.append(pending)
-            pending = ""
-        elif word == "}" and blocks:
-            blocks.pop()
-        elif word == ";":
-            pending = ""
         elif word in ("test", "it"):
             j = i + 1
             while tokens[j : j + 1] == ["."]:
@@ -366,16 +380,18 @@ def _javascript(source: str, pinned: set[str]) -> _Read:
             if tokens[j : j + 1] == ["("] and tokens[j + 1][:1] in "'\"`":
                 read.tests[tokens[j + 1]] += 1
         elif word in ("expect", "assert") and tokens[i - 1 : i] != ["."]:
-            if tokens[i + 1 : i + 2] not in (["("], ["."]):
-                continue
-            around = tuple(h for h in (*blocks, pending) if h)
-            expected.update(_js_check(read, tokens, i, around))
+            if tokens[i + 1 : i + 2] in (["("], ["."]):
+                expected.update(_js_check(read, tokens, i))
     values = [
-        (name, _value(tokens, i + 2))
+        (name, _value(tokens, i + 2, breaks))
         for i, (name, sign) in enumerate(pairwise(tokens))
         if sign == "="
     ]
-    pinned |= {n for n, v in values if n in expected and v[:1] in "'\"`[{0123456789-"}
+    pinned |= {
+        n
+        for n, v in values
+        if n in expected and (v[:1] in "'\"`[{0123456789-" or v in _WORD_LITERALS)
+    }
     read.fixed.update(f"{n} = {v}" for n, v in values if n in pinned)
     return read
 
