@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from agents.source_identity import normalize_remote
 from agents.tools_pkg.tools import task_control
 from tools import git_retry, git_writer
