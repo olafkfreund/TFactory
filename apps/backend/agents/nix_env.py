@@ -3040,10 +3040,11 @@ def _suites_of(root: Any, spec_path: str) -> list[Any]:
     names = {s.get("name") for s in named}
     wanted = spec_path.removeprefix("tests/")  # staged below testDir without it
     if wanted not in names:
-        only = next(iter(names)) if len(names) == 1 else None
-        if spec_path.startswith("tests/") or not spec_path.endswith(f"/{only}"):
+        if spec_path.startswith("tests/") or len(names) != 1:
             return []
-        wanted = only
+        wanted = str(next(iter(names)))
+        if not spec_path.endswith(f"/{wanted}"):
+            return []
     return [s for s in named if s.get("name") == wanted]
 
 
