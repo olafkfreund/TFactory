@@ -802,6 +802,7 @@ class EvaluatorSignals:
     flaky_history: Any = None  # FlakyHistory | None  (cross-run flip-rate, #37)
     ci_parity: Any = None  # CIParityResult | None  (env-parity + real-imports, #302)
     coverage_covered_lines: int | None = None  # measured, no baseline (#1258)
+    lane_note: str = ""  # #2057: a lane finding that is not this test's fault
     rewrite_original: str = ""  # #2054: the faulty test this one rewrites
     rewrite_diff: str = ""  # what the rewrite changed, for the judges
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
@@ -2085,16 +2086,17 @@ def _browser_evidence_stability(
         return None
     files = subtask.get("files_to_create") or []
     spec_name = Path(files[0]).name if files else ""
-    # Match on BASENAME. The junit names a suite by the spec's path relative to
-    # testDir, so staging specs at a nested path (`e2e/x.spec.ts`) renamed every
-    # key while `files_to_create` still holds `tests/e2e/x.spec.ts`. A bare-name
-    # lookup then missed every entry, no stability was produced, and a lane that
-    # had run 20 tests green fell through to `error` (TFactory#1176). Comparing
-    # basenames survives either staging layout.
-    by_base = {Path(k).name: v for k, v in results.items()}
-    if spec_name not in by_base:
-        return None
-    passed = bool(by_base[spec_name])
+    # Match by path (#2057). The junit names a suite by the spec's path below
+    # testDir, so `tests/e2e/x.spec.ts` is `e2e/x.spec.ts` there, or a shorter
+    # tail of it (TFactory#1176). Two specs of one name never share a result.
+    spec = files[0] if files else ""
+    key = spec.removeprefix("tests/")
+    if key not in results:
+        same = [k for k in results if Path(k).name == Path(spec).name]
+        if len(same) != 1 or not f"/{spec}".endswith(f"/{same[0]}"):
+            return None
+        key = same[0]
+    passed = bool(results[key])
     verdict = StabilityVerdict.STABLE if passed else StabilityVerdict.CONSISTENT_FAIL
     # Represent the junit outcome as a real graded run (rc 0 pass / 1 fail) so
     # downstream sees a graded result, not "0 runs collected". The Nix Job IS the
@@ -2695,9 +2697,10 @@ def _per_file_stability(
     for run, (files, shellcheck_ok, outputs) in zip(
         shared.runs, lane_runs, strict=True
     ):
-        # A shellcheck failure or a bats tool error (exit above 1) fails the lane.
+        # A bats tool error (exit above 1) fails the lane. ShellCheck reads the
+        # project's scripts, not the .bats files: it is noted, not the test's (#2057).
         if (
-            not shellcheck_ok
+            (not shellcheck_ok and not files)  # no file ran: the lane's own failure
             or run.returncode in (126, 127)
             or any(c not in (0, 1, 125) for c in files.values())
         ):
@@ -2736,15 +2739,20 @@ def _shell_bundles(
     """Run one 3x stability pass, then grade each subtask's bats file."""
     group = list(subtasks)
     shared = _stability_for_subtask(spec_dir, project_dir, group[0], runner_fn)
+    lane_runs = getattr(runner_fn, "lane_runs", [])
+    note = ""
+    if any(files and not shellcheck_ok for files, shellcheck_ok, _ in lane_runs):
+        note = "shellcheck reported findings in the project's scripts"
     return [
-        _build_go_signal_bundle(
-            spec_dir,
-            project_dir,
-            st,
-            runner_fn,
-            stability=_per_file_stability(
-                shared, getattr(runner_fn, "lane_runs", []), st
+        replace(
+            _build_go_signal_bundle(
+                spec_dir,
+                project_dir,
+                st,
+                runner_fn,
+                stability=_per_file_stability(shared, lane_runs, st),
             ),
+            lane_note=note,
         )
         for st in group
     ]
@@ -2895,10 +2903,6 @@ def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
         return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
     if _not_collected(output):
         return _RESULTS_LOST
-    # The files that did not compile are out by now: what still does not build is
-    # the app, and then no test of the module has proven anything.
-    if _GO_PACKAGE_BROKEN_RE.search(output):
-        return None
     try:
         cases = safe_xml.fromstring(report or "").iter("testcase")
         results = {
@@ -2919,6 +2923,10 @@ def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
     ):
         return False
     tags = [results.get(name) for name in funcs]
+    # The files that did not compile are out by now: what still does not build is
+    # the app. A test without its own case then proves nothing.
+    if _GO_PACKAGE_BROKEN_RE.search(output) and (not funcs or None in tags):
+        return None
     if failed & set(funcs):
         return False
     ran = [t for t in tags if t is not None]
@@ -4470,6 +4478,8 @@ def _stamp_measured_signals(
             add_system_reason(v, error)
         else:
             _hold_back_bad_test(v, bundle)
+        if bundle.lane_note:
+            add_system_reason(v, bundle.lane_note)
         if done := getattr(bundle, "repairs", 0):
             add_system_reason(v, f"repaired {done} time(s) because it did not compile")
         if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):

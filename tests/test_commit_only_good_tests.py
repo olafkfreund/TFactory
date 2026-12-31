@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,8 +136,6 @@ def test_only_a_test_that_passed_every_run_is_committed(
 
 async def test_the_counts_say_what_is_committed(tmp_path, monkeypatch):
     """Every good-looking test left out: 0 committed, and the criterion is not met."""
-    import json
-
     rows = [_row("a", "accept", "stable", not_committed="type error: TS1")]
     _write(tmp_path, rows[0]["test_file"], "x\n")
     _write(tmp_path, "findings/verdicts.json", json.dumps({"verdicts": rows}))
@@ -379,3 +378,56 @@ def test_a_judge_cannot_hold_a_file_back(tmp_path):
     doc = {"verdicts": [{"test_id": "a", "verdict": "accept", "not_committed": "no"}]}
     evaluator._stamp_measured_signals(tmp_path, doc, [bundle])
     assert "not_committed" not in doc["verdicts"][0]
+
+
+# ─── review round 2 ───
+
+
+def test_a_runner_that_did_not_install_is_not_a_failed_test(tmp_path):
+    out = "__JEST_SETUP_FAILED: npm install of the package failed"
+    stability = _stability("consistent_fail", out=out)
+    assert stability.failure_kind == "environment"
+    assert _stamp(tmp_path, stability)["verdict"] == "not_run"
+
+
+@pytest.mark.parametrize(
+    ("cases", "expected"),
+    [('<testcase classname="m/a" name="TestGood"/>', True), ("", None)],
+)
+def test_another_packages_build_failure_does_not_take_a_pass_away(cases, expected):
+    report = f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
+    output = "FAIL\tm/b [build failed]\n"
+    got = evaluator._go_outcome(
+        (report, output, 1), "m/a", ["TestGood"], "a/a_test.go", "a/a_test.go"
+    )
+    assert got is expected
+
+
+@pytest.mark.parametrize(
+    ("keys", "spec", "expected"),
+    [
+        (
+            {"admin/login.spec.ts": False, "user/login.spec.ts": True},
+            "tests/user/login.spec.ts",
+            "stable",
+        ),
+        ({"admin/login.spec.ts": True}, "tests/user/login.spec.ts", None),
+        ({"login.spec.ts": True}, "tests/e2e/login.spec.ts", "stable"),
+    ],
+)
+def test_a_browser_result_is_matched_by_path(tmp_path, keys, spec, expected):
+    _write(tmp_path, "findings/browser_evidence.json", json.dumps(keys))
+    got = evaluator._browser_evidence_stability(tmp_path, {"files_to_create": [spec]})
+    assert (got and got.verdict.value) == expected
+
+
+def test_references_that_are_not_a_list_count_as_none(tmp_path):
+    _write(tmp_path, "tsconfig.json", '{"files": [], "references": 1}')
+    config = tmp_path / "tsconfig.json"
+    assert nix_env._ts_projects(config, tmp_path, set()) == [config]
+
+
+def test_a_test_that_prints_the_type_check_mark_keeps_its_result(tmp_path):
+    out = "__PYTEST_RUN=1\n\n__TF_TSC__\nx\n__PYTEST_EXIT=0\n"
+    res = nix_env._jest_result(out, tmp_path, "a.test.ts")
+    assert res.returncode == 0 and res.stdout == out

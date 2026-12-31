@@ -114,6 +114,8 @@ _ENVIRONMENT_MARKERS = (
     "Cannot build '/nix/store/",
     # #2057: no sandbox for the Go, Kotlin, Java, shell or Rust lane.
     " nix lane unavailable",
+    # #2057: the vitest or Jest runner did not install, so no test ran.
+    "__JEST_SETUP_FAILED",
 )
 
 _ASSERTION_MARKERS = (

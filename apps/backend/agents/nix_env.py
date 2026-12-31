@@ -2227,7 +2227,8 @@ def _ts_projects(config: Path, root: Path, seen: set[Path]) -> list[Path]:
     seen.add(config)
     data = _read_tsconfig(config)
     refs = data.get("references")
-    if not (refs and data.get("files") == [] and not data.get("include")):
+    solution = data.get("files") == [] and not data.get("include")
+    if not (solution and isinstance(refs, list) and refs):
         return [config]
     found: list[Path] = []
     for ref in refs:
@@ -2280,9 +2281,12 @@ def _type_check_cmd(project_dir: Path, rel: str) -> str:
 
 def _split_type_errors(output: str, own: str) -> tuple[str, str]:
     """The runs' output, and the type errors of the test file ``own`` only."""
-    runs, mark, said = output.rpartition(f"\n{_TSC_MARK}\n")
+    # Only after the last run: a test may print the mark itself.
+    head, last, tail = output.rpartition("\n__PYTEST_EXIT=")
+    code, mark, said = tail.partition(f"\n{_TSC_MARK}\n")
     if not mark:
         return output, ""
+    runs = head + last + code
     errors: list[str] = []
     ours = False
     for line in said.splitlines():
