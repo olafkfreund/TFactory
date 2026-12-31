@@ -12,77 +12,79 @@ reviewers:
 files:
   - plan/2026-12-31-2066-repair-compiled-tests.md
   - apps/backend/agents/evaluator.py
-  - apps/backend/agents/nix_env.py
   - apps/backend/agents/nix_rust_lane.py
   - apps/backend/agents/regeneration.py
   - apps/backend/agents/rewrite_checks.py
   - apps/backend/prompts/evaluator.md
   - tests/test_evaluator_regeneration.py
   - tests/test_commit_only_good_tests.py
-  - tests/test_rewrite_checks.py
-  - tests/test_regeneration.py
+  - tests/test_test_fault.py
+  - tests/test_regeneration_select.py
   - CHANGELOG.md
 dependencies: []
 ---
 
-# Plan: a wrong generated test in a compiled language can be repaired
+# Plan: a wrong generated test in Go or Rust can be repaired
 
 ## Why
 
-TFactory rewrites a generated test that is itself wrong. For Go, Rust, Java and Kotlin that never succeeds, so a wrong
-test always ends as a rejected test and reads as a fault of a good app.
+TFactory rewrites a generated test that is itself wrong. For Go and Rust that never succeeds, so a wrong test always ends
+as a rejected test and reads as a fault of a good app. TypeScript unit tests are stopped by one of the same gates (O3).
 
 ## Proposed outcome
 
-- **O1.** TFactory's own report folders in the checkout no longer count as a change of the product. Any other change does.
+- **O1.** The Go lane's own report files no longer count as a change of the product. Any other change does.
 - **O2.** A failed Go or Rust test shows its own failure to the judges, the author and the report.
-- **O3.** A rewrite of a faulty Go, Rust, Java or Kotlin test can replace it when it passes and all three judges accept it
-  and say it checks as much.
+- **O3.** A stable rewrite in a language without a mutation step can replace the original. For a faulty Go or Rust test it
+  also has to keep every test and assertion, and all of three or more judges say it checks as much.
 - **O4.** A test that asks for more than its criterion is named as a contradiction, so the existing repair starts.
 - **O5.** A test that fails because of the app stays rejected.
 
 ## Design
 
-- O1: `_checkout_snapshot` leaves out the lanes' report folders by their exact names at the root of the checkout
-  (`.tf_pytest`, `.tf_gotest`, `.tf_gradle`, `.tf_maven`, `.tf_e2e`), taken from the constants in `nix_env.py`. No pattern:
-  another `.tf_*` name still counts. The lanes delete and write these folders themselves, so nothing of the product is there.
-- O2: `_per_test_stability` gets an optional `own_output(record)`; its text replaces the whole run's tail for that test.
-  Go: the text of the `failure`/`error` elements of the file's own test functions and their subtests, in its own package.
-  Rust: the part of the output between this target's `Running tests/<name>.rs` line and the next one. Without such text the
-  whole tail stays, as today. The outcome itself is decided as before.
-- O3: `lost_checks` can read only Python and JS/TS. For the other languages `fault_rewrite_refusal` goes on to the next
-  gate instead of refusing: three or more judges, all with `rewrite_keeps_checks: true`, plus the accept and the passing
-  runs that are already needed. For Python and JS/TS nothing changes. An unreadable Python or JS/TS file still refuses.
+- O1: `_checkout_snapshot` leaves out `.tf_gotest/junit.xml`, `cover.out` and `coverage.xml` at the root, and only when git
+  calls them untracked. A tracked file there, any other file there and every other folder still count.
+- O2: `StabilityResult.failure_messages` exists for this (#2054) and never decides the kind of a failure. Go fills it from
+  the `failure`/`error` text of the file's own test functions and their subtests in its own package. Rust fills it from the
+  part of the output of this target, only when the target ran once in that output. The run evidence (`stdout_tail`) is not
+  touched. `_failing_output_excerpt` prefers this text. Without it everything stays as today.
+- O3, mutation: `replacement_gate` accepts a stable replacement without a mutation result when the bundle says that the
+  language has no mutation step and the lane is `unit` or `functional`. The first pass accepts such a test on the same
+  evidence. A language with a mutation step whose probe did not run is refused as before.
+- O3, checks: `lost_checks` uses the existing `lost_in_repair` (#2052) for `.go` and `.rs`: test names, whole assertion
+  statements, ways to turn a test off. Other languages are refused as before. Python and JS/TS do not change.
 - O4: `evaluator.md`: `spec_contradiction` also covers an expectation stricter than the criterion that refuses what the
-  criterion allows (such as one exact wording of a README). The rest of that path is unchanged: the criterion is quoted,
-  the rewrite passes, and a majority accepts it on the same criterion.
-- Who may start a repair stays as it is (all judges for `test_fault`). A majority rule is not needed once O4 gives the
-  third class its name, and it would weaken the protection of real defects.
-- Rejected: report folders outside the checkout (the sandbox job can only write there); to accept tests that fail; to
-  leave out rejected tests from the count; a parser for the checks of each compiled language.
-- Risk: a judge calls a real defect a contradiction. As today the rewrite must pass and be accepted on that same criterion.
+  criterion allows, such as one exact layout of a README; never when the product also misses something the criterion asks.
+  The path itself does not change. Its discard (rewrite fails as well) still needs every judge twice and a sibling accept.
+- Who may start a repair stays as it is (every judge for `test_fault`).
+- Rejected: leaving out whole report folders (a product may track files there); a gate on the judges' word alone; a
+  majority of judges for `test_fault`; to leave rejected tests out of the count.
+- Not covered: Java and Kotlin (the name of a rewritten class is not found by Maven, own issue); a repository with
+  several languages whose `flake.nix` is tracked.
+- Risk: a judge calls a real defect a contradiction. The rewrite must pass and, on a split vote, be accepted by a majority
+  on that same criterion.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 report folders | tests: report folder changed → rewrite kept; `.tf_other` or product file changed → `checkout_changed` | pre-merge |
-| O2 own failure | tests with the real two-package Go report of the run and a two-target cargo output | pre-merge |
-| O3 rewrite kept | tests: Go rewrite with three yes votes → replaced; one no or a missing answer → refused; Python as before | pre-merge |
-| O4 label | the prompt text; a real verify run of the same Go app where both tests are repaired | post-merge |
-| O5 defect stays | existing tests of the regeneration gates stay green | pre-merge |
+| O1 report files | tests: report changed → rewrite kept; tracked or other file in that folder changed → `checkout_changed` | pre-merge |
+| O2 own failure | tests with a two-package Go report and a two-target cargo output; two targets of one name → nothing | pre-merge |
+| O3 rewrite kept | tests: Go rewrite that keeps its checks → replaced; a removed assertion with three yes votes → refused | pre-merge |
+| O4 label | a new Go run from idea to Done without a rejected test | post-merge |
+| O5 defect stays | existing tests of the gates, unchanged for Python and JS/TS with a mutation step | pre-merge |
 
 ## Steps
 
-1. `evaluator.py` `_checkout_snapshot`, constants in `nix_env.py`; test → `pytest tests/test_evaluator_regeneration.py`
+1. `evaluator.py` `_checkout_snapshot`; test → `pytest tests/test_evaluator_regeneration.py`
    Deps: none
    Traps: `nix_env` imports are lazy in this module
    Skills: none
-2. `evaluator.py` `_per_test_stability`, `_go_bundles`, `_rust_bundles`; `nix_rust_lane.py`; tests → `pytest tests/test_commit_only_good_tests.py`
+2. `evaluator.py` `_per_test_stability`, `_go_bundles`, `_rust_bundles`, `_failing_output_excerpt`; `nix_rust_lane.py`; tests → `pytest tests/test_commit_only_good_tests.py tests/test_failing_test_not_verified.py`
    Deps: none
-   Traps: output is untrusted text; the first line "FAILED: this test failed" stays, the failure kind is read from it
+   Traps: output is untrusted text; it is scrubbed and shortened where it is shown
    Skills: none
-3. `regeneration.py`, `rewrite_checks.py`, `evaluator.md`; tests → `pytest tests/test_regeneration.py tests/test_rewrite_checks.py`
+3. `regeneration.py`, `rewrite_checks.py`, `evaluator.md`; tests → `pytest tests/test_regeneration_select.py tests/test_test_fault.py tests/test_evaluator_regeneration.py`
    Deps: none
    Traps: no weaker gate for Python and JS/TS
    Skills: none
@@ -110,3 +112,16 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 11 findings
+- codex r1 F1 [blocker] the mutation gate refuses every Go and Rust rewrite => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F2 [blocker] replacing the run evidence changes the kind of a failure => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F3 [blocker] use the existing check comparison for Go and Rust => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F4 [blocker] a wider contradiction label reaches the discard path => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F5 [blocker] rewritten Java and Kotlin classes are not found => deferred: #2067
+- codex r1 F6 [blocker] do not hide whole report folders => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F7 a tracked flake.nix in a repository with several languages => rejected: named as not covered, no such run yet
+- codex r1 F8 npm writes into the checkout => rejected: only without a node_modules entry in .gitignore, not part of this change
+- codex r1 F9 do not quote a sibling when the own part is unclear => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F10 the plan promised more votes than the code asks => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r1 F11 name the existing test files => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
