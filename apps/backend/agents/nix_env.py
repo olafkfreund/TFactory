@@ -2999,6 +2999,28 @@ def parse_browser_junit(junit_path: Path) -> dict[str, bool]:
     return out
 
 
+def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
+    """What the failed checks of one spec file printed, shortened. Untrusted text."""
+    from agents import safe_xml
+
+    try:
+        root = safe_xml.parse(junit_path).getroot()
+    except Exception:  # noqa: BLE001 - a broken report is just "no message"
+        return ""
+    out: list[str] = []
+    for suite in root.iter("testsuite"):
+        if Path(suite.get("name") or "").name != spec_name:
+            continue
+        for case in suite.iter("testcase"):
+            for child in case:
+                if child.tag not in ("failure", "error"):
+                    continue
+                text = child.text or child.get("message") or ""
+                text = re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
+                out.append(f"{case.get('name')}\n{text[:900]}")
+    return "\n\n".join(out[:3])
+
+
 def build_browser_job_command(
     verify_commands: list[str],
     *,

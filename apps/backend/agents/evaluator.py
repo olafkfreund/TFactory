@@ -95,6 +95,7 @@ from agents.nix_env import (
     _require_vitest_ran,
     _vitest_dir,
     api_services_fallback_env,
+    browser_failure_messages,
     detect_api_serve_command,
     detect_serve_command,
     environment_from_contract,
@@ -114,6 +115,7 @@ from agents.source_suite import (
     validate_suite_plan,
 )
 from agents.stability_runner import (
+    _CLIP_CUT,
     _SHELL_NOT_RUN_CODES,
     DEFAULT_SEED,
     RERUN_COUNT,
@@ -1599,7 +1601,7 @@ def _flaky_history_for_subtask(spec_dir: Path, subtask: dict, stability):
         return None
     if verdict == StabilityVerdict.CONSISTENT_FAIL and getattr(
         stability, "failure_kind", None
-    ) in ("import", "app_not_healthy", "environment"):
+    ) in ("import", "app_not_healthy", "environment", "test_setup"):
         return None
 
     try:
@@ -2077,7 +2079,17 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         returncode=0 if passed else 1,
         stdout_tail="browser lane graded from the Nix-Job junit (RFC-0005)",
     )
-    return StabilityResult(verdict=verdict, runs=(run,), seed=0, rerun_count=1)
+    messages = ""
+    if not passed:
+        report = Path(spec_dir) / "findings" / "screenshots" / "junit.xml"
+        messages = browser_failure_messages(report, spec_name)
+    return StabilityResult(
+        verdict=verdict,
+        runs=(run,),
+        seed=0,
+        rerun_count=1,
+        failure_messages=messages,
+    )
 
 
 def _build_browser_signal_bundle(
@@ -3512,8 +3524,6 @@ _EXCERPT_CHARS = 400
 _FAILURE_MARKER = re.compile(
     r"--- FAIL|\bFAIL|\w*Error\b|\bassert|\bpanic\b|_test\.go:\d+:"
 )
-# The line cut at its end, _clip's marker, and the line cut at its start.
-_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
 
 
 def _failing_output_excerpt(stability: Any) -> str | None:
@@ -3884,6 +3894,9 @@ def _keep_judge_opinion(doc: dict[str, Any]) -> dict[str, Any]:
         quote = v.get("spec_contradiction")
         if isinstance(quote, dict):
             row["spec_contradiction"] = {"criterion": quote.get("criterion")}
+        fault = v.get("test_fault")
+        if isinstance(fault, dict):
+            row["test_fault"] = {k: fault.get(k) for k in ("cause", "quote")}
         # A split-evidence replacement is asked for this on accept (#3985).
         criterion = v.get("acceptance_criterion")
         if v.get("verdict") == "accept" and isinstance(criterion, str):
@@ -4429,6 +4442,7 @@ def _prepare_replacement(
     )
     quote = f"Quoted AC: {candidate.quoted_ac}\n" if candidate.quoted_ac else ""
     contradiction = candidate.reason_kind == regeneration.REASON_SPEC_CONTRADICTION
+    fault = candidate.reason_kind == regeneration.REASON_TEST_FAULT
     note = row.get("semantic_notes")
     judge_note = (
         f"Judge's note: {' '.join(note.split())[:500]}\n"
@@ -4439,6 +4453,10 @@ def _prepare_replacement(
         "The original asserted an expectation that contradicts the quoted criterion; "
         "correct or drop that expectation and keep the rest. "
         if contradiction
+        else "The test itself is at fault. Change only how it sets up, waits, "
+        "selects or runs; keep every test name and every assertion as written.\n"
+        f"{candidate.fault}\n"
+        if fault
         else "Assert the acceptance criterion's behaviour fully, including ordering "
         "and edge cases targeted by the original. "
     )
@@ -4555,6 +4573,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     eligible: list[regeneration.Candidate],
     verbose: bool,
     attempted: dict[Path, dict[str, Any]],
+    sources: dict[str, str],
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[GeneratedTest, dict[str, Any], str | None]],
@@ -4611,6 +4630,11 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if replacement in attempted:
             raise ValueError(f"duplicate replacement path for {candidate.test_id}")
         attempted[replacement] = entry
+        # Read before the author runs: what the rewrite has to keep (#2054).
+        if candidate.reason_kind == regeneration.REASON_TEST_FAULT:
+            original = spec_dir / subtask["files_to_create"][0]
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                sources[candidate.test_id] = original.read_text()
         gen = await gen_functional.regenerate_test(
             spec_dir, subtask, brief, project_dir=project_dir, verbose=verbose
         )
@@ -4638,6 +4662,7 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
     *,
     docs2: Sequence[dict[str, Any] | None] = (),
     approved_ac: Sequence[str] = (),
+    sources: Mapping[str, str] | None = None,
 ) -> None:
     by_id = {bundle.test_id: bundle for bundle in bundles}
     for gen, entry, lane in generated:
@@ -4659,6 +4684,15 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
         entry["reason"] = reason
         if not counts:
             continue
+        if entry["reason_kind"] == regeneration.REASON_TEST_FAULT:
+            refusal = regeneration.fault_rewrite_refusal(
+                row,
+                (sources or {}).get(entry["original"]["test_id"]),
+                spec_dir / gen.test_file,
+            )
+            if refusal is not None:
+                entry["reason"] = refusal
+                continue
         if entry.get("split_evidence"):
             quote = regeneration.split_replacement_quote(
                 gen.test_id, docs2, approved_ac, entry["criterion"]
@@ -4766,6 +4800,56 @@ def _discard_confirmed_contradictions(  # noqa: PLR0913 - evidence from both pas
         entry["replacement_quote"] = ac_text
 
 
+def _rerun_browser_lane(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path],
+) -> list[EvaluatorSignals]:
+    """Run rewritten browser tests in their own lane, with the app started (#2054).
+
+    The lane's findings of the first pass are put back afterwards.
+    """
+    from agents.nix_env import run_browser_evidence  # noqa: PLC0415
+
+    findings = spec_dir / "findings"
+    kept = {
+        path: path.read_bytes() if path.is_file() else None
+        for path in (
+            findings / "browser_evidence.json",
+            findings / BROWSER_NOT_RUN,
+            findings / "screenshots" / "junit.xml",
+        )
+    }
+    try:
+        for path in kept:
+            path.unlink(missing_ok=True)
+        try:
+            run_browser_evidence(spec_dir, project_dir)
+        except Exception as exc:  # noqa: BLE001 - no result keeps the rejection
+            _eval_log.warning("browser rerun failed: %s", exc)
+        return _build_all_bundles(
+            spec_dir,
+            project_dir,
+            [],
+            subtasks,
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            staged_tests=staged_tests,
+        )
+    finally:
+        for path, content in kept.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+
+
 async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback snapshot
     spec_dir: Path,
     project_dir: Path,
@@ -4795,33 +4879,37 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
         return
 
     attempted: dict[Path, dict[str, Any]] = {}
+    sources: dict[str, str] = {}
     workspace = await asyncio.to_thread(spec_dir.resolve)
     verdicts_written = False
     try:
         entries, generated, head, checkout = await _collect_replacements(
-            spec_dir, project_dir, doc, eligible, verbose, attempted
+            spec_dir, project_dir, doc, eligible, verbose, attempted, sources
         )
         final_rows = list(rows)
         staged_tests: set[Path] = set()
         replacements: list[EvaluatorSignals] = []
+        browser: list[dict[str, Any]] = []
         if generated:
             mini_plan = {
                 "phases": [{"subtasks": [gen.subtask for gen, _, _ in generated]}]
             }
-            replacements = _build_all_bundles(
-                spec_dir,
-                project_dir,
-                _completed_functional_subtasks(mini_plan),
-                _completed_browser_subtasks(mini_plan),
-                _completed_api_subtasks(mini_plan),
-                _completed_jest_subtasks(mini_plan),
-                _completed_go_subtasks(mini_plan),
-                _completed_kotlin_subtasks(mini_plan),
-                _completed_java_subtasks(mini_plan),
-                _completed_shell_subtasks(mini_plan),
-                _completed_rust_subtasks(mini_plan),
-                staged_tests=staged_tests,
-            )
+            browser = _completed_browser_subtasks(mini_plan)
+            if len(browser) < len(generated):
+                replacements = _build_all_bundles(
+                    spec_dir,
+                    project_dir,
+                    _completed_functional_subtasks(mini_plan),
+                    [],  # after the checkout check: that lane writes into it
+                    _completed_api_subtasks(mini_plan),
+                    _completed_jest_subtasks(mini_plan),
+                    _completed_go_subtasks(mini_plan),
+                    _completed_kotlin_subtasks(mini_plan),
+                    _completed_java_subtasks(mini_plan),
+                    _completed_shell_subtasks(mini_plan),
+                    _completed_rust_subtasks(mini_plan),
+                    staged_tests=staged_tests,
+                )
         excluded = staged_tests | {
             workspace / path.relative_to(spec_dir) for path in attempted
         }
@@ -4832,6 +4920,10 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
             if _git_head(project_dir) != head:
                 raise RuntimeError(
                     "git HEAD changed while generating replacement evidence"
+                )
+            if browser:
+                replacements += await asyncio.to_thread(
+                    _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
                 )
             expected = Counter(gen.test_id for gen, _, _ in generated)
             actual = Counter(bundle.test_id for bundle in replacements)
@@ -4856,6 +4948,7 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 second,
                 docs2=docs2,
                 approved_ac=approved_ac,
+                sources=sources,
             )
             _discard_confirmed_contradictions(
                 spec_dir,

@@ -37,6 +37,7 @@ from pathlib import Path
 
 from agents.handback.loop import NOT_RUN
 from agents.run_result import RunResultLike
+from tfactory_secrets.redaction import scrub_log_text
 from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 
 # How many times to re-run. Three is the smallest N that can yield
@@ -138,6 +139,55 @@ _FAILED_COUNT_RE = re.compile(
 )
 
 
+# pytest's own words for a test it could not start (#2054). A missing module of
+# the app is not one of them.
+_TEST_SETUP_RE = re.compile(
+    r"^(?:(?:Failed: )?async def functions are not natively supported\."
+    r"|E\s+fixture '[^'\n]+' not found)$",
+    re.M,
+)
+# Any other traceback line or failed test: something in the file really ran.
+_OTHER_FAILURE_RE = re.compile(
+    r"^E\s+(?!fixture '[^'\n]+' not found$)\S"
+    r"|^FAILED \S+::\S+ - (?!Failed: async def )",
+    re.M,
+)
+
+
+def _test_setup_failure(text: str) -> bool:
+    return bool(_TEST_SETUP_RE.search(text)) and not _OTHER_FAILURE_RE.search(text)
+
+
+# The line cut at its end, _clip's marker, and the line cut at its start.
+_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
+# Lines TFactory adds itself: no proof of anything.
+_OWN_LINE_RE = re.compile(
+    r"^(?:FAILED(?: [^:\n]+)?: this test(?: file)? failed"
+    r"|browser lane graded from the Nix-Job junit \(RFC-0005\))$",
+    re.M,
+)
+_SHOWN_CHARS = 3000
+
+
+def shown_failure_output(stability: object) -> str:
+    """The failure output the judges read and have to quote from (#2054)."""
+    text = getattr(stability, "failure_messages", "")
+    if not text:
+        failed = [r for r in getattr(stability, "runs", ()) if r.returncode]
+        text = f"{failed[0].stdout_tail}\n{failed[0].stderr_tail}" if failed else ""
+    text = "\n".join(scrub_log_text(part) for part in _CLIP_CUT.split(text))
+    text = _OWN_LINE_RE.sub("", text).strip()
+    if len(text) > _SHOWN_CHARS:
+        half = _SHOWN_CHARS // 2
+        text = f"{text[:half]}\n...\n{text[-half:]}"
+    return text
+
+
+def fenced(text: str) -> str:
+    """Untrusted text with a margin on every line, so it cannot pose as a prompt."""
+    return "\n".join(f"    | {line}" for line in text.splitlines())
+
+
 def all_skipped(text: str) -> bool:
     """Whether pytest's summary reports skips without any executed outcomes."""
     return bool(re.search(r"\b[1-9]\d*\s+skipped\b", text)) and not bool(
@@ -188,6 +238,8 @@ def _classify(text: str, returncode: int, lost: bool) -> str:
         marker in text for marker in _IMPORT_MARKERS
     ):
         return "import"
+    if returncode == _PYTEST_TEST_FAILURE_CODE and _test_setup_failure(text):
+        return "test_setup"
     if returncode == _PYTEST_TEST_FAILURE_CODE and any(
         marker in text for marker in _ASSERTION_MARKERS
     ):
@@ -235,6 +287,9 @@ class StabilityResult:
     seed: int = DEFAULT_SEED
     rerun_count: int = RERUN_COUNT
     error_message: str | None = None
+    # A browser report's failure text. Kept apart from the runs: the app writes
+    # it, and it must never decide failure_kind (#2054).
+    failure_messages: str = ""
 
     @property
     def is_acceptable(self) -> bool:

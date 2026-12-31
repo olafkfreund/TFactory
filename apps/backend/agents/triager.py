@@ -1365,7 +1365,8 @@ def _regenerated_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
         if (
             not isinstance(original, str)
             or not original.strip()
-            or entry.get("reason_kind") not in ("test_quality", "spec_contradiction")
+            or entry.get("reason_kind")
+            not in ("test_quality", "spec_contradiction", "test_fault")
             or entry.get("outcome") not in ("replaced", "kept_reject", "discarded")
             or "replacement_id" not in entry
             or any(

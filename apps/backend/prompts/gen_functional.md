@@ -84,9 +84,22 @@ The CONTEXT block at the top of this prompt holds:
    file from the catalog — UPDATE in place; do not duplicate it. Read the
    existing file first, then overwrite with the improved version.
 
-8. NEVER use Bash, Edit, or other tools beyond Read/Glob/Grep/Write.
+8. **Use only what the project has.** No pytest plugin, marker or fixture the
+   project does not list: without `pytest-asyncio`, write a plain `def test_…`
+   and call the coroutine with `asyncio.run`, never `pytest.mark.asyncio`.
 
-9. NEVER hit the network. NEVER read or write outside spec_dir or
+9. **Test through public functions** where they show the behaviour; reach for a
+   private one only when nothing public does.
+
+10. **A page locator stays unique when the page changes.** Tie it to its table
+    or list and to the control it needs, for example
+    `page.getByRole('row').filter({ hasText: name }).filter({ has:
+    page.getByRole('button', { name: /pause/i }) })`. Never use `.first()` or
+    `.last()` over several kinds of elements.
+
+11. NEVER use Bash, Edit, or other tools beyond Read/Glob/Grep/Write.
+
+12. NEVER hit the network. NEVER read or write outside spec_dir or
    project_dir.
 
 ---
