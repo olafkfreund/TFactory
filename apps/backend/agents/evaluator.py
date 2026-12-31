@@ -2357,9 +2357,9 @@ def _build_jest_signal_bundle(
     type_errors: list[str] = []
 
     def _noting(test_file: Path, project: Path, seed: int) -> DockerRunResult:
-        res = runner_fn(test_file, project, seed)
-        if said := getattr(res, "type_errors", ""):
-            type_errors.append(said)
+        res: DockerRunResult = runner_fn(test_file, project, seed)
+        if res.type_errors:
+            type_errors.append(res.type_errors)
         return res
 
     stability = _stability_for_subtask(spec_dir, project_dir, subtask, _noting)
