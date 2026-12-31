@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A lost connection to the git server no longer ends a run (#2062). Fetching the build and fetching and pushing the
+  branch for the tests are tried up to three times when the network fails. A refusal is still reported at once.
 - The project's tests no longer run as root (#2058). The verify job still starts as root for Nix, and each
   lane's script then starts again as an ordinary user (the job script's owner, else 65532), so a right test for a file without permission passes. The
   browser lane stays root. The judges and the report now say when a language has no mutation step, and that

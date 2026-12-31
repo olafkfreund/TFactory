@@ -36,6 +36,7 @@ from typing import Protocol
 
 from agents.source_identity import check_push_target
 from core.child_env import GITHUB_KEEP, git_env, merge_driver_pins
+from tools.git_retry import retry_network
 
 # Remote git needs the gh token and, for ssh origins, the agent socket.
 _REMOTE_KEEP = (*GITHUB_KEEP, "SSH_AUTH_SOCK")
@@ -252,11 +253,13 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
         argv_log.append(fetch_argv)
         if not dry_run:
             check_push_target(request.repo_dir, request.expected_origin)
-            res = _run(
-                runner,
-                _pinned(fetch_argv, list(_REMOTE_PINS)),
-                request.repo_dir,
-                keep=_REMOTE_KEEP,
+            res = retry_network(
+                lambda: _run(
+                    runner,
+                    _pinned(fetch_argv, list(_REMOTE_PINS)),
+                    request.repo_dir,
+                    keep=_REMOTE_KEEP,
+                )
             )
             if res.returncode != 0:
                 return GitWriteResult(
@@ -506,11 +509,13 @@ def write_tests_to_branch(
         if not dry_run:
             # Again: everything since the fetch could have moved the remote.
             check_push_target(request.repo_dir, request.expected_origin)
-            res = _run(
-                runner,
-                _pinned(push_argv, list(_REMOTE_PINS)),
-                request.repo_dir,
-                keep=_REMOTE_KEEP,
+            res = retry_network(
+                lambda: _run(
+                    runner,
+                    _pinned(push_argv, list(_REMOTE_PINS)),
+                    request.repo_dir,
+                    keep=_REMOTE_KEEP,
+                )
             )
             if res.returncode != 0:
                 return GitWriteResult(
