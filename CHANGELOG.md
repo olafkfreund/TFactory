@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.7 - 2026-12-31
+
 ### Fixed
 
 - A lost connection to the git server no longer ends a run (#2062). Fetching the build and fetching and pushing the
