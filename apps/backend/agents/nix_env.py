@@ -2374,8 +2374,8 @@ def run_jest_lane_via_nix(
             + "".join(
                 f"echo __PYTEST_RUN={i}\n{one}\n" for i in range(1, max(1, reruns) + 1)
             )
+            + _type_check_cmd(pd, vt_dir, rel)
         )
-        jest_cmd += _type_check_cmd(pd, vt_dir, rel)
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n" + jest_cmd + "\n", encoding="utf-8"
         )
@@ -2383,8 +2383,6 @@ def run_jest_lane_via_nix(
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
-        # Off the output before anything reads it: it is not part of a run.
-        output, type_errors = _split_type_errors(res.stdout or "", rel, vt_dir)
         if said := js_load_error(res.stdout, rel, vt_dir or "."):
             raise DoesNotLoadError(rel, said)
         if vt_dir is not None:
@@ -2403,12 +2401,18 @@ def run_jest_lane_via_nix(
         if vitest_config is not None:
             vitest_config.unlink(missing_ok=True)
 
+    return _jest_result(res.stdout or "", rel, vt_dir)
+
+
+def _jest_result(stdout: str, rel: str, vt_dir: str | None) -> DockerRunResult:
+    # Off the output before anything reads it: the type check is not part of a run.
+    output, type_errors = _split_type_errors(stdout, rel, vt_dir)
     return DockerRunResult(
         returncode=_parse_exit_marker(output, "__PYTEST_EXIT="),
         stdout=output,
         stderr="",
         type_errors=type_errors,
-        argv=["nix", "develop", f"path:{mount}#default", "--", "jest", rel],
+        argv=["nix", "develop", f"path:{_NIX_MOUNT}#default", "--", "jest", rel],
     )
 
 
