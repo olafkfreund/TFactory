@@ -1733,9 +1733,10 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
 
 def _held_back(candidate: Any) -> str:
     """Why an accepted or flagged test must not reach the branch (#2057), or ""."""
-    if why := candidate.verdict.get("not_committed"):
+    row = getattr(candidate, "verdict", None) or {}
+    if why := row.get("not_committed"):
         return str(why)
-    stability = (candidate.verdict.get("signals_summary") or {}).get("stability")
+    stability = (row.get("signals_summary") or {}).get("stability")
     if stability in (None, "stable", "not_run"):  # a lane that records none
         return ""
     return f"did not pass in every run (stability={stability})"

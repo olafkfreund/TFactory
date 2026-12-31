@@ -76,7 +76,16 @@ Revert the merge commit.
 ## Deviations
 
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
+- `tools/runners/docker_runner.py` (not in `files`): `DockerRunResult.type_errors` carries tsc's report beside the output, so it never enters a run's captured output.
+- Held back by the evaluator or by stability: an accepted test also no longer counts for its criterion. A browser spec left out because the project has no Playwright still counts, as before.
 
 ## Evidence
+
+- `tests/test_commit_only_good_tests.py`: 13 of 20 red before the change, all green after.
+- Whole suite: 9928 passed; 10 failures or errors in `tests/docker/` (ghcr login refused here) and one test of this change's making, fixed after.
+- `ratchet_lint.py --base origin/dev`: passed.
+- Samples (real evaluator, triager and vitest/Go lanes in local Docker, judges and author stubbed), fresh clone after the commit:
+  Go build and test pass; TypeScript with an always failing test (now rejected, not committed): `npm run build`, `npm test` pass;
+  with a type error that stays: not committed, build and test pass; repaired: committed, build and test pass (3 tests).
 
 ## Review triage
