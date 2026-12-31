@@ -1306,7 +1306,7 @@ def go_environment(spec_dir: Path) -> dict:
     """
     env = environment_from_contract(spec_dir)
     tools = ["gotestsum", "gocover-cobertura"]  # the lane calls both
-    if is_nix_environment(env) and (env.get("language") or "").lower() == "go":
+    if env and is_nix_environment(env) and (env.get("language") or "").lower() == "go":
         packages = [*(env.get("system_packages") or []), *tools]
         return {**env, "system_packages": list(dict.fromkeys(packages))}
     return {
@@ -1500,7 +1500,6 @@ def run_gotest_lane_via_nix(
     *,
     hint: Path | None = None,
     extra_env: dict[str, str] | None = None,
-    timeout: int = 600,
     generated: Iterable[Path] = (),
 ) -> DockerRunResult | None:
     """Run the Go module's tests inside the per-task Nix dev shell as a k8s Job.
@@ -1571,7 +1570,7 @@ def run_gotest_lane_via_nix(
         def attempt() -> Any:
             for name in ("junit.xml", "cover.out", "coverage.xml"):
                 (stage / name).unlink(missing_ok=True)  # never the last run's
-            return sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+            return sandbox.run([job_cmd], workdir=str(pd), timeout=600)
 
         res, marks = run_setting_aside(
             attempt,
