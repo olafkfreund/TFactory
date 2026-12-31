@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from agents import confidence, evaluator, regeneration
+from agents.nix_env import browser_failure_messages, collect_screenshots
 from agents.stability_runner import (
     StabilityResult,
     StabilityRun,
@@ -275,3 +276,68 @@ def test_judges_see_the_failure_fenced(tmp_path):
     ]
     assert hostile and all(ln.startswith("    ") for ln in hostile)
     assert "untrusted" in block
+
+
+# ─── what was on the page ────────────────────────────────────────────────
+
+SNAPSHOT = """# Instructions
+Explain why, and provide a snippet of code with the fix.
+# Page snapshot
+```yaml
+- row "pause-1 up":
+  - button "Pause pause-1"
+```
+# Test source
+"""
+
+
+def test_judges_see_and_quote_the_page(tmp_path):
+    src = tmp_path / "shots"
+    case = "e2e-dashboard-pauses"
+    (src / case).mkdir(parents=True)
+    (src / case / "error-context.md").write_text(SNAPSHOT + "x" * 5000)
+    (src / "junit.xml").write_text(
+        JUNIT.replace(
+            "]]></failure>",
+            f"]]></failure><system-out>[[ATTACHMENT|{case}/error-context.md]]"
+            "</system-out>",
+        )
+    )
+    collect_screenshots(tmp_path, tmp_path / "findings")
+    (tmp_path / "findings" / "browser_evidence.json").write_text(
+        json.dumps({"e2e/dashboard.spec.js": False})
+    )
+    stability = evaluator._browser_evidence_stability(
+        tmp_path, {"files_to_create": ["tests/e2e/dashboard.spec.js"]}
+    )
+    shown = shown_failure_output(stability)
+    assert 'button "Pause pause-1"' in shown and QUOTE in shown
+    assert "snippet of code" not in shown and len(shown) < 6000
+    votes = [_vote(quote='button "Pause pause-1"')] * 3
+    assert _eligible(votes, stability)
+    assert not _eligible([_vote(quote="Page at the failure:")] * 3, stability)
+
+
+@pytest.mark.parametrize("attachment", ["../secret", "/etc/x", "link"])
+def test_snapshot_cannot_reach_outside_the_report(tmp_path, attachment):
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    (tmp_path / "secret").write_text("hunter2")
+    (shots / "link__error-context.md").symlink_to(tmp_path / "secret")
+    (shots / "junit.xml").write_text(
+        JUNIT.replace(
+            "]]></failure>",
+            f"]]></failure><system-out>[[ATTACHMENT|{attachment}/error-context.md]]"
+            "</system-out>",
+        )
+    )
+    assert "hunter2" not in browser_failure_messages(
+        shots / "junit.xml", "dashboard.spec.js"
+    )
+
+
+def test_a_symlinked_snapshot_is_not_collected(tmp_path):
+    (tmp_path / "shots" / "case").mkdir(parents=True)
+    (tmp_path / "secret").write_text("hunter2")
+    (tmp_path / "shots" / "case" / "error-context.md").symlink_to(tmp_path / "secret")
+    assert collect_screenshots(tmp_path, tmp_path / "findings") == []

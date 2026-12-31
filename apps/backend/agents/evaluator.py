@@ -4566,6 +4566,19 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
     return doc, docs
 
 
+def _keep_original_source(
+    sources: dict[str, str],
+    candidate: regeneration.Candidate,
+    spec_dir: Path,
+    subtask: dict[str, Any],
+) -> None:
+    """Read before the author runs: what a rewrite has to keep (#2054)."""
+    if candidate.reason_kind == regeneration.REASON_TEST_FAULT:
+        original = spec_dir / subtask["files_to_create"][0]
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            sources[candidate.test_id] = original.read_text()
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -4630,11 +4643,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if replacement in attempted:
             raise ValueError(f"duplicate replacement path for {candidate.test_id}")
         attempted[replacement] = entry
-        # Read before the author runs: what the rewrite has to keep (#2054).
-        if candidate.reason_kind == regeneration.REASON_TEST_FAULT:
-            original = spec_dir / subtask["files_to_create"][0]
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                sources[candidate.test_id] = original.read_text()
+        _keep_original_source(sources, candidate, spec_dir, subtask)
         gen = await gen_functional.regenerate_test(
             spec_dir, subtask, brief, project_dir=project_dir, verbose=verbose
         )
@@ -4800,6 +4809,34 @@ def _discard_confirmed_contradictions(  # noqa: PLR0913 - evidence from both pas
         entry["replacement_quote"] = ac_text
 
 
+def _replacement_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    generated: list[tuple[GeneratedTest, dict[str, Any], str | None]],
+    staged_tests: set[Path],
+) -> tuple[list[EvaluatorSignals], list[dict[str, Any]]]:
+    """Run the rewrites of every lane but the browser's, whose subtasks come back."""
+    mini_plan = {"phases": [{"subtasks": [gen.subtask for gen, _, _ in generated]}]}
+    browser = _completed_browser_subtasks(mini_plan)
+    if len(browser) == len(generated):
+        return [], browser
+    bundles = _build_all_bundles(
+        spec_dir,
+        project_dir,
+        _completed_functional_subtasks(mini_plan),
+        [],  # after the checkout check: that lane writes into it
+        _completed_api_subtasks(mini_plan),
+        _completed_jest_subtasks(mini_plan),
+        _completed_go_subtasks(mini_plan),
+        _completed_kotlin_subtasks(mini_plan),
+        _completed_java_subtasks(mini_plan),
+        _completed_shell_subtasks(mini_plan),
+        _completed_rust_subtasks(mini_plan),
+        staged_tests=staged_tests,
+    )
+    return bundles, browser
+
+
 def _rerun_browser_lane(
     spec_dir: Path,
     project_dir: Path,
@@ -4810,6 +4847,8 @@ def _rerun_browser_lane(
 
     The lane's findings of the first pass are put back afterwards.
     """
+    if not subtasks:
+        return []
     from agents.nix_env import run_browser_evidence  # noqa: PLC0415
 
     findings = spec_dir / "findings"
@@ -4888,28 +4927,9 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
         )
         final_rows = list(rows)
         staged_tests: set[Path] = set()
-        replacements: list[EvaluatorSignals] = []
-        browser: list[dict[str, Any]] = []
-        if generated:
-            mini_plan = {
-                "phases": [{"subtasks": [gen.subtask for gen, _, _ in generated]}]
-            }
-            browser = _completed_browser_subtasks(mini_plan)
-            if len(browser) < len(generated):
-                replacements = _build_all_bundles(
-                    spec_dir,
-                    project_dir,
-                    _completed_functional_subtasks(mini_plan),
-                    [],  # after the checkout check: that lane writes into it
-                    _completed_api_subtasks(mini_plan),
-                    _completed_jest_subtasks(mini_plan),
-                    _completed_go_subtasks(mini_plan),
-                    _completed_kotlin_subtasks(mini_plan),
-                    _completed_java_subtasks(mini_plan),
-                    _completed_shell_subtasks(mini_plan),
-                    _completed_rust_subtasks(mini_plan),
-                    staged_tests=staged_tests,
-                )
+        replacements, browser = _replacement_bundles(
+            spec_dir, project_dir, generated, staged_tests
+        )
         excluded = staged_tests | {
             workspace / path.relative_to(spec_dir) for path in attempted
         }
@@ -4921,10 +4941,9 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 raise RuntimeError(
                     "git HEAD changed while generating replacement evidence"
                 )
-            if browser:
-                replacements += await asyncio.to_thread(
-                    _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
-                )
+            replacements += await asyncio.to_thread(
+                _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
+            )
             expected = Counter(gen.test_id for gen, _, _ in generated)
             actual = Counter(bundle.test_id for bundle in replacements)
             if actual - expected:

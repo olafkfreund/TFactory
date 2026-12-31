@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from agents import safe_xml
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.source_suite import required_suites, stage_pinned_checkout
@@ -2999,10 +3000,29 @@ def parse_browser_junit(junit_path: Path) -> dict[str, bool]:
     return out
 
 
-def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
-    """What the failed checks of one spec file printed, shortened. Untrusted text."""
-    from agents import safe_xml
+_ERROR_CONTEXT = "error-context.md"
+_SNAPSHOT_CHARS = 2500
+_ATTACHED_CONTEXT_RE = re.compile(r"\[\[ATTACHMENT\|([^\]\n]*)/error-context\.md\]\]")
 
+
+def _page_snapshot(shots: Path, attached: str) -> str:
+    """The page of one failed check, from the file collect_screenshots flattened."""
+    match = _ATTACHED_CONTEXT_RE.search(attached)
+    if not match:
+        return ""
+    path = shots / f"{'__'.join(Path(match[1]).parts)}__{_ERROR_CONTEXT}"
+    if path.parent != shots or path.is_symlink() or not path.is_file():
+        return ""
+    text = path.read_text("utf-8", errors="replace")
+    # Only the page: the rest is the error again and instructions to an AI.
+    start = max(text.find("Page snapshot"), 0)
+    page = text[start:].split("# Test source")[0][:_SNAPSHOT_CHARS].strip()
+    return f"\nPage at the failure:\n{page}" if page else ""
+
+
+def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
+    """What the failed checks of one spec file printed, and the page they saw,
+    shortened. Untrusted text."""
     try:
         root = safe_xml.parse(junit_path).getroot()
     except Exception:  # noqa: BLE001 - a broken report is just "no message"
@@ -3017,7 +3037,10 @@ def browser_failure_messages(junit_path: Path, spec_name: str) -> str:
                     continue
                 text = child.text or child.get("message") or ""
                 text = re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
-                out.append(f"{case.get('name')}\n{text[:900]}")
+                page = _page_snapshot(
+                    junit_path.parent, case.findtext("system-out", "")
+                )
+                out.append(f"{case.get('name')}\n{text[:900]}{page}")
     return "\n\n".join(out[:3])
 
 
@@ -3069,7 +3092,12 @@ def collect_screenshots(
     # outputDir. Flatten into findings/screenshots with a path-derived name so
     # collisions across tests don't clobber.
     for f in sorted(src.rglob("*")):
-        if f.suffix.lower() in (".png", ".xml") and f.is_file():
+        # error-context.md is the page as text (#2054). The app wrote this tree, so
+        # a link is not followed into something the judges would then read.
+        wanted = f.suffix.lower() in (".png", ".xml") or (
+            f.name == _ERROR_CONTEXT and not f.is_symlink()
+        )
+        if wanted and f.is_file():
             rel = f.relative_to(src)
             name = "__".join(rel.parts) if len(rel.parts) > 1 else f.name
             target = dest / name

@@ -163,7 +163,8 @@ _CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
 # Lines TFactory adds itself: no proof of anything.
 _OWN_LINE_RE = re.compile(
     r"^(?:FAILED(?: [^:\n]+)?: this test(?: file)? failed"
-    r"|browser lane graded from the Nix-Job junit \(RFC-0005\))$",
+    r"|browser lane graded from the Nix-Job junit \(RFC-0005\)"
+    r"|Page at the failure:)$",
     re.M,
 )
 _SHOWN_CHARS = 3000
@@ -172,13 +173,15 @@ _SHOWN_CHARS = 3000
 def shown_failure_output(stability: object) -> str:
     """The failure output the judges read and have to quote from (#2054)."""
     text = getattr(stability, "failure_messages", "")
+    limit = None  # the browser report is shortened where it is read
     if not text:
+        limit = _SHOWN_CHARS
         failed = [r for r in getattr(stability, "runs", ()) if r.returncode]
         text = f"{failed[0].stdout_tail}\n{failed[0].stderr_tail}" if failed else ""
     text = "\n".join(scrub_log_text(part) for part in _CLIP_CUT.split(text))
     text = _OWN_LINE_RE.sub("", text).strip()
-    if len(text) > _SHOWN_CHARS:
-        half = _SHOWN_CHARS // 2
+    if limit and len(text) > limit:
+        half = limit // 2
         text = f"{text[:half]}\n...\n{text[-half:]}"
     return text
 
@@ -230,9 +233,11 @@ def classify_pytest_failure(stdout: str, returncode: int) -> str:
 def _classify(text: str, returncode: int, lost: bool) -> str:
     if _APP_NOT_HEALTHY_MARKER in text:
         return "app_not_healthy"
-    if lost or any(m in text for m in _ENVIRONMENT_MARKERS):
-        return "environment"
-    if returncode in _SHELL_NOT_RUN_CODES:
+    if (
+        lost
+        or any(m in text for m in _ENVIRONMENT_MARKERS)
+        or returncode in _SHELL_NOT_RUN_CODES
+    ):
         return "environment"
     if returncode == _PYTEST_COLLECTION_ERROR_CODE or any(
         marker in text for marker in _IMPORT_MARKERS

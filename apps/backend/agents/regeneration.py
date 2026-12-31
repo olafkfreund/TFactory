@@ -186,6 +186,27 @@ def split_replacement_quote(
     return quotes[0] if len(quotes) > len(vote_docs) // 2 else None
 
 
+def _vote_fault(doc: Mapping[str, Any] | None, test_id: str, shown: str) -> str | None:
+    """One judge's proven blame on the test, or None."""
+    rows = [
+        r
+        for r in (doc or {}).get("verdicts") or []
+        if isinstance(r, dict) and r.get("test_id") == test_id
+    ]
+    if len(rows) != 1 or rows[0].get("judged") is False:
+        return None
+    fault = rows[0].get("test_fault")
+    if not isinstance(fault, dict):
+        return None
+    cause, quote = fault.get("cause"), fault.get("quote")
+    if not isinstance(cause, str) or cause not in FAULT_CAUSES:
+        return None
+    wanted = normalize_quote(quote) if isinstance(quote, str) else ""
+    if len(wanted) < MIN_QUOTE_CHARS or wanted not in shown:
+        return None
+    return f"{cause}: {' '.join(quote.split())[:200]}"
+
+
 def _test_fault_candidate(
     test_id: str,
     vote_docs: Sequence[Mapping[str, Any] | None],
@@ -197,25 +218,10 @@ def _test_fault_candidate(
     shown = normalize_quote(output)
     faults: list[str] = []
     for doc in vote_docs:
-        rows = [
-            r
-            for r in (doc or {}).get("verdicts") or []
-            if isinstance(r, dict) and r.get("test_id") == test_id
-        ]
-        if len(rows) != 1 or rows[0].get("judged") is False:
+        fault = _vote_fault(doc, test_id, shown)
+        if fault is None:
             return None
-        fault = rows[0].get("test_fault")
-        if not isinstance(fault, dict):
-            return None
-        cause, quote = fault.get("cause"), fault.get("quote")
-        if not isinstance(cause, str) or cause not in FAULT_CAUSES:
-            return None
-        if not isinstance(quote, str):
-            return None
-        wanted = normalize_quote(quote)
-        if len(wanted) < MIN_QUOTE_CHARS or wanted not in shown:
-            return None
-        faults.append(f"{cause}: {' '.join(quote.split())[:200]}")
+        faults.append(fault)
     return Candidate(test_id, REASON_TEST_FAULT, fault=_fault_brief(faults, output))
 
 

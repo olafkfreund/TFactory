@@ -8,7 +8,7 @@
   (missing plugin or fixture) is rewritten by its author. So is an always failing test when every judge (at
   least three) blames the test and quotes the failure output to prove it. The rewrite must be accepted and
   keep every test and check, or the rejection stands. A rewritten browser test runs again with the app
-  started, and the judges see what a failed browser check printed. Test authors use only the plugins the
+  started, and the judges see what a failed browser check printed and the page it saw. Test authors use only the plugins the
   project has and locators that stay unique.
 - New Go, Rust and TypeScript apps can be verified (#2050). Each Go and Rust test is graded from its own
   result, and a test without a result counts as not run. A generated test that does not compile is set aside
