@@ -101,6 +101,10 @@ With the final preamble all ten lane runs passed again, also with a root-owned w
 and with a repository flake whose shellHook sets `GOCACHE="$TMPDIR/go-build"`; without the hand-over that run fails
 with `EACCES`.
 
+Joined with #2057 (d0fd2b24): 9961 tests without `tests/docker` pass with `-n 24`; the three that failed pass on a
+committed tree with TMPDIR outside HOME (staged files, browse root). In a real vitest job as uid 1000 (the script's
+owner) the mode 000 test passes with a clean `tsc`, and a test with a type error is reported as `error TS2322`.
+
 Getting `setpriv` took 2 s in a job that already had the pinned nixpkgs.
 
 ## Review triage
