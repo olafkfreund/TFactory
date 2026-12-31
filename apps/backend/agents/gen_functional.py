@@ -1056,6 +1056,13 @@ def _unresolvable_imports(
       which is what node does, and only when ``test_path`` is given. This is the
       ``../../.worktree/...`` habit the mapper's second rule redirects.
     """
+    if test_path is not None and Path(test_path).suffix in (
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+    ):
+        return []  # Go's `import "net/http/httptest"` is not a node module
     pd = Path(project_dir)
     bad: list[str] = []
     for spec in dict.fromkeys(_IMPORT_RE.findall(source)):

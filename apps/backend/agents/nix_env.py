@@ -38,6 +38,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
@@ -474,7 +475,8 @@ def nix_runner_from_env() -> KubeJobSandbox | None:
 _JOB_SCRIPT = "_tf_nix_job.sh"
 _E2E_STAGE = ".tf_e2e"  # staged generated browser specs (in the worktree)
 _PW_CONFIG = "_tf_pw.config.ts"
-_JEST_CONFIG = "_tf_jest.config.js"
+_JEST_CONFIG = "_tf_jest.config.cjs"  # .cjs: CommonJS under "type": "module" too
+_VITEST_CONFIG = "_tf_vitest.config.mts"  # .mts: ESM whatever package.json says
 _SHOTS = "shots"
 # Where the Job pip-installs the SUT's deps (#764). S108 is about host temp
 # files; this is a path INSIDE the Job container, chosen because /tmp is the one
@@ -557,6 +559,7 @@ def _serve_prelude(serve_command: str, url: str, mount: str) -> str:
         f"export TFACTORY_TARGET_URL={url}\n"
         f"export APP_URL={url}\n"
         f"cd {mount}\n"
+        f'export PORT="${{PORT:-{urlsplit(url).port or 80}}}"\n'
         f"{serve_command} >/tmp/tf_app.log 2>&1 &\n"
         "TF_SUT_PID=$!\n"
         "end=$((SECONDS+60)); TF_SUT_UP=\n"
@@ -1301,12 +1304,14 @@ def go_environment(spec_dir: Path) -> dict:
     PR-A taught ``generate_flake`` to render exactly this.
     """
     env = environment_from_contract(spec_dir)
+    tools = ["gotestsum", "gocover-cobertura"]  # the lane calls both
     if is_nix_environment(env) and (env.get("language") or "").lower() == "go":
-        return env  # type: ignore[return-value]  # narrowed by is_nix_environment
+        packages = [*(env.get("system_packages") or []), *tools]
+        return {**env, "system_packages": list(dict.fromkeys(packages))}
     return {
         "language": "go",
         "toolchain": {},
-        "system_packages": ["gotestsum", "gocover-cobertura"],
+        "system_packages": tools,
         "verify_commands": ["go test ./..."],
         "provisioning": {"method": "nix", "generated": True},
         "network": "none",
@@ -1412,6 +1417,72 @@ def _go_module_dir(project_dir: Path, hint: Path | None) -> Path:
     return mods[0].parent if mods else pd
 
 
+_SET_ASIDE = "__TF_SET_ASIDE="
+
+
+def set_aside_files(output: str) -> set[str]:
+    """The project paths a lane set aside because they do not compile."""
+    return {
+        line.removeprefix(_SET_ASIDE)
+        for line in output.splitlines()
+        if line.startswith(_SET_ASIDE)
+    }
+
+
+def run_setting_aside(
+    run: Callable[[], Any],
+    project_dir: Path,
+    generated: Iterable[Path],
+    uncompilable: Callable[[str], set[Path]],
+) -> tuple[Any, str]:
+    """Run the lane again without the generated tests that do not compile (#2050).
+
+    ``uncompilable(output)`` names the files the compiler rejects. Only a file in
+    ``generated`` that git does not track is moved, so never one of the app's own;
+    all are put back. Returns the last result and its ``__TF_SET_ASIDE`` lines.
+    """
+    root = Path(project_dir).resolve()
+    ours = {
+        path
+        for path in (Path(p).resolve() for p in generated)
+        if path.is_relative_to(root)
+        and _git_tracks(root, path.relative_to(root).as_posix()) is False
+    }
+    moved: dict[Path, Path] = {}
+    try:
+        while True:
+            res = run()
+            bad = uncompilable(res.stdout or "") & (ours - moved.keys())
+            if not bad:
+                break
+            for path in bad:
+                moved[path] = path.replace(path.with_name(path.name + ".tf_aside"))
+    finally:
+        for path, aside in moved.items():
+            aside.replace(path)
+    marks = "".join(
+        f"\n{_SET_ASIDE}{p.relative_to(root).as_posix()}" for p in sorted(moved)
+    )
+    return res, marks
+
+
+_GO_BUILD_FAILED_RE = re.compile(r"\[(?:build|setup) failed\]")
+# A compile error carries a column; a `t.Log` line has only file and line.
+_GO_ERROR_FILE_RE = re.compile(r"(?m)(?:^|\s)([^\s:()]+\.go):\d+:\d+:")
+_GO_MIXED_PACKAGE_RE = re.compile(r"found packages .* in ")
+
+
+def _go_uncompilable(output: str, module_dir: Path) -> set[Path]:
+    """The files the Go compiler rejects; none unless the test build failed."""
+    if not _GO_BUILD_FAILED_RE.search(output):
+        return set()
+    names = set(_GO_ERROR_FILE_RE.findall(output))
+    for line in output.splitlines():
+        if _GO_MIXED_PACKAGE_RE.search(line):
+            names |= set(re.findall(r"\(([^()\s]+\.go)\)", line))
+    return {(module_dir / name).resolve() for name in names}
+
+
 def run_gotest_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
@@ -1419,6 +1490,7 @@ def run_gotest_lane_via_nix(
     hint: Path | None = None,
     extra_env: dict[str, str] | None = None,
     timeout: int = 600,
+    generated: Iterable[Path] = (),
 ) -> DockerRunResult | None:
     """Run the Go module's tests inside the per-task Nix dev shell as a k8s Job.
 
@@ -1484,7 +1556,12 @@ def run_gotest_lane_via_nix(
         job_cmd = (
             f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
         )
-        res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+        res, marks = run_setting_aside(
+            lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=timeout),
+            pd,
+            generated,
+            lambda out: _go_uncompilable(out, module_dir),
+        )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
         _drop_generated_flake(plan)
@@ -1494,7 +1571,7 @@ def run_gotest_lane_via_nix(
     cov = stage / "coverage.xml"
     return DockerRunResult(
         returncode=code,
-        stdout=res.stdout or "",
+        stdout=(res.stdout or "") + marks,
         stderr="",
         junit_xml_path=junit if junit.is_file() else None,
         coverage_xml_path=cov if cov.is_file() else None,
@@ -1974,6 +2051,40 @@ def _vitest_dir(
     return d.relative_to(root).as_posix()
 
 
+def _write_vitest_config(package_dir: Path, rel: str) -> Path | None:
+    """The app's config plus this test's path, when the app limits ``include``.
+
+    A test outside the app's ``include`` is otherwise "No test files found".
+    None when the app sets no such limit: vitest then runs with its own config.
+    """
+    own = next(
+        (
+            path
+            for stem in ("vitest.config", "vite.config")
+            for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
+            if (path := package_dir / f"{stem}.{ext}").is_file()
+        ),
+        None,
+    )
+    if own is None:
+        return None
+    text = own.read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"\binclude\b", text):
+        return None
+    ours = package_dir / _VITEST_CONFIG
+    # mergeConfig joins arrays, so the app's own include stays.
+    ours.write_text(
+        "import { defineConfig, mergeConfig } from 'vitest/config';\n"
+        f"import app from './{own.name}';\n"
+        "export default defineConfig(async (env) => mergeConfig(\n"
+        "  await (typeof app === 'function' ? app(env) : app),\n"
+        f"  {{ test: {{ include: [{json.dumps(rel)}] }} }},\n"
+        "));\n",
+        encoding="utf-8",
+    )
+    return ours
+
+
 def _require_vitest_ran(output: str, code: int) -> None:
     """A vitest that failed without running a test did not run it (#1943)."""
     if code == 0 or _VITEST_RAN_RE.search(output or ""):
@@ -2020,6 +2131,7 @@ def run_jest_lane_via_nix(
 
     pd = Path(project_dir)
     staged: Path | None = None
+    vitest_config: Path | None = None
     try:
         # STAGE the spec's test into the worktree at its AUTHORED relative path, the
         # way `_stage_go_test` does for Go (TFactory#1195). The generated test lives
@@ -2084,7 +2196,10 @@ def run_jest_lane_via_nix(
             # (lockfile-exact when there is one) and run vitest from its dir.
             # shortcut: npm only; pnpm/yarn lockfiles fall back to `npm install`.
             pkg = _shquote(f"{mount}/{vt_dir}" if vt_dir != "." else mount)
-            sub = _shquote(Path(rel).relative_to(vt_dir).as_posix())
+            in_pkg = Path(rel).relative_to(vt_dir).as_posix()
+            sub = _shquote(in_pkg)
+            vitest_config = _write_vitest_config(pd / vt_dir, in_pkg)
+            config = f"--config {_VITEST_CONFIG} " if vitest_config else ""
             setup = (
                 f"cd {pkg} && "
                 "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund --silent; "
@@ -2096,7 +2211,7 @@ def run_jest_lane_via_nix(
             )
             one = (
                 f"cd {pkg} && ./node_modules/.bin/vitest run --no-color "
-                f"--reporter=default {sub} 2>&1; "
+                f"--reporter=default {config}{sub} 2>&1; "
                 f"echo __PYTEST_EXIT=$?"
             )
         else:
@@ -2134,6 +2249,8 @@ def run_jest_lane_via_nix(
         if staged is not None:
             staged.unlink(missing_ok=True)
         (pd / _JEST_CONFIG).unlink(missing_ok=True)
+        if vitest_config is not None:
+            vitest_config.unlink(missing_ok=True)
 
     return DockerRunResult(
         returncode=_parse_exit_marker(res.stdout, "__PYTEST_EXIT="),
@@ -2871,7 +2988,10 @@ def build_browser_job_command(
     """
     steps: list[str] = [f"mkdir -p {shots_dir}"]
     if serve_command:
-        steps.append(f"{serve_command} >/tmp/app.log 2>&1 &")
+        steps.append(
+            f'export PORT="${{PORT:-{port}}}"\n'  # an app that reads it
+            f"{serve_command} >/tmp/app.log 2>&1 &"
+        )
         steps.append(
             f"for i in $(seq 1 30); do "
             f"curl -fsS http://127.0.0.1:{port}/ >/dev/null 2>&1 && break; sleep 1; "

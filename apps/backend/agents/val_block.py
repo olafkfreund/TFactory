@@ -134,18 +134,34 @@ def _never_executed(v: Any) -> bool:
     )
 
 
+def _only_lint(v: dict[str, Any], signals: dict[str, Any]) -> bool:
+    """A promoted lint finding is all that speaks against this test."""
+    lint = str(signals.get("lint_promotion") or "")
+    return (
+        "promoted" in lint
+        and "rejected" not in lint  # a high finding
+        and v.get("semantic_relevance") != "low"
+        and signals.get("ci_parity") in (None, "yes")
+        and signals.get("coverage_new_lines") != 0
+        and not v.get("spec_contradiction")
+    )
+
+
 def _label(v: dict[str, Any]) -> str:
     """The verdict as its level counts it; ``weak`` proves nothing either way.
 
     A weak test passed against the app and was rejected only because a mutation
-    survived it (#2024). That says something about the test, not about the app.
+    survived it (#2024) or the flake lint promoted a finding (#2050). That says
+    something about the test, not about the app.
     """
     verdict = str(v.get("verdict") or "").lower()
     summary = v.get("signals_summary")
     signals = summary if isinstance(summary, dict) else {}
     stability = signals.get("stability")
     if verdict == "reject" and stability == "stable":
-        return "weak" if signals.get("mutation") == "survived" else verdict
+        if signals.get("mutation") == "survived" or _only_lint(v, signals):
+            return "weak"
+        return verdict
     if verdict in _PASS_VERDICTS and stability == "consistent_fail":
         return "failed"  # it ran and failed each time: a note does not make that a pass
     return "unknown" if verdict == "weak" else verdict

@@ -2463,7 +2463,9 @@ def _rename_go_names(text: str, clash: set[str], taken: set[str]) -> str:
     return pat.sub(lambda m: m.group(1) or mapping[m.group(2)], text)
 
 
-def _resolve_go_runner_fn(spec_dir: Path, project_dir: Path):
+def _resolve_go_runner_fn(
+    spec_dir: Path, project_dir: Path, generated: set[Path] | None = None
+):
     """Return a runner_fn(test_file, project_dir, seed) -> DockerRunResult that
     runs the Go module's tests in the per-task Nix dev shell (gotestsum ./...).
 
@@ -2483,7 +2485,9 @@ def _resolve_go_runner_fn(spec_dir: Path, project_dir: Path):
             hint = Path(test_file).relative_to(spec_dir)
         except ValueError:
             hint = Path(test_file)
-        res = run_gotest_lane_via_nix(spec_dir, Path(project_dir_arg), hint=hint)
+        res = run_gotest_lane_via_nix(
+            spec_dir, Path(project_dir_arg), hint=hint, generated=generated or ()
+        )
         if res is not None:
             return res
         return DockerRunResult(
@@ -2685,7 +2689,7 @@ def _completed_rust_subtasks(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _resolve_rust_runner_fn(
-    spec_dir: Path, _project_dir: Path
+    spec_dir: Path, _project_dir: Path, generated: set[Path] | None = None
 ) -> Callable[[Path, Path, int], DockerRunResult]:
     """runner_fn(test_file, project_dir, seed) -> DockerRunResult running the
     crate's tests in the per-task Nix dev shell (#1578).
@@ -2706,7 +2710,7 @@ def _resolve_rust_runner_fn(
         except ValueError:
             hint = Path(test_file)
         res = nix_rust_lane.run_cargo_lane_via_nix(
-            spec_dir, Path(project_dir_arg), hint=hint
+            spec_dir, Path(project_dir_arg), hint=hint, generated=generated or ()
         )
         if res is not None:
             return res
@@ -2720,30 +2724,108 @@ def _resolve_rust_runner_fn(
     return _run
 
 
-def _per_target_stability(
-    shared: StabilityResult | None, outputs: list[str], subtask: dict[str, Any]
+_DOES_NOT_COMPILE = "did not run: does not compile"
+
+
+def _per_test_stability(
+    shared: StabilityResult | None,
+    records: list[Any],
+    outcome: Callable[[Any], bool | str | None],
 ) -> StabilityResult | None:
-    """A Rust subtask counts only if cargo actually ran its ``tests/<name>.rs``.
+    """Grade one test from each shared run's own record (#2050).
 
-    ``cargo test`` is crate-wide, so other tests' passes must not vouch for a
-    generated file Cargo never compiled (the JVM per-class check, #1341).
+    ``outcome(record)`` is True (passed), False (failed), None (the build itself
+    failed: the run's exit code stands) or why the test did not run. A test
+    without a result has not run; it is never counted as passed.
     """
-    if shared is None or shared.verdict == StabilityVerdict.ERROR:
+    if shared is None or shared.verdict == StabilityVerdict.ERROR or shared.never_ran:
         return shared
-    if len(outputs) != len(shared.runs):
-        return shared
-    from agents.nix_rust_lane import cargo_ran_targets  # noqa: PLC0415
-
-    target = "/".join(Path(subtask["files_to_create"][0]).parts[-2:])
-    if all(target in cargo_ran_targets(out) for out in outputs):
-        return shared
+    why = None
+    runs = []
+    if len(records) == len(shared.runs):
+        for run, record in zip(shared.runs, records, strict=True):
+            passed = outcome(record)
+            if passed is None and run.returncode != 0:
+                runs.append(run)
+            elif passed is True:
+                runs.append(StabilityRun(returncode=0))
+            elif passed is False:
+                tail = "FAILED: this test failed\n" + run.stdout_tail
+                runs.append(StabilityRun(returncode=1, stdout_tail=tail))
+            else:
+                why = passed or "the run has no result for this test: it did not run"
+                break
+    else:
+        why = "not every run left a record: this test did not run"
+    if why is None:
+        return classify_stability_runs(
+            runs, seed=shared.seed, rerun_count=shared.rerun_count
+        )
     return StabilityResult(
         verdict=StabilityVerdict.ERROR,
         runs=shared.runs,
         seed=shared.seed,
         rerun_count=shared.rerun_count,
-        error_message=f"{target} was not run by cargo: this test did not run",
+        error_message=why,
     )
+
+
+_GO_TEST_FUNC_RE = re.compile(
+    r"(?m)^func\s+(Test(?![a-z])\w*)\s*\(\s*\w+\s+\*testing\.T\b"
+)
+
+
+def _go_outcome(
+    record: tuple[str | None, str], package: str, funcs: list[str], rel: str
+) -> bool | str | None:
+    """What one ``gotestsum`` run says about the test file ``rel``."""
+    from agents.nix_env import set_aside_files  # noqa: PLC0415
+
+    report, output = record
+    # A clash with the app's names stages the file as <name>_tfgen<n>_test.go.
+    staged = {
+        re.sub(r"_tfgen\d+_test\.go$", "_test.go", p) for p in set_aside_files(output)
+    }
+    if rel in staged:
+        return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    if re.search(
+        rf"(?m)^FAIL\s+{re.escape(package)}\s+\[(?:build|setup) failed\]", output
+    ):
+        return None
+    try:
+        cases = safe_xml.fromstring(report or "").iter("testcase")
+        results = {
+            case.get("name"): {child.tag for child in case}
+            for case in cases
+            if case.get("classname") == package
+        }
+    except (SyntaxError, ValueError):
+        results = {}
+    if not report or "<testcase" not in report:
+        return None
+    tags = [results.get(name) for name in funcs]
+    if any(t is not None and t & {"failure", "error"} for t in tags):
+        return False
+    if not funcs or None in tags or all("skipped" in t for t in tags):
+        return f"{rel} has no results in the JUnit report: this test did not run"
+    return True
+
+
+def _rust_outcome(output: str, rel: str) -> bool | str | None:
+    """What one ``cargo test`` run says about the test file ``rel``."""
+    from agents.nix_env import set_aside_files  # noqa: PLC0415
+    from agents.nix_rust_lane import cargo_target_counts  # noqa: PLC0415
+
+    if rel in set_aside_files(output):
+        return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    target = "/".join(Path(rel).parts[-2:])
+    counts = cargo_target_counts(output)
+    if not counts and "error: could not compile" in output:
+        return None
+    mine = counts.get(target)
+    if mine is None or mine.passed + mine.failed == 0:
+        return f"{target} was not run by cargo: this test did not run"
+    return mine.failed == 0
 
 
 def _rust_bundles(
@@ -2754,11 +2836,10 @@ def _rust_bundles(
 ) -> list[EvaluatorSignals]:
     from agents.nix_rust_lane import _cargo_crate_dir  # noqa: PLC0415
 
-    groups: dict[Path, list[dict[str, Any]]] = {}
-    for st in subtasks:
-        root = _cargo_crate_dir(project_dir, Path(st["files_to_create"][0]))
-        groups.setdefault(root, []).append(st)
-
+    groups = _by_root(
+        subtasks,
+        lambda st: _cargo_crate_dir(project_dir, Path(st["files_to_create"][0])),
+    )
     bundles = []
     for group in groups.values():
         outputs: list[str] = []
@@ -2773,11 +2854,81 @@ def _rust_bundles(
             outputs.append(getattr(res, "stdout", "") or "")
             return res
 
-        shared = _stability_for_subtask(
-            spec_dir, project_dir, group[0], recording_runner
+        first = next(
+            (st for st in group if (spec_dir / st["files_to_create"][0]).exists()),
+            group[0],
         )
+        shared = _stability_for_subtask(spec_dir, project_dir, first, recording_runner)
         for st in group:
-            stability = _per_target_stability(shared, outputs, st)
+            rel = Path(st["files_to_create"][0]).as_posix()
+            stability = _per_test_stability(
+                shared, outputs, lambda out, rel=rel: _rust_outcome(out, rel)
+            )
+            bundles.append(
+                _build_go_signal_bundle(
+                    spec_dir, project_dir, st, runner_fn, stability=stability
+                )
+            )
+    return bundles
+
+
+def _go_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    runner_fn: Callable[[Path, Path, int], DockerRunResult],
+) -> list[EvaluatorSignals]:
+    """One 3x ``go test ./...`` per module, each test graded from the report."""
+    from agents.nix_env import _go_module_dir  # noqa: PLC0415
+
+    groups = _by_root(
+        subtasks,
+        lambda st: _go_module_dir(project_dir, Path(st["files_to_create"][0])),
+    )
+    bundles = []
+    for module_dir, group in groups.items():
+        records: list[tuple[str | None, str]] = []
+
+        def recording_runner(
+            test_file: Path,
+            project: Path,
+            seed: int,
+            records: list[tuple[str | None, str]] = records,
+        ) -> DockerRunResult:
+            res = runner_fn(test_file, project, seed)
+            path = getattr(res, "junit_xml_path", None)
+            try:
+                report = Path(path).read_text() if path else None
+            except (OSError, UnicodeError):
+                report = None
+            records.append((report, getattr(res, "stdout", "") or ""))
+            return res
+
+        first = next(
+            (st for st in group if (spec_dir / st["files_to_create"][0]).exists()),
+            group[0],
+        )
+        shared = _stability_for_subtask(spec_dir, project_dir, first, recording_runner)
+        try:
+            found = re.search(
+                r"(?m)^module\s+(\S+)", (module_dir / "go.mod").read_text()
+            )
+        except (OSError, UnicodeError):
+            found = None
+        module = found.group(1).strip('"') if found else ""
+        for st in group:
+            rel = Path(st["files_to_create"][0]).as_posix()
+            below = (Path(project_dir).resolve() / rel).parent.relative_to(module_dir)
+            package = "/".join(p for p in (module, *below.parts) if p)
+            try:
+                funcs = _GO_TEST_FUNC_RE.findall((spec_dir / rel).read_text())
+            except (OSError, UnicodeError):
+                funcs = []
+            stability = _per_test_stability(
+                shared,
+                records,
+                lambda r, p=package, f=funcs, rel=rel: _go_outcome(r, p, f, rel),
+            )
             bundles.append(
                 _build_go_signal_bundle(
                     spec_dir, project_dir, st, runner_fn, stability=stability
@@ -3587,27 +3738,13 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     if go:
         # Stage every generated _test.go into the worktree first, then run the
         # module: `go test ./...` must see all of them on every stability pass.
+        generated_go: set[Path] = set()
         for st in go:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        go_runner = _resolve_go_runner_fn(spec_dir, project_dir)
-        # `go test ./...` is MODULE-WIDE, so its 3× stability result is identical
-        # for every Go unit subtask in the module. Compute it ONCE and share it,
-        # rather than 3 Nix Jobs PER subtask (12 for 4 subtasks) — fewer dispatches
-        # are faster and far less likely to hit a transient Job-dispatch error that
-        # flips the whole module to stability=ERROR (accept→flag). Use the first
-        # subtask's test_file as the representative; a None result (test missing /
-        # sandbox unconfigured) falls back to a per-subtask compute below.
-        shared_go_stability = (
-            _stability_for_subtask(spec_dir, project_dir, go[0], go_runner)
-            if go
-            else None
-        )
-        bundles += [
-            _build_go_signal_bundle(
-                spec_dir, project_dir, st, go_runner, stability=shared_go_stability
-            )
-            for st in go
-        ]
+            _stage_go_test(spec_dir, project_dir, st, generated_go)
+        if staged_tests is not None:
+            staged_tests |= generated_go
+        go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
+        bundles += _go_bundles(spec_dir, project_dir, go, go_runner)
     if kotlin:
         # `gradle test` covers a whole build: one 3x pass per build root, and each
         # subtask graded from its own class in the JUnit report (#1341, #1356).
@@ -3647,11 +3784,13 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     if rust:
         # `cargo test --workspace` covers a whole crate: one 3x pass per crate
         # root, each subtask graded on its own tests/<name>.rs target (#1578).
+        generated_rs: set[Path] = set()
         for st in rust:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        bundles += _rust_bundles(
-            spec_dir, project_dir, rust, _resolve_rust_runner_fn(spec_dir, project_dir)
-        )
+            _stage_go_test(spec_dir, project_dir, st, generated_rs)
+        if staged_tests is not None:
+            staged_tests |= generated_rs
+        rust_runner = _resolve_rust_runner_fn(spec_dir, project_dir, generated_rs)
+        bundles += _rust_bundles(spec_dir, project_dir, rust, rust_runner)
     return bundles
 
 

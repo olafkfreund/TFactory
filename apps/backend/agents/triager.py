@@ -1742,18 +1742,32 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
             "reason": "no ingest identity record; nothing is pushed",
         }
 
-    from agents.commit_ready import commit_ready  # noqa: PLC0415 - as below
+    from agents.commit_ready import cannot_load, commit_ready  # noqa: PLC0415
     from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
     # AIFactory's handoff writes the feature branch under `source_branch`
     # (task_control.create_spec_ingest_workspace); accept either key so the
     # accepted tests actually commit back to the PR branch (#964).
     branch = source_meta.get("branch") or source_meta.get("source_branch") or ""
+    readable = [c for c in (*committed, *flagged) if c.source.strip()]
+    # These stay in the report, with the reason, and are not committed (#2050).
+    left_out = {
+        c.test_file: why
+        for c in readable
+        if (why := cannot_load(Path(project_dir), c.test_file, c.source))
+    }
+    not_committed = [{"path": p, "reason": why} for p, why in left_out.items()]
     files_to_commit = tuple(
         (c.test_file, commit_ready(Path(project_dir), c.test_file, c.source))
-        for c in (*committed, *flagged)
-        if c.source.strip()
+        for c in readable
+        if c.test_file not in left_out
     )
+    if branch and readable and not files_to_commit:
+        return {
+            "skipped": True,
+            "reason": "the project cannot load any of the tests",
+            "not_committed": not_committed,
+        }
     if not (branch and files_to_commit):
         return {
             "skipped": True,
@@ -1779,6 +1793,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
     )
     return {
         "skipped": False,
+        **({"not_committed": not_committed} if not_committed else {}),
         "dry_run": git_write_result.dry_run,
         "ok": git_write_result.ok,
         "committed_paths": list(git_write_result.committed_paths),
@@ -2247,7 +2262,9 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         source_passed = sum(row["verdict"] == "accept" for row in source_suites)
         source_failed = len(source_suites) - source_passed
         accepted_count = len(committed) + source_passed
-        committed_count = 0 if delivery_error else len(committed)
+        left_out = {e["path"] for e in git_result_summary.get("not_committed", [])}
+        landed = [c for c in committed if c.test_file not in left_out]
+        committed_count = 0 if delivery_error else len(landed)
         flagged_count = len(flagged)
         # A suite that never ran blocks the run but is not a rejected test.
         rejected_count = len(rejects) + sum(
