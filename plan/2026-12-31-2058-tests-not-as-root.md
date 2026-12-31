@@ -73,7 +73,9 @@ Revert the merge commit.
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 
 - Gradle, Maven and bats use the wrapper too ("every lane that runs project code"). The browser lane stays root.
-- The wrapper also adds a passwd entry for uid 65532: without it Node's `os.userInfo()` fails.
+- The tests run as the worktree's owner (65532 when that is root), and only what root left there changes hands, not
+  `chown -R` of the worktree: the same wrapper as AIFactory#2647. It adds a passwd entry for that uid: without it
+  Node's `os.userInfo()` fails.
 - `test_it_is_repaired_and_run_again` failed in a parallel run also without this change (it read a history file that
   other tests share); it now reads its own entry.
 

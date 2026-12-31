@@ -500,10 +500,10 @@ _MAVEN_REPO_LOCAL = "/tmp/tf_maven_repo"  # noqa: S108 - a path inside the Job
 
 # #2058: Nix needs root, the project's tests do not: root reads and writes every
 # file, so a right test for a file without permission failed. The job script
-# starts itself again as the owner of the shared worktree.
-_AS_UID = "--reuid=65532 --regid=65532 --clear-groups"
+# starts itself again as the owner of the worktree, so a checkout never changes
+# hands (65532 when that is root); only what root left there is handed over.
+# Same wrapper as AIFactory's gate_runner.py (AIFactory#2647).
 _UTIL_LINUX = f"{DEFAULT_NIXPKGS}#util-linux.bin"
-_TEST_USER_LINE = "tester:x:65532:65532::/tmp/tf_home:/bin/sh"
 _TEST_ENV = (
     "HOME=/tmp/tf_home USER=tester LOGNAME=tester "
     "TMPDIR=/tmp TMP=/tmp TEMP=/tmp TEMPDIR=/tmp"
@@ -511,17 +511,21 @@ _TEST_ENV = (
 TEST_USER_PREAMBLE = f"""\
 if [ "$(id -u)" = 0 ]; then
   pkg="$(nix build --no-link --print-out-paths {_UTIL_LINUX} 2>/dev/null | head -n1)"
-  as_test_user=("$pkg/bin/setpriv" {_AS_UID})
-  # Node and others ask who they are; the image's passwd is a read-only link.
-  grep -q ':65532:' /etc/passwd || {{
-    {{ cat /etc/passwd; echo '{_TEST_USER_LINE}'; }} >/tmp/tf_passwd &&
-    mv -f /tmp/tf_passwd /etc/passwd
-  }}
-  if "${{as_test_user[@]}}" true 2>/dev/null && mkdir -p /tmp/tf_home &&
-     chown -R 65532:65532 /tmp/tf_home "$(dirname "$0")"; then
-    exec "${{as_test_user[@]}}" env {_TEST_ENV} bash "$0"
+  work="$(dirname "$0")"
+  u="$(stat -L -c %u "$work")" g="$(stat -L -c %g "$work")"
+  [ "$u" != 0 ] || u=65532 g=65532
+  if [ -n "$pkg" ] && [ -x "$pkg/bin/setpriv" ] && mkdir -p /tmp/tf_home &&
+     chown -R "$u:$g" /tmp/tf_home &&
+     find -H "$work" -user 0 -exec chown -h "$u:$g" {{}} +; then
+    # Node and others ask who they are; the image's passwd is a link to the store.
+    if ! grep -q "^[^:]*:[^:]*:$u:" /etc/passwd; then
+      [ ! -L /etc/passwd ] ||
+        cp --remove-destination "$(readlink -f /etc/passwd)" /etc/passwd
+      echo "tester:x:$u:$g::/tmp/tf_home:/bin/sh" >>/etc/passwd
+    fi
+    exec "$pkg/bin/setpriv" --reuid="$u" --regid="$g" --clear-groups env {_TEST_ENV} bash "$0"
   fi
-  echo 'tfactory: setpriv is not available, the test runs as root'
+  echo 'tfactory: cannot leave root (setpriv or chown failed), the test runs as root'
 fi
 """
 

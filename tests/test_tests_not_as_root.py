@@ -19,26 +19,30 @@ def _fake(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def _start(tmp_path: Path, uid: str, *, setpriv_ok: bool = True) -> str:
+def _start(tmp_path: Path, uid: str, *, owner: str = "1234", setpriv_ok=True) -> str:
     """Run a job script starting with the preamble, with root's tools faked."""
     bin_dir, work, store = tmp_path / "bin", tmp_path / "work", tmp_path / "store"
     for folder in (bin_dir, work, store / "bin"):
         folder.mkdir(parents=True)
     _fake(bin_dir, "id", f'echo "${{FAKE_UID:-{uid}}}"')
-    _fake(bin_dir, "nix", f"echo {store}")
+    _fake(bin_dir, "nix", f"echo {store}" if setpriv_ok else "exit 1")
+    _fake(bin_dir, "stat", f"echo {owner}")
     _fake(bin_dir, "chown", "exit 0")
-    if setpriv_ok:
-        # Drops its own flags and runs the rest as "65532".
-        _fake(
-            store / "bin",
-            "setpriv",
-            'while [ "${1#--}" != "$1" ]; do shift; done\nFAKE_UID=65532 exec "$@"',
-        )
+    _fake(bin_dir, "find", f'echo "$@" >> {tmp_path}/handed')
+    # Takes the uid it is given, drops its other flags and runs the rest.
+    _fake(
+        store / "bin",
+        "setpriv",
+        'export FAKE_UID="${1#--reuid=}"\n'
+        'while [ "${1#--}" != "$1" ]; do shift; done\n'
+        'exec "$@"',
+    )
+    preamble = nix_env.TEST_USER_PREAMBLE.replace("/tmp/tf_", f"{tmp_path}/tf_")
+    preamble = preamble.replace("/etc/passwd", f"{tmp_path}/passwd")
+    (tmp_path / "passwd").write_text("root:x:0:0::/root:/bin/sh\n")
     script = work / "job.sh"
     script.write_text(
-        "set +e\n"
-        + nix_env.TEST_USER_PREAMBLE
-        + 'echo "as $(id -u) HOME=$HOME TMPDIR=$TMPDIR"\n'
+        "set +e\n" + preamble + 'echo "as $(id -u) HOME=$HOME TMPDIR=$TMPDIR"\n'
     )
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": "/root/only"}
     done = subprocess.run(
@@ -47,20 +51,14 @@ def _start(tmp_path: Path, uid: str, *, setpriv_ok: bool = True) -> str:
     return done.stdout
 
 
-def test_root_starts_the_script_again_as_the_test_user(tmp_path):
-    preamble = nix_env.TEST_USER_PREAMBLE
-    # The real home and passwd are the job's; keep this test inside tmp_path.
-    nix_env_home = preamble.replace("/tmp/tf_", str(tmp_path / "tf_"))  # noqa: S108
-    nix_env.TEST_USER_PREAMBLE = nix_env_home.replace(
-        "/etc/passwd", str(tmp_path / "passwd")
-    )
-    try:
-        (tmp_path / "passwd").write_text("root:x:0:0::/root:/bin/sh\n")
-        out = _start(tmp_path, "0")
-    finally:
-        nix_env.TEST_USER_PREAMBLE = preamble
-    assert out == f"as 65532 HOME={tmp_path / 'tf_home'} TMPDIR=/tmp\n"
-    assert ":65532:65532:" in (tmp_path / "passwd").read_text()
+@pytest.mark.parametrize(("owner", "runs_as"), [("1234", "1234"), ("0", "65532")])
+def test_root_starts_the_script_again_as_the_worktree_owner(tmp_path, owner, runs_as):
+    out = _start(tmp_path, "0", owner=owner)
+    assert out == f"as {runs_as} HOME={tmp_path / 'tf_home'} TMPDIR=/tmp\n"
+    assert f":{runs_as}:" in (tmp_path / "passwd").read_text()
+    # Only what root left in the worktree changes hands.
+    handed = (tmp_path / "handed").read_text()
+    assert handed.startswith(f"-H {tmp_path / 'work'} -user 0 -exec chown -h ")
 
 
 def test_without_setpriv_the_script_runs_as_before(tmp_path):
