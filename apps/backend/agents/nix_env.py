@@ -1462,8 +1462,8 @@ def js_load_error(output: str, rel: str, package: str = ".") -> str:
         return ""
     # By its path in the checkout or the package: the app may have a file of the
     # same name.
-    own = {rel, Path(rel).relative_to(package).as_posix()}
-    name = rf"(?:{_NIX_MOUNT}/(?:{package}/)?)?(?:{'|'.join(map(re.escape, own))})"
+    own = {f"{_NIX_MOUNT}/{rel}", Path(rel).relative_to(package).as_posix()}
+    name = f"(?:{'|'.join(map(re.escape, own))})"
     at_fault = re.search(
         rf"imported from '{name}'|in {name}\. Does the file exist"
         rf"|(?m:^{name}:\d+:\d+: ERROR)|Cannot find module '[^']*' from '{name}'"
@@ -1483,16 +1483,16 @@ class DoesNotLoadError(RuntimeError):
         self.compiler_output = compiler_output
 
 
-_EXIT_MARKER_RE = re.compile(r"(?m)^__(?:CARGO|GOTEST)_EXIT=(\d+)")
 _TESTS_RAN_RE = re.compile(r"(?m)^(?:test result:|DONE [1-9]\d* tests)")
 
 
-def _app_builds(output: str) -> bool:
+def _app_builds(output: str, exit_marker: str) -> bool:
     """Positive proof that the app built and ran; anything less repairs nothing."""
-    code = _EXIT_MARKER_RE.search(output)
-    if not code or _BUILD_FAILED_RE.search(output):  # cut off, or no build
+    # The last one: the lane writes it after everything the app printed.
+    codes = re.findall(rf"(?m)^{exit_marker}(\d+)", output)
+    if not codes or _BUILD_FAILED_RE.search(output):  # cut off, or no build
         return False
-    return code[1] == "0" or bool(
+    return codes[-1] == "0" or bool(
         _TESTS_RAN_RE.search(output)
         and not re.search(r"error\[E\d+\]|error: doctest failed", output)
     )
@@ -1510,6 +1510,7 @@ def run_setting_aside(
     project_dir: Path,
     generated: Iterable[Path],
     uncompilable: Callable[[str], set[Path]],
+    exit_marker: str,
 ) -> tuple[Any, str]:
     """Run the lane again without the generated tests that do not compile (#2050).
 
@@ -1545,7 +1546,7 @@ def run_setting_aside(
         for path, aside in moved.items():
             aside.replace(path)
     # Not shown to build without them: the app may be at fault, and no repair helps.
-    app_builds = _app_builds(res.stdout or "")
+    app_builds = _app_builds(res.stdout or "", exit_marker)
     marks = ""
     for path in sorted(moved):
         rel = path.relative_to(root).as_posix()
@@ -1659,6 +1660,7 @@ def run_gotest_lane_via_nix(
             pd,
             generated,
             lambda out: _go_uncompilable(out, module_dir, pd, mount),
+            "__GOTEST_EXIT=",
         )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)

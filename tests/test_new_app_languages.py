@@ -645,6 +645,7 @@ def test_setting_aside_overwrites_nothing(tmp_path):
         tmp_path,
         [tmp_path / "g_test.go"],
         lambda out: {(tmp_path / "g_test.go").resolve()} if out == "bad" else set(),
+        "__GOTEST_EXIT=",
     )
     assert (tmp_path / "g_test.go.tf_aside").read_text() == "theirs"
     assert (tmp_path / "g_test.go").read_text() == "ours"

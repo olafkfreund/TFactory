@@ -6,6 +6,8 @@ The compiler, vitest and Jest outputs are trimmed real ones.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,10 +81,13 @@ def _session(monkeypatch, *writes: str | None | Exception) -> list[str]:
     prompts: list[str] = []
     todo = list(writes)
 
-    async def _client(*_a):
+    dirs: list[Path] = []
+
+    async def _client(spec_dir, _project_dir):
+        dirs.append(spec_dir)
         return object()
 
-    async def _invoke(_client, prompt, spec_dir, _verbose):
+    async def _invoke(_client, prompt, _record_dir, _verbose):
         prompts.append(prompt)
         text = todo.pop(0)
         if isinstance(text, Exception):
@@ -90,7 +95,7 @@ def _session(monkeypatch, *writes: str | None | Exception) -> list[str]:
         if text is None:
             return "error", "timed out", {}
         rel = prompt.split("REPAIR ", 1)[1].split("\n", 1)[0]
-        _write(spec_dir, rel, text)
+        _write(dirs[-1], rel, text)
         return "complete", "", {}
 
     monkeypatch.setattr(gen_functional, "_resolve_client", _client)
@@ -243,6 +248,7 @@ def test_compiler_text_is_given_only_when_the_rest_then_builds(tmp_path):
             tmp_path,
             [tmp_path / "a_test.go"],
             lambda out: {(tmp_path / "a_test.go").resolve()} if out == first else set(),
+            "__GOTEST_EXIT=",
         )
         assert "__TF_SET_ASIDE=a_test.go" in marks
         errors = nix_env.compile_errors(marks)
@@ -487,14 +493,6 @@ async def test_a_repair_inside_an_assertion_keeps_the_expected_value(
 # ── second review of the repair (#2052) ─────────────────────────────────
 
 
-def _git(proj: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(proj), "-c", "user.email=a@b", "-c", "user.name=a", *args],
-        check=True,
-        capture_output=True,
-    )
-
-
 def _files(proj: Path) -> dict[str, bytes]:
     return {
         p.relative_to(proj).as_posix(): p.read_bytes()
@@ -503,43 +501,169 @@ def _files(proj: Path) -> dict[str, bytes]:
     }
 
 
-@pytest.mark.parametrize("touch", ["edit", "new", "delete", "dirty", "commit"])
-async def test_a_session_that_touches_the_app_is_undone_and_thrown_away(
-    tmp_path, monkeypatch, touch
-):
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
-    subprocess.run(["git", "init", "-q", str(proj)], check=True)
-    _write(proj, "main.go", "app\n")
-    _git(proj, "add", "-A")
-    _git(proj, "commit", "-qm", "app")
-    _write(proj, "untracked.go", "earlier\n")
-    _write(spec, "a_test.go", GO_BROKEN)
-    before = _files(proj)
+def _isolated_session(monkeypatch, act):
+    """``act(project_copy, spec_copy)`` as the session; what it was given."""
+    seen: dict = {}
 
-    async def _client(*_a):
+    async def _client(spec_dir, project_dir):
+        seen.update(spec=spec_dir, project=project_dir)
         return object()
 
-    async def _invoke(_c, _prompt, spec_dir, _v):
-        _write(spec_dir, "a_test.go", GO_FIXED)
-        if touch == "edit":
-            _write(proj, "main.go", "changed\n")
-        elif touch == "new":
-            _write(proj, "extra/x.go", "new\n")
-        elif touch == "delete":
-            (proj / "main.go").unlink()
-        elif touch == "dirty":
-            _write(proj, "untracked.go", "changed\n")
-        else:
-            _write(proj, "main.go", "changed\n")
-            _git(proj, "commit", "-aqm", "sneaky")
+    async def _invoke(_c, prompt, record_dir, _v):
+        seen.update(prompt=prompt, record=record_dir)
+        act(seen["project"], seen["spec"])
         return "complete", "", {}
 
     monkeypatch.setattr(gen_functional, "_resolve_client", _client)
     monkeypatch.setattr(gen_functional, "_invoke_session", _invoke)
+    return seen
+
+
+def _app(tmp_path: Path) -> tuple[Path, Path]:
+    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    _write(proj, "main.go", "app\n")
+    _write(proj, "target/debug/big", "build output\n")
+    _write(spec, "a_test.go", GO_BROKEN)
+    _write(spec, "b_test.go", "sibling\n")
+    return spec, proj
+
+
+async def test_a_session_works_on_copies_only(tmp_path, monkeypatch):
+    spec, proj = _app(tmp_path)
+    (tmp_path / "outside.txt").write_text("secret")
+    (proj / "out").symlink_to(tmp_path / "outside.txt")
+    (proj / "self").symlink_to(proj / "main.go")
+    (proj / "near").symlink_to("main.go")
+    os.mkfifo(proj / "pipe")
+    before = _files(proj)
+
+    def act(project_copy, spec_copy):
+        assert not (project_copy / "out").is_symlink()
+        assert not (project_copy / "self").is_symlink()
+        assert (project_copy / "near").is_symlink()
+        assert not (project_copy / "pipe").exists()
+        assert not (project_copy / "target").exists()
+        _write(spec_copy, "a_test.go", GO_FIXED)
+        _write(spec_copy, "b_test.go", "edited\n")
+        _write(project_copy, "main.go", "changed\n")
+        _write(project_copy, "extra/x.go", "new\n")
+
+    seen = _isolated_session(monkeypatch, act)
+    sub = _sub("go", "a_test.go")
+    assert await gen_functional.repair_test(spec, proj, sub, GO_ERROR)
+    assert (spec / "a_test.go").read_text() == GO_FIXED
+    assert (spec / "b_test.go").read_text() == "sibling\n"
+    assert _files(proj) == before
+    assert str(proj) not in seen["prompt"] and str(spec) not in seen["prompt"]
+    # Tokens, the ceiling and the task log stay with the real run.
+    assert seen["record"] == spec
+    assert not seen["spec"].exists() and not seen["project"].exists()
+
+
+@pytest.mark.parametrize("odd", ["symlink", "folder", "gone", "linked_parent"])
+async def test_only_a_plain_file_is_taken_from_the_copy(tmp_path, monkeypatch, odd):
+    spec, proj = _app(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "a_test.go").write_text(GO_FIXED)
+
+    def act(_project_copy, spec_copy):
+        target = spec_copy / "a_test.go"
+        target.unlink()
+        if odd == "symlink":
+            target.symlink_to(tmp_path / "elsewhere" / "a_test.go")
+        elif odd == "folder":
+            target.mkdir()
+        elif odd == "linked_parent":
+            shutil.rmtree(spec_copy)
+            spec_copy.symlink_to(tmp_path / "elsewhere")
+
+    _isolated_session(monkeypatch, act)
     sub = _sub("go", "a_test.go")
     assert not await gen_functional.repair_test(spec, proj, sub, GO_ERROR)
-    assert _files(proj) == before
     assert (spec / "a_test.go").read_text() == GO_BROKEN
+
+
+async def test_a_copy_that_fails_means_no_session(tmp_path, monkeypatch):
+    spec, proj = _app(tmp_path)
+
+    def _boom(*_a, **_k):
+        raise shutil.Error("a file went away")
+
+    monkeypatch.setattr(gen_functional.shutil, "copytree", _boom)
+    prompts = _session(monkeypatch, GO_FIXED)
+    sub = _sub("go", "a_test.go")
+    assert not await gen_functional.repair_test(spec, proj, sub, GO_ERROR)
+    assert prompts == [] and (spec / "a_test.go").read_text() == GO_BROKEN
+
+
+@pytest.mark.parametrize(("extra", "kept"), [(10, True), (13000, False)])
+async def test_a_repair_too_long_to_show_whole_is_thrown_away(
+    tmp_path, monkeypatch, extra, kept
+):
+    spec, proj = _app(tmp_path)
+    _session(monkeypatch, GO_FIXED + "// " + "x" * extra + "\n")
+    sub = _sub("go", "a_test.go")
+    assert await gen_functional.repair_test(spec, proj, sub, GO_ERROR) is kept
+
+
+def test_the_judge_is_shown_the_whole_diff(tmp_path):
+    from prompts_pkg.prompts import get_tfactory_evaluator_prompt
+
+    diff = "+" + "x" * 20000 + "\n+the end"
+    bundle = {"test_id": "a", "repair_diff": diff}
+    prompt = get_tfactory_evaluator_prompt(tmp_path, tmp_path, [bundle])
+    assert diff in prompt and "diff cut" not in prompt
+
+
+async def test_a_history_that_cannot_be_written_does_not_end_the_run(
+    tmp_path, monkeypatch
+):
+    def _boom(*_a, **_k):
+        raise OSError("read-only store")
+
+    monkeypatch.setattr("agents.flaky_history.drop_last", _boom)
+    _session(monkeypatch, GO_FIXED)
+    _spec, _proj, bundle = await _graded(tmp_path, monkeypatch, "go")
+    assert bundle.stability.verdict == StabilityVerdict.STABLE
+
+
+@pytest.mark.parametrize(
+    ("at", "package", "ours"),
+    [
+        ("/work/web/tests/a.test.ts", "web", True),
+        ("tests/a.test.ts", "web", True),
+        ("/work/tests/a.test.ts", "web", False),  # another file
+        ("web/tests/a.test.ts", "web", False),  # relative to the package
+        ("/work/web/tests/a.test.ts", ".", True),
+    ],
+)
+def test_a_load_error_is_matched_by_its_exact_path(at, package, ours):
+    out = f" Tests  no tests\nError: Cannot find module './x' from '{at}'\n"
+    rel = "web/tests/a.test.ts"
+    assert bool(nix_env.js_load_error(out, rel, package)) is ours
+
+
+@pytest.mark.parametrize(
+    ("rest", "proven"),
+    [
+        ("__CARGO_EXIT=0\nboom\n__CARGO_EXIT=101\n", False),  # the app's own line
+        ("__GOTEST_EXIT=0\n__CARGO_EXIT=101\n", False),  # the other lane's marker
+        ("__CARGO_EXIT=101\n__CARGO_EXIT=0\n", True),
+    ],
+)
+def test_the_last_marker_of_the_lane_is_the_exit_code(tmp_path, rest, proven):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _write(tmp_path, "a.rs", "x")
+    outputs = iter(["first\n", rest])
+    _res, marks = nix_env.run_setting_aside(
+        lambda: SimpleNamespace(stdout=next(outputs)),
+        tmp_path,
+        [tmp_path / "a.rs"],
+        lambda out: {(tmp_path / "a.rs").resolve()} if out == "first\n" else set(),
+        "__CARGO_EXIT=",
+    )
+    assert bool(nix_env.compile_errors(marks)) is proven
 
 
 async def test_one_session_for_each_round(tmp_path, monkeypatch):
@@ -619,6 +743,7 @@ def test_a_repair_needs_proof_that_the_app_builds(tmp_path, rest, proven):
         tmp_path,
         [tmp_path / "a_test.go"],
         lambda out: {(tmp_path / "a_test.go").resolve()} if out == "first\n" else set(),
+        "__CARGO_EXIT=" if "CARGO" in rest else "__GOTEST_EXIT=",
     )
     assert bool(nix_env.compile_errors(marks)) is proven
 

@@ -40,7 +40,8 @@ import logging as _logging
 import os
 import re
 import shutil
-import subprocess
+import stat
+import tempfile
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -1496,69 +1497,50 @@ def _repair_brief(rel: str, criterion: str, compiler_output: str) -> str:
     )
 
 
-def _checkout_backup(project_dir: Path) -> tuple[Any, ...] | None:
-    """The checkout as it is: status, HEAD and the bytes of what git cannot restore.
-
-    shortcut: ignored files are not seen, as in the check on replacement tests.
-    """
-    from agents.evaluator import _checkout_snapshot, _git_head  # noqa: PLC0415
-
-    snapshot = _checkout_snapshot(project_dir)
-    if snapshot is None:
-        return None
-    saved: dict[Path, bytes | Path] = {}
-    for path, _code, _hash in snapshot:
-        if path.is_symlink():
-            saved[path] = path.readlink()
-        elif path.is_file():
-            saved[path] = path.read_bytes()
-    return snapshot, saved, _git_head(project_dir)
+# Build output; and git, whose link file in a worktree leads back to the real one.
+_NOT_COPIED = frozenset({"target", "node_modules", ".git"})
 
 
-def _restore_checkout(project_dir: Path, backup: tuple[Any, ...]) -> list[str]:
-    """Undo whatever changed since ``backup``; the paths that had changed."""
-    from agents.evaluator import _checkout_snapshot, _git_head  # noqa: PLC0415
-    from agents.nix_env import _git_tracks  # noqa: PLC0415
+def _plain(path: str) -> bool:
+    """A file, folder or link that is still there: not a pipe or a socket."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)
 
-    def git(*args: str) -> None:
-        subprocess.run(  # noqa: S603 - fixed argv on our own clone
-            ["git", "-C", str(project_dir), *args],  # noqa: S607
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
 
-    snapshot, saved, head = backup
-    moved_head = head is not None and _git_head(project_dir) != head
-    if moved_head:
-        git("reset", "-q", head)
-    now = _checkout_snapshot(project_dir)
-    if now is None:
-        return ["the checkout can no longer be read"]
-    listed = {entry[0] for entry in snapshot}
-    changed = sorted({entry[0] for entry in set(now) ^ set(snapshot)})
-    for path in changed:
-        name = path.relative_to(project_dir.resolve()).as_posix()
-        if head is not None:
-            git("reset", "-q", head, "--", name)
-        if path not in listed and _git_tracks(project_dir, name):
-            git("checkout", "-q", "HEAD", "--", name)
-            continue
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        if path in saved:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            old = saved[path]
-            if isinstance(old, Path):
-                path.symlink_to(old)
-            else:
-                path.write_bytes(old)
-    names = [p.relative_to(project_dir.resolve()).as_posix() for p in changed]
-    return names + (["HEAD"] if moved_head else [])
+def _copy_for_repair(source: Path, copy: Path) -> Path:
+    """``source`` as a repair session may see and change it; where that is."""
+
+    def skip(folder: str, names: list[str]) -> set[str]:
+        return {
+            n
+            for n in names
+            if n in _NOT_COPIED or not _plain(os.path.join(folder, n))  # noqa: PTH118
+        }
+
+    shutil.copytree(source, copy, symlinks=True, ignore=skip)
+    copy = copy.resolve()  # before the session: it may replace the folder by a link
+    for link in copy.rglob("*"):
+        if link.is_symlink() and not link.resolve().is_relative_to(copy):
+            link.unlink()  # it leads out of the copy
+    return copy
 
 
 def _own_file(path: Path, spec_dir: Path) -> bool:
     return not path.is_symlink() and path.resolve().is_relative_to(spec_dir.resolve())
+
+
+def _read_back(spec_copy: Path, rel: str) -> str | None:
+    """The repaired test, if it is still a plain file inside the copy."""
+    mine = spec_copy / rel
+    # Against the copy's own path: the session may have replaced it by a link.
+    if mine.is_symlink() or not mine.is_file():
+        return None
+    if not mine.resolve().is_relative_to(spec_copy):
+        return None
+    return mine.read_text(errors="replace")
 
 
 async def repair_test(
@@ -1571,11 +1553,15 @@ async def repair_test(
 ) -> bool:
     """Have the generation session repair a test that does not build (#2052).
 
-    True when the file was changed and lost nothing. Otherwise the old file is
-    back: a session that failed, timed out or dropped a test or an assertion.
+    The session works on throwaway copies of the checkout and the spec dir; only
+    the test file is read back from them. True when it was repaired and lost
+    nothing. A session that failed, timed out or dropped a test or an assertion
+    leaves the old file.
     """
+    from agents.evaluator import _repair_diff  # noqa: PLC0415
     from agents.handback.assertion_manifest import lost_in_repair  # noqa: PLC0415
     from prompts_pkg.prompts import (  # noqa: PLC0415 - lazy for SDK dependencies
+        MAX_REPAIR_DIFF,
         get_tfactory_gen_functional_prompt,
     )
     from test_plan import Subtask  # noqa: PLC0415 - lazy like the main generator
@@ -1584,62 +1570,53 @@ async def repair_test(
     path = spec_dir / rel
     if not _own_file(path, spec_dir):
         return False
-    before = path.read_text(errors="replace")
-    kept = False
     try:
+        before = path.read_text(errors="replace")
         task = Subtask.from_dict(dict(subtask))
-        prompt = get_tfactory_gen_functional_prompt(
-            spec_dir,
-            project_dir,
-            task,
-            framework_descriptor=_resolve_framework_descriptor(task),
-        ) + _repair_brief(rel, _criterion_text(task), compiler_output)
-
-        backup = _checkout_backup(Path(project_dir))
-        if backup is None:
+        with tempfile.TemporaryDirectory(
+            prefix="tf_repair_", ignore_cleanup_errors=True
+        ) as folder:
+            work = Path(folder)
+            project_copy = _copy_for_repair(
+                Path(project_dir), work / "project" / Path(project_dir).name
+            )
+            spec_copy = _copy_for_repair(spec_dir, work / "spec" / spec_dir.name)
+            prompt = get_tfactory_gen_functional_prompt(
+                spec_copy,
+                project_copy,
+                task,
+                framework_descriptor=_resolve_framework_descriptor(task),
+            ) + _repair_brief(rel, _criterion_text(task), compiler_output)
+            # One session a round: the next round is the retry.
+            client = await _resolve_client(spec_copy, project_copy)
+            _end_if_stopped()  # before the paid session
+            # The real spec dir takes the task log, the tokens and the ceiling.
+            status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+            _end_if_stopped()
+            after = _read_back(spec_copy, rel)
+        if status == "error" or after is None:
+            return False
+        lost = lost_in_repair(path.suffix, before, after, compiler_output, path.name)
+        if lost is None:
+            gone = _code_values(before, task) - _code_values(after, task)
+            lost = f"expected values {sorted(map(str, gone))}" if gone else None
+        if lost is None and len(_repair_diff(rel, before, after)) > MAX_REPAIR_DIFF:
+            lost = "too much was rewritten to show the judges"
+        rejection = _source_guardrail_rejection(
+            task, after, project_dir, spec_dir=spec_dir
+        )
+        if after == before or lost or rejection or not _own_file(path, spec_dir):
             _gen_log.warning(
-                "gen_functional: checkout unreadable, no repair of %s", rel
+                "gen_functional: repair of %s thrown away: %s",
+                rel,
+                lost or (rejection[0] if rejection else "nothing changed"),
             )
             return False
-        # One session a round: the next round is the retry.
-        status = "error"
-        try:
-            status = await _run_session(spec_dir, project_dir, [rel], prompt, verbose)
-        finally:
-            touched = _restore_checkout(Path(project_dir), backup)
-        if touched:
-            _gen_log.warning(
-                "gen_functional: repair of %s thrown away, it changed the app: %s",
-                rel,
-                touched,
-            )
-        elif status != "error" and path.is_file() and not path.is_symlink():
-            after = path.read_text(errors="replace")
-            lost = lost_in_repair(
-                path.suffix, before, after, compiler_output, path.name
-            )
-            if lost is None:
-                gone = _code_values(before, task) - _code_values(after, task)
-                lost = f"expected values {sorted(map(str, gone))}" if gone else None
-            rejection = _source_guardrail_rejection(
-                task, after, project_dir, spec_dir=spec_dir
-            )
-            if after != before and lost is None and rejection is None:
-                kept = True
-            else:
-                _gen_log.warning(
-                    "gen_functional: repair of %s thrown away: %s",
-                    rel,
-                    lost or (rejection[0] if rejection else "nothing changed"),
-                )
+        path.write_text(after)
     except Exception as exc:  # noqa: BLE001 - the old file stays, and stays not run
         _gen_log.warning("gen_functional: repair of %s failed: %s", rel, exc)
-    finally:
-        if not kept:
-            if path.is_symlink():
-                path.unlink()
-            path.write_text(before)
-    return kept
+        return False
+    return True
 
 
 async def _generate_and_guard(

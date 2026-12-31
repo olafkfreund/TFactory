@@ -73,6 +73,8 @@ Revert the commit: such a test counts as not run again.
 
 - Committed with `--no-verify`: the hook runs the whole suite in an older environment; CI runs everything.
 - Implemented by a Claude agent of the manager's team, reviewed by the manager.
+- The repair session works on throwaway copies of the checkout and the spec dir (without `target`, `node_modules`
+  and `.git`); only the test file is read back. Separation is by path, not by an OS sandbox.
 - Known limit: a replacement test from the regeneration pass gets no repair.
 - A text check cannot see a check that is kept but never executed, so the judges get the diff of a repair and
   reject one that no longer runs a check.
@@ -104,3 +106,14 @@ Revert the commit: such a test counts as not run again.
 - codex r1 F12 an app that was not shown to build counted as building => fixed (tests/test_repair_uncompilable.py)
 - codex r1 F13 a repair ran the whole lane again => fixed (tests/test_repair_uncompilable.py)
 - codex r1 F14 an app could print our markers => fixed (tests/test_repair_uncompilable.py)
+- codex r2: 10 findings
+- codex r2 F1 restoring the checkout lost the index state of staged files => fixed: the session works on copies (tests/test_repair_uncompilable.py)
+- codex r2 F2 restoring lost the file mode => fixed: nothing is restored any more (tests/test_repair_uncompilable.py)
+- codex r2 F3 a file replaced by a folder was not restored => fixed: nothing is restored any more (tests/test_repair_uncompilable.py)
+- codex r2 F4 a parent folder replaced by a symlink was followed => fixed: only a plain file in the copy is read (tests/test_repair_uncompilable.py)
+- codex r2 F5 the session could edit sibling tests in the spec dir => fixed: the spec dir is a copy (tests/test_repair_uncompilable.py)
+- codex r2 F6 an unwritable flaky history ended the run => fixed (tests/test_repair_uncompilable.py)
+- codex r2 F7 a load error path was matched against the wrong base => fixed (tests/test_repair_uncompilable.py)
+- codex r2 F8 the first exit marker of either lane was read => fixed (tests/test_repair_uncompilable.py)
+- codex r2 F9 a doctest failing at runtime blocks a repair => rejected: the app has a failing doctest, no repair is the old behaviour
+- codex r2 F10 the judges could get a cut diff => fixed (tests/test_repair_uncompilable.py)

@@ -4062,7 +4062,10 @@ def _rerun_lane(  # noqa: PLR0913 - what a second lane run needs
     ids = {st["id"] for st in subs}
     for b in bundles:
         if b.test_id in ids and b.flaky_history is not None:
-            drop_last(_flaky_store(spec_dir), b.test_id)
+            try:
+                drop_last(_flaky_store(spec_dir), b.test_id)
+            except Exception as exc:  # noqa: BLE001 - history is best-effort
+                _eval_log.warning("flaky-history not corrected: %s", exc)
     again = _build_all_bundles(
         spec_dir,
         project_dir,
@@ -4139,7 +4142,11 @@ async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
         replace(
             b,
             repairs=repairs[b.test_id],
-            repair_diff=_repair_diff(spec_dir, *originals[b.test_id]),
+            repair_diff=_repair_diff(
+                originals[b.test_id][0],
+                originals[b.test_id][1],
+                (spec_dir / originals[b.test_id][0]).read_text(errors="replace"),
+            ),
         )
         if repairs[b.test_id]
         else b
@@ -4147,8 +4154,7 @@ async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
     ]
 
 
-def _repair_diff(spec_dir: Path, rel: str, before: str) -> str:
-    after = (spec_dir / rel).read_text(errors="replace")
+def _repair_diff(rel: str, before: str, after: str) -> str:
     lines = difflib.unified_diff(
         before.splitlines(), after.splitlines(), rel, rel, lineterm=""
     )
