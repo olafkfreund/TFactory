@@ -148,7 +148,7 @@ def _compiled_lane(monkeypatch, proj: Path, language: str, app_broken=False):
 
 async def _graded(tmp_path, monkeypatch, language: str, app_broken=False):
     rel, broken, *_ = _LANGS[language]
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    spec, proj = tmp_path / "specs" / "spec", tmp_path / "proj"
     _write(proj, "go.mod", "module m\n")
     _write(proj, "Cargo.toml", "[package]\n")
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
@@ -284,7 +284,7 @@ async def test_a_typescript_test_that_does_not_load_is_repaired(
     tmp_path, monkeypatch, framework
 ):
     rel = "tests/unit/a.test.ts"
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    spec, proj = tmp_path / "specs" / "spec", tmp_path / "proj"
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
     _write(proj, "package.json", "{}")
     _write(spec, rel, TS_BROKEN)
@@ -351,7 +351,7 @@ def test_an_import_or_a_reformat_loses_nothing(suffix, before, after):
 
 async def test_the_evaluator_repairs_before_any_judge(tmp_path, monkeypatch):
     """Through run_evaluator itself: the judge sees only the repaired run."""
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    spec, proj = tmp_path / "specs" / "spec", tmp_path / "proj"
     _write(proj, "go.mod", "module m\n")
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
     _write(spec, "a_test.go", GO_BROKEN)
@@ -480,7 +480,7 @@ async def test_a_repair_inside_an_assertion_keeps_the_expected_value(
     tmp_path, monkeypatch, value, kept
 ):
     bad = 'package main\n\nimport "testing"\n\nfunc TestA(t *testing.T) {\n\tif got.X != 5 {\n\t\tt.Errorf("x")\n\t}\n}\n'
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    spec, proj = tmp_path / "specs" / "spec", tmp_path / "proj"
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
     _write(spec, "a_test.go", bad)
     _session(monkeypatch, bad.replace("got.X != 5", f"got.Count != {value}"))
@@ -520,7 +520,7 @@ def _isolated_session(monkeypatch, act):
 
 
 def _app(tmp_path: Path) -> tuple[Path, Path]:
-    spec, proj = tmp_path / "spec", tmp_path / "proj"
+    spec, proj = tmp_path / "specs" / "spec", tmp_path / "proj"
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
     _write(proj, "main.go", "app\n")
     _write(proj, "target/debug/big", "build output\n")
