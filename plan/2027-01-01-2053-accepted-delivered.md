@@ -76,6 +76,8 @@ Revert the commit. Reports already written stay readable.
 - 1 red: `pytest tests/test_triager_delivery_honesty.py tests/test_docs_emit_341.py` → 5 failed, 10 passed before the fixes
 - 1: nix, source suite, evaluator, triage, handback, verdict, docs emit, language, gate, commit, identity and envelope tests → 1363 passed
 - O1: `ruff check apps/backend tests scripts` → All checks passed
+- 1 red: `pytest tests/test_triager_delivery_honesty.py tests/test_docs_emit_341.py` → 6 failed, 13 passed before the round 2 fixes
+- 1: the same set after round 2 → 1367 passed
 
 ## Review triage
 
@@ -84,3 +86,7 @@ Revert the commit. Reports already written stay readable.
 - codex-diff r1 F2 [blocker] an old report showed its accepted count as delivered => fixed (apps/backend/emit/docs/render_test_results.py)
 - codex-diff r1 F3 a failed push was reported as "Nothing was written" => fixed (apps/backend/emit/docs/render_test_results.py)
 - codex-diff r1 F4 the annotation named a type that does not exist => fixed (apps/backend/agents/triage_report.py)
+- codex-diff r2: 3 findings
+- codex-diff r2 F1 [blocker] a report of the last release showed dry-run tests as delivered => fixed (apps/backend/emit/docs/render_test_results.py)
+- codex-diff r2 F2 only one side of the path comparison was normalised => fixed (apps/backend/agents/triage_report.py)
+- codex-diff r2 F3 the page did not say why nothing was delivered => fixed (apps/backend/emit/docs/render_test_results.py)

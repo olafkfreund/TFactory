@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from emit.docs import (
     DocBundle,
     PlanDocsResolver,
@@ -187,3 +188,34 @@ def test_maybe_emit_docs_publishes_when_enabled(
     # <repo>#<issue> is the correlation key (no contract present).
     resolver = PlanDocsResolver.from_dir(docs_dir)
     assert resolver.resolve("o/r#99") is not None
+
+
+def test_a_count_that_included_dry_runs_is_not_shown_as_delivered():
+    """The last release wrote accepted_count, but its committed_count counted dry
+    runs too: only a report with the `accepted` list is reliable (#2053)."""
+    old = {**TRIAGE, "summary": {"accepted_count": 1, "committed_count": 1}}
+    old.pop("accepted", None)
+
+    bundle = render_test_results(old, correlation_key="42", spec_id="s")
+
+    assert "**Delivered to the branch:** unknown" in bundle.markdown
+    assert "delivered" not in bundle.registry_entry
+
+
+@pytest.mark.parametrize("why", ["dry run", "no branch in source.json"])
+def test_the_page_says_why_nothing_was_delivered(why):
+    triage = {
+        **TRIAGE,
+        "accepted": TRIAGE["committed"],
+        "committed": [],
+        "summary": {
+            "accepted_count": 1,
+            "committed_count": 0,
+            "not_delivered_reason": why,
+        },
+    }
+
+    page = render_test_results(triage, correlation_key="42", spec_id="s").markdown
+
+    assert f"Nothing was delivered: {why}" in page
+    assert "failed" not in page

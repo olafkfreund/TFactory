@@ -109,6 +109,8 @@ class TriageReport:
     # The paths the git writer put on the branch; empty after a dry run or a
     # skipped write. None: no writer result was given (#2053).
     delivered_paths: frozenset[str] | None = None
+    # Why the write never ran (dry run, no branch): not a failure.
+    not_delivered_reason: str | None = None
     regenerated: tuple[dict[str, Any], ...] = ()
 
     source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
@@ -127,6 +129,8 @@ class TriageReport:
         if self.delivery_error:
             return ()
         paths = self.delivered_paths
+        if paths is not None:
+            paths = frozenset(Path(p).as_posix() for p in paths)
         return tuple(
             c
             for c in self.committed
@@ -208,6 +212,7 @@ def build_report(
     component_ref: str | None = None,
     delivery_error: str | None = None,
     delivered_paths: frozenset[str] | None = None,
+    not_delivered_reason: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -256,6 +261,7 @@ def build_report(
         component_ref=component_ref,
         delivery_error=delivery_error,
         delivered_paths=delivered_paths,
+        not_delivered_reason=not_delivered_reason,
         regenerated=tuple(regenerated),
         source_suites=tuple(source_suites),
         test_changes=tuple(test_changes),
@@ -372,6 +378,11 @@ def render_json(report: TriageReport) -> str:
             "accepted_count": report.accepted_count,
             "committed_count": report.committed_count,
             "delivery_error": report.delivery_error,
+            **(
+                {"not_delivered_reason": report.not_delivered_reason}
+                if report.not_delivered_reason and report.committed
+                else {}
+            ),
             "flagged_count": report.flagged_count,
             "rejected_count": report.rejected_count,
             "regenerated_count": len(report.regenerated),
