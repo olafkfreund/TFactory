@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2076
 tiers:
   1: "standard — removes files, limited to the run's own record, with tests that found files stay"
