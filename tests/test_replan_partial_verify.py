@@ -13,13 +13,16 @@ from agents import evaluator, planner, verify_pipeline
 from agents import verify_dispatch as vd
 from test_plan import ImplementationPlan, SubtaskStatus
 
+from tests import test_verify_dispatch as dispatch_tests
 from tests.test_evaluator import (
     _good_verdicts,
     _install_runner_mock,
     _install_sdk_mocks,
 )
 from tests.test_planner import _make_valid_plan_json
-from tests.test_verify_dispatch import _FakeSandbox, _JobCluster, store  # noqa: F401
+from tests.test_verify_dispatch import _FakeSandbox, _JobCluster
+
+store = dispatch_tests.store  # a fixture
 
 
 @pytest.fixture
