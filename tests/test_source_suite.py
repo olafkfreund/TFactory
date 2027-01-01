@@ -664,6 +664,10 @@ async def test_the_apps_own_cargo_test_has_its_own_verdict(
         ("`cargo test` passes.", True),
         ("`cargo test --workspace` passes.", True),
         ("cargo test passes.", True),
+        ("Run cargo test and confirm all tests pass.", True),
+        ("Run rustup run nightly cargo test.", False),
+        ("Run `rustup run nightly cargo test`.", False),
+        ("RUSTFLAGS=-Dwarnings cargo test passes.", False),
         ("`cargo test --all-features` passes.", False),
         ("cargo test --release passes.", False),
         ("`cargo test tally` passes.", False),
@@ -723,3 +727,22 @@ def test_a_cargo_suite_says_why_it_did_not_pass(tmp_path, project, monkeypatch, 
         assert len(evidence["diagnostic"]) <= 600
     else:
         assert row["verdict"] == "not_run"
+
+
+def test_the_cargo_scratch_directory_is_made_before_it_is_used(tmp_path, monkeypatch):
+    """A name only chosen, not created, could be taken by somebody else (#2059)."""
+    project = tmp_path / "project"
+    project.mkdir()
+    seen: list[tuple[bool, Path]] = []
+
+    def _stage(_root, scratch, *_a):
+        seen.append((scratch.is_dir(), scratch.parent))
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(evaluator, "stage_pinned_checkout", _stage)
+
+    with pytest.raises(ValueError, match="stop here"):
+        evaluator._run_cargo_suite(tmp_path, project, "0" * 40)
+
+    assert seen == [(True, tmp_path)]
+    assert list(tmp_path.glob("_nixrun-*")) == []

@@ -50,8 +50,8 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import traceback
-import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
@@ -1923,24 +1923,25 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
         _eval_log.warning("build step execution skipped: %s", exc)
 
 
-# The paths a run created in the checkout: the only ones it may remove (#2059).
+# The files this run created in the checkout; the formatter may only touch these
+# (#2072). ``_RUN_FOUND`` holds what was there first: a later rewrite is not ours.
 _RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
+_RUN_FOUND: ContextVar[set[Path]] = ContextVar("tfactory_run_found")
 
 
 def _record_if_new(path: Path) -> None:
-    """Call before writing ``path``: what is already there is not this run's."""
+    """Call before writing or removing ``path``: the first sight of it decides."""
     created = _RUN_CREATED.get(None)
-    if created is not None and not path.exists() and not path.is_symlink():
-        created.add(path)
+    if created is None or path in created or path in _RUN_FOUND.get():
+        return
+    there = path.exists() or path.is_symlink()
+    (_RUN_FOUND.get() if there else created).add(path)
 
 
-def _track_created(project_dir: Path) -> set[Path]:
-    """Start this run's record of what it creates in the checkout."""
-    created: set[Path] = set()
-    _RUN_CREATED.set(created)
-    # The Go lane's Job writes this one itself.
-    _record_if_new(Path(project_dir).resolve() / _GOTEST_STAGE)
-    return created
+def _track_created() -> None:
+    """Start this run's record."""
+    _RUN_CREATED.set(set())
+    _RUN_FOUND.set(set())
 
 
 def _stage_browser_test(
@@ -3750,26 +3751,12 @@ def _run_cargo_suite(
     from agents.nix_rust_lane import run_cargo_lane_via_nix  # noqa: PLC0415
 
     # A sibling, so the Job can co-mount it from the workspaces volume.
-    scratch = Path(project_dir).parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    scratch = Path(tempfile.mkdtemp(prefix="_nixrun-", dir=Path(project_dir).parent))
     try:
         stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
         return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-
-
-def _drop_created(project_dir: Path, created: set[Path]) -> None:
-    """Take out of the checkout what this run is recorded as having created."""
-    root = Path(project_dir).resolve()
-    for path in created:
-        real = path.parent.resolve() / path.name
-        if not real.is_relative_to(root):
-            continue
-        with contextlib.suppress(OSError):
-            if real.is_dir() and not real.is_symlink():
-                shutil.rmtree(real)
-            else:
-                real.unlink(missing_ok=True)
 
 
 def _suite_passed(
@@ -4217,6 +4204,8 @@ def _unstage(project_dir: Path, staged: str, source: str) -> None:
         and path.is_file()
         and path.read_text(errors="replace") == source
     ):
+        # If this run did not stage it, restaging must not make it the run's.
+        _record_if_new(Path(project_dir).resolve() / staged)
         path.unlink()
 
 
@@ -5269,19 +5258,6 @@ def _replacement_bundles(
     return bundles, browser
 
 
-async def _finish_in_thread(fn: Callable[..., Any], *args: Any) -> Any:
-    """``to_thread`` whose thread has ended before a cancellation goes on: one
-    left running could stage files after the cleanup (#2059)."""
-    worker = asyncio.ensure_future(asyncio.to_thread(fn, *args))
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        while not worker.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait([worker])
-        raise
-
-
 def _rerun_browser_lane(
     spec_dir: Path,
     project_dir: Path,
@@ -5398,7 +5374,7 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 raise RuntimeError(
                     "git HEAD changed while generating replacement evidence"
                 )
-            replacements += await _finish_in_thread(
+            replacements += await asyncio.to_thread(
                 _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
             )
             replacements = _with_rewrite_diffs(
@@ -5835,7 +5811,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
-    created = _track_created(project_dir)
+    _track_created()
     try:
         _write_status_patch(
             spec_dir,
@@ -5995,10 +5971,6 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
-
-    finally:
-        # No await since the Triager was scheduled, so it has not started yet.
-        _drop_created(project_dir, created)
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────
