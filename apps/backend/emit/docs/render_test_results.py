@@ -57,6 +57,19 @@ def _verdict_rows(candidates: list[dict[str, Any]]) -> list[str]:
     return rows
 
 
+def _delivered_n(summary: dict[str, Any]) -> int | None:
+    """None for a report older than the separate counts: its ``committed_count``
+    held what was accepted, so delivery is unknown (#2053)."""
+    if "accepted_count" not in summary:
+        return None
+    return int(summary.get("committed_count", 0))
+
+
+def _accepted(triage: dict[str, Any]) -> list[dict[str, Any]]:
+    # A report written before #2053 has every accepted test in ``committed``.
+    return triage.get("accepted", triage.get("committed")) or []
+
+
 def _render_markdown(
     triage: dict[str, Any],
     *,
@@ -65,7 +78,7 @@ def _render_markdown(
     component_ref: str | None,
 ) -> str:
     summary = triage.get("summary") or {}
-    committed = triage.get("committed") or []
+    accepted = _accepted(triage)
     flagged = triage.get("flagged") or []
     rejected = triage.get("rejected") or []
     skipped = triage.get("skipped") or []
@@ -92,15 +105,20 @@ def _render_markdown(
         parts.append(f"- **Triager mode:** {triage['mode']}\n")
 
     # Verdict summary.
-    committed_n = int(summary.get("committed_count", len(committed)))
+    accepted_n = int(
+        summary.get("accepted_count", summary.get("committed_count", len(accepted)))
+    )
+    delivered_n = _delivered_n(summary)
     flagged_n = int(summary.get("flagged_count", len(flagged)))
     rejected_n = int(summary.get("rejected_count", len(rejected)))
     skipped_n = int(summary.get("skipped_count", len(skipped)))
-    graded = committed_n + flagged_n + rejected_n + len(not_run)
-    accept_rate = (committed_n / graded) if graded else 0.0
+    graded = accepted_n + flagged_n + rejected_n + len(not_run)
+    accept_rate = (accepted_n / graded) if graded else 0.0
 
     parts.append("\n" + _h(2, "Verdict summary"))
-    parts.append(f"- **Accepted:** {committed_n}\n")
+    parts.append(f"- **Accepted:** {accepted_n}\n")
+    shown = "unknown" if delivered_n is None else delivered_n
+    parts.append(f"- **Delivered to the branch:** {shown}\n")
     parts.append(f"- **Flagged:** {flagged_n}\n")
     parts.append(f"- **Rejected:** {rejected_n}\n")
     if skipped_n:
@@ -110,7 +128,15 @@ def _render_markdown(
     parts.append(f"- **Accept rate:** {accept_rate * 100:.0f}%\n")
 
     # Per-test signals (the moat: coverage delta · mutation · stability · CI-parity).
-    graded_candidates = committed + flagged + rejected + not_run
+    held = triage.get("not_committed") or {}
+    failed = summary.get("delivery_error")
+    if held or failed:
+        parts.append("\n" + _h(2, "Not delivered"))
+        if failed:
+            parts.append(f"- Delivery to the branch failed: {failed}\n")
+        parts.extend(f"- `{path}`: {why}\n" for path, why in held.items())
+
+    graded_candidates = accepted + flagged + rejected + not_run
     if graded_candidates:
         parts.append("\n" + _h(2, "Per-test verdicts"))
         parts.append(
@@ -151,14 +177,17 @@ def render_test_results(
     )
 
     summary = triage.get("summary") or {}
-    committed_n = int(
-        summary.get("committed_count", len(triage.get("committed") or []))
+    accepted_n = int(
+        summary.get(
+            "accepted_count", summary.get("committed_count", len(_accepted(triage)))
+        )
     )
+    delivered_n = _delivered_n(summary)
     flagged_n = int(summary.get("flagged_count", len(triage.get("flagged") or [])))
     rejected_n = int(summary.get("rejected_count", len(triage.get("rejected") or [])))
     not_run_n = len(triage.get("not_run") or [])
-    graded = committed_n + flagged_n + rejected_n + not_run_n
-    accept_rate = round(committed_n / graded, 4) if graded else 0.0
+    graded = accepted_n + flagged_n + rejected_n + not_run_n
+    accept_rate = round(accepted_n / graded, 4) if graded else 0.0
 
     registry_entry: dict[str, Any] = {
         "correlation_key": correlation_key,
@@ -170,7 +199,8 @@ def render_test_results(
         # TFactory-specific result facts (the verify side of the trail).
         "spec_id": spec_id,
         "component_ref": component_ref,
-        "accepted": committed_n,
+        "accepted": accepted_n,
+        **({} if delivered_n is None else {"delivered": delivered_n}),
         "flagged": flagged_n,
         "rejected": rejected_n,
         "accept_rate": accept_rate,

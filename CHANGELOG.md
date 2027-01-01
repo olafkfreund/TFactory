@@ -10,6 +10,11 @@
   (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
   own failures. A rewrite of a faulty test is accepted only
   when its code is the original's, in Java also with added waits (`Thread.sleep`).
+### Fixed
+
+- `triage_report.json` keeps accepted and delivered tests apart (#2053): `accepted` names every accepted test,
+  `committed` only those that reached the branch. The test results page shows both numbers and why a test was not
+  delivered. A dry run or a skipped write now reports nothing delivered, so `committed_count` reads 0 there.
 
 ## 0.15.8 - 2027-01-01
 

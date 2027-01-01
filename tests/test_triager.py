@@ -200,7 +200,8 @@ async def test_happy_three_verdicts_mixed(
 
     status = json.loads((spec_dir / "status.json").read_text())
     assert status["status"] == "triaged"
-    assert status["committed_count"] == 1
+    assert status["committed_count"] == 0  # dry run
+    assert status["accepted_count"] == 1
     assert status["flagged_count"] == 1
     assert status["rejected_count"] == 1
     assert status["dedup_collision_count"] == 0
@@ -210,16 +211,16 @@ async def test_happy_three_verdicts_mixed(
 
     # Report files emitted
     report_json = json.loads((spec_dir / "findings" / "triage_report.json").read_text())
-    assert report_json["summary"]["committed_count"] == 1
+    assert report_json["summary"]["committed_count"] == 0
     assert report_json["summary"]["rejected_count"] == 1
     assert report_json["summary"]["regenerated_count"] == 1
     assert report_json["regenerated"][0]["original"] == "original"
-    assert len(report_json["committed"]) == 1
-    assert report_json["committed"][0]["test_id"] == "st0"
+    assert len(report_json["accepted"]) == 1
+    assert report_json["accepted"][0]["test_id"] == "st0"
 
     report_md = (spec_dir / "findings" / "triage_report.md").read_text()
     assert "# Triage Report" in report_md
-    assert "## Committed" in report_md
+    assert "## Accepted, not delivered" in report_md
 
     # git_writer fired in dry-run mode
     gw = status["git_writer"]
@@ -295,7 +296,7 @@ async def test_dedup_collision_recorded(
     await run_triager(spec_dir, project_dir)
 
     status = json.loads((spec_dir / "status.json").read_text())
-    assert status["committed_count"] == 1  # one dropped
+    assert status["accepted_count"] == 1  # one dropped
     assert status["dedup_collision_count"] == 1
 
     report = json.loads((spec_dir / "findings" / "triage_report.json").read_text())
@@ -562,7 +563,7 @@ async def test_test_file_missing_skipped_gracefully(
     ok = await run_triager(spec_dir, project_dir)
     assert ok is True
     status = json.loads((spec_dir / "status.json").read_text())
-    assert status["committed_count"] == 1
+    assert status["accepted_count"] == 1
     assert status["rejected_count"] == 1
     report = json.loads((spec_dir / "findings" / "triage_report.json").read_text())
     assert report["rejected"][0]["test_id"] == "st1"

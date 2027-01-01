@@ -79,6 +79,53 @@ def test_render_test_results_carries_correlation_key_and_generated_by():
     assert bundle.registry_entry["accept_rate"] == 0.6
 
 
+def test_the_page_keeps_accepted_and_delivered_apart():
+    held = TRIAGE["committed"][0]
+    triage = {
+        **TRIAGE,
+        "summary": {"accepted_count": 1, "committed_count": 0},
+        "accepted": [held],
+        "committed": [],
+        "not_committed": {"tests/test_a.py": "did not run: no Playwright"},
+        "flagged": [],
+    }
+
+    bundle = render_test_results(triage, correlation_key="42", spec_id="s")
+
+    assert "**Accepted:** 1" in bundle.markdown
+    assert "**Delivered to the branch:** 0" in bundle.markdown
+    assert "`tests/test_a.py`: did not run: no Playwright" in bundle.markdown
+    assert "test_a" in bundle.markdown.split("Per-test verdicts")[1]
+    assert bundle.registry_entry["accepted"] == 1
+    assert bundle.registry_entry["delivered"] == 0
+    assert bundle.registry_entry["accept_rate"] == 1.0
+
+
+def test_an_old_report_without_accepted_is_read_from_committed():
+    bundle = render_test_results(TRIAGE, correlation_key="42", spec_id="s")
+
+    assert "**Accepted:** 3" in bundle.markdown
+    assert "**Delivered to the branch:** unknown" in bundle.markdown
+    assert bundle.registry_entry["accepted"] == 3
+    assert "delivered" not in bundle.registry_entry
+
+
+def test_a_failed_delivery_is_not_called_nothing_written():
+    triage = {
+        **TRIAGE,
+        "summary": {
+            "accepted_count": 1,
+            "committed_count": 0,
+            "delivery_error": "push failed: rejected",
+        },
+    }
+
+    page = render_test_results(triage, correlation_key="42", spec_id="s").markdown
+
+    assert "Delivery to the branch failed: push failed: rejected" in page
+    assert "Nothing was written" not in page
+
+
 def test_emit_bundle_round_trip_resolves_by_correlation_key(tmp_path: Path):
     bundle = render_test_results(TRIAGE, correlation_key="hub-7", spec_id="spec-x")
     results = emit_bundle(bundle, targets=[RepoDocsTarget(tmp_path)])

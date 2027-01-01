@@ -621,6 +621,13 @@ def _delivery_error(git_writer: object) -> str | None:
     return None
 
 
+def _delivered_paths(git_writer: dict[str, Any]) -> frozenset[str]:
+    """What the writer put on the branch: nothing on a dry run or a skip (#2053)."""
+    if git_writer.get("ok") is not True or git_writer.get("dry_run"):
+        return frozenset()
+    return frozenset(git_writer.get("committed_paths") or ())
+
+
 def _delivery_verdict(status: dict[str, Any]) -> tuple[str, str] | None:
     """#1260 — the ``(outcome, halt_reason)`` for a run whose delivery failed.
 
@@ -1548,6 +1555,7 @@ def _render_and_write_report(
     keepers,
     decisions,
     delivery_error: str | None = None,
+    delivered_paths: frozenset[str] | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -1587,6 +1595,7 @@ def _render_and_write_report(
         spec_dir=spec_dir,
         component_ref=component_ref,
         delivery_error=delivery_error,
+        delivered_paths=delivered_paths,
         regenerated=regenerated,
         source_suites=source_suites,
         test_changes=test_changes,
@@ -2252,6 +2261,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             test_changes=test_changes,
             not_run=not_run,
             not_committed=git_result_summary.get("not_committed", []),
+            delivered_paths=_delivered_paths(git_result_summary),
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
@@ -2309,9 +2319,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         source_passed = sum(row["verdict"] == "accept" for row in source_suites)
         source_failed = len(source_suites) - source_passed
         accepted_count = len(committed) + source_passed
-        left_out = {e["path"] for e in git_result_summary.get("not_committed", [])}
-        landed = [c for c in committed if c.test_file not in left_out]
-        committed_count = 0 if delivery_error else len(landed)
+        committed_count = len(report.delivered)
         flagged_count = len(flagged)
         # A suite that never ran blocks the run but is not a rejected test.
         rejected_count = len(rejects) + sum(
