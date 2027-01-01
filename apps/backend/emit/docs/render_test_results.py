@@ -57,6 +57,14 @@ def _verdict_rows(candidates: list[dict[str, Any]]) -> list[str]:
     return rows
 
 
+def _delivered_n(summary: dict[str, Any]) -> int | None:
+    """None for a report older than the separate counts: its ``committed_count``
+    held what was accepted, so delivery is unknown (#2053)."""
+    if "accepted_count" not in summary:
+        return None
+    return int(summary.get("committed_count", 0))
+
+
 def _accepted(triage: dict[str, Any]) -> list[dict[str, Any]]:
     # A report written before #2053 has every accepted test in ``committed``.
     return triage.get("accepted", triage.get("committed")) or []
@@ -100,7 +108,7 @@ def _render_markdown(
     accepted_n = int(
         summary.get("accepted_count", summary.get("committed_count", len(accepted)))
     )
-    delivered_n = int(summary.get("committed_count", accepted_n))
+    delivered_n = _delivered_n(summary)
     flagged_n = int(summary.get("flagged_count", len(flagged)))
     rejected_n = int(summary.get("rejected_count", len(rejected)))
     skipped_n = int(summary.get("skipped_count", len(skipped)))
@@ -109,7 +117,8 @@ def _render_markdown(
 
     parts.append("\n" + _h(2, "Verdict summary"))
     parts.append(f"- **Accepted:** {accepted_n}\n")
-    parts.append(f"- **Delivered to the branch:** {delivered_n}\n")
+    shown = "unknown" if delivered_n is None else delivered_n
+    parts.append(f"- **Delivered to the branch:** {shown}\n")
     parts.append(f"- **Flagged:** {flagged_n}\n")
     parts.append(f"- **Rejected:** {rejected_n}\n")
     if skipped_n:
@@ -124,7 +133,7 @@ def _render_markdown(
     if held or failed:
         parts.append("\n" + _h(2, "Not delivered"))
         if failed:
-            parts.append(f"- Nothing was written: {failed}\n")
+            parts.append(f"- Delivery to the branch failed: {failed}\n")
         parts.extend(f"- `{path}`: {why}\n" for path, why in held.items())
 
     graded_candidates = accepted + flagged + rejected + not_run
@@ -173,7 +182,7 @@ def render_test_results(
             "accepted_count", summary.get("committed_count", len(_accepted(triage)))
         )
     )
-    delivered_n = int(summary.get("committed_count", accepted_n))
+    delivered_n = _delivered_n(summary)
     flagged_n = int(summary.get("flagged_count", len(triage.get("flagged") or [])))
     rejected_n = int(summary.get("rejected_count", len(triage.get("rejected") or [])))
     not_run_n = len(triage.get("not_run") or [])
@@ -191,7 +200,7 @@ def render_test_results(
         "spec_id": spec_id,
         "component_ref": component_ref,
         "accepted": accepted_n,
-        "delivered": delivered_n,
+        **({} if delivered_n is None else {"delivered": delivered_n}),
         "flagged": flagged_n,
         "rejected": rejected_n,
         "accept_rate": accept_rate,

@@ -67,8 +67,20 @@ Revert the commit. Reports already written stay readable.
 
 ## Deviations
 
-None.
+- `apps/backend/agents/triager.py`, not in `files:`, changed: it passes the writer's paths to the report (review F1).
+- Existing dry-run tests in `tests/test_triager.py`, `test_triager_integration.py`, `test_triager_go_paths.py` and
+  `test_verdict_from_evidence.py` read `accepted` now.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_triager_delivery_honesty.py tests/test_docs_emit_341.py` → 5 failed, 10 passed before the fixes
+- 1: nix, source suite, evaluator, triage, handback, verdict, docs emit, language, gate, commit, identity and envelope tests → 1363 passed
+- O1: `ruff check apps/backend tests scripts` → All checks passed
+
 ## Review triage
+
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] a dry run or skipped write reported the tests delivered => fixed (apps/backend/agents/triager.py)
+- codex-diff r1 F2 [blocker] an old report showed its accepted count as delivered => fixed (apps/backend/emit/docs/render_test_results.py)
+- codex-diff r1 F3 a failed push was reported as "Nothing was written" => fixed (apps/backend/emit/docs/render_test_results.py)
+- codex-diff r1 F4 the annotation named a type that does not exist => fixed (apps/backend/agents/triage_report.py)

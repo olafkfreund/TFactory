@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
+from agents import triage_report
+from agents.triage_report import TriageReport
 from agents.triager import _build_completion_envelope, run_triager
 from tools import git_writer as git_writer_mod
 from tools.git_writer import GitWriteResult
@@ -219,7 +222,11 @@ async def test_a_held_back_test_is_accepted_but_not_committed(
     _pin_write(
         monkeypatch,
         GitWriteResult(
-            ok=True, dry_run=False, committed_paths=(), commit_sha="a" * 40, error=""
+            ok=True,
+            dry_run=False,
+            committed_paths=tuple(f"tests/test_{i}.py" for i in range(1, _ACCEPTED)),
+            commit_sha="a" * 40,
+            error="",
         ),
     )
     assert await run_triager(spec_dir, project_dir, mode="initial") is True
@@ -229,3 +236,28 @@ async def test_a_held_back_test_is_accepted_but_not_committed(
     assert len(report["accepted"]) == _ACCEPTED
     assert report["summary"]["committed_count"] == len(report["committed"])
     assert list(report["not_committed"]) == ["tests/test_0.py"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["dry run", "no branch"])
+async def test_a_write_that_did_not_happen_delivers_nothing(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Both report ok, or no error, although nothing reached a branch."""
+    if why == "dry run":
+        monkeypatch.delenv("TFACTORY_TRIAGER_GIT_WRITE")
+    else:
+        (spec_dir / "context" / "source.json").write_text('{"project_id": "demo"}')
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    status = json.loads((spec_dir / "status.json").read_text())
+    report = _report(spec_dir)
+    assert report["committed"] == []
+    assert len(report["accepted"]) == _ACCEPTED
+    assert report["summary"]["committed_count"] == status["committed_count"] == 0
+    markdown = (spec_dir / "findings" / "triage_report.md").read_text()
+    assert "## Committed" not in markdown
+
+
+def test_the_delivered_annotation_names_a_real_type() -> None:
+    assert get_type_hints(TriageReport.delivered.fget, vars(triage_report))

@@ -105,7 +105,25 @@ def test_an_old_report_without_accepted_is_read_from_committed():
     bundle = render_test_results(TRIAGE, correlation_key="42", spec_id="s")
 
     assert "**Accepted:** 3" in bundle.markdown
+    assert "**Delivered to the branch:** unknown" in bundle.markdown
     assert bundle.registry_entry["accepted"] == 3
+    assert "delivered" not in bundle.registry_entry
+
+
+def test_a_failed_delivery_is_not_called_nothing_written():
+    triage = {
+        **TRIAGE,
+        "summary": {
+            "accepted_count": 1,
+            "committed_count": 0,
+            "delivery_error": "push failed: rejected",
+        },
+    }
+
+    page = render_test_results(triage, correlation_key="42", spec_id="s").markdown
+
+    assert "Delivery to the branch failed: push failed: rejected" in page
+    assert "Nothing was written" not in page
 
 
 def test_emit_bundle_round_trip_resolves_by_correlation_key(tmp_path: Path):

@@ -106,6 +106,9 @@ class TriageReport:
     # accepted candidates are still listed — under a heading that says they did
     # not land — and ``committed_count`` reads 0, because nothing was committed.
     delivery_error: str | None = None
+    # The paths the git writer put on the branch; empty after a dry run or a
+    # skipped write. None: no writer result was given (#2053).
+    delivered_paths: frozenset[str] | None = None
     regenerated: tuple[dict[str, Any], ...] = ()
 
     source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
@@ -119,11 +122,17 @@ class TriageReport:
         return len(self.committed)
 
     @property
-    def delivered(self) -> tuple[Candidate, ...]:
+    def delivered(self) -> tuple[TriageCandidate, ...]:
         """The accepted tests that reached the branch (#2053)."""
         if self.delivery_error:
             return ()
-        return tuple(c for c in self.committed if c.test_file not in self.not_committed)
+        paths = self.delivered_paths
+        return tuple(
+            c
+            for c in self.committed
+            if c.test_file not in self.not_committed
+            and (paths is None or Path(c.test_file).as_posix() in paths)
+        )
 
     @property
     def committed_count(self) -> int:
@@ -198,6 +207,7 @@ def build_report(
     spec_dir: Path | None = None,
     component_ref: str | None = None,
     delivery_error: str | None = None,
+    delivered_paths: frozenset[str] | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -245,6 +255,7 @@ def build_report(
         flaky_by_test_id=flaky_by_test_id,
         component_ref=component_ref,
         delivery_error=delivery_error,
+        delivered_paths=delivered_paths,
         regenerated=tuple(regenerated),
         source_suites=tuple(source_suites),
         test_changes=tuple(test_changes),
@@ -585,7 +596,8 @@ def render_markdown(report: TriageReport) -> str:
             evidence_urls=ev_urls_by_id.get(c.test_id),
             flaky=flaky_by_id.get(c.test_id),
         )
-        for c in report.committed
+        # Nothing delivered: still show the accepted tests, under another heading.
+        for c in report.delivered or report.committed
         if c.test_file not in report.not_committed
     )
     flagged_body = "\n".join(
@@ -651,6 +663,8 @@ def render_markdown(report: TriageReport) -> str:
         _section(
             "Accepted but NOT committed (delivery failed)"
             if report.delivery_error
+            else "Accepted, not delivered"
+            if report.committed and not report.delivered
             else "Committed",
             committed_body,
         ),

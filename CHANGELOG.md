@@ -6,7 +6,7 @@
 
 - `triage_report.json` keeps accepted and delivered tests apart (#2053): `accepted` names every accepted test,
   `committed` only those that reached the branch. The test results page shows both numbers and why a test was not
-  delivered.
+  delivered. A dry run or a skipped write now reports nothing delivered, so `committed_count` reads 0 there.
 
 ## 0.15.8 - 2027-01-01
 
