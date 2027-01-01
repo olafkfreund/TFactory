@@ -57,12 +57,25 @@ def _verdict_rows(candidates: list[dict[str, Any]]) -> list[str]:
     return rows
 
 
-def _delivered_n(summary: dict[str, Any]) -> int | None:
-    """None for a report older than the separate counts: its ``committed_count``
-    held what was accepted, so delivery is unknown (#2053)."""
-    if "accepted_count" not in summary:
+def _delivered_n(triage: dict[str, Any]) -> int | None:
+    """None for a report without the ``accepted`` list: its ``committed_count``
+    held accepted or dry-run tests, so delivery is unknown (#2053)."""
+    if "accepted" not in triage:
         return None
-    return int(summary.get("committed_count", 0))
+    return int((triage.get("summary") or {}).get("committed_count", 0))
+
+
+def _not_delivered(triage: dict[str, Any]) -> list[str]:
+    """The section that says what did not reach the branch, and why."""
+    summary = triage.get("summary") or {}
+    lines = []
+    if failed := summary.get("delivery_error"):
+        lines.append(f"- Delivery to the branch failed: {failed}\n")
+    if why := summary.get("not_delivered_reason"):
+        lines.append(f"- Nothing was delivered: {why}\n")
+    held = triage.get("not_committed") or {}
+    lines.extend(f"- `{path}`: {why}\n" for path, why in held.items())
+    return ["\n" + _h(2, "Not delivered"), *lines] if lines else []
 
 
 def _accepted(triage: dict[str, Any]) -> list[dict[str, Any]]:
@@ -108,7 +121,7 @@ def _render_markdown(
     accepted_n = int(
         summary.get("accepted_count", summary.get("committed_count", len(accepted)))
     )
-    delivered_n = _delivered_n(summary)
+    delivered_n = _delivered_n(triage)
     flagged_n = int(summary.get("flagged_count", len(flagged)))
     rejected_n = int(summary.get("rejected_count", len(rejected)))
     skipped_n = int(summary.get("skipped_count", len(skipped)))
@@ -128,13 +141,7 @@ def _render_markdown(
     parts.append(f"- **Accept rate:** {accept_rate * 100:.0f}%\n")
 
     # Per-test signals (the moat: coverage delta · mutation · stability · CI-parity).
-    held = triage.get("not_committed") or {}
-    failed = summary.get("delivery_error")
-    if held or failed:
-        parts.append("\n" + _h(2, "Not delivered"))
-        if failed:
-            parts.append(f"- Delivery to the branch failed: {failed}\n")
-        parts.extend(f"- `{path}`: {why}\n" for path, why in held.items())
+    parts.extend(_not_delivered(triage))
 
     graded_candidates = accepted + flagged + rejected + not_run
     if graded_candidates:
@@ -182,7 +189,7 @@ def render_test_results(
             "accepted_count", summary.get("committed_count", len(_accepted(triage)))
         )
     )
-    delivered_n = _delivered_n(summary)
+    delivered_n = _delivered_n(triage)
     flagged_n = int(summary.get("flagged_count", len(triage.get("flagged") or [])))
     rejected_n = int(summary.get("rejected_count", len(triage.get("rejected") or [])))
     not_run_n = len(triage.get("not_run") or [])

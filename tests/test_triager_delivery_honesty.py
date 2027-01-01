@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_type_hints
 
 import pytest
@@ -255,9 +256,22 @@ async def test_a_write_that_did_not_happen_delivers_nothing(
     assert report["committed"] == []
     assert len(report["accepted"]) == _ACCEPTED
     assert report["summary"]["committed_count"] == status["committed_count"] == 0
+    reason = report["summary"]["not_delivered_reason"]
+    assert reason == ("dry run" if why == "dry run" else "no branch in source.json")
     markdown = (spec_dir / "findings" / "triage_report.md").read_text()
     assert "## Committed" not in markdown
 
 
 def test_the_delivered_annotation_names_a_real_type() -> None:
     assert get_type_hints(TriageReport.delivered.fget, vars(triage_report))
+
+
+def test_a_path_written_another_way_is_still_delivered() -> None:
+    accepted = SimpleNamespace(test_file="./tests/test_a.py")
+    report = TriageReport(
+        generated_at="now",
+        mode="initial",
+        committed=(accepted,),
+        delivered_paths=frozenset({"tests//test_a.py"}),
+    )
+    assert report.delivered == (accepted,)

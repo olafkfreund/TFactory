@@ -628,6 +628,13 @@ def _delivered_paths(git_writer: dict[str, Any]) -> frozenset[str]:
     return frozenset(git_writer.get("committed_paths") or ())
 
 
+def _not_delivered_reason(git_writer: dict[str, Any]) -> str | None:
+    """Why no write ran; None when one did, or failed (that is delivery_error)."""
+    if git_writer.get("skipped"):
+        return str(git_writer.get("reason") or "the write was skipped")[:300]
+    return "dry run" if git_writer.get("dry_run") else None
+
+
 def _delivery_verdict(status: dict[str, Any]) -> tuple[str, str] | None:
     """#1260 — the ``(outcome, halt_reason)`` for a run whose delivery failed.
 
@@ -1556,6 +1563,7 @@ def _render_and_write_report(
     decisions,
     delivery_error: str | None = None,
     delivered_paths: frozenset[str] | None = None,
+    not_delivered_reason: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -1596,6 +1604,7 @@ def _render_and_write_report(
         component_ref=component_ref,
         delivery_error=delivery_error,
         delivered_paths=delivered_paths,
+        not_delivered_reason=not_delivered_reason,
         regenerated=regenerated,
         source_suites=source_suites,
         test_changes=test_changes,
@@ -2262,6 +2271,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             not_run=not_run,
             not_committed=git_result_summary.get("not_committed", []),
             delivered_paths=_delivered_paths(git_result_summary),
+            not_delivered_reason=_not_delivered_reason(git_result_summary),
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
