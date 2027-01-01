@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agents import evaluator, gen_functional, nix_env, planner, triager
+from agents.source_suite import pinned_revision, required_suites
 from spec_sources import ingest, write_spec_markdown
 from test_plan import ImplementationPlan, Lane, Phase, Subtask, SubtaskStatus
 from tools.runners.docker_runner import DockerRunResult
@@ -655,3 +656,93 @@ async def test_the_apps_own_cargo_test_has_its_own_verdict(
     status = json.loads((spec / "status.json").read_text())
     envelope = triager._build_completion_envelope(spec, status)
     assert envelope["outcome"] == ("success" if verdict == "accept" else "failure")
+
+
+@pytest.mark.parametrize(
+    "criterion,bound",
+    [
+        ("`cargo test` passes.", True),
+        ("`cargo test --workspace` passes.", True),
+        ("cargo test passes.", True),
+        ("Run cargo test and confirm all tests pass.", True),
+        ("Run rustup run nightly cargo test.", False),
+        ("Run `rustup run nightly cargo test`.", False),
+        ("RUSTFLAGS=-Dwarnings cargo test passes.", False),
+        ("`cargo test --all-features` passes.", False),
+        ("cargo test --release passes.", False),
+        ("`cargo test tally` passes.", False),
+        ("cargo test -p tally succeeds.", False),
+    ],
+)
+def test_only_the_invocation_the_lane_runs_is_bound(
+    tmp_path, project, criterion, bound
+):
+    """The lane runs `cargo test --workspace`; other flags are another check."""
+    _, git = project
+    spec = _prepare(tmp_path, git, criterion=criterion)
+
+    paths = [ref["path"] for ref in required_suites(spec).values()]
+
+    assert paths == (["Cargo.toml"] if bound else [])
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_a_cargo_suite_says_why_it_did_not_pass(tmp_path, project, monkeypatch, image):
+    root, git = project
+    (root / "Cargo.toml").write_text('[package]\nname = "tally"\n')
+    git("add", "Cargo.toml")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "rust",
+    )
+    spec = _prepare(tmp_path, git, criterion="`cargo test` passes.")
+    [(key, ref)] = required_suites(spec).items()
+    sha = pinned_revision(spec)
+
+    class Sandbox:
+        def run(self, commands, *, workdir=None, timeout=300):
+            out = "x" * 5000 + "\nbash: cargo: command not found\n__CARGO_EXIT=127\n"
+            return JobRunResult(ok=False, exit_code=127, output=out)
+
+    monkeypatch.setattr(
+        nix_env, "nix_runner_from_env", Sandbox if image else lambda: None
+    )
+
+    row = evaluator._build_source_suite_bundle(
+        spec, root, {"id": key, "source_suite": {**ref, "source_sha": sha}}
+    ).source_verdict
+
+    evidence = row["source_suite"]
+    if image:
+        assert row["verdict"] == "reject"
+        assert "cargo: command not found" in evidence["diagnostic"]
+        assert len(evidence["diagnostic"]) <= 600
+    else:
+        assert row["verdict"] == "not_run"
+
+
+def test_the_cargo_scratch_directory_is_made_before_it_is_used(tmp_path, monkeypatch):
+    """A name only chosen, not created, could be taken by somebody else (#2059)."""
+    project = tmp_path / "project"
+    project.mkdir()
+    seen: list[tuple[bool, Path]] = []
+
+    def _stage(_root, scratch, *_a):
+        seen.append((scratch.is_dir(), scratch.parent))
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(evaluator, "stage_pinned_checkout", _stage)
+
+    with pytest.raises(ValueError, match="stop here"):
+        evaluator._run_cargo_suite(tmp_path, project, "0" * 40)
+
+    assert seen == [(True, tmp_path)]
+    assert list(tmp_path.glob("_nixrun-*")) == []

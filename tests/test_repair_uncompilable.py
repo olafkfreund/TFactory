@@ -5,6 +5,7 @@ The compiler, vitest and Jest outputs are trimmed real ones.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
@@ -820,35 +821,27 @@ async def test_only_the_repaired_module_runs_again_and_history_is_the_last_run(
     }
 
 
-async def test_the_checkout_holds_nothing_the_evaluator_staged(tmp_path, monkeypatch):
-    """#2059: a Go run left .tf_gotest/ and the staged file of a rejected test."""
+@pytest.mark.parametrize("already_there", [False, True])
+@pytest.mark.parametrize("language,rel", [("go", "a_test.go"), ("rust", "tests/a.rs")])
+def test_the_record_names_only_files_this_run_created(
+    tmp_path, language, rel, already_there
+):
+    """#2059/#2072: also after the repair pass removed a file and staged it again."""
     proj, spec = tmp_path / "proj", tmp_path / "spec"
-    _write(proj, "go.mod", "module m\n")
-    _write(proj, "app_test.go", "package main\n")
-    for args in (["init", "-q", "--template="], ["add", "."]):
-        subprocess.run(["git", "-C", str(proj), *args], check=True)
-    _write(spec, "a_test.go", GO_FIXED)
-    (spec / "findings").mkdir()
-    plan = {
-        "phases": [{"phase": 1, "name": "p", "subtasks": [_sub("go", "a_test.go")]}]
-    }
-    (spec / "test_plan.json").write_text(json.dumps(plan))
-    staged_at_judge: list[bool] = []
+    proj.mkdir()
+    _write(spec, rel, GO_FIXED)
+    if already_there:
+        _write(proj, rel, GO_FIXED)
+    st = _sub(language, rel)
 
-    def _run(_spec, _proj, **_k):
-        _write(proj, ".tf_gotest/junit.xml", "<t/>")
-        return DockerRunResult(returncode=1, stdout="__GOTEST_EXIT=1\n")
+    def _run() -> set:
+        evaluator._track_created()
+        evaluator._stage_go_test(spec, proj, st)
+        evaluator._unstage(proj, rel, GO_FIXED)
+        _write(spec, rel, GO_FIXED + "// repaired\n")
+        evaluator._stage_go_test(spec, proj, st)
+        return evaluator._RUN_CREATED.get()
 
-    async def _judge(*_a):
-        staged_at_judge.append((proj / "a_test.go").exists())
-        return True
+    created = contextvars.copy_context().run(_run)
 
-    monkeypatch.setattr(nix_env, "run_gotest_lane_via_nix", _run)
-    monkeypatch.setattr(evaluator, "_run_evaluator_session", _judge)
-
-    assert await evaluator.run_evaluator(spec, proj)
-
-    assert staged_at_judge == [True]
-    assert not (proj / "a_test.go").exists()
-    assert not (proj / ".tf_gotest").exists()
-    assert (proj / "app_test.go").read_text() == "package main\n"
+    assert (proj.resolve() / rel in created) is not already_there
