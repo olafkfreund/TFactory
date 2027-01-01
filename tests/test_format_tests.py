@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from agents import format_tests, nix_env
-from agents.evaluator import _build_all_bundles
+from agents.evaluator import _build_all_bundles, _drop_created, _track_created
 from agents.format_tests import format_staged, report_section
 from agents.triager import _render_and_write_report, _resolve_test_source
 from tools.git_writer import _write_files
@@ -69,6 +69,11 @@ def _setup(tmp_path: Path, monkeypatch, language: str, **sandbox):
     return spec, project, rel, box, [{"id": "t", "files_to_create": [rel]}]
 
 
+def _made(project: Path, *names: str) -> set[Path]:
+    """The run's record of what it created in the checkout."""
+    return {project.resolve() / name for name in names}
+
+
 def _unformatted(spec: Path) -> dict:
     path = spec / "status.json"
     return (
@@ -82,7 +87,7 @@ def _unformatted(spec: Path) -> dict:
 def test_run_and_commit_copies_get_the_same_bytes(tmp_path, monkeypatch, language):
     spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, language)
 
-    format_staged(spec, project, language, subs, {rel: rel})
+    format_staged(spec, project, language, subs, {rel: rel}, _made(project, rel))
 
     assert (spec / rel).read_text() == "source\n// formatted\n"
     assert (project / rel).read_bytes() == (spec / rel).read_bytes()
@@ -100,7 +105,7 @@ def test_the_formatter_never_sees_the_project(tmp_path, monkeypatch):
     (project / nix_env._JOB_SCRIPT).symlink_to(outside)
     before = sorted(project.rglob("*"))
 
-    format_staged(spec, project, "rust", subs, {rel: rel})
+    format_staged(spec, project, "rust", subs, {rel: rel}, _made(project, rel))
 
     assert outside.read_text() == "untouched\n"
     assert sorted(project.rglob("*")) == before
@@ -126,7 +131,14 @@ def test_rustfmt_gets_the_crates_edition_and_config(tmp_path, monkeypatch):
     (crate / "tests/a.rs").write_text("source\n")
     (project / ".rustfmt.toml").write_text("tab_spaces = 2\n")
 
-    format_staged(spec, project, "rust", subs, {rel: "crate/tests/a.rs"})
+    format_staged(
+        spec,
+        project,
+        "rust",
+        subs,
+        {rel: "crate/tests/a.rs"},
+        _made(project, "crate/tests/a.rs"),
+    )
 
     assert "--edition 2024 --config-path cfg/0 < in/0.rs" in box.scripts[0]
     assert box.seen[0]["cfg/0/.rustfmt.toml"] == "tab_spaces = 2\n"
@@ -143,7 +155,7 @@ def test_an_unsafe_setting_leaves_the_test_alone(tmp_path, monkeypatch, bad):
     else:
         (project / "rustfmt.toml").write_text("#" * 100_000)
 
-    format_staged(spec, project, "rust", subs, {rel: rel})
+    format_staged(spec, project, "rust", subs, {rel: rel}, _made(project, rel))
 
     assert (spec / rel).read_text() == "source\n"
     assert rel in _unformatted(spec)
@@ -152,7 +164,7 @@ def test_an_unsafe_setting_leaves_the_test_alone(tmp_path, monkeypatch, bad):
 def test_a_failed_job_changes_nothing(tmp_path, monkeypatch):
     spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "go", returncode=1)
 
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
 
     assert (spec / rel).read_text() == "source\n"
     assert (project / rel).read_text() == "source\n"
@@ -171,7 +183,7 @@ def test_a_failed_install_restores_both_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "replace", _replace)
 
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
 
     assert (spec / rel).read_text() == "source\n"
     assert (project / rel).read_text() == "source\n"
@@ -192,16 +204,15 @@ def _git(root: Path, *args: str) -> bytes:
     ).stdout
 
 
-def test_a_project_owned_test_with_our_text_is_not_touched(tmp_path, monkeypatch):
+def test_a_file_this_run_did_not_create_is_not_touched(tmp_path, monkeypatch):
     spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "go")
-    _git(project, "init", "-q")
-    _git(project, "add", rel)
 
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, set())
 
     assert (project / rel).read_text() == "source\n"
     assert (spec / rel).read_text() == "source\n"
     assert box.scripts == []
+    assert rel in _unformatted(spec)
 
 
 def test_crlf_reaches_the_commit(tmp_path):
@@ -224,7 +235,14 @@ def test_renamed_go_file_and_its_source_match(tmp_path, monkeypatch):
     (project / rel).write_text("the project's own\n")
     (project / "a_tfgen0_test.go").write_text("source\n")
 
-    format_staged(spec, project, "go", subs, {rel: "a_tfgen0_test.go"})
+    format_staged(
+        spec,
+        project,
+        "go",
+        subs,
+        {rel: "a_tfgen0_test.go"},
+        _made(project, "a_tfgen0_test.go"),
+    )
 
     assert (project / rel).read_text() == "the project's own\n"
     assert (project / "a_tfgen0_test.go").read_bytes() == (spec / rel).read_bytes()
@@ -233,7 +251,7 @@ def test_renamed_go_file_and_its_source_match(tmp_path, monkeypatch):
 def test_nothing_placed_for_the_language_starts_no_job(tmp_path, monkeypatch):
     spec, project, _rel, box, subs = _setup(tmp_path, monkeypatch, "go")
 
-    format_staged(spec, project, "go", subs, {"other_test.go": "other_test.go"})
+    format_staged(spec, project, "go", subs, {"other_test.go": "other_test.go"}, set())
 
     assert box.scripts == []
 
@@ -241,7 +259,7 @@ def test_nothing_placed_for_the_language_starts_no_job(tmp_path, monkeypatch):
 def test_a_formatter_with_no_answer_is_recorded(tmp_path, monkeypatch):
     spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "rust", answer=False)
 
-    format_staged(spec, project, "rust", subs, {rel: rel})
+    format_staged(spec, project, "rust", subs, {rel: rel}, _made(project, rel))
 
     assert (spec / rel).read_text() == "source\n"
     assert rel in _unformatted(spec)
@@ -252,11 +270,11 @@ def test_a_formatter_with_no_answer_is_recorded(tmp_path, monkeypatch):
 def test_no_sandbox_is_recorded_and_a_later_success_clears_it(tmp_path, monkeypatch):
     spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "go")
     monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: None)
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
     assert rel in _unformatted(spec)
 
     monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: box)
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
     assert not _unformatted(spec)
 
 
@@ -267,14 +285,18 @@ def test_a_symlinked_test_is_left_alone(tmp_path, monkeypatch):
     (project / rel).unlink()
     (project / rel).symlink_to(target)
 
-    format_staged(spec, project, "go", subs, {rel: rel})
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
 
     assert target.read_text() == "source\n"
     assert box.scripts == []
 
 
-def test_the_lane_runs_the_formatted_bytes(tmp_path, monkeypatch):
-    spec, project, rel, _box, _subs = _setup(tmp_path, monkeypatch, "rust")
+@pytest.mark.parametrize("language", ["rust", "go"])
+def test_the_lane_runs_formatted_bytes_and_cleanup_still_removes_them(
+    tmp_path, monkeypatch, language
+):
+    spec, project, rel, _box, _subs = _setup(tmp_path, monkeypatch, language)
+    (project / rel).unlink()  # this run stages it
     ran: list[str] = []
 
     def _lane(*_a, **_k):
@@ -282,12 +304,26 @@ def test_the_lane_runs_the_formatted_bytes(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr("agents.nix_rust_lane.run_cargo_lane_via_nix", _lane)
-    subtask = {"id": "t", "language": "rust", "files_to_create": [rel]}
+    monkeypatch.setattr("agents.nix_env.run_gotest_lane_via_nix", _lane)
+    subtask = {"id": "t", "language": language, "files_to_create": [rel]}
+    created = _track_created(project)
 
-    _build_all_bundles(spec, project, [], [], [], [], [], rust=[subtask])
+    _build_all_bundles(
+        spec,
+        project,
+        [],
+        [],
+        [],
+        [],
+        [subtask] if language == "go" else [],
+        rust=[subtask] if language == "rust" else [],
+    )
 
     assert ran
     assert set(ran) == {"source\n// formatted\n"}
+    _drop_created(project, created)
+    assert not (project / rel).exists()
+    assert not list(project.rglob(".tf_fmt-*"))
 
 
 def test_the_report_names_an_unformatted_test(tmp_path, monkeypatch):

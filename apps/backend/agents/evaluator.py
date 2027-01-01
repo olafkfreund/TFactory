@@ -4054,7 +4054,8 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Also a file an earlier call staged: the lane moves only untracked ones.
         # The workspace is a fresh clone, so an untracked *_test.go there is ours.
         generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
-        format_staged(spec_dir, project_dir, "go", go, placed)  # #2072
+        made = _RUN_CREATED.get(set())
+        format_staged(spec_dir, project_dir, "go", go, placed, made)  # #2072
         go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
         bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
     if kotlin:
@@ -4100,7 +4101,8 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         placed_rs: dict[str, str] = {}
         for st in rust:
             placed_rs |= _stage_go_test(spec_dir, project_dir, st, generated_rs)
-        format_staged(spec_dir, project_dir, "rust", rust, placed_rs)  # #2072
+        made = _RUN_CREATED.get(set())
+        format_staged(spec_dir, project_dir, "rust", rust, placed_rs, made)  # #2072
         if staged_tests is not None:
             staged_tests |= generated_rs
         rust_runner = _resolve_rust_runner_fn(spec_dir, project_dir, generated_rs)

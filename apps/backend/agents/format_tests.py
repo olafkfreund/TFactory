@@ -45,12 +45,13 @@ def _own(root: Path, rel: str) -> Path | None:
     return path if inside and path.is_file() and not path.is_symlink() else None
 
 
-def _placed_tests(
+def _placed_tests(  # noqa: PLR0913 - what to format, and where
     spec_dir: Path,
     project_dir: Path,
     suffix: str,
     subtasks: Iterable[Mapping[str, Any]],
     placed: Mapping[str, str],
+    created: set[Path],
 ) -> tuple[list[_Test], dict[str, str]]:
     """The staged tests this run created, and why each other one is left alone."""
     found: list[_Test] = []
@@ -64,11 +65,11 @@ def _placed_tests(
             staged = _own(Path(project_dir), placed[rel])
             if not (source and staged):
                 continue
-            # A file git tracks is the project's, also when its text is ours.
-            if nix_env._git_tracks(Path(project_dir), placed[rel]) is False:
+            # What was there before the run is the project's, also with our text.
+            if staged.resolve() in created:
                 found.append(_Test(rel, source, staged))
             else:
-                kept[rel] = "git does not show this file as new in the checkout"
+                kept[rel] = "this run did not create the file in the checkout"
     return found, kept
 
 
@@ -223,21 +224,25 @@ def _record(spec_dir: Path, seen: set[str], failed: Mapping[str, str]) -> None:
         write_status_patch(spec_dir, "evaluator", unformatted_tests=now)
 
 
-def format_staged(
+def format_staged(  # noqa: PLR0913 - what to format, and where
     spec_dir: Path,
     project_dir: Path,
     language: str,
     subtasks: Iterable[Mapping[str, Any]],
     placed: Mapping[str, str],
+    created: set[Path],
 ) -> None:
     """Format the staged ``language`` ("rust" or "go") tests. Never raises.
 
-    ``placed`` is ``{spec-dir path: path it is staged at}``. One Job per
-    language, and none when no test of it was staged.
+    ``placed`` is ``{spec-dir path: path it is staged at}``; only a path in
+    ``created``, the run's record, is formatted. One Job per language, and none
+    when there is nothing to format.
     """
     suffix = ".go" if language == "go" else ".rs"
     try:
-        tests, failed = _placed_tests(spec_dir, project_dir, suffix, subtasks, placed)
+        tests, failed = _placed_tests(
+            spec_dir, project_dir, suffix, subtasks, placed, created
+        )
         seen = {t.rel for t in tests} | set(failed)
         if tests:
             try:
