@@ -22,6 +22,11 @@
 - A criterion that says `cargo test` passes has its own check: the app's tests run on the pinned revision, without
   generated tests.
 - After the evaluator, the checkout no longer holds `.tf_gotest/` or the test files it staged.
+### Fixed
+
+- The Rust and Go tests TFactory adds are formatted with `cargo fmt` and `gofmt` before they run, so the tested and
+  committed files are the same. When that fails, the test is still delivered and the report says it is not formatted
+  (#2072).
 
 ## 0.15.8 - 2027-01-01
 
