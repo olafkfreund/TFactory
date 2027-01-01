@@ -1378,22 +1378,111 @@ def _regenerated_test_path(original: Path) -> Path:
     return original.with_name(stem + suffix + dot + extension)
 
 
-def _rename_jvm_class(path: Path, original: Path) -> None:
-    """The original stays in the build: the rewrite takes its file's name."""
-    if path.suffix not in (".java", ".kt"):
-        return
-    from agents.rewrite_checks import jvm_tokens  # noqa: PLC0415 - lazy
+# Only what a rename has to tell apart: comments and strings from code, and what
+# a name is a member of. A Java text block and a Kotlin raw string are `block`.
+_JVM_LEX_RE = re.compile(
+    r"(?P<skip>\s+|//[^\n]*)|(?P<open>/\*)|(?P<block>\"\"\")|(?P<quote>\")"
+    r"|'(?:\\.[^'\n]*|[^'\\\n])'|`[^`\n]+`|[\w$]+|\?\.|::|\.\.|."
+)
+_JVM_BLOCK_RE = re.compile(r"/\*|\*/")
 
+
+def _jvm_comment_end(source: str, at: int, nested: bool) -> int:
+    depth = 0
+    for mark in _JVM_BLOCK_RE.finditer(source, at):
+        depth += 1 if mark[0] == "/*" and (nested or not depth) else 0
+        depth -= 1 if mark[0] == "*/" else 0
+        if not depth:
+            return mark.end()
+    raise ValueError("open comment")
+
+
+def _jvm_string_end(source: str, at: int, quote: str, kotlin: bool) -> int:
+    """The index after the string whose ``quote`` opens at ``at``. A Kotlin
+    ``${...}`` is code: it may hold strings of its own."""
+    raw = kotlin and quote == '"""'
+    i = at + len(quote)
+    while i < len(source):
+        if source.startswith(quote, i):
+            i += len(quote)
+            while raw and source[i : i + 1] == '"':  # quotes before the closing three
+                i += 1
+            return i
+        if source[i] == "\\" and not raw:
+            i += 2
+        elif kotlin and source.startswith("${", i):
+            depth, i = 1, i + 2
+            while depth:
+                found = _JVM_LEX_RE.match(source, i)
+                if found is None:
+                    raise ValueError("open template")
+                if found["open"]:
+                    i = _jvm_comment_end(source, i, True)
+                elif found["block"] or found["quote"]:
+                    i = _jvm_string_end(source, i, found[0], True)
+                else:
+                    depth += (found[0] == "{") - (found[0] == "}")
+                    i = found.end()
+        else:
+            i += 1
+    raise ValueError("open string")
+
+
+def _jvm_tokens(source: str, kotlin: bool) -> list[tuple[str, int]]:
+    """``(text, start)`` of the code: no comments, a string is one token."""
+    out: list[tuple[str, int]] = []
+    at = 0
+    while found := _JVM_LEX_RE.match(source, at):
+        end = found.end()
+        if found["open"]:
+            end = _jvm_comment_end(source, at, kotlin)
+        elif found["block"] or found["quote"]:
+            end = _jvm_string_end(source, at, found[0], kotlin)
+        if not (found["skip"] or found["open"]):
+            out.append((source[at:end], at))
+        at = end
+    return out
+
+
+def _jvm_name_spots(source: str, old: str, kotlin: bool) -> list[tuple[str, int]]:
+    """The tokens that are the class name ``old``; ValueError when that is unsure."""
+    if not kotlin and "\\u" in source:  # Java reads it anywhere, as any character
+        raise ValueError("\\u escape")
+    tokens = _jvm_tokens(source, kotlin)
+    if kotlin and any(
+        text[0] == '"' and "$" in text and re.search(rf"\b{re.escape(old)}\b", text)
+        for text, _ in tokens
+    ):
+        raise ValueError("a string template may name the class")
+    words = [text for text, _ in tokens]
+    found = [i for i, text in enumerate(words) if text.strip("`") == old]
+    before = {words[i - 1] for i in found if i}
+    if before & {".", "?.", "::"}:
+        raise ValueError("the name is a member of something else")
+    if found and not before & {"class", "object", "interface"}:
+        raise ValueError("the file has no class of that name: it is someone else's")
+    return [tokens[i] for i in found]
+
+
+def _rename_jvm_class(path: Path, original: Path) -> bool:
+    """Give the rewrite its file's class name: the original stays in the build.
+
+    False, and nothing written, when it is not certain which text is that name.
+    """
+    if path.suffix not in (".java", ".kt"):
+        return True
     source = path.read_text()
     try:
-        tokens = jvm_tokens(source, path.suffix == ".kt")
-    except ValueError:
-        return  # unreadable: it does not compile either
-    for token in reversed(tokens):  # only code: never a string or a comment
-        if token.text == original.stem:
-            end = token.start + len(token.text)
-            source = source[: token.start] + path.stem + source[end:]
-    path.write_text(source)
+        spots = _jvm_name_spots(source, original.stem, path.suffix == ".kt")
+    except ValueError as exc:
+        _gen_log.warning("gen_functional: %s not renamed: %s", path.name, exc)
+        return False
+    for text, start in reversed(spots):
+        renamed = text.replace(original.stem, path.stem)
+        source = source[:start] + renamed + source[start + len(text) :]
+    if spots:
+        path.write_text(source)
+    return True
 
 
 async def regenerate_test(
@@ -1452,10 +1541,10 @@ async def regenerate_test(
             or test_path.is_symlink()
             or test_path.resolve() != cleanup_path
             or not test_path.is_file()
+            or not _rename_jvm_class(test_path, Path(files[0]))
         ):
             return None
 
-        _rename_jvm_class(test_path, Path(files[0]))
         result = GeneratedTest(test_id, test_file, replacement_data)
         cleanup_path = None
         return result

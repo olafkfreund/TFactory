@@ -22,6 +22,10 @@
   committed files are the same. When that fails, the test is still delivered and the report says it is not formatted
   (#2072).
 - A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
+- A rewritten Java or Kotlin test can replace the original (#2067): it gets a class name that Maven and Gradle run
+  (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
+  own failures. This covers a test rejected for its quality or for contradicting a criterion. A Java or Kotlin test
+  judged faulty itself is not rewritten and stays rejected: TFactory cannot prove that the rewrite checks the same thing.
 
 ## 0.15.8 - 2027-01-01
 

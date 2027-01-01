@@ -4915,11 +4915,6 @@ def _prepare_replacement(
             f"The original stays in the build: name the class {replacement.stem}, "
             "and nest any other type or give it a name the original does not use. "
         )
-        if fault:  # what rewrite_checks accepts
-            instruction += (
-                "TFactory can only accept the same code, in Java also with added "
-                "`Thread.sleep(<number>);` statements: change nothing else. "
-            )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
         f"Rejection reasons: {json.dumps(row.get('reasons'))}\n"
@@ -5026,6 +5021,20 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
     return doc, docs
 
 
+def _jvm_fault_refusal(
+    candidate: regeneration.Candidate, subtask: dict[str, Any]
+) -> str | None:
+    """Why a faulty Java or Kotlin test is not rewritten, or None (#2067): text
+    comparisons of the rewrite let weaker ones through."""
+    if candidate.reason_kind != regeneration.REASON_TEST_FAULT or not any(
+        str(f).endswith((".java", ".kt")) for f in subtask.get("files_to_create") or []
+    ):
+        return None
+    return (
+        "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    )
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -5074,8 +5083,8 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
             entry["reason"] = f"over the per-run regeneration cap ({cap})"
             continue
         subtask = _resolve_subtask(plan, row)
-        if subtask is None:
-            entry["reason"] = "original subtask missing"
+        if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
+            entry["reason"] = "original subtask missing" if subtask is None else why
             continue
         _write_status_patch(
             spec_dir,

@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import NamedTuple, cast
+from typing import cast
 
 from agents.handback.assertion_manifest import _STRING_RE, _repair_facts, lost_in_repair
 
@@ -409,153 +409,8 @@ def _lost_statements(suffix: str, original: str, rewrite: str) -> str | None:
     return f"replacement: {lost}" if lost else None
 
 
-# ─── Java and Kotlin: only what is on the list (#2067) ───────────────────
-
-_JVM_LEX_RE = re.compile(
-    r"(?P<space>\s+|//[^\n]*)"
-    r"|(?P<open>/\*)"
-    r'|(?P<block>""")'
-    r"|(?P<quote>\")"
-    r"|'(?:\\.[^'\n]*|[^'\\\n])'"
-    r"|`[^`\n]+`"
-    r"|\d\w*(?:\.\d\w*)?|[^\W\d][\w$]*"
-    r"|\+\+|--|->|::|\?\.|\?:|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|\.\.|."
-)
-_JVM_BLOCK_RE = re.compile(r"/\*|\*/")
-
-
-class _Token(NamedTuple):
-    text: str
-    line: bool  # the first on its line
-    start: int
-
-
-def _comment_end(source: str, at: int, nested: bool) -> int:
-    depth = 0
-    for mark in _JVM_BLOCK_RE.finditer(source, at):
-        depth += 1 if mark[0] == "/*" and (nested or not depth) else 0
-        depth -= 1 if mark[0] == "*/" else 0
-        if not depth:
-            return mark.end()
-    raise ValueError("open comment")
-
-
-def _string_end(source: str, at: int, quote: str, kotlin: bool) -> int:
-    """The index after the string whose ``quote`` opens at ``at``. A Kotlin
-    ``${...}`` is code: it may hold strings of its own."""
-    raw = kotlin and quote == '"""'
-    i = at + len(quote)
-    while i < len(source):
-        if source.startswith(quote, i):
-            i += len(quote)
-            while raw and source[i : i + 1] == '"':  # quotes before the closing three
-                i += 1
-            return i
-        if source[i] == "\\" and not raw:
-            i += 2
-        elif kotlin and source.startswith("${", i):
-            depth, i = 1, i + 2
-            while depth:
-                found = _JVM_LEX_RE.match(source, i)
-                if found is None:
-                    raise ValueError("open template")
-                if found["open"]:
-                    i = _comment_end(source, i, True)
-                elif found["block"] or found["quote"]:
-                    i = _string_end(source, i, found[0], True)
-                else:
-                    depth += (found[0] == "{") - (found[0] == "}")
-                    i = found.end()
-        elif source[i] == "\n" and quote == '"':
-            break
-        else:
-            i += 1
-    raise ValueError("open string")
-
-
-def jvm_tokens(source: str, kotlin: bool) -> list[_Token]:
-    """The code of a Java or Kotlin file: comments are left out, a string is one
-    token with all that is in it."""
-    out: list[_Token] = []
-    at, line = 0, True
-    while found := _JVM_LEX_RE.match(source, at):
-        end = found.end()
-        if found["open"]:
-            end = _comment_end(source, at, kotlin)
-        elif found["block"] or found["quote"]:
-            end = _string_end(source, at, found[0], kotlin)
-        if found["space"] or found["open"]:
-            line = line or "\n" in source[at:end]
-        else:
-            out.append(_Token(source[at:end], line, at))
-            line = False
-        at = end
-    return out
-
-
-def _added_wait(words: list[str], at: int) -> int:
-    """How many words from ``at`` are a ``Thread.sleep(<number>);`` statement of
-    its own, or ``throws InterruptedException`` for it; 0 when neither."""
-    if words[at : at + 2] == ["throws", "InterruptedException"]:
-        around = words[max(at - 1, 0) : at] + words[at + 2 : at + 3]
-        return 2 if around == [")", "{"] else 0
-    # After `{`, `}` or `;` only: anything else is inside a statement, an `if`'s too.
-    if words[max(at - 1, 0) : at] not in (["{"], ["}"], [";"]):
-        return 0
-    wait = words[at : at + 7]
-    if wait[:4] != ["Thread", ".", "sleep", "("] or wait[5:] != [")", ";"]:
-        return 0
-    return 7 if re.fullmatch(r"\d[\d_]*[lL]?", wait[4]) else 0
-
-
-def _jvm_refusal(original: str, rewrite: str, name: str) -> str | None:
-    """A Java or Kotlin rewrite is the original's code under its own class name; a
-    Java one may also wait. Everything else is refused: text cannot show what it
-    does.
-
-    shortcut: no wait for Kotlin, where a line break decides what a new line
-    belongs to; that needs a syntax tree.
-    """
-    kotlin = name.endswith(".kt")
-    if not kotlin and "\\u" in original + rewrite:  # code, even in a comment
-        return "replacement or original could not be read for its checks"
-    new_name = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    old_name = re.sub(r"Regen1(?=(?:TestCase|Tests|Test|IT)?$)", "", new_name)
-    try:
-        old, new = jvm_tokens(original, kotlin), jvm_tokens(rewrite, kotlin)
-    except ValueError:
-        return "replacement or original could not be read for its checks"
-    if new_name in (t.text for t in old):
-        return "the original already uses the replacement's class name"
-    new = [t._replace(text=old_name) if t.text == new_name else t for t in new]
-
-    def code(tokens: list[_Token]) -> list[tuple[str, bool]]:
-        return [(t.text, kotlin and t.line) for t in tokens]  # Kotlin reads lines
-
-    was, now = code(old), code(new)
-    words = [text for text, _ in now]
-    # No waits in Kotlin, nor where the project has a `Thread` of its own.
-    waits = not kotlin and not any(
-        a in (".", "class") and b == "Thread" for a, b in pairwise(t.text for t in old)
-    )
-    i = j = 0
-    while j < len(new):
-        added = _added_wait(words, j) if waits else 0
-        if added and was[i : i + added] != now[j : j + added]:
-            j += added
-        elif was[i : i + 1] == now[j : j + 1]:
-            i, j = i + 1, j + 1
-        else:
-            break
-    if i == len(old) and j == len(new):
-        return None
-    return "replacement changed more than a wait: its checks cannot be compared"
-
-
 def lost_checks(original: str, rewrite: str, name: str) -> str | None:
     """Why a rewrite of a faulty test may not replace it, or None."""
-    if name.endswith((".java", ".kt")):
-        return _jvm_refusal(original, rewrite, name)
     if name.endswith((".go", ".rs")):
         return _lost_statements(name[-3:], original, rewrite)
     if name.endswith(".py"):
