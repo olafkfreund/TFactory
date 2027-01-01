@@ -25,7 +25,13 @@ _REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _TEST_PATH = re.compile(r"(?<![\w.])[^\s`'\"<>|;(),\[\]]+\.py\b")
 # The app's own Rust tests (#2059): the suite is the root crate or workspace.
 CARGO_SUITE = "Cargo.toml"
-_CARGO_TEST = re.compile(r"\bcargo\s+test\b", re.I)
+# Only what the lane runs: another flag or a test filter would be another check.
+_CARGO_TEST = re.compile(
+    r"`cargo test(?: --workspace)?`"
+    r"|(?<!`)\bcargo\s+test(?:\s+--workspace)?"
+    r"(?=\s*(?:$|[.,;:)]|(?:passes|succeeds|must\s+pass|exits)\b))",
+    re.I,
+)
 _REQUIRE = re.compile(
     r"\b(?:pytest|pass(?:es|ing)?|run(?:s|ning)?|execute[sd]?)\b", re.I
 )

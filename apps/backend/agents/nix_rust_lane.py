@@ -209,7 +209,6 @@ def run_cargo_lane_via_nix(
     project_dir: Path,
     *,
     hint: Path | None = None,
-    extra_env: dict[str, str] | None = None,
     generated: Iterable[Path] = (),
     owner_dir: Path | None = None,
 ) -> DockerRunResult | None:
@@ -245,7 +244,7 @@ def run_cargo_lane_via_nix(
             else str(crate_dir.relative_to(pd.resolve()))
         )
         (pd / nix_env._JOB_SCRIPT).write_text(
-            cargo_job_script(mount, rel, extra_env or {}), encoding="utf-8"
+            cargo_job_script(mount, rel, {}), encoding="utf-8"
         )
         # A repo flake without a lock must not leave one in the checkout.
         job_cmd = (
