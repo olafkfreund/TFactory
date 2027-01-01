@@ -6,6 +6,7 @@ Pytest Configuration and Shared Fixtures
 Provides common test fixtures for the Auto-Build Framework test suite.
 """
 
+import atexit
 import importlib.util
 import json
 import os
@@ -57,6 +58,13 @@ def scrub_hook_git_env(environ: MutableMapping[str, str] = os.environ) -> None:
 
 
 scrub_hook_git_env()
+
+# A database of its own for every pytest worker: two workers that migrate the
+# same file break each other, and the one in the home directory is real (#2073).
+if not os.environ.get("DATABASE_URL", "").strip():
+    _DB_DIR = tempfile.mkdtemp(prefix="tfactory-tests-")
+    atexit.register(shutil.rmtree, _DB_DIR, ignore_errors=True)
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB_DIR}/data.db"
 
 # =============================================================================
 # SKIP WEB-SERVER TESTS WHEN THEIR DEPS LIVE IN A DIFFERENT VENV

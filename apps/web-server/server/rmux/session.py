@@ -29,6 +29,7 @@ for the same ``spec_id``, and (b) attach-mode flips so a 1000-concurrent
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from dataclasses import dataclass, field
@@ -168,6 +169,10 @@ class SessionRegistry:
                 exc_info=True,
             )
         try:
+            # A writer that never had a reader still waits in open(): let it
+            # through, it then finds its input closed and ends (#2073).
+            with contextlib.suppress(FileNotFoundError):
+                os.close(os.open(state.fifo_path, os.O_RDONLY | os.O_NONBLOCK))
             state.fifo_path.unlink(missing_ok=True)
         except OSError:
             logger.warning(

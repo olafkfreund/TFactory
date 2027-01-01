@@ -13,6 +13,7 @@ Two layers, matching ``test_wrapper.py``:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import stat
 import sys
@@ -212,6 +213,16 @@ def real_registry(tmp_path) -> SessionRegistry:
     return SessionRegistry(wrapper=wrapper, panes_dir=panes_dir)
 
 
+def _processes_with(fifo: Path) -> list[str]:
+    """Processes that hold the pipe or wait to open it (the shell of ``cat > pipe``)."""
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if str(fifo).encode() in (proc / "cmdline").read_bytes():
+                found.append(proc.name)
+    return found
+
+
 @pytest.mark.rmux
 @pytest.mark.asyncio
 class TestIntegrationCreateAndReap:
@@ -251,3 +262,10 @@ class TestIntegrationCreateAndReap:
         sessions_after = await real_registry.wrapper.list_sessions()
         assert f"tfactory-task-{spec_id}" not in sessions_after
         assert not fifo.exists()
+
+        # Nobody read the pipe, and its writer ends all the same (#2073)
+        for _ in range(50):
+            if not (left := _processes_with(fifo)):
+                break
+            await asyncio.sleep(0.1)
+        assert left == []
