@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- The shared Nix environment file is up to date with the hub: Rust environments have OpenSSL and pkg-config, and
+  Python 3.11 comes from the pinned nixpkgs. A Python version the pin does not have (3.9, 3.10) now ends the lane
+  with the versions that work, instead of failing the whole evaluation or running on another Python. (#2077)
+
 ## 0.15.8 - 2027-01-01
 
 ### Fixed

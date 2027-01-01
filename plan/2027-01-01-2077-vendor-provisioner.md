@@ -84,8 +84,18 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The refusal was not reported, so `agents/evaluator.py` changed: the pytest lane no longer
+  falls back to the host or docker runner on `ProvisionError`, and the batched path hands it
+  to the per-lane primitives. `nix_env.py` is unchanged.
 
 ## Evidence
+
+- 1: `cmp` with hub main 5e2c402b → identical
+- 2 red: `pytest tests/test_nix_env.py -k refused_python` → 1 failed, ProvisionError out of `_build_signal_bundle`
+- 2: `pytest <85 environment and evaluator test files>` → 2261 passed, 1 skipped
+- 3: CHANGELOG.md
+- O1: `cmp` with hub main → identical
+- O2: `pytest <85 environment and evaluator test files>` → 2261 passed, 1 skipped
+- O3: `pytest tests/test_nix_env.py -k refused_python` → 1 passed
 
 ## Review triage
