@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.15.8 - 2027-01-01
+
+### Fixed
+
+- A wrong generated Go or Rust test can be repaired (#2066). The reports the Go lane writes into the checkout no longer
+  read as a change of the product, which threw every rewrite away. A stable rewrite can replace the original in a
+  language without a mutation step. A rewrite of a faulty Go or Rust test has to keep every test and assertion. A failed
+  Go or Rust test shows its own output, not that of the whole module, and a test that asks for more than its criterion
+  is named as a contradiction.
+- A generated browser test checks a state on the element that shows it (#2068), not by the absence of a word in the
+  joined text of a whole row.
+
 ## 0.15.7 - 2026-12-31
 
 ### Fixed

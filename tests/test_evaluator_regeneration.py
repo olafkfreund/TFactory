@@ -31,7 +31,7 @@ def _row(test_id, verdict="reject", quote=None):
     return row
 
 
-def _bundle(test_id, path, stability, mutation, failure_kind=None):
+def _bundle(test_id, path, stability, mutation, failure_kind=None, mutation_step=True):
     return evaluator.EvaluatorSignals(
         test_id,
         path,
@@ -39,6 +39,7 @@ def _bundle(test_id, path, stability, mutation, failure_kind=None):
         rationale=AC,
         stability=SimpleNamespace(verdict=stability, failure_kind=failure_kind),
         mutation=SimpleNamespace(verdict=mutation) if mutation is not None else None,
+        mutation_step=mutation_step,
     )
 
 
@@ -875,6 +876,65 @@ def test_replacement_gate(row, stability, mutation, lane, expected):
     assert reason
 
 
+@pytest.mark.parametrize(
+    ("stability", "lane", "counts"),
+    [
+        ("stable", "unit", True),
+        ("stable", "functional", True),
+        ("stable", None, False),
+        ("flaky", "unit", False),
+        ("consistent_fail", "unit", False),
+    ],
+)
+def test_a_language_without_a_mutation_step_needs_no_mutation(stability, lane, counts):
+    bundle = _bundle("x", Path("unused"), stability, None, mutation_step=False)
+    got = regeneration.replacement_gate({"verdict": "accept"}, bundle, lane)
+    assert got[:2] == (counts, False)
+
+
+def _in_git(root: Path, *args: str) -> None:
+    who = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    off = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(root), *who, *off, *args], check=True)
+
+
+def _checkout_with(root: Path, *tracked: str) -> Path:
+    _in_git(root, "init", "-q", "--template=")
+    for name in ("product.go", *tracked):
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text("first")
+    _in_git(root, "add", ".")
+    _in_git(root, "commit", "-qm", "fixture")
+    return root
+
+
+@pytest.mark.parametrize("name", ["junit.xml", "cover.out", "coverage.xml"])
+def test_the_go_lanes_own_reports_are_not_a_product_change(tmp_path, name):
+    root = _checkout_with(tmp_path)
+    before = evaluator._checkout_snapshot(root)
+    (root / ".tf_gotest").mkdir()
+    (root / ".tf_gotest" / name).write_text("times")
+    assert evaluator._checkout_snapshot(root) == before == []
+
+
+@pytest.mark.parametrize(
+    ("name", "tracked"),
+    [
+        (".tf_gotest/junit.xml", True),
+        (".tf_gotest/config", False),
+        (".tf_other/junit.xml", False),
+        ("sub/.tf_gotest/junit.xml", False),
+        ("product.go", True),
+    ],
+)
+def test_every_other_file_is_a_product_change(tmp_path, name, tracked):
+    root = _checkout_with(tmp_path, *([name] if tracked else []))
+    before = evaluator._checkout_snapshot(root)
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("changed")
+    assert evaluator._checkout_snapshot(root) != before
+
+
 def test_replacement_gate_requires_bundle():
     assert regeneration.replacement_gate({"verdict": "accept"}, None, "unit")[:2] == (
         False,
@@ -1004,6 +1064,51 @@ def test_faulty_test_rewrite_gate(tmp_path, rewrite, verdict, outcome):
     assert entry["outcome"] == outcome
     assert (rows == [original]) == (outcome == "kept_reject")
     assert regeneration.check_merge_invariant([original], rows, [entry]) is None
+
+
+GO_TEST = """package a
+
+func TestSum(t *testing.T) {
+	in := 1
+	if got := Sum(in, 2); got != 3 {
+		t.Errorf("Sum = %d", got)
+	}
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "keeps", "outcome"),
+    [
+        (("in := 1", "in := 0 + 1"), True, "replaced"),
+        (("in := 1", "in := 0 + 1"), False, "kept_reject"),
+        (("got != 3", "got < 3"), True, "kept_reject"),  # weaker, three yes votes
+    ],
+)
+def test_a_faulty_go_test_can_be_replaced(tmp_path, change, keeps, outcome):
+    original = _row("a")
+    path = tmp_path / "a_regen1_test.go"
+    # Staged beside the original: TFactory renamed the clash.
+    path.write_text(GO_TEST.replace(*change).replace("TestSum", "TestTFGenSum"))
+    entry = {
+        "original": original,
+        "reason_kind": regeneration.REASON_TEST_FAULT,
+        "replacement_id": "a-regen1",
+        "outcome": "kept_reject",
+    }
+    rows = [original]
+    vote = dict(_row("a-regen1"), verdict="accept", rewrite_keeps_checks=keeps)
+    evaluator._merge_replacement_rows(
+        tmp_path,
+        rows,
+        [(gen_functional.GeneratedTest("a-regen1", path.name, {}), entry, "unit")],
+        [_bundle("a-regen1", path, StabilityVerdict.STABLE, None, mutation_step=False)],
+        {"verdicts": [_row("a-regen1", "accept")]},
+        sources={"a": GO_TEST},
+        docs2=[{"verdicts": [vote]}] * 3,
+    )
+    assert entry["outcome"] == outcome
+    assert (rows == [original]) == (outcome == "kept_reject")
 
 
 def test_test_setup_failure_is_rewritten_without_votes(scenario):

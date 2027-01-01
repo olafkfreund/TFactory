@@ -431,3 +431,70 @@ def test_a_test_that_prints_the_type_check_mark_keeps_its_result(tmp_path):
     out = "__PYTEST_RUN=1\n\n__TF_TSC__\nx\n__PYTEST_EXIT=0\n"
     res = nix_env._jest_result(out, tmp_path, "a.test.ts")
     assert res.returncode == 0 and res.stdout == out
+
+
+# ─── a failed test shows its own output (#2066) ───
+
+_GO_REPORT = """<testsuites>
+<testsuite name="m/cmd/tally"><testcase classname="m/cmd/tally" name="TestREADME">
+<failure message="Failed">README.md does not mention exit code 0</failure></testcase></testsuite>
+<testsuite name="m/filter"><testcase classname="m/filter" name="TestWindow"/>
+<testcase classname="m/filter" name="TestWindow/instant">
+<failure message="Failed">ac9_test.go:99: 09:59:59Z should match</failure></testcase>
+<testcase classname="m/filter" name="TestWindowOther">
+<failure message="Failed">a neighbour in the same package</failure></testcase>
+</testsuite></testsuites>"""
+
+
+def test_a_failed_go_test_shows_only_its_own_failure():
+    record = (_GO_REPORT, "the whole module", 1)
+    got = evaluator._go_own_output(record, "m/filter", ["TestWindow"])
+    assert got == "ac9_test.go:99: 09:59:59Z should match"
+    assert (
+        evaluator._go_outcome(record, "m/filter", ["TestWindow"], "a_test.go", "a")
+        is False
+    )
+    assert evaluator._go_own_output(record, "m/filter", ["TestGone"]) == ""
+    assert (
+        evaluator._go_own_output(("<broken", "", 1), "m/filter", ["TestWindow"]) == ""
+    )
+
+
+def _cargo(name: str, said: str) -> str:
+    return (
+        f"     Running tests/{name}.rs (target/debug/deps/{name}-1)\n{said}\n"
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+    )
+
+
+def test_a_failed_rust_test_shows_only_its_own_target():
+    output = _cargo("first", "panicked: one") + _cargo("second", "panicked: two")
+    got = evaluator._rust_own_output(output, "tests/second.rs")
+    assert "panicked: two" in got
+    assert "panicked: one" not in got
+    # Two members of a workspace with one file name: nobody knows whose it is.
+    twice = output + _cargo("second", "panicked: three")
+    assert evaluator._rust_own_output(twice, "a/tests/second.rs") == ""
+
+
+def test_the_own_output_is_shown_and_the_run_evidence_stays():
+    shared = _stability(
+        "consistent_fail", out="1 failed\na_test.go:1: README.md is short"
+    )
+    records = ["r"] * len(shared.runs)
+    got = evaluator._per_test_stability(
+        shared, records, lambda _r: False, lambda _r: "x_test.go:9: want 3"
+    )
+    assert got.failure_messages == "x_test.go:9: want 3"
+    assert "1 failed" in got.runs[0].stdout_tail
+    assert got.ran_and_failed
+    assert evaluator._failing_output_excerpt(got) == "`x_test.go:9: want 3`"
+    long = evaluator._per_test_stability(
+        shared, records, lambda _r: False, lambda _r: "x" * 99999
+    )
+    assert len(long.failure_messages) < 4000
+    none = evaluator._per_test_stability(
+        shared, records, lambda _r: False, lambda _r: ""
+    )
+    assert none.failure_messages == ""
+    assert "README.md" in evaluator._failing_output_excerpt(none)

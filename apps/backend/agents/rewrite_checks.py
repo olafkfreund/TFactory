@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import cast
 
+from agents.handback.assertion_manifest import _STRING_RE, _repair_facts, lost_in_repair
+
 
 @dataclass
 class _Read:
@@ -382,8 +384,35 @@ def _missing_check(old: _Read, new: _Read) -> bool:
     return False
 
 
+# What evaluator._rename_go_names puts before a name the package already has.
+_GO_RENAMED_RE = re.compile(
+    rf"({_STRING_RE.pattern})"
+    r"|(?<![\w.])(?:(Test|Benchmark|Example|Fuzz)(?:TFGen)+|(?:tfgen_)+)(?=\w)"
+)
+
+
+def _lost_statements(suffix: str, original: str, rewrite: str) -> str | None:
+    """``lost_checks`` for Go and Rust: whole test names and assertions (#2066).
+
+    shortcut: an expected value kept in a variable or a table is not compared; the
+    judges see the diff and all have to say that it checks as much.
+    """
+    if suffix == ".go":  # the rewrite was staged beside the original
+        original, rewrite = (
+            _GO_RENAMED_RE.sub(lambda m: m[1] or m[2] or "", s)
+            for s in (original, rewrite)
+        )
+    names, checks, _ = _repair_facts(suffix, original)
+    if not names or not checks:
+        return "no checks found in the original: the replacement cannot be compared"
+    lost = lost_in_repair(suffix, original, rewrite)
+    return f"replacement: {lost}" if lost else None
+
+
 def lost_checks(original: str, rewrite: str, name: str) -> str | None:
     """Why a rewrite of a faulty test may not replace it, or None."""
+    if name.endswith((".go", ".rs")):
+        return _lost_statements(name[-3:], original, rewrite)
     if name.endswith(".py"):
         reader = _python
     elif re.search(r"\.[cm]?[jt]sx?$", name):
