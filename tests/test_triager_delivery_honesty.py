@@ -184,3 +184,48 @@ async def test_a_successful_write_still_reports_what_landed(
     assert "## Committed\n" in report_md
     assert "| Committed (accept) | 5 |" in report_md
     assert "Delivery FAILED" not in report_md
+
+
+def _report(spec_dir: Path) -> dict:
+    return json.loads((spec_dir / "findings" / "triage_report.json").read_text())
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_lists_the_tests_as_accepted_not_committed(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_write(
+        monkeypatch,
+        GitWriteResult(
+            ok=False, dry_run=False, committed_paths=(), commit_sha="", error="boom"
+        ),
+    )
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    report = _report(spec_dir)
+    assert report["committed"] == []
+    assert len(report["accepted"]) == _ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_a_held_back_test_is_accepted_but_not_committed(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2053: the `committed` list still named a test that was held back."""
+    path = spec_dir / "findings" / "verdicts.json"
+    doc = json.loads(path.read_text())
+    doc["verdicts"][0]["not_committed"] = "type error: nope"
+    path.write_text(json.dumps(doc))
+    _pin_write(
+        monkeypatch,
+        GitWriteResult(
+            ok=True, dry_run=False, committed_paths=(), commit_sha="a" * 40, error=""
+        ),
+    )
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    report = _report(spec_dir)
+    assert [c["test_id"] for c in report["committed"]] == ["st1", "st2", "st3", "st4"]
+    assert len(report["accepted"]) == _ACCEPTED
+    assert report["summary"]["committed_count"] == len(report["committed"])
+    assert list(report["not_committed"]) == ["tests/test_0.py"]

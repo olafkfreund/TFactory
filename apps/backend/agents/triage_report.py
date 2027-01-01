@@ -119,6 +119,13 @@ class TriageReport:
         return len(self.committed)
 
     @property
+    def delivered(self) -> tuple[Candidate, ...]:
+        """The accepted tests that reached the branch (#2053)."""
+        if self.delivery_error:
+            return ()
+        return tuple(c for c in self.committed if c.test_file not in self.not_committed)
+
+    @property
     def committed_count(self) -> int:
         """How many accepted tests were actually COMMITTED (#1260).
 
@@ -127,9 +134,7 @@ class TriageReport:
         run whose ``git_writer.ok`` was false report "5 committed" for work that
         reached no branch.
         """
-        if self.delivery_error:
-            return 0
-        return sum(c.test_file not in self.not_committed for c in self.committed)
+        return len(self.delivered)
 
     @property
     def rejected_count(self) -> int:
@@ -363,7 +368,8 @@ def render_json(report: TriageReport) -> str:
             "dedup_collision_count": len(report.collisions),
         },
         **({"not_committed": report.not_committed} if report.not_committed else {}),
-        "committed": [_candidate_to_json(c, decisions) for c in report.committed],
+        "accepted": [_candidate_to_json(c, decisions) for c in report.committed],
+        "committed": [_candidate_to_json(c, decisions) for c in report.delivered],
         "flagged": [_candidate_to_json(c, decisions) for c in report.flagged],
         "rejected": [_candidate_to_json(c) for c in report.rejected],
         "regenerated": [_regenerated_to_json(entry) for entry in report.regenerated],
