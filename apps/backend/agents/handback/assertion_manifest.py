@@ -136,15 +136,14 @@ _STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
 _LITERALS = {
     ".go": _STRING_RE,
     ".rs": re.compile(
-        r"r(#+)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
+        r"\br(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
     ),
 }
 _ASSERTION_STARTS = {
     # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
     ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
     r"|(?:assert|require)\.\w+)\s*\(",
-    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])"
-    r"|#\[should_panic\b",
+    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
 }
 _JS_STARTS = r"\b(?:expect|assert(?:\.\w+)?)\s*\("
 _TEST_NAMES = {
@@ -153,6 +152,11 @@ _TEST_NAMES = {
     r"(?:async\s+)?fn\s+(\w+)",
 }
 _JS_NAMES = r"\b(?:it|test)(?:\.each\([^\n]*?\))?\(\s*(['\"`].*?['\"`])"
+# An expected panic is a check of the function it stands on.
+_RUST_PANICS_RE = re.compile(
+    r"(#\[should_panic\b(?:\"(?:\\.|[^\"\\])*\"|[^\]\"])*\])(?:\s*#\[[^\]]*\])*\s*"
+    r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+)
 # What turns a test off without removing it.
 _OFF_RE = re.compile(
     r"\.Skip(?:f|Now)?\(|\bos\.Exit\(|func\s+TestMain\b|#\[ignore|\.(?:skip|only|todo)\b"
@@ -162,15 +166,18 @@ _OFF_RE = re.compile(
 )
 
 
-def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
+def _statement(
+    code: str, start: int, stop_at_brace: bool, strings: re.Pattern[str] = _STRING_RE
+) -> tuple[str, int]:
     """The text from ``start`` to the end of its statement (or its ``{``), and where."""
     depth, i = 0, start
     while i < len(code):
-        if string := _STRING_RE.match(code, i):
+        if string := strings.match(code, i):
             i = string.end()
             continue
         char = code[i]
-        if stop_at_brace and depth == 0 and char == "{":
+        # gofmt puts a space before the body's brace and none in `[]int{1}`.
+        if stop_at_brace and depth == 0 and char == "{" and code[i - 1].isspace():
             break
         if char in "([{":
             depth += 1
@@ -219,14 +226,23 @@ def _repair_facts(
     for m in re.finditer(pattern, code):
         if any(a <= m.start() < b for a, b in quoted):
             continue  # text about a check is no check
-        text, end = _statement(code, m.start(), m.group() == "if")
+        text, end = _statement(
+            code, m.start(), m.group() == "if", literals or _STRING_RE
+        )
         first = code.count("\n", 0, m.start()) + 1
         lines = range(first, first + code.count("\n", m.start(), end) + 1)
         asserts.append((re.sub(r"[\s(\[{]", "", m.group()), text, lines))
+    off = Counter(m.group() for m in _OFF_RE.finditer(code))
+    if suffix == ".rs":
+        for m in _RUST_PANICS_RE.finditer(code):
+            first = code.count("\n", 0, m.start()) + 1
+            what = f"{_squeeze(m[1])} {m[2]}"
+            asserts.append(("should_panic", what, range(first, first + 1)))
+        del off[".skip"]  # an iterator's, not a test's
     return (
         Counter(re.findall(_TEST_NAMES.get(suffix, _JS_NAMES), code)),
         asserts,
-        Counter(m.group() for m in _OFF_RE.finditer(code)),
+        off,
     )
 
 

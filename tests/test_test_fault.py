@@ -227,6 +227,17 @@ fn sums() {
     assert_eq!(sum(input, 2), 3);
 }
 """
+RUST_B = """
+#[test]
+fn other() {
+    assert!(g());
+}
+"""
+
+
+def test_authors_check_a_state_on_its_own_element():
+    rules = Path(evaluator.__file__).parents[1] / "prompts" / "gen_functional.md"
+    assert '"PauseDelete"' in rules.read_text()
 
 
 @pytest.mark.parametrize(
@@ -242,6 +253,12 @@ fn sums() {
             "a_test.go",
         ),
         (RUST, RUST.replace("input = 1", "input = 0 + 1"), "a.rs"),
+        (RUST, RUST.replace("input = 1", "input = it.skip(1)"), "a.rs"),
+        (
+            RUST.replace("#[test]\nfn", "#[test]\n#[should_panic] fn"),
+            RUST.replace("#[test]\nfn", "#[test]\n#[should_panic]\nfn"),
+            "a.rs",
+        ),
         (JS, JS.replace("'tr, li').last()", "'#monitors tr')"), "a.spec.js"),
     ],
 )
@@ -314,6 +331,28 @@ def test_rewrite_that_keeps_the_checks(old, new, name):
         (RUST, RUST.replace("assert_eq!(sum(input, 2), 3);", ""), "a.rs"),
         (RUST, RUST.replace("#[test]", "#[test]\n#[ignore]"), "a.rs"),
         (RUST, RUST.replace("input = 1", "input = 0 + 1"), "a.java"),
+        (
+            GO.replace("got := Sum(in, 2); got", "got := []int{in}; got[0]"),
+            GO.replace("got := Sum(in, 2); got != 3", "got := []int{in}; got[0] < 3"),
+            "a_test.go",
+        ),
+        (
+            GO.replace("got != 3", "got != pkg.TestTFGenValue()"),
+            GO.replace("got != 3", "got != pkg.TestValue()"),
+            "a_test.go",
+        ),
+        (
+            RUST.replace("let input = 1;", 'let input = r"\\";'),
+            RUST.replace("let input = 1;", 'let input = r"\\"; f("x");').replace(
+                "assert_eq!(sum(input, 2), 3);", ""
+            ),
+            "a.rs",
+        ),
+        (
+            RUST.replace("#[test]", "#[test]\n#[should_panic]") + RUST_B,
+            RUST + RUST_B.replace("#[test]", "#[test]\n#[should_panic]"),
+            "a.rs",
+        ),
     ],
 )
 def test_rewrite_that_loses_a_check(old, new, name):

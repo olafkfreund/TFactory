@@ -147,3 +147,10 @@ Revert the commit.
 - codex r2 F5 [blocker] removing should_panic was not seen => fixed (apps/backend/agents/handback/assertion_manifest.py)
 - codex r2 F6 outcomes were computed twice => fixed (apps/backend/agents/evaluator.py)
 - codex r2 F7 no Go test through the merge => fixed (tests/test_evaluator_regeneration.py)
+- codex r3: 6 findings
+- codex r3 F1 [blocker] a composite literal ended the Go condition early => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r3 F2 [blocker] Rust raw strings without a hash => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r3 F3 [blocker] should_panic moved to another test => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r3 F4 [blocker] a selector named TFGen was normalised => fixed (apps/backend/agents/rewrite_checks.py); a second clash, `TestTFGenA_`, is refused, which is safe
+- codex r3 F5 a should_panic on the function's line => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r3 F6 a Rust iterator's skip read as a disabled test => fixed (apps/backend/agents/handback/assertion_manifest.py)

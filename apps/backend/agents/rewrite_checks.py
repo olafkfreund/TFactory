@@ -387,7 +387,7 @@ def _missing_check(old: _Read, new: _Read) -> bool:
 # What evaluator._rename_go_names puts before a name the package already has.
 _GO_RENAMED_RE = re.compile(
     rf"({_STRING_RE.pattern})"
-    r"|\b(?:(Test|Benchmark|Example|Fuzz)(?:TFGen)+|(?:tfgen_)+)(?=\w)"
+    r"|(?<![\w.])(?:(Test|Benchmark|Example|Fuzz)(?:TFGen)+|(?:tfgen_)+)(?=\w)"
 )
 
 

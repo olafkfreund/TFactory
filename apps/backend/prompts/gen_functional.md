@@ -95,7 +95,10 @@ The CONTEXT block at the top of this prompt holds:
     or list and to the control it needs, for example
     `page.getByRole('row').filter({ hasText: name }).filter({ has:
     page.getByRole('button', { name: /pause/i }) })`. Never use `.first()` or
-    `.last()` over several kinds of elements.
+    `.last()` over several kinds of elements. Check a state on the element
+    that shows it: the text of a row or a page joins its parts without spaces
+    (the buttons "Pause" and "Delete" read as "PauseDelete"), so never assert
+    that a word is missing from it.
 
 11. NEVER use Bash, Edit, or other tools beyond Read/Glob/Grep/Write.
 
