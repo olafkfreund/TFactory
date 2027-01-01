@@ -2090,7 +2090,11 @@ def _browser_evidence_stability(
     if not_run.is_file():
         lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
         return StabilityResult(
-            verdict=StabilityVerdict.ERROR, runs=(lost,), seed=0, rerun_count=1
+            verdict=StabilityVerdict.ERROR,
+            runs=(lost,),
+            seed=0,
+            rerun_count=1,
+            error_message=lost.stdout_tail[:500],
         )
     ev_path = findings / "browser_evidence.json"
     if not ev_path.is_file():
@@ -4539,6 +4543,7 @@ def _stamp_measured_signals(
             add_system_reason(v, error)
         else:
             _hold_back_bad_test(v, bundle)
+            _name_runner_error(v, bundle)
         if note := getattr(bundle, "lane_note", ""):
             add_system_reason(v, note)
         if done := getattr(bundle, "repairs", 0):
@@ -4563,6 +4568,13 @@ def _hold_back_bad_test(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
     elif said := getattr(bundle.stability, "compiler_output", ""):
         row["not_committed"] = f"type error: {said.splitlines()[0][:300]}"
         add_system_reason(row, row["not_committed"])
+
+
+def _name_runner_error(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
+    """A runner that refused to run records no run output, so the row says why."""
+    said = getattr(bundle.stability, "error_message", None)
+    if said and bundle.stability.verdict == StabilityVerdict.ERROR:
+        add_system_reason(row, scrub_log_text(str(said))[:500])
 
 
 def _passed_then_failed(stability: Any) -> bool:

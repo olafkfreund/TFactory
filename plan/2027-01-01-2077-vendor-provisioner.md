@@ -87,6 +87,8 @@ Revert the commit.
 - The refusal was not reported, so `agents/evaluator.py` changed: the pytest lane no longer
   falls back to the host or docker runner on `ProvisionError`, and the batched path hands it
   to the per-lane primitives. `nix_env.py` is unchanged.
+- Review round 1: `agents/nix_env.py` changed after all. The browser run writes the refusal to its not-run file, so the
+  browser results read it before any earlier evidence or fallback; the saved verdict quotes the runner's message.
 
 ## Evidence
 
@@ -97,5 +99,11 @@ Revert the commit.
 - O1: `cmp` with hub main → identical
 - O2: `pytest <85 environment and evaluator test files>` → 2261 passed, 1 skipped
 - O3: `pytest tests/test_nix_env.py -k refused_python` → 1 passed
+- 2 red: `pytest tests/test_nix_env.py -k refused` → 3 failed, 2 passed before the review fixes
+- O3: `pytest tests/test_nix_env.py -k refused` → 5 passed
 
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] a refused browser lane read earlier evidence or fell back to another runner => fixed (apps/backend/agents/nix_env.py)
+- codex-diff r1 F2 the saved verdict did not name the reason => fixed (apps/backend/agents/evaluator.py)
