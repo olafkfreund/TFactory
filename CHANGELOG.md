@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- The Rust lane uses the repository's committed `flake.nix` and no longer writes over it (#2059). The flake's builds
+  and `shellHook` run as the verify Job's root, as in the browser and Jest lanes.
+- A criterion that says `cargo test` passes has its own check: the app's tests run on the pinned revision, without
+  generated tests.
+- After the evaluator, the checkout no longer holds `.tf_gotest/` or the test files it staged.
+
 ## 0.15.8 - 2027-01-01
 
 ### Fixed

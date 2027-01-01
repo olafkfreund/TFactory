@@ -589,3 +589,69 @@ async def test_required_suite_that_never_ran_is_not_run_not_a_reject(
     assert triager._build_completion_envelope(spec, status)["outcome"] == "failure"
     report = (spec / "findings/triage_report.md").read_text()
     assert "**not_run**" in report
+
+
+_CARGO_OK = "test result: ok. 2 passed; 0 failed; 0 ignored;\n__CARGO_EXIT=0\n"
+_CARGO_RED = "test result: FAILED. 1 passed; 1 failed; 0 ignored;\n__CARGO_EXIT=101\n"
+_CARGO_NONE = "test result: ok. 0 passed; 0 failed; 0 ignored;\n__CARGO_EXIT=0\n"
+_CARGO_LOST = "[kube-sandbox] lane pack failed: no S3\n__TF_LANE_NOT_COLLECTED__"
+
+
+@pytest.mark.parametrize(
+    "output,verdict",
+    [
+        (_CARGO_OK, "accept"),
+        (_CARGO_RED, "reject"),
+        (_CARGO_NONE, "reject"),
+        (_CARGO_LOST, "not_run"),
+    ],
+)
+async def test_the_apps_own_cargo_test_has_its_own_verdict(
+    tmp_path, project, monkeypatch, output, verdict
+):
+    """#2059: "`cargo test` passes" had no deterministic check."""
+    root, git = project
+    (root / "Cargo.toml").write_text('[package]\nname = "tally"\n')
+    (root / "flake.nix").write_text("{ the app's own }")
+    git("add", "Cargo.toml", "flake.nix")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "rust",
+    )
+    (root / "tests").mkdir()
+    (root / "tests/generated.rs").write_text("generated")
+    spec = _prepare(tmp_path, git, criterion="`cargo test` passes.")
+    assert planner._validate_emitted_plan(spec, root)[:2] == (True, "")
+    ran: list[Path] = []
+
+    class Sandbox:
+        def run(self, commands, *, workdir=None, timeout=300):
+            copy = Path(workdir)
+            ran.append(copy)
+            assert (copy / "Cargo.toml").is_file()
+            assert (copy / "flake.nix").read_text() == "{ the app's own }"
+            assert not (copy / "tests/generated.rs").exists()
+            return JobRunResult(ok=True, exit_code=0, output=output)
+
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", Sandbox)
+    monkeypatch.setattr(evaluator, "_advance_to_triager", lambda *_: None)
+    monkeypatch.setenv("TFACTORY_TRIAGER_GIT_WRITE", "0")
+
+    assert await evaluator.run_evaluator(spec, root)
+    [row] = json.loads((spec / "findings/verdicts.json").read_text())["verdicts"]
+    assert row["verdict"] == verdict
+    assert ran and ran[0] != root and not ran[0].exists()
+    assert await triager.run_triager(spec, root)
+    report = json.loads((spec / "findings/triage_report.json").read_text())
+    assert report["source_suites"] == [row]
+    status = json.loads((spec / "status.json").read_text())
+    envelope = triager._build_completion_envelope(spec, status)
+    assert envelope["outcome"] == ("success" if verdict == "accept" else "failure")

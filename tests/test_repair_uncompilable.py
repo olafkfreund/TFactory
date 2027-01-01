@@ -818,3 +818,37 @@ async def test_only_the_repaired_module_runs_again_and_history_is_the_last_run(
     assert {k: v["outcomes"] for k, v in history.items()} == {
         s["id"]: [True] for s in subs
     }
+
+
+async def test_the_checkout_holds_nothing_the_evaluator_staged(tmp_path, monkeypatch):
+    """#2059: a Go run left .tf_gotest/ and the staged file of a rejected test."""
+    proj, spec = tmp_path / "proj", tmp_path / "spec"
+    _write(proj, "go.mod", "module m\n")
+    _write(proj, "app_test.go", "package main\n")
+    for args in (["init", "-q", "--template="], ["add", "."]):
+        subprocess.run(["git", "-C", str(proj), *args], check=True)
+    _write(spec, "a_test.go", GO_FIXED)
+    (spec / "findings").mkdir()
+    plan = {
+        "phases": [{"phase": 1, "name": "p", "subtasks": [_sub("go", "a_test.go")]}]
+    }
+    (spec / "test_plan.json").write_text(json.dumps(plan))
+    staged_at_judge: list[bool] = []
+
+    def _run(_spec, _proj, **_k):
+        _write(proj, ".tf_gotest/junit.xml", "<t/>")
+        return DockerRunResult(returncode=1, stdout="__GOTEST_EXIT=1\n")
+
+    async def _judge(*_a):
+        staged_at_judge.append((proj / "a_test.go").exists())
+        return True
+
+    monkeypatch.setattr(nix_env, "run_gotest_lane_via_nix", _run)
+    monkeypatch.setattr(evaluator, "_run_evaluator_session", _judge)
+
+    assert await evaluator.run_evaluator(spec, proj)
+
+    assert staged_at_judge == [True]
+    assert not (proj / "a_test.go").exists()
+    assert not (proj / ".tf_gotest").exists()
+    assert (proj / "app_test.go").read_text() == "package main\n"

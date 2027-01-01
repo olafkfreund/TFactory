@@ -681,7 +681,7 @@ def _status_verdict(
     verdicts and non-zero counts, so neither rule above can see it.
     """
     if status.get("source_suites_failed"):
-        return "failure", "source_suite_failed: required pytest suite did not pass"
+        return "failure", "source_suite_failed: required test suite did not pass"
     if status_value == "triaged":
         accepted = evidence["accepted"] - int(status.get("source_suites_passed") or 0)
         flagged = evidence["flagged"]
@@ -1446,9 +1446,7 @@ def _source_suite_evidence(
             "verdict": "reject",
             "source_suite": dict(ref, source_sha=sha),
         }
-        add_system_reason(
-            missing, "required pytest suite evidence is missing or invalid"
-        )
+        add_system_reason(missing, "required test suite evidence is missing or invalid")
         rows.append(missing)
     return rows
 
