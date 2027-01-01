@@ -431,16 +431,18 @@ def replacement_gate(
         return False, False, "replacement was not stable"
     mutation = getattr(bundle, "mutation", None)
     verdict = "not_run" if mutation is None else getattr(mutation, "verdict", None)
-    if verdict == "killed":
-        return True, False, "stable replacement killed mutation"
-    if verdict == "not_run" and lane in ("browser", "api", "integration", "mutation"):
-        return True, True, "replacement mutation not run; verdict capped at flag"
-    if (
+    no_step = (
         verdict == "not_run"
         and lane in ("unit", "functional")
         and getattr(bundle, "mutation_step", True) is False
-    ):
-        return True, False, "stable replacement; its language has no mutation step"
+    )
+    if verdict == "killed" or no_step:
+        why = (
+            "is in a language without a mutation step" if no_step else "killed mutation"
+        )
+        return True, False, f"stable replacement {why}"
+    if verdict == "not_run" and lane in ("browser", "api", "integration", "mutation"):
+        return True, True, "replacement mutation not run; verdict capped at flag"
     return False, False, f"replacement mutation ({verdict}) did not meet the lane gate"
 
 

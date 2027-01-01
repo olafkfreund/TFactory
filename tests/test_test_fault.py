@@ -275,6 +275,42 @@ def test_rewrite_that_keeps_the_checks(old, new, name):
         (GO, GO.replace("got != 3", "got < 3"), "a_test.go"),
         (GO, GO.replace("TestSum", "TestOther"), "a_test.go"),
         (GO, GO.replace("in := 1", 't.Skip("later")'), "a_test.go"),
+        (
+            GO.replace("got != 3", "ok &&\n\t\tgot != 3"),
+            GO.replace("got != 3", "ok &&\n\t\tfalse"),
+            "a_test.go",
+        ),
+        (
+            GO.replace("got != 3", 'got != "tfgen_widget"'),
+            GO.replace("got != 3", 'got != "widget"'),
+            "a_test.go",
+        ),
+        (
+            RUST,
+            RUST.replace(
+                "assert_eq!(sum(input, 2), 3);",
+                'let _ = "assert_eq!(sum(input, 2), 3);";',
+            ),
+            "a.rs",
+        ),
+        (
+            RUST,
+            RUST.replace(
+                "assert_eq!(sum(input, 2), 3);",
+                'let _ = r#"a " assert_eq!(sum(input, 2), 3); "#;',
+            ),
+            "a.rs",
+        ),
+        (
+            RUST.replace("#[test]", '#[test]\n#[should_panic(expected = "bad")]'),
+            RUST,
+            "a.rs",
+        ),
+        (
+            RUST.replace("#[test]", '#[test]\n#[should_panic(expected = "bad")]'),
+            RUST.replace("#[test]", "#[test]\n#[should_panic]"),
+            "a.rs",
+        ),
         (RUST, RUST.replace("assert_eq!(sum(input, 2), 3);", ""), "a.rs"),
         (RUST, RUST.replace("#[test]", "#[test]\n#[ignore]"), "a.rs"),
         (RUST, RUST.replace("input = 1", "input = 0 + 1"), "a.java"),

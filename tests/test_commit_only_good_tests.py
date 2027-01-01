@@ -450,6 +450,10 @@ def test_a_failed_go_test_shows_only_its_own_failure():
     record = (_GO_REPORT, "the whole module", 1)
     got = evaluator._go_own_output(record, "m/filter", ["TestWindow"])
     assert got == "ac9_test.go:99: 09:59:59Z should match"
+    assert (
+        evaluator._go_outcome(record, "m/filter", ["TestWindow"], "a_test.go", "a")
+        is False
+    )
     assert evaluator._go_own_output(record, "m/filter", ["TestGone"]) == ""
     assert (
         evaluator._go_own_output(("<broken", "", 1), "m/filter", ["TestWindow"]) == ""

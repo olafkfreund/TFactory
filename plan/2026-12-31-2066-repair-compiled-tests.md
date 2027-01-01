@@ -115,6 +115,16 @@ Revert the commit.
 
 ## Evidence
 
+- 1 red: `pytest tests/test_evaluator_regeneration.py tests/test_test_fault.py tests/test_commit_only_good_tests.py` → 12 failed, 230 passed before the fix
+- 1: `pytest tests/test_evaluator_regeneration.py` → passed
+- 2: `pytest tests/test_commit_only_good_tests.py` → passed
+- 3: `pytest tests/test_test_fault.py tests/test_regeneration_select.py` → passed
+- 4: CHANGELOG.md
+- O1: tests/test_evaluator_regeneration.py
+- O2: tests/test_commit_only_good_tests.py
+- O3: tests/test_evaluator_regeneration.py
+- O5: `pytest tests/ --ignore=tests/docker` → 10019 passed
+
 ## Review triage
 
 - codex r1: 11 findings
@@ -129,3 +139,11 @@ Revert the commit.
 - codex r1 F9 do not quote a sibling when the own part is unclear => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
 - codex r1 F10 the plan promised more votes than the code asks => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
 - codex r1 F11 name the existing test files => fixed (plan/2026-12-31-2066-repair-compiled-tests.md)
+- codex r2: 7 findings
+- codex r2 F1 [blocker] a failed Go subtest did not fail its test function => fixed (apps/backend/agents/evaluator.py)
+- codex r2 F2 [blocker] a Go condition over two lines was compared only in part => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r2 F3 [blocker] names inside strings were normalised too => fixed (apps/backend/agents/rewrite_checks.py)
+- codex r2 F4 [blocker] an assertion inside a string counted as a check => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r2 F5 [blocker] removing should_panic was not seen => fixed (apps/backend/agents/handback/assertion_manifest.py)
+- codex r2 F6 outcomes were computed twice => fixed (apps/backend/agents/evaluator.py)
+- codex r2 F7 no Go test through the merge => fixed (tests/test_evaluator_regeneration.py)

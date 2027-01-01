@@ -132,11 +132,19 @@ _COMMENT_RE = re.compile(
     r"(\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S
 )
 _STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
+# Rust apart: a lifetime (`'a`) opens no string, and `r#"..."#` may hold quotes.
+_LITERALS = {
+    ".go": _STRING_RE,
+    ".rs": re.compile(
+        r"r(#+)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
+    ),
+}
 _ASSERTION_STARTS = {
     # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
     ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
     r"|(?:assert|require)\.\w+)\s*\(",
-    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
+    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])"
+    r"|#\[should_panic\b",
 }
 _JS_STARTS = r"\b(?:expect|assert(?:\.\w+)?)\s*\("
 _TEST_NAMES = {
@@ -172,8 +180,9 @@ def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
             depth -= 1
         elif (
             depth == 0
-            # Go's `if got := f(); got != 3 {`: the check is behind the semicolon.
-            and char in ("\n" if stop_at_brace else ";\n")
+            # Go's `if got := f(); ok &&` + newline + `got != 3 {` is one check.
+            and not stop_at_brace
+            and char in ";\n"
             and not code[i:].lstrip(";\n \t").startswith(".")
         ):
             break
@@ -204,8 +213,12 @@ def _repair_facts(
     if suffix == ".go":
         names = re.findall(r"(\w+)\s+\*?testing\.(?:TB|T|B|F)\b", code)
         pattern = pattern.replace("NAMES", "|".join(sorted({"t", *names})))
+    literals = _LITERALS.get(suffix)
+    quoted = [m.span() for m in literals.finditer(code)] if literals else []
     asserts = []
     for m in re.finditer(pattern, code):
+        if any(a <= m.start() < b for a, b in quoted):
+            continue  # text about a check is no check
         text, end = _statement(code, m.start(), m.group() == "if")
         first = code.count("\n", 0, m.start()) + 1
         lines = range(first, first + code.count("\n", m.start(), end) + 1)

@@ -1066,6 +1066,51 @@ def test_faulty_test_rewrite_gate(tmp_path, rewrite, verdict, outcome):
     assert regeneration.check_merge_invariant([original], rows, [entry]) is None
 
 
+GO_TEST = """package a
+
+func TestSum(t *testing.T) {
+	in := 1
+	if got := Sum(in, 2); got != 3 {
+		t.Errorf("Sum = %d", got)
+	}
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "keeps", "outcome"),
+    [
+        (("in := 1", "in := 0 + 1"), True, "replaced"),
+        (("in := 1", "in := 0 + 1"), False, "kept_reject"),
+        (("got != 3", "got < 3"), True, "kept_reject"),  # weaker, three yes votes
+    ],
+)
+def test_a_faulty_go_test_can_be_replaced(tmp_path, change, keeps, outcome):
+    original = _row("a")
+    path = tmp_path / "a_regen1_test.go"
+    # Staged beside the original: TFactory renamed the clash.
+    path.write_text(GO_TEST.replace(*change).replace("TestSum", "TestTFGenSum"))
+    entry = {
+        "original": original,
+        "reason_kind": regeneration.REASON_TEST_FAULT,
+        "replacement_id": "a-regen1",
+        "outcome": "kept_reject",
+    }
+    rows = [original]
+    vote = dict(_row("a-regen1"), verdict="accept", rewrite_keeps_checks=keeps)
+    evaluator._merge_replacement_rows(
+        tmp_path,
+        rows,
+        [(gen_functional.GeneratedTest("a-regen1", path.name, {}), entry, "unit")],
+        [_bundle("a-regen1", path, StabilityVerdict.STABLE, None, mutation_step=False)],
+        {"verdicts": [_row("a-regen1", "accept")]},
+        sources={"a": GO_TEST},
+        docs2=[{"verdicts": [vote]}] * 3,
+    )
+    assert entry["outcome"] == outcome
+    assert (rows == [original]) == (outcome == "kept_reject")
+
+
 def test_test_setup_failure_is_rewritten_without_votes(scenario):
     scenario.stability = StabilityVerdict.CONSISTENT_FAIL
     original_run = scenario.run

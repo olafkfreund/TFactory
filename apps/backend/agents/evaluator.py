@@ -2838,6 +2838,7 @@ def _per_test_stability(
         return shared
     why = None
     runs = []
+    said = ""
     if len(records) == len(shared.runs):
         for run, record in zip(shared.runs, records, strict=True):
             passed = outcome(record)
@@ -2848,6 +2849,7 @@ def _per_test_stability(
             elif passed is False:
                 tail = "FAILED: this test failed\n" + run.stdout_tail
                 runs.append(StabilityRun(returncode=1, stdout_tail=tail))
+                said = said or own_output(record)
             else:
                 why = passed or "the run has no result for this test: it did not run"
                 break
@@ -2857,8 +2859,6 @@ def _per_test_stability(
         graded = classify_stability_runs(
             runs, seed=shared.seed, rerun_count=shared.rerun_count
         )
-        failed = next((r for r in records if outcome(r) is False), None)
-        said = "" if failed is None else own_output(failed)
         return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
     return _did_not_run(why, shared)
 
@@ -2923,7 +2923,12 @@ def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
         results = {}
     if not report or "<testcase" not in report:
         return None
-    failed = {name for name, t in results.items() if t & {"failure", "error"}}
+    # A subtest's failure is its test function's.
+    failed = {
+        (name or "").partition("/")[0]
+        for name, t in results.items()
+        if t & {"failure", "error"}
+    }
     # TestMain or a teardown: the package failed and none of its tests did.
     if (
         code

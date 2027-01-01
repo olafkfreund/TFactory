@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import cast
 
-from agents.handback.assertion_manifest import _repair_facts, lost_in_repair
+from agents.handback.assertion_manifest import _STRING_RE, _repair_facts, lost_in_repair
 
 
 @dataclass
@@ -386,7 +386,8 @@ def _missing_check(old: _Read, new: _Read) -> bool:
 
 # What evaluator._rename_go_names puts before a name the package already has.
 _GO_RENAMED_RE = re.compile(
-    r"\b(?:(Test|Benchmark|Example|Fuzz)(?:TFGen)+|(?:tfgen_)+)(?=\w)"
+    rf"({_STRING_RE.pattern})"
+    r"|\b(?:(Test|Benchmark|Example|Fuzz)(?:TFGen)+|(?:tfgen_)+)(?=\w)"
 )
 
 
@@ -398,7 +399,8 @@ def _lost_statements(suffix: str, original: str, rewrite: str) -> str | None:
     """
     if suffix == ".go":  # the rewrite was staged beside the original
         original, rewrite = (
-            _GO_RENAMED_RE.sub(lambda m: m[1] or "", s) for s in (original, rewrite)
+            _GO_RENAMED_RE.sub(lambda m: m[1] or m[2] or "", s)
+            for s in (original, rewrite)
         )
     names, checks, _ = _repair_facts(suffix, original)
     if not names or not checks:
