@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+<testsuite name="demo.GadgetRegen1Test" tests="1" skipped="0" failures="1" errors="0" time="0.01">
+  <properties/>
+  <testcase name="fails with spaces()" classname="demo.GadgetRegen1Test" time="0.01">
+    <failure message="org.opentest4j.AssertionFailedError: expected: &lt;1&gt; but was: &lt;2&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;1&gt; but was: &lt;2&gt;
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+	at app//org.junit.jupiter.api.AssertEquals.failNotEqual(AssertEquals.java:197)
+	at app//org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:182)
+	at app//org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1156)
+	at app//kotlin.test.junit5.JUnit5Asserter.assertEquals(JUnitSupport.kt:32)
+	at app//kotlin.test.AssertionsKt__AssertionsKt.assertEquals(Assertions.kt:63)
+	at app//kotlin.test.AssertionsKt.assertEquals(Unknown Source)
+	at app//kotlin.test.AssertionsKt__AssertionsKt.assertEquals$default(Assertions.kt:62)
+	at app//kotlin.test.AssertionsKt.assertEquals$default(Unknown Source)
+	at app//demo.GadgetRegen1Test.fails with spaces(GadgetRegen1Test.kt:4)
+	at java.base@21.0.13.1/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base@21.0.13.1/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base@21.0.13.1/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+</testsuite>
+<testsuite name="shown name" tests="1" skipped="0" failures="0" errors="0" time="0.014">
+  <properties/>
+  <testcase name="a display name" classname="demo.WidgetRegen1Test" time="0.014"/>
+</testsuite>
+<testsuite name="demo.WidgetTest$Inner" tests="1" skipped="0" failures="1" errors="0" time="0.002">
+  <properties/>
+  <testcase name="errors()" classname="demo.WidgetTest$Inner" time="0.002">
+    <failure message="java.lang.IllegalStateException: inner boom" type="java.lang.IllegalStateException">java.lang.IllegalStateException: inner boom
+	at demo.WidgetTest$Inner.errors(WidgetTest.java:7)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+</testsuite>
+<testsuite name="demo.WidgetTest" tests="2" skipped="0" failures="1" errors="0" time="0.01">
+  <properties/>
+  <testcase name="passes()" classname="demo.WidgetTest" time="0.001"/>
+  <testcase name="fails()" classname="demo.WidgetTest" time="0.008">
+    <failure message="org.opentest4j.AssertionFailedError: widget &amp; name ==&gt; expected: &lt;&lt;a&gt;&gt; but was: &lt;&lt;b&gt;&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: widget &amp; name ==&gt; expected: &lt;&lt;a&gt;&gt; but was: &lt;&lt;b&gt;&gt;
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+	at app//org.junit.jupiter.api.AssertEquals.failNotEqual(AssertEquals.java:197)
+	at app//org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:182)
+	at app//org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1156)
+	at app//demo.WidgetTest.fails(WidgetTest.java:6)
+	at java.base@21.0.13.1/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base@21.0.13.1/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base@21.0.13.1/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+</testsuite>
+<testsuite name="demo.WidgetTest_regen1" tests="1" skipped="0" failures="0" errors="0" time="0.001">
+  <properties/>
+  <testcase name="neverFound()" classname="demo.WidgetTest_regen1" time="0.001"/>
+</testsuite>
+</testsuites>

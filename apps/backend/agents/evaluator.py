@@ -93,6 +93,8 @@ from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
     _GOTEST_STAGE,
+    _GRADLE_STAGE,
+    _MAVEN_STAGE,
     BROWSER_NOT_RUN,
     _api_targets,
     _require_vitest_ran,
@@ -3298,6 +3300,27 @@ def _class_outcome(report: str, stem: str) -> bool | None:
     return passed if found else None
 
 
+def _class_own_output(report: str, stem: str) -> str:
+    """What this class and its nested classes printed when they failed; "" when
+    two packages have a class of that name."""
+    try:
+        cases = list(safe_xml.fromstring(report).iter("testcase"))
+    except (SyntaxError, ValueError):
+        return ""
+    owners, said = set(), []
+    for case in cases:
+        owner = (case.get("classname") or "").partition("$")[0]
+        if owner != stem and not owner.endswith("." + stem):
+            continue
+        owners.add(owner)
+        said += [
+            (child.text or child.get("message") or "").strip()
+            for child in case
+            if child.tag in ("failure", "error")
+        ]
+    return "\n".join(text for text in said if text) if len(owners) == 1 else ""
+
+
 def _per_class_stability(
     shared: StabilityResult | None, reports: list[str | None], subtask: dict[str, Any]
 ) -> StabilityResult | None:
@@ -3307,6 +3330,7 @@ def _per_class_stability(
         return shared
     stem = Path(subtask["files_to_create"][0]).stem
     runs = []
+    said = ""
     for run, report in zip(shared.runs, reports, strict=True):
         if report is None:
             runs.append(run)
@@ -3320,6 +3344,8 @@ def _per_class_stability(
                 rerun_count=shared.rerun_count,
                 error_message=f"{stem} has no results in the JUnit report: this test did not run",
             )
+        if not passed:
+            said = said or _class_own_output(report, stem)
         runs.append(
             StabilityRun(
                 returncode=0 if passed else 1,
@@ -3328,9 +3354,10 @@ def _per_class_stability(
                 else "",
             )
         )
-    return classify_stability_runs(
+    graded = classify_stability_runs(
         runs, seed=shared.seed, rerun_count=shared.rerun_count
     )
+    return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
 
 
 def _by_root(
@@ -4718,11 +4745,11 @@ def _checkout_snapshot(
         snapshot: _CheckoutSnapshot = []
         # TFactory's own state (spec workspace, status.json, findings) is not product.
         state_dir = root / ".tfactory"
-        # Nor are the reports the Go lane writes there, unless the product tracks them.
+        # Nor are the reports the lanes write there, unless the product tracks them.
         reports = {
             root / _GOTEST_STAGE / name
             for name in ("junit.xml", "cover.out", "coverage.xml")
-        }
+        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
             if entry[:2] == b"??" and path in reports:
@@ -4820,6 +4847,16 @@ def _prepare_replacement(
             "The original stays in the package. Keep its names all the same: "
             "TFactory renames what clashes when it runs the new file. "
         )
+    elif replacement.suffix in (".java", ".kt"):
+        instruction += (
+            f"The original stays in the build: name the class {replacement.stem}, "
+            "and nest any other type or give it a name the original does not use. "
+        )
+        if fault:  # what rewrite_checks accepts
+            instruction += (
+                "TFactory can only accept the same code, in Java also with added "
+                "`Thread.sleep(<number>);` statements: change nothing else. "
+            )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
         f"Rejection reasons: {json.dumps(row.get('reasons'))}\n"

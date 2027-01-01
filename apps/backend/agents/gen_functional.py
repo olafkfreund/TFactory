@@ -1369,7 +1369,31 @@ def _regenerated_test_path(original: Path) -> Path:
             original.name.removesuffix("_test.go") + suffix + "_test.go"
         )
     stem, dot, extension = original.name.partition(".")
+    if original.suffix in (".java", ".kt"):
+        # Surefire finds a class by its name's end, and file and class agree.
+        named = re.sub(r"(TestCase|Tests|Test|IT)$", r"Regen1\1", stem)
+        return original.with_name(
+            (named if named != stem else stem + "Regen1") + dot + extension
+        )
     return original.with_name(stem + suffix + dot + extension)
+
+
+def _rename_jvm_class(path: Path, original: Path) -> None:
+    """The original stays in the build: the rewrite takes its file's name."""
+    if path.suffix not in (".java", ".kt"):
+        return
+    from agents.rewrite_checks import jvm_tokens  # noqa: PLC0415 - lazy
+
+    source = path.read_text()
+    try:
+        tokens = jvm_tokens(source, path.suffix == ".kt")
+    except ValueError:
+        return  # unreadable: it does not compile either
+    for token in reversed(tokens):  # only code: never a string or a comment
+        if token.text == original.stem:
+            end = token.start + len(token.text)
+            source = source[: token.start] + path.stem + source[end:]
+    path.write_text(source)
 
 
 async def regenerate_test(
@@ -1431,6 +1455,7 @@ async def regenerate_test(
         ):
             return None
 
+        _rename_jvm_class(test_path, Path(files[0]))
         result = GeneratedTest(test_id, test_file, replacement_data)
         cleanup_path = None
         return result
