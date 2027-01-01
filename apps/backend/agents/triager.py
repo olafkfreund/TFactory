@@ -1395,9 +1395,7 @@ def _resolve_test_source(spec_dir: Path, test_file: str) -> tuple[str, str]:
     """Read the named test or its spec-root fallback, retaining the real path."""
     for relative_path in (test_file, Path(test_file).name):
         try:
-            # Bytes, not read_text: that turns CRLF into LF before the commit.
-            source = (spec_dir / relative_path).read_bytes().decode("utf-8")
-            return source, relative_path
+            return (spec_dir / relative_path).read_text(encoding="utf-8"), relative_path
         except (OSError, UnicodeDecodeError):
             continue
     return "", test_file

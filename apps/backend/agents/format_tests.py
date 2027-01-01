@@ -64,6 +64,7 @@ def _placed_tests(  # noqa: PLR0913 - what to format, and where
             source = _own(spec_dir, rel)
             staged = _own(Path(project_dir), placed[rel])
             if not (source and staged):
+                kept[rel] = "not a regular file inside its folder (a link?)"
                 continue
             # What was there before the run is the project's, also with our text.
             if staged.resolve() in created:
@@ -129,6 +130,8 @@ def _command(root: Path, work: Path, n: int, test: _Test) -> str:
             text = _setting(root, toml)
             (work / f"cfg/{n}" / toml.name).write_text(text, encoding="utf-8")
             tool += f" --config-path cfg/{n}"
+        # After the project's config: one text staged, tested and committed.
+        tool += " --config newline_style=Unix"
     return f'{tool} < {given} > out && echo "__TF_FMT_FILE={n} $(base64 -w0 out)"\n'
 
 
@@ -166,25 +169,33 @@ def _run_job(work: Path, language: str, commands: str) -> str:
 def _install(test: _Test, new: bytes) -> None:
     """Put ``new`` in both copies, or leave both as they were."""
     targets = (test.source, test.staged)
-    old = [path.read_bytes() for path in targets]
-    ready: list[Path] = []
-    done = 0
+    spare: list[Path] = []
+
+    def beside(path: Path) -> Path:
+        handle, name = tempfile.mkstemp(prefix=".tf_fmt-", dir=path.parent)
+        os.close(handle)
+        spare.append(Path(name))
+        return spare[-1]
+
+    done: list[tuple[Path, Path]] = []  # (copy of the original, target)
     try:
-        for path in targets:  # both written before either is replaced
-            handle, name = tempfile.mkstemp(prefix=".tf_fmt-", dir=path.parent)
-            ready.append(Path(name))
-            with os.fdopen(handle, "wb") as out:
-                out.write(new)
-            shutil.copymode(path, name)
-        for temp, path in zip(ready, targets, strict=True):
-            temp.replace(path)
-            done += 1
+        # Originals and replacements are all written before any is replaced.
+        ready = []
+        for path in targets:
+            before, after = beside(path), beside(path)
+            shutil.copy2(path, before)
+            after.write_bytes(new)
+            shutil.copymode(path, after)
+            ready.append((before, after, path))
+        for before, after, path in ready:
+            after.replace(path)
+            done.append((before, path))
     except OSError:
-        for path, before in zip(targets[:done], old, strict=False):
-            path.write_bytes(before)
+        for before, path in done:  # a rename also restores a read-only file
+            before.replace(path)
         raise
     finally:
-        for temp in ready:
+        for temp in spare:
             temp.unlink(missing_ok=True)
 
 

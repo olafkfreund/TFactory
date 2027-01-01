@@ -2516,6 +2516,9 @@ def _stage_go_test(
         dst = (root / rel).resolve()
         if not dst.is_relative_to(root):
             continue
+        # LF only, so what is staged, tested and committed is one text (#2072).
+        if not src.is_symlink() and b"\r\n" in (data := src.read_bytes()):
+            src.write_bytes(data.replace(b"\r\n", b"\n"))
         dst.parent.mkdir(parents=True, exist_ok=True)
         key = Path(rel).as_posix()
         if not is_go:

@@ -14,7 +14,6 @@ from agents import format_tests, nix_env
 from agents.evaluator import _build_all_bundles, _track_created
 from agents.format_tests import format_staged, report_section
 from agents.triager import _render_and_write_report, _resolve_test_source
-from tools.git_writer import _write_files
 from tools.runners.docker_runner import DockerRunResult
 
 
@@ -140,7 +139,10 @@ def test_rustfmt_gets_the_crates_edition_and_config(tmp_path, monkeypatch):
         _made(project, "crate/tests/a.rs"),
     )
 
-    assert "--edition 2024 --config-path cfg/0 < in/0.rs" in box.scripts[0]
+    assert (
+        "--edition 2024 --config-path cfg/0 --config newline_style=Unix < in/0.rs"
+        in box.scripts[0]
+    )
     assert box.seen[0]["cfg/0/.rustfmt.toml"] == "tab_spaces = 2\n"
 
 
@@ -215,19 +217,62 @@ def test_a_file_this_run_did_not_create_is_not_touched(tmp_path, monkeypatch):
     assert rel in _unformatted(spec)
 
 
-def test_crlf_reaches_the_commit(tmp_path):
-    spec, repo = tmp_path / "spec", tmp_path / "repo"
-    (spec / "tests").mkdir(parents=True)
-    repo.mkdir()
-    (spec / "tests/a.rs").write_bytes(b"fn a() {}\r\n")
-    _git(repo, "init", "-q", "-b", "work")
-    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+@pytest.mark.parametrize("language", ["rust", "go"])
+def test_crlf_input_is_staged_tested_and_committed_as_one_text(
+    tmp_path, monkeypatch, language
+):
+    spec, project, rel, _box, _subs = _setup(tmp_path, monkeypatch, language)
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: None)
+    (project / rel).unlink()
+    (spec / rel).write_bytes(b"one\r\ntwo\r\n")
+    ran: list[bytes] = []
 
-    source, rel = _resolve_test_source(spec, "tests/a.rs")
-    written: list[str] = []
-    assert not _write_files(repo, [(Path(rel), source)], written)
+    def _lane(*_a, **_k):
+        ran.append((project / rel).read_bytes())
+        return None
 
-    assert (repo / rel).read_bytes() == b"fn a() {}\r\n"
+    monkeypatch.setattr("agents.nix_rust_lane.run_cargo_lane_via_nix", _lane)
+    monkeypatch.setattr("agents.nix_env.run_gotest_lane_via_nix", _lane)
+    subtask = {"id": "t", "language": language, "files_to_create": [rel]}
+    _track_created()
+
+    _build_all_bundles(
+        spec,
+        project,
+        [],
+        [],
+        [],
+        [],
+        [subtask] if language == "go" else [],
+        rust=[subtask] if language == "rust" else [],
+    )
+
+    committed = _resolve_test_source(spec, rel)[0].encode()
+    assert set(ran) == {(project / rel).read_bytes()} == {committed}
+    assert committed == b"one\ntwo\n"
+    assert (spec / rel).read_bytes() == committed
+
+
+def test_a_failed_install_restores_a_read_only_source(tmp_path, monkeypatch):
+    spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "go")
+    (spec / rel).chmod(0o444)
+    real, calls = os.replace, []
+
+    def _replace(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", _replace)
+
+    format_staged(spec, project, "go", subs, {rel: rel}, _made(project, rel))
+
+    assert (spec / rel).read_text() == "source\n"
+    assert (project / rel).read_text() == "source\n"
+    assert [p.name for p in spec.glob(".tf_fmt-*")] == []
+    assert [p.name for p in project.glob(".tf_fmt-*")] == []
+    assert rel in _unformatted(spec)
 
 
 def test_renamed_go_file_and_its_source_match(tmp_path, monkeypatch):
@@ -289,6 +334,7 @@ def test_a_symlinked_test_is_left_alone(tmp_path, monkeypatch):
 
     assert target.read_text() == "source\n"
     assert box.scripts == []
+    assert "not a regular file" in _unformatted(spec)[rel]
 
 
 @pytest.mark.parametrize("language", ["rust", "go"])
