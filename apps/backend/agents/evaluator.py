@@ -51,8 +51,10 @@ import shutil
 import stat
 import subprocess
 import traceback
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -110,6 +112,7 @@ from agents.nix_env import (
     run_pytest_lane_via_nix,
 )
 from agents.source_suite import (
+    CARGO_SUITE,
     approved_criteria,
     generated_path_conflicts,
     pinned_revision,
@@ -1920,6 +1923,26 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
         _eval_log.warning("build step execution skipped: %s", exc)
 
 
+# The paths a run created in the checkout: the only ones it may remove (#2059).
+_RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
+
+
+def _record_if_new(path: Path) -> None:
+    """Call before writing ``path``: what is already there is not this run's."""
+    created = _RUN_CREATED.get(None)
+    if created is not None and not path.exists() and not path.is_symlink():
+        created.add(path)
+
+
+def _track_created(project_dir: Path) -> set[Path]:
+    """Start this run's record of what it creates in the checkout."""
+    created: set[Path] = set()
+    _RUN_CREATED.set(created)
+    # The Go lane's Job writes this one itself.
+    _record_if_new(Path(project_dir).resolve() / _GOTEST_STAGE)
+    return created
+
+
 def _stage_browser_test(
     spec_dir: Path,
     project_dir: Path,
@@ -1935,6 +1958,7 @@ def _stage_browser_test(
     dst = Path(project_dir) / rel
     if src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
+        _record_if_new(Path(project_dir).resolve() / rel)
         _sh.copy2(src, dst)
         if staged_tests is not None:
             staged_tests.add(Path(project_dir).resolve() / rel)
@@ -2495,6 +2519,7 @@ def _stage_go_test(
         key = Path(rel).as_posix()
         if not is_go:
             placed[key] = key
+            _record_if_new(dst)
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
@@ -2519,6 +2544,7 @@ def _stage_go_test(
             n += 1  # never overwrite a differing file: pick an unused name
             target = dst.with_name(f"{stem}_tfgen{n}_test.go")
         if not target.is_symlink() and target.resolve().is_relative_to(root):
+            _record_if_new(target)
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
@@ -3717,6 +3743,57 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     return "`" + " | ".join(picked)[:_EXCERPT_CHARS].replace("`", "'") + "`"
 
 
+def _run_cargo_suite(
+    spec_dir: Path, project_dir: Path, sha: str
+) -> DockerRunResult | None:
+    """``cargo test`` on a copy of the pinned revision, without generated tests."""
+    from agents.nix_rust_lane import run_cargo_lane_via_nix  # noqa: PLC0415
+
+    # A sibling, so the Job can co-mount it from the workspaces volume.
+    scratch = Path(project_dir).parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    try:
+        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _drop_created(project_dir: Path, created: set[Path]) -> None:
+    """Take out of the checkout what this run is recorded as having created."""
+    root = Path(project_dir).resolve()
+    for path in created:
+        real = path.parent.resolve() / path.name
+        if not real.is_relative_to(root):
+            continue
+        with contextlib.suppress(OSError):
+            if real.is_dir() and not real.is_symlink():
+                shutil.rmtree(real)
+            else:
+                real.unlink(missing_ok=True)
+
+
+def _suite_passed(
+    spec_dir: Path, rel: str, result: RunResultLike, evidence: dict[str, Any]
+) -> bool:
+    """Whether the run shows executed tests and none failed; adds the counts."""
+    junit = getattr(result, "junit_xml_path", None)
+    if junit is not None:
+        report = safe_xml.parse(junit)
+        executed = sum(case.find("skipped") is None for case in report.iter("testcase"))
+        failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
+        evidence.update(executed=executed, failed=failed)
+        evidence["junit"] = junit.relative_to(spec_dir).as_posix()
+        return result.returncode == 0 and executed > 0 and failed == 0
+    if rel == CARGO_SUITE:
+        from agents.nix_rust_lane import parse_cargo_test_output  # noqa: PLC0415
+
+        counts = parse_cargo_test_output(result.stdout or "")
+        evidence.update(executed=counts.passed + counts.failed, failed=counts.failed)
+        # cargo_verdict already refuses a zero exit without a passed test.
+        return result.returncode == 0 and counts.passed > 0
+    return False
+
+
 def _build_source_suite_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -3726,7 +3803,8 @@ def _build_source_suite_bundle(
     rel = ref["path"]
     file = project_dir / rel
     evidence: dict[str, Any] = dict(ref)
-    reason = "required pytest suite did not produce passing test evidence"
+    suite = "cargo" if rel == CARGO_SUITE else "pytest"
+    reason = f"required {suite} suite did not produce passing test evidence"
     passed = never_ran = False
     try:
         sha = pinned_revision(spec_dir)
@@ -3737,32 +3815,33 @@ def _build_source_suite_bundle(
         evidence["blob_sha256"] = hashlib.sha256(
             validate_source_file(project_dir, rel, sha)
         ).hexdigest()
-        runner = _resolve_runner_fn(
-            spec_dir, project_dir, subtask=st, source_revision=sha
-        )
-        result = runner(file, project_dir, DEFAULT_SEED)
-        evidence["returncode"] = result.returncode
-        junit = getattr(result, "junit_xml_path", None)
-        if junit is not None:
-            report = safe_xml.parse(junit)
-            executed = sum(
-                case.find("skipped") is None for case in report.iter("testcase")
+        result: RunResultLike | None
+        if rel == CARGO_SUITE:
+            result = _run_cargo_suite(spec_dir, project_dir, sha)
+        else:
+            runner = _resolve_runner_fn(
+                spec_dir, project_dir, subtask=st, source_revision=sha
             )
-            failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
-            evidence.update(executed=executed, failed=failed)
-            evidence["junit"] = junit.relative_to(spec_dir).as_posix()
-            passed = result.returncode == 0 and executed > 0 and failed == 0
+            result = runner(file, project_dir, DEFAULT_SEED)
+        if result is None:
+            never_ran = True
+            raise RuntimeError("no Nix runner is configured for the cargo suite")
+        evidence["returncode"] = result.returncode
+        passed = _suite_passed(spec_dir, rel, result, evidence)
         validate_source_file(project_dir, rel, sha)
         never_ran = lane_never_ran(result.stdout or "")
         if passed:
-            reason = "required pytest suite passed at the ingested revision"
+            reason = f"required {suite} suite passed at the ingested revision"
         elif never_ran:
-            reason = "required pytest suite did not run: the lane never ran"
+            reason = f"required {suite} suite did not run: the lane never ran"
         elif result.returncode:
-            reason = f"required pytest suite exited {result.returncode}"
+            reason = f"required {suite} suite exited {result.returncode}"
+        if not passed:
+            output = f"{result.stdout or ''}\n{getattr(result, 'stderr', '') or ''}"
+            evidence["diagnostic"] = scrub_log_text(output).strip()[-600:]
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
-        reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+        reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
         "test_file": rel,
@@ -5188,6 +5267,19 @@ def _replacement_bundles(
     return bundles, browser
 
 
+async def _finish_in_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """``to_thread`` whose thread has ended before a cancellation goes on: one
+    left running could stage files after the cleanup (#2059)."""
+    worker = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([worker])
+        raise
+
+
 def _rerun_browser_lane(
     spec_dir: Path,
     project_dir: Path,
@@ -5304,7 +5396,7 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 raise RuntimeError(
                     "git HEAD changed while generating replacement evidence"
                 )
-            replacements += await asyncio.to_thread(
+            replacements += await _finish_in_thread(
                 _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
             )
             replacements = _with_rewrite_diffs(
@@ -5741,6 +5833,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    created = _track_created(project_dir)
     try:
         _write_status_patch(
             spec_dir,
@@ -5900,6 +5993,10 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
+
+    finally:
+        # No await since the Triager was scheduled, so it has not started yet.
+        _drop_created(project_dir, created)
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────

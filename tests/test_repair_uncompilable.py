@@ -5,10 +5,12 @@ The compiler, vitest and Jest outputs are trimmed real ones.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -818,3 +820,65 @@ async def test_only_the_repaired_module_runs_again_and_history_is_the_last_run(
     assert {k: v["outcomes"] for k, v in history.items()} == {
         s["id"]: [True] for s in subs
     }
+
+
+@pytest.mark.parametrize("already_there", [False, True])
+async def test_only_what_the_run_created_is_removed(
+    tmp_path, monkeypatch, already_there
+):
+    """#2059: a Go run left .tf_gotest/ and the staged file of a rejected test. What
+    was there before the run, tracked or not, is not this run's to remove."""
+    proj, spec = tmp_path / "proj", tmp_path / "spec"
+    _write(proj, "go.mod", "module m\n")
+    _write(proj, "app_test.go", "package main\n")
+    for args in (["init", "-q", "--template="], ["add", "."]):
+        subprocess.run(["git", "-C", str(proj), *args], check=True)
+    if already_there:
+        _write(proj, "a_test.go", GO_FIXED)
+        _write(proj, ".tf_gotest/mine.txt", "the user's")
+    _write(spec, "a_test.go", GO_FIXED)
+    (spec / "findings").mkdir()
+    plan = {
+        "phases": [{"phase": 1, "name": "p", "subtasks": [_sub("go", "a_test.go")]}]
+    }
+    (spec / "test_plan.json").write_text(json.dumps(plan))
+    staged_at_judge: list[bool] = []
+
+    def _run(_spec, _proj, **_k):
+        _write(proj, ".tf_gotest/junit.xml", "<t/>")
+        return DockerRunResult(returncode=1, stdout="__GOTEST_EXIT=1\n")
+
+    async def _judge(*_a):
+        staged_at_judge.append((proj / "a_test.go").exists())
+        return True
+
+    monkeypatch.setattr(nix_env, "run_gotest_lane_via_nix", _run)
+    monkeypatch.setattr(evaluator, "_run_evaluator_session", _judge)
+
+    assert await evaluator.run_evaluator(spec, proj)
+
+    assert staged_at_judge == [True]
+    assert (proj / "a_test.go").exists() == already_there
+    assert (proj / ".tf_gotest/mine.txt").exists() == already_there
+    assert (proj / ".tf_gotest").exists() == already_there
+    assert (proj / "app_test.go").read_text() == "package main\n"
+
+
+async def test_a_cancelled_run_waits_for_the_staging_thread():
+    """A worker left running could stage files after the cleanup (#2059)."""
+    release = threading.Event()
+    staged: list[str] = []
+
+    def _work() -> None:
+        release.wait(5)
+        staged.append("late")
+
+    task = asyncio.create_task(evaluator._finish_in_thread(_work))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert staged == ["late"]

@@ -183,8 +183,9 @@ def rust_environment(spec_dir: Path) -> dict[str, Any]:
 
     Prefer a contract ``environment`` that declares a Rust nix env; otherwise
     synthesize one naming only the language (the provisioner's builtin table
-    supplies rustc + cargo). ``network`` is restricted: cargo resolves crates
-    at run time.
+    supplies rustc + cargo). It is not marked ``generated``, so a flake the
+    repository committed wins (#2059). ``network`` is restricted: cargo resolves
+    crates at run time.
     """
     env = nix_env.environment_from_contract(spec_dir)
     if (
@@ -198,7 +199,7 @@ def rust_environment(spec_dir: Path) -> dict[str, Any]:
         "toolchain": {},
         "system_packages": [],
         "verify_commands": ["cargo test --workspace --no-fail-fast"],
-        "provisioning": {"method": "nix", "generated": True},
+        "provisioning": {"method": "nix"},
         "network": "restricted",
     }
 
@@ -208,8 +209,8 @@ def run_cargo_lane_via_nix(
     project_dir: Path,
     *,
     hint: Path | None = None,
-    extra_env: dict[str, str] | None = None,
     generated: Iterable[Path] = (),
+    owner_dir: Path | None = None,
 ) -> DockerRunResult | None:
     """Run the crate's tests inside the per-task Nix dev shell (#1578).
 
@@ -229,7 +230,7 @@ def run_cargo_lane_via_nix(
         )
         return None
     plan = nix_env.materialize_flake(
-        spec_dir, project_dir, env=rust_environment(spec_dir)
+        spec_dir, project_dir, env=rust_environment(spec_dir), owner_dir=owner_dir
     )
     if plan is None:
         return None
@@ -243,9 +244,13 @@ def run_cargo_lane_via_nix(
             else str(crate_dir.relative_to(pd.resolve()))
         )
         (pd / nix_env._JOB_SCRIPT).write_text(
-            cargo_job_script(mount, rel, extra_env or {}), encoding="utf-8"
+            cargo_job_script(mount, rel, {}), encoding="utf-8"
         )
-        job_cmd = f"nix develop path:{mount}#default --command bash {mount}/{nix_env._JOB_SCRIPT}"
+        # A repo flake without a lock must not leave one in the checkout.
+        job_cmd = (
+            f"nix develop path:{mount}#default --no-write-lock-file "
+            f"--command bash {mount}/{nix_env._JOB_SCRIPT}"
+        )
         res, marks = nix_env.run_setting_aside(
             lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=900),
             pd,

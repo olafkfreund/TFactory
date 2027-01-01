@@ -669,7 +669,7 @@ def render_markdown(report: TriageReport) -> str:
         *(
             [
                 _section(
-                    "Checked-in pytest suites",
+                    "Checked-in test suites",
                     "\n".join(
                         f"- **{row['verdict']}** `{row['test_file']}` "
                         f"({row['source_suite']['ac_id']}, "
