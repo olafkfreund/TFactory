@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.8 - 2027-01-01
+
 ### Fixed
 
 - A wrong generated Go or Rust test can be repaired (#2066). The reports the Go lane writes into the checkout no longer
