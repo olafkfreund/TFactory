@@ -1929,11 +1929,16 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
 # (#2072). ``_RUN_FOUND`` holds what was there first: a later rewrite is not ours.
 _RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
 _RUN_FOUND: ContextVar[set[Path]] = ContextVar("tfactory_run_found")
+# The spec-dir file each was copied from. Every later write (rename, format, repair)
+# goes to both, so a copy that differs was changed by someone else (#2076).
+_RUN_SOURCE: ContextVar[dict[Path, Path]] = ContextVar("tfactory_run_source")
 
 
-def _record_if_new(path: Path) -> None:
+def _record_if_new(path: Path, source: Path | None = None) -> None:
     """Call before writing or removing ``path``: the first sight of it decides."""
     created = _RUN_CREATED.get(None)
+    if created is not None and source is not None:
+        _RUN_SOURCE.get()[path] = source
     if created is None or path in created or path in _RUN_FOUND.get():
         return
     there = path.exists() or path.is_symlink()
@@ -1944,15 +1949,23 @@ def _track_created() -> None:
     """Start this run's record."""
     _RUN_CREATED.set(set())
     _RUN_FOUND.set(set())
+    _RUN_SOURCE.set({})
 
 
 def _remove_created() -> None:
     """Remove the files this run made in the checkout (#2076). No await: the
     in-pod Triager is already scheduled and must start after this."""
+    sources = _RUN_SOURCE.get()
     for path in _RUN_CREATED.get():
         try:
             # A link, on the path or above it, is not what was written there.
-            if path.resolve() == path and path.is_file():
+            source = sources.get(path)
+            if (
+                source
+                and path.resolve() == path
+                and path.is_file()
+                and path.read_bytes() == source.read_bytes()
+            ):
                 path.unlink()
         except (OSError, RuntimeError) as exc:
             _eval_log.warning("staged file not removed: %s: %s", path, exc)
@@ -1973,7 +1986,7 @@ def _stage_browser_test(
     dst = Path(project_dir) / rel
     if src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        _record_if_new(Path(project_dir).resolve() / rel)
+        _record_if_new(Path(project_dir).resolve() / rel, src)
         _sh.copy2(src, dst)
         if staged_tests is not None:
             staged_tests.add(Path(project_dir).resolve() / rel)
@@ -2537,7 +2550,7 @@ def _stage_go_test(
         key = Path(rel).as_posix()
         if not is_go:
             placed[key] = key
-            _record_if_new(dst)
+            _record_if_new(dst, src)
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
@@ -2562,7 +2575,7 @@ def _stage_go_test(
             n += 1  # never overwrite a differing file: pick an unused name
             target = dst.with_name(f"{stem}_tfgen{n}_test.go")
         if not target.is_symlink() and target.resolve().is_relative_to(root):
-            _record_if_new(target)
+            _record_if_new(target, src)
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))

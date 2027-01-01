@@ -5,7 +5,8 @@
 ### Fixed
 
 - The evaluator removes the test files it staged in the checkout, so a rerun on the same checkout does not
-  add a renamed copy beside them. Files that were there before stay. (#2076)
+  add a renamed copy beside them. Files that were there before, or were changed
+  by someone else meanwhile, stay. (#2076)
 - A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
 - The signature checks after signing wait up to a minute for the registry, and the Release workflow can be
   rerun when the tag is on the same commit and has no release yet.
