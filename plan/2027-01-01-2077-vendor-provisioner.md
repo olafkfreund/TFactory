@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2077
 tiers:
   1: "standard — byte copy of the shared generator, existing tests"
