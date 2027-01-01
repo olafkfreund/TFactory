@@ -147,6 +147,7 @@ from core.child_env import child_env
 from core.file_utils import atomic_write
 from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
+from tools.runners.nix_provisioner import ProvisionError
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
 _eval_log = _logging.getLogger(__name__)
@@ -385,6 +386,8 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
             lane=lane,
             source_revision=source_revision,
         )
+    except ProvisionError:
+        raise  # not a config gap: the host or docker runner has another Python (#2077)
     except Exception as exc:  # noqa: BLE001 - never fail the lane on a config gap
         _eval_log.warning(
             "[evaluator] nixjob verify errored (%s); falling back to host/docker",
@@ -687,19 +690,24 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                     )
                 except Exception:  # noqa: BLE001 - detection is best-effort
                     serve_command = None
-            nix_res = (
-                None
-                if source_path is not None
-                else _maybe_nix_verify(
-                    spec_dir,
-                    project_dir_arg,
-                    test_file,
-                    extra_env,
-                    serve_command=serve_command,
-                    serve_port=_API_SELF_SERVE_PORT,
-                    lane=str((subtask or {}).get("lane") or "unit"),
+            try:
+                nix_res = (
+                    None
+                    if source_path is not None
+                    else _maybe_nix_verify(
+                        spec_dir,
+                        project_dir_arg,
+                        test_file,
+                        extra_env,
+                        serve_command=serve_command,
+                        serve_port=_API_SELF_SERVE_PORT,
+                        lane=str((subtask or {}).get("lane") or "unit"),
+                    )
                 )
-            )
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
             if nix_res is not None:
                 sandbox_creds.wipe()
                 test_creds.wipe()
@@ -1861,7 +1869,10 @@ def _build_signal_bundle(
     # stability and mutation paths go through.
     runner_fn = _capturing_coverage(spec_dir, subtask, runner_fn)
     if _nix_verify_mode(spec_dir, project_dir):
-        stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        try:
+            stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        except ProvisionError:
+            stability = None  # each primitive below reports it for its own lane
         if stability is not None:
             if mutation is None:
                 mutation = _mutation_for_subtask(

@@ -1988,3 +1988,47 @@ def test_tracked_flake_survives_a_raising_lane(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         run_gotest_lane_via_nix(spec, proj)
     assert (proj / "flake.nix").exists()
+
+
+def test_a_refused_python_version_ends_each_lane_with_the_message(
+    tmp_path, monkeypatch
+):
+    """#2077: no crash of the run, and no fall back to another Python."""
+    from agents import evaluator
+    from agents.stability_runner import StabilityVerdict
+
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    (spec / "tests").mkdir(parents=True)
+    project.mkdir()
+    (project / "app.py").write_text("def one():\n    return 1\n")
+    _write_contract(
+        spec,
+        {
+            "language": "python",
+            "toolchain": {"python": "3.9"},
+            "provisioning": {"method": "nix", "generated": True},
+        },
+    )
+    monkeypatch.setenv("TFACTORY_NIX_RUNNER_IMAGE", "img:latest")
+    monkeypatch.delenv("TFACTORY_VERIFY_BACKEND", raising=False)
+    ran_elsewhere = []
+    monkeypatch.setattr(evaluator, "_host_runner_mode", lambda: True)
+    monkeypatch.setattr(
+        evaluator, "_run_pytest_on_host", lambda *a, **k: ran_elsewhere.append(a)
+    )
+    subtasks = [
+        {"id": name, "lane": "unit", "files_to_create": [f"tests/test_{name}.py"]}
+        for name in ("a", "b")
+    ]
+    for st in subtasks:
+        (spec / st["files_to_create"][0]).write_text(
+            "from app import one\n\n\ndef test_one():\n    assert one() == 1\n"
+        )
+    runner = evaluator._resolve_runner_fn(spec, project)
+
+    for st in subtasks:
+        bundle = evaluator._build_signal_bundle(spec, project, st, runner)
+
+        assert bundle.stability.verdict == StabilityVerdict.ERROR
+        assert "3.11, 3.12" in bundle.stability.error_message
+    assert not ran_elsewhere

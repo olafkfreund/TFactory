@@ -21,6 +21,9 @@
   (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
   own failures. This covers a test rejected for its quality or for contradicting a criterion. A Java or Kotlin test
   judged faulty itself is not rewritten and stays rejected: TFactory cannot prove that the rewrite checks the same thing.
+- The shared Nix environment file is up to date with the hub: Rust environments have OpenSSL and pkg-config, and
+  Python 3.11 comes from the pinned nixpkgs. A Python version the pin does not have (3.9, 3.10) now ends the lane
+  with the versions that work, instead of failing the whole evaluation or running on another Python. (#2077)
 
 ## 0.15.8 - 2027-01-01
 
