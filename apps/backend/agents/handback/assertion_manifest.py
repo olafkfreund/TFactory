@@ -132,6 +132,13 @@ _COMMENT_RE = re.compile(
     r"(\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S
 )
 _STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
+# Rust apart: a lifetime (`'a`) opens no string, and `r#"..."#` may hold quotes.
+_LITERALS = {
+    ".go": _STRING_RE,
+    ".rs": re.compile(
+        r"\br(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
+    ),
+}
 _ASSERTION_STARTS = {
     # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
     ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
@@ -145,6 +152,11 @@ _TEST_NAMES = {
     r"(?:async\s+)?fn\s+(\w+)",
 }
 _JS_NAMES = r"\b(?:it|test)(?:\.each\([^\n]*?\))?\(\s*(['\"`].*?['\"`])"
+# An expected panic is a check of the function it stands on.
+_RUST_PANICS_RE = re.compile(
+    r"(#\[should_panic\b(?:\"(?:\\.|[^\"\\])*\"|[^\]\"])*\])(?:\s*#\[[^\]]*\])*\s*"
+    r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+)
 # What turns a test off without removing it.
 _OFF_RE = re.compile(
     r"\.Skip(?:f|Now)?\(|\bos\.Exit\(|func\s+TestMain\b|#\[ignore|\.(?:skip|only|todo)\b"
@@ -154,15 +166,18 @@ _OFF_RE = re.compile(
 )
 
 
-def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
+def _statement(
+    code: str, start: int, stop_at_brace: bool, strings: re.Pattern[str] = _STRING_RE
+) -> tuple[str, int]:
     """The text from ``start`` to the end of its statement (or its ``{``), and where."""
     depth, i = 0, start
     while i < len(code):
-        if string := _STRING_RE.match(code, i):
+        if string := strings.match(code, i):
             i = string.end()
             continue
         char = code[i]
-        if stop_at_brace and depth == 0 and char == "{":
+        # gofmt puts a space before the body's brace and none in `[]int{1}`.
+        if stop_at_brace and depth == 0 and char == "{" and code[i - 1].isspace():
             break
         if char in "([{":
             depth += 1
@@ -172,6 +187,8 @@ def _statement(code: str, start: int, stop_at_brace: bool) -> tuple[str, int]:
             depth -= 1
         elif (
             depth == 0
+            # Go's `if got := f(); ok &&` + newline + `got != 3 {` is one check.
+            and not stop_at_brace
             and char in ";\n"
             and not code[i:].lstrip(";\n \t").startswith(".")
         ):
@@ -203,16 +220,29 @@ def _repair_facts(
     if suffix == ".go":
         names = re.findall(r"(\w+)\s+\*?testing\.(?:TB|T|B|F)\b", code)
         pattern = pattern.replace("NAMES", "|".join(sorted({"t", *names})))
+    literals = _LITERALS.get(suffix)
+    quoted = [m.span() for m in literals.finditer(code)] if literals else []
     asserts = []
     for m in re.finditer(pattern, code):
-        text, end = _statement(code, m.start(), m.group() == "if")
+        if any(a <= m.start() < b for a, b in quoted):
+            continue  # text about a check is no check
+        text, end = _statement(
+            code, m.start(), m.group() == "if", literals or _STRING_RE
+        )
         first = code.count("\n", 0, m.start()) + 1
         lines = range(first, first + code.count("\n", m.start(), end) + 1)
         asserts.append((re.sub(r"[\s(\[{]", "", m.group()), text, lines))
+    off = Counter(m.group() for m in _OFF_RE.finditer(code))
+    if suffix == ".rs":
+        for m in _RUST_PANICS_RE.finditer(code):
+            first = code.count("\n", 0, m.start()) + 1
+            what = f"{_squeeze(m[1])} {m[2]}"
+            asserts.append(("should_panic", what, range(first, first + 1)))
+        del off[".skip"]  # an iterator's, not a test's
     return (
         Counter(re.findall(_TEST_NAMES.get(suffix, _JS_NAMES), code)),
         asserts,
-        Counter(m.group() for m in _OFF_RE.finditer(code)),
+        off,
     )
 
 

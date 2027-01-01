@@ -63,14 +63,20 @@ def cargo_target_counts(text: str) -> dict[str, list[CargoCounts]]:
     Workspace members with the same ``tests/<name>.rs`` share one key, because
     Cargo's output carries no package name: one entry per launch, never summed.
     """
+    return {
+        name: [parse_cargo_test_output(said) for said in launches]
+        for name, launches in cargo_target_outputs(text).items()
+    }
+
+
+def cargo_target_outputs(text: str) -> dict[str, list[str]]:
+    """What Cargo printed for each launch of each integration-test file."""
     starts = [m.start() for m in _RUNNING_RE.finditer(text)] + [len(text)]
-    found: dict[str, list[CargoCounts]] = {}
+    found: dict[str, list[str]] = {}
     for begin, end in itertools.pairwise(starts):
         segment = text[begin:end]
-        target = _TARGET_RE.match(segment)
-        if target:
-            counts = parse_cargo_test_output(segment)
-            found.setdefault(target.group(1), []).append(counts)
+        if target := _TARGET_RE.match(segment):
+            found.setdefault(target.group(1), []).append(segment)
     return found
 
 
