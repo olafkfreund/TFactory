@@ -225,7 +225,7 @@ def _file_map(triage_report: dict | None) -> dict[str, str]:
     out: dict[str, str] = {}
     if not isinstance(triage_report, dict):
         return out
-    for bucket in ("rejected", "committed", "flagged", "tests"):
+    for bucket in ("rejected", "accepted", "committed", "flagged", "tests"):
         for entry in triage_report.get(bucket, []) or []:
             if isinstance(entry, dict):
                 tid = entry.get("test_id")

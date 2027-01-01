@@ -47,6 +47,12 @@ TRIAGE = {
 # ── build_correction_request ─────────────────────────────────────────────
 
 
+def test_a_held_back_test_keeps_its_file_name() -> None:
+    triage = {"accepted": [{"test_id": "t_bad", "test_file": "tests/test_held.py"}]}
+    req = build_correction_request(VERDICTS, triage, SOURCE)
+    assert [f.test_file for f in req.failures] == ["tests/test_held.py"]
+
+
 def test_selects_only_rejects() -> None:
     req = build_correction_request(VERDICTS, TRIAGE, SOURCE)
     ids = [f.test_id for f in req.failures]

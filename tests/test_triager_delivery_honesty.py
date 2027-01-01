@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import get_type_hints
 
 import pytest
+from agents import triage_report
+from agents.triage_report import TriageReport
 from agents.triager import _build_completion_envelope, run_triager
 from tools import git_writer as git_writer_mod
 from tools.git_writer import GitWriteResult
@@ -184,3 +188,90 @@ async def test_a_successful_write_still_reports_what_landed(
     assert "## Committed\n" in report_md
     assert "| Committed (accept) | 5 |" in report_md
     assert "Delivery FAILED" not in report_md
+
+
+def _report(spec_dir: Path) -> dict:
+    return json.loads((spec_dir / "findings" / "triage_report.json").read_text())
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_lists_the_tests_as_accepted_not_committed(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_write(
+        monkeypatch,
+        GitWriteResult(
+            ok=False, dry_run=False, committed_paths=(), commit_sha="", error="boom"
+        ),
+    )
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    report = _report(spec_dir)
+    assert report["committed"] == []
+    assert len(report["accepted"]) == _ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_a_held_back_test_is_accepted_but_not_committed(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2053: the `committed` list still named a test that was held back."""
+    path = spec_dir / "findings" / "verdicts.json"
+    doc = json.loads(path.read_text())
+    doc["verdicts"][0]["not_committed"] = "type error: nope"
+    path.write_text(json.dumps(doc))
+    _pin_write(
+        monkeypatch,
+        GitWriteResult(
+            ok=True,
+            dry_run=False,
+            committed_paths=tuple(f"tests/test_{i}.py" for i in range(1, _ACCEPTED)),
+            commit_sha="a" * 40,
+            error="",
+        ),
+    )
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    report = _report(spec_dir)
+    assert [c["test_id"] for c in report["committed"]] == ["st1", "st2", "st3", "st4"]
+    assert len(report["accepted"]) == _ACCEPTED
+    assert report["summary"]["committed_count"] == len(report["committed"])
+    assert list(report["not_committed"]) == ["tests/test_0.py"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["dry run", "no branch"])
+async def test_a_write_that_did_not_happen_delivers_nothing(
+    spec_dir: Path, project_dir: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Both report ok, or no error, although nothing reached a branch."""
+    if why == "dry run":
+        monkeypatch.delenv("TFACTORY_TRIAGER_GIT_WRITE")
+    else:
+        (spec_dir / "context" / "source.json").write_text('{"project_id": "demo"}')
+    assert await run_triager(spec_dir, project_dir, mode="initial") is True
+
+    status = json.loads((spec_dir / "status.json").read_text())
+    report = _report(spec_dir)
+    assert report["committed"] == []
+    assert len(report["accepted"]) == _ACCEPTED
+    assert report["summary"]["committed_count"] == status["committed_count"] == 0
+    reason = report["summary"]["not_delivered_reason"]
+    assert reason == ("dry run" if why == "dry run" else "no branch in source.json")
+    markdown = (spec_dir / "findings" / "triage_report.md").read_text()
+    assert "## Committed" not in markdown
+
+
+def test_the_delivered_annotation_names_a_real_type() -> None:
+    assert get_type_hints(TriageReport.delivered.fget, vars(triage_report))
+
+
+def test_a_path_written_another_way_is_still_delivered() -> None:
+    accepted = SimpleNamespace(test_file="./tests/test_a.py")
+    report = TriageReport(
+        generated_at="now",
+        mode="initial",
+        committed=(accepted,),
+        delivered_paths=frozenset({"tests//test_a.py"}),
+    )
+    assert report.delivered == (accepted,)
