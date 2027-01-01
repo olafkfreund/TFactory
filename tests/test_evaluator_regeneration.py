@@ -1135,3 +1135,133 @@ def test_test_setup_failure_is_rewritten_without_votes(scenario):
     # The stub's original holds no test: the rewrite cannot be compared to it.
     assert entry["outcome"] == "kept_reject"
     assert entry["reason"].startswith("no checks found")
+
+
+@pytest.mark.parametrize(
+    ("original", "rewrite"),
+    [
+        ("WidgetTest.java", "WidgetRegen1Test.java"),
+        ("WidgetTests.java", "WidgetRegen1Tests.java"),
+        ("WidgetTestCase.java", "WidgetRegen1TestCase.java"),
+        ("WidgetIT.java", "WidgetRegen1IT.java"),
+        ("TestWidget.java", "TestWidgetRegen1.java"),
+        ("WidgetTest.kt", "WidgetRegen1Test.kt"),
+        ("widget_test.py", "widget_test_regen1.py"),
+        ("a_test.go", "a_regen1_test.go"),
+    ],
+)
+def test_a_rewrite_has_a_name_the_build_finds(original, rewrite):
+    got = gen_functional._regenerated_test_path(Path("src/test") / original)
+    assert got == Path("src/test") / rewrite
+
+
+def _renamed(tmp_path, suffix, source):
+    path = tmp_path / f"WidgetRegen1Test.{suffix}"
+    path.write_text(source)
+    ok = gen_functional._rename_jvm_class(path, Path(f"src/WidgetTest.{suffix}"))
+    return ok, path.read_text()
+
+
+def test_a_java_rewrite_takes_its_files_class_name(tmp_path):
+    source = (
+        'class WidgetTest { String s = "WidgetTest"; Object c = WidgetTest.class; }'
+    )
+    assert _renamed(tmp_path, "java", source) == (
+        True,
+        'class WidgetRegen1Test { String s = "WidgetTest"; '
+        "Object c = WidgetRegen1Test.class; }",
+    )
+
+
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+def test_only_code_takes_the_new_class_name(tmp_path, suffix):
+    block = '"""\n  a "quoted" WidgetTest\n  """'
+    source = f"class WidgetTest {{ val s = {block} /* WidgetTest */ }}"
+    assert _renamed(tmp_path, suffix, source) == (
+        True,
+        f"class WidgetRegen1Test {{ val s = {block} /* WidgetTest */ }}",
+    )
+
+
+def test_a_class_name_in_backticks_is_renamed(tmp_path):
+    source = "class `WidgetTest` { val c = WidgetTest::class }"
+    assert _renamed(tmp_path, "kt", source) == (
+        True,
+        "class `WidgetRegen1Test` { val c = WidgetRegen1Test::class }",
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source"),
+    [
+        # Java reads \u escapes anywhere: a lexer cannot say what is code.
+        ("java", "class WidgetTest { // \\u000a int x; }"),
+        ("kt", 'class WidgetTest { val s = "$WidgetTest" }'),
+        ("kt", 'class WidgetTest { val s = "${ WidgetTest.X }" }'),
+        # A member of something else that has the name.
+        ("java", "class WidgetTest { boolean b = Flags.WidgetTest; }"),
+        ("kt", "class WidgetTest { val b = flags?.WidgetTest }"),
+        ("kt", "class WidgetTest { val b = flags.`WidgetTest` }"),
+        # The file does not declare the class it names: whose is it?
+        ("java", "class WidgetRegen1Test { int x = WidgetTest.X; }"),
+        ("java", "class WidgetTest { /* open"),
+    ],
+)
+def test_an_unsure_rename_is_refused(tmp_path, suffix, source):
+    assert _renamed(tmp_path, suffix, source) == (False, source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+async def test_a_faulty_jvm_test_is_not_rewritten(tmp_path, monkeypatch, suffix):
+    rel = f"src/test/WidgetTest.{suffix}"
+    st = {"id": "a", "files_to_create": [rel]}
+    (tmp_path / "test_plan.json").write_text(
+        json.dumps({"phases": [{"subtasks": [st]}]})
+    )
+    monkeypatch.setattr(evaluator, "_git_head", lambda _: "head")
+    monkeypatch.setattr(evaluator, "_checkout_snapshot", lambda *_: [])
+    monkeypatch.setattr(
+        gen_functional, "regenerate_test", lambda *_a, **_k: pytest.fail("rewritten")
+    )
+    row = _row("a")
+    doc = {"verdicts": [row]}
+    entries, generated, _, _ = await evaluator._collect_replacements(
+        tmp_path,
+        tmp_path,
+        doc,
+        [regeneration.Candidate("a", regeneration.REASON_TEST_FAULT)],
+        False,
+        {},
+        {},
+    )
+    why = "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    assert not generated
+    assert (entries[0]["outcome"], entries[0]["reason"]) == ("kept_reject", why)
+    assert row["verdict"] == "reject"
+    assert regeneration.check_merge_invariant([row], [row], entries) is None
+
+
+@pytest.mark.parametrize("stage", [".tf_maven", ".tf_gradle"])
+def test_the_jvm_lanes_own_report_is_not_a_product_change(tmp_path, stage):
+    root = _checkout_with(tmp_path)
+    (root / stage).mkdir()
+    (root / stage / "junit.xml").write_text("times")
+    assert evaluator._checkout_snapshot(root) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "tracked"),
+    [
+        (".tf_maven/junit.xml", True),
+        (".tf_gradle/junit.xml", True),
+        (".tf_maven/settings.xml", False),
+        ("sub/.tf_gradle/junit.xml", False),
+    ],
+)
+def test_other_files_beside_the_jvm_reports_are_a_change(tmp_path, name, tracked):
+    root = _checkout_with(tmp_path, *([name] if tracked else []))
+    before = evaluator._checkout_snapshot(root)
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("changed")
+    assert evaluator._checkout_snapshot(root) != before

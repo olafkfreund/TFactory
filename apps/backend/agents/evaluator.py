@@ -50,9 +50,11 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -60,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents import regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
+from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
@@ -93,6 +96,8 @@ from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
     _GOTEST_STAGE,
+    _GRADLE_STAGE,
+    _MAVEN_STAGE,
     BROWSER_NOT_RUN,
     _api_targets,
     _require_vitest_ran,
@@ -109,6 +114,7 @@ from agents.nix_env import (
     run_pytest_lane_via_nix,
 )
 from agents.source_suite import (
+    CARGO_SUITE,
     approved_criteria,
     generated_path_conflicts,
     pinned_revision,
@@ -1919,6 +1925,27 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
         _eval_log.warning("build step execution skipped: %s", exc)
 
 
+# The files this run created in the checkout; the formatter may only touch these
+# (#2072). ``_RUN_FOUND`` holds what was there first: a later rewrite is not ours.
+_RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
+_RUN_FOUND: ContextVar[set[Path]] = ContextVar("tfactory_run_found")
+
+
+def _record_if_new(path: Path) -> None:
+    """Call before writing or removing ``path``: the first sight of it decides."""
+    created = _RUN_CREATED.get(None)
+    if created is None or path in created or path in _RUN_FOUND.get():
+        return
+    there = path.exists() or path.is_symlink()
+    (_RUN_FOUND.get() if there else created).add(path)
+
+
+def _track_created() -> None:
+    """Start this run's record."""
+    _RUN_CREATED.set(set())
+    _RUN_FOUND.set(set())
+
+
 def _stage_browser_test(
     spec_dir: Path,
     project_dir: Path,
@@ -1934,6 +1961,7 @@ def _stage_browser_test(
     dst = Path(project_dir) / rel
     if src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
+        _record_if_new(Path(project_dir).resolve() / rel)
         _sh.copy2(src, dst)
         if staged_tests is not None:
             staged_tests.add(Path(project_dir).resolve() / rel)
@@ -2494,6 +2522,7 @@ def _stage_go_test(
         key = Path(rel).as_posix()
         if not is_go:
             placed[key] = key
+            _record_if_new(dst)
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
@@ -2518,6 +2547,7 @@ def _stage_go_test(
             n += 1  # never overwrite a differing file: pick an unused name
             target = dst.with_name(f"{stem}_tfgen{n}_test.go")
         if not target.is_symlink() and target.resolve().is_relative_to(root):
+            _record_if_new(target)
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
@@ -3298,6 +3328,27 @@ def _class_outcome(report: str, stem: str) -> bool | None:
     return passed if found else None
 
 
+def _class_own_output(report: str, stem: str) -> str:
+    """What this class and its nested classes printed when they failed; "" when
+    two packages have a class of that name."""
+    try:
+        cases = list(safe_xml.fromstring(report).iter("testcase"))
+    except (SyntaxError, ValueError):
+        return ""
+    owners, said = set(), []
+    for case in cases:
+        owner = (case.get("classname") or "").partition("$")[0]
+        if owner != stem and not owner.endswith("." + stem):
+            continue
+        owners.add(owner)
+        said += [
+            (child.text or child.get("message") or "").strip()
+            for child in case
+            if child.tag in ("failure", "error")
+        ]
+    return "\n".join(text for text in said if text) if len(owners) == 1 else ""
+
+
 def _per_class_stability(
     shared: StabilityResult | None, reports: list[str | None], subtask: dict[str, Any]
 ) -> StabilityResult | None:
@@ -3307,6 +3358,7 @@ def _per_class_stability(
         return shared
     stem = Path(subtask["files_to_create"][0]).stem
     runs = []
+    said = ""
     for run, report in zip(shared.runs, reports, strict=True):
         if report is None:
             runs.append(run)
@@ -3320,6 +3372,8 @@ def _per_class_stability(
                 rerun_count=shared.rerun_count,
                 error_message=f"{stem} has no results in the JUnit report: this test did not run",
             )
+        if not passed:
+            said = said or _class_own_output(report, stem)
         runs.append(
             StabilityRun(
                 returncode=0 if passed else 1,
@@ -3328,9 +3382,10 @@ def _per_class_stability(
                 else "",
             )
         )
-    return classify_stability_runs(
+    graded = classify_stability_runs(
         runs, seed=shared.seed, rerun_count=shared.rerun_count
     )
+    return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
 
 
 def _by_root(
@@ -3716,6 +3771,43 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     return "`" + " | ".join(picked)[:_EXCERPT_CHARS].replace("`", "'") + "`"
 
 
+def _run_cargo_suite(
+    spec_dir: Path, project_dir: Path, sha: str
+) -> DockerRunResult | None:
+    """``cargo test`` on a copy of the pinned revision, without generated tests."""
+    from agents.nix_rust_lane import run_cargo_lane_via_nix  # noqa: PLC0415
+
+    # A sibling, so the Job can co-mount it from the workspaces volume.
+    scratch = Path(tempfile.mkdtemp(prefix="_nixrun-", dir=Path(project_dir).parent))
+    try:
+        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _suite_passed(
+    spec_dir: Path, rel: str, result: RunResultLike, evidence: dict[str, Any]
+) -> bool:
+    """Whether the run shows executed tests and none failed; adds the counts."""
+    junit = getattr(result, "junit_xml_path", None)
+    if junit is not None:
+        report = safe_xml.parse(junit)
+        executed = sum(case.find("skipped") is None for case in report.iter("testcase"))
+        failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
+        evidence.update(executed=executed, failed=failed)
+        evidence["junit"] = junit.relative_to(spec_dir).as_posix()
+        return result.returncode == 0 and executed > 0 and failed == 0
+    if rel == CARGO_SUITE:
+        from agents.nix_rust_lane import parse_cargo_test_output  # noqa: PLC0415
+
+        counts = parse_cargo_test_output(result.stdout or "")
+        evidence.update(executed=counts.passed + counts.failed, failed=counts.failed)
+        # cargo_verdict already refuses a zero exit without a passed test.
+        return result.returncode == 0 and counts.passed > 0
+    return False
+
+
 def _build_source_suite_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -3725,7 +3817,8 @@ def _build_source_suite_bundle(
     rel = ref["path"]
     file = project_dir / rel
     evidence: dict[str, Any] = dict(ref)
-    reason = "required pytest suite did not produce passing test evidence"
+    suite = "cargo" if rel == CARGO_SUITE else "pytest"
+    reason = f"required {suite} suite did not produce passing test evidence"
     passed = never_ran = False
     try:
         sha = pinned_revision(spec_dir)
@@ -3736,32 +3829,33 @@ def _build_source_suite_bundle(
         evidence["blob_sha256"] = hashlib.sha256(
             validate_source_file(project_dir, rel, sha)
         ).hexdigest()
-        runner = _resolve_runner_fn(
-            spec_dir, project_dir, subtask=st, source_revision=sha
-        )
-        result = runner(file, project_dir, DEFAULT_SEED)
-        evidence["returncode"] = result.returncode
-        junit = getattr(result, "junit_xml_path", None)
-        if junit is not None:
-            report = safe_xml.parse(junit)
-            executed = sum(
-                case.find("skipped") is None for case in report.iter("testcase")
+        result: RunResultLike | None
+        if rel == CARGO_SUITE:
+            result = _run_cargo_suite(spec_dir, project_dir, sha)
+        else:
+            runner = _resolve_runner_fn(
+                spec_dir, project_dir, subtask=st, source_revision=sha
             )
-            failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
-            evidence.update(executed=executed, failed=failed)
-            evidence["junit"] = junit.relative_to(spec_dir).as_posix()
-            passed = result.returncode == 0 and executed > 0 and failed == 0
+            result = runner(file, project_dir, DEFAULT_SEED)
+        if result is None:
+            never_ran = True
+            raise RuntimeError("no Nix runner is configured for the cargo suite")
+        evidence["returncode"] = result.returncode
+        passed = _suite_passed(spec_dir, rel, result, evidence)
         validate_source_file(project_dir, rel, sha)
         never_ran = lane_never_ran(result.stdout or "")
         if passed:
-            reason = "required pytest suite passed at the ingested revision"
+            reason = f"required {suite} suite passed at the ingested revision"
         elif never_ran:
-            reason = "required pytest suite did not run: the lane never ran"
+            reason = f"required {suite} suite did not run: the lane never ran"
         elif result.returncode:
-            reason = f"required pytest suite exited {result.returncode}"
+            reason = f"required {suite} suite exited {result.returncode}"
+        if not passed:
+            output = f"{result.stdout or ''}\n{getattr(result, 'stderr', '') or ''}"
+            evidence["diagnostic"] = scrub_log_text(output).strip()[-600:]
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
-        reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+        reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
         "test_file": rel,
@@ -3974,6 +4068,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Also a file an earlier call staged: the lane moves only untracked ones.
         # The workspace is a fresh clone, so an untracked *_test.go there is ours.
         generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
+        format_staged(spec_dir, project_dir, "go", go, placed)  # #2072
         go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
         bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
     if kotlin:
@@ -4016,8 +4111,10 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # `cargo test --workspace` covers a whole crate: one 3x pass per crate
         # root, each subtask graded on its own tests/<name>.rs target (#1578).
         generated_rs: set[Path] = set()
+        placed_rs: dict[str, str] = {}
         for st in rust:
-            _stage_go_test(spec_dir, project_dir, st, generated_rs)
+            placed_rs |= _stage_go_test(spec_dir, project_dir, st, generated_rs)
+        format_staged(spec_dir, project_dir, "rust", rust, placed_rs)  # #2072
         if staged_tests is not None:
             staged_tests |= generated_rs
         rust_runner = _resolve_rust_runner_fn(spec_dir, project_dir, generated_rs)
@@ -4132,6 +4229,8 @@ def _unstage(project_dir: Path, staged: str, source: str) -> None:
         and path.is_file()
         and path.read_text(errors="replace") == source
     ):
+        # If this run did not stage it, restaging must not make it the run's.
+        _record_if_new(Path(project_dir).resolve() / staged)
         path.unlink()
 
 
@@ -4718,11 +4817,11 @@ def _checkout_snapshot(
         snapshot: _CheckoutSnapshot = []
         # TFactory's own state (spec workspace, status.json, findings) is not product.
         state_dir = root / ".tfactory"
-        # Nor are the reports the Go lane writes there, unless the product tracks them.
+        # Nor are the reports the lanes write there, unless the product tracks them.
         reports = {
             root / _GOTEST_STAGE / name
             for name in ("junit.xml", "cover.out", "coverage.xml")
-        }
+        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
             if entry[:2] == b"??" and path in reports:
@@ -4819,6 +4918,11 @@ def _prepare_replacement(
         instruction += (
             "The original stays in the package. Keep its names all the same: "
             "TFactory renames what clashes when it runs the new file. "
+        )
+    elif replacement.suffix in (".java", ".kt"):
+        instruction += (
+            f"The original stays in the build: name the class {replacement.stem}, "
+            "and nest any other type or give it a name the original does not use. "
         )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
@@ -4926,6 +5030,20 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
     return doc, docs
 
 
+def _jvm_fault_refusal(
+    candidate: regeneration.Candidate, subtask: dict[str, Any]
+) -> str | None:
+    """Why a faulty Java or Kotlin test is not rewritten, or None (#2067): text
+    comparisons of the rewrite let weaker ones through."""
+    if candidate.reason_kind != regeneration.REASON_TEST_FAULT or not any(
+        str(f).endswith((".java", ".kt")) for f in subtask.get("files_to_create") or []
+    ):
+        return None
+    return (
+        "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    )
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -4974,8 +5092,8 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
             entry["reason"] = f"over the per-run regeneration cap ({cap})"
             continue
         subtask = _resolve_subtask(plan, row)
-        if subtask is None:
-            entry["reason"] = "original subtask missing"
+        if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
+            entry["reason"] = "original subtask missing" if subtask is None else why
             continue
         _write_status_patch(
             spec_dir,
@@ -5737,6 +5855,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    _track_created()
     try:
         _write_status_patch(
             spec_dir,

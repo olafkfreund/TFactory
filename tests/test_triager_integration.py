@@ -456,7 +456,8 @@ async def test_full_chain_to_triager_happy(
     # ── Triager terminal state ────────────────────────────────────
     status = json.loads((workspace / "status.json").read_text())
     assert status["status"] == "triaged"
-    assert status["committed_count"] == 6
+    assert status["accepted_count"] == 6
+    assert status["committed_count"] == 0  # dry run
     assert status["flagged_count"] == 0
     assert status["rejected_count"] == 0
     assert status["dedup_collision_count"] == 0
@@ -465,9 +466,9 @@ async def test_full_chain_to_triager_happy(
     report_json = json.loads(
         (workspace / "findings" / "triage_report.json").read_text()
     )
-    assert report_json["summary"]["committed_count"] == 6
-    assert len(report_json["committed"]) == 6
-    seen_ids = {c["test_id"] for c in report_json["committed"]}
+    assert report_json["summary"]["committed_count"] == 0
+    assert report_json["committed"] == []
+    seen_ids = {c["test_id"] for c in report_json["accepted"]}
     assert seen_ids == set(_SUBTASK_IDS)
 
     report_md = (workspace / "findings" / "triage_report.md").read_text()
@@ -557,7 +558,7 @@ async def test_full_chain_with_mixed_verdicts_buckets_correctly(
 
     status = json.loads((workspace / "status.json").read_text())
     assert status["status"] == "triaged"
-    assert status["committed_count"] == 2
+    assert status["accepted_count"] == 2
     assert status["flagged_count"] == 2
     assert status["rejected_count"] == 2
     # git_writer dry-runs 4 files (2 accept + 2 flag), not the 2 rejects
