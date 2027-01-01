@@ -24,7 +24,8 @@ tag="v${version}"
 # A rerun of an old release would push its images over latest*, tag made or not.
 if ! "${commit_only}"; then
   all="$(git ls-remote --tags origin 'refs/tags/v*')"
-  highest="$(printf '%s\n' "${all}" | sed -nE 's#.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
+  # v3.0.2 is a tag from the fork, not a TFactory release.
+  highest="$(printf '%s\n' "${all}" | sed -nE '/refs\/tags\/v3\.0\.2$/d; s#.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
   if [ "$(printf '%s\n' "${highest}" "${tag}" | sort -V | tail -n 1)" != "${tag}" ]; then
     echo "::error::${tag} is superseded by ${highest}, nothing released."
     exit 1

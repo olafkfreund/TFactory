@@ -81,11 +81,15 @@ Revert the merge commit. Nothing is stored.
 
 `tests/test_runner_image_workflows.py` also passed (47 with the release tests). `tests/docker/test_p0_supply_chain.py` was run only for its workflow check (`-k test_release_workflow_signs_with_cosign` → passed): its other tests build the Docker image.
 
+Review r1: origin carries `v3.0.2`, a tag from the fork, which would have refused every release. The script leaves that one tag out by name (the tag is not deleted), so it is no longer byte-equal to PFactory's.
+
 ## Evidence
 
 - 1 red: `pytest tests/test_release_scripts.py` with the new tests before the fix → 9 failed, 27 passed
-- 1: `pytest tests/test_release_scripts.py` → 36 passed; the script is byte-equal to PFactory's at d6668627
-- 2: `test_one_release_runs_at_a_time_in_the_whole_repository` → passed (in the 36)
+- 1: `pytest tests/test_release_scripts.py` → 38 passed (the two r1 tests red first: 2 failed, 36 passed); the script is PFactory's at d6668627 plus the v3.0.2 line
+- 2: `test_one_release_runs_at_a_time_in_the_whole_repository` → passed (in the 38)
 - 3: `git diff CHANGELOG.md` → one Fixed entry
 
 ## Review triage
+- codex-diff r1: 1 findings
+- codex-diff r1 F1 [blocker] the fork's tag v3.0.2 superseded every TFactory release => fixed (.github/scripts/check-release-tag.sh)

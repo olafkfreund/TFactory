@@ -324,3 +324,14 @@ def test_only_a_plain_version_may_be_released(tmp_path, version):
     run, output = _tag_check(tmp_path, work, "error", version)
     assert run.returncode != 0 and output == "", run.stdout + run.stderr
     assert "x.y.z" in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize(("version", "passes"), [("0.15.9", True), ("0.15.7", False)])
+def test_the_forks_tag_does_not_supersede_a_release(tmp_path, version, passes):
+    work = _repo(tmp_path)
+    for name in ("v0.15.8", "v3.0.2"):
+        _push_tag(work, name=name)
+    run, output = _tag_check(tmp_path, work, "error", version)
+    expected = (0, "exists=false\n") if passes else (1, "")
+    assert (run.returncode, output) == expected, run.stdout + run.stderr
+    assert passes or "superseded by v0.15.8" in run.stdout
