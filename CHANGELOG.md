@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A rerun of an old release can no longer tag or push it over a newer one, and only one release runs at a time.
+  Only plain `x.y.z` versions are released. (#2078)
 - A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
 - The signature checks after signing wait up to a minute for the registry, and the Release workflow can be
   rerun when the tag is on the same commit and has no release yet.
