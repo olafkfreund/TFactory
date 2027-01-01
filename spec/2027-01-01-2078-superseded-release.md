@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2078
 intent: intent/2027-01-01-2078-superseded-release.md
 ---
