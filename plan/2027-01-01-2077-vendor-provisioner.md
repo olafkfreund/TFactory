@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 2077
 tiers:
   1: "standard — byte copy of the shared generator, existing tests"
@@ -8,6 +8,7 @@ tiers:
 reviewers:
   - codex (diff)
 files:
+  - .github/workflows/verification-core-drift.yml
   - plan/2027-01-01-2077-vendor-provisioner.md
   - apps/backend/tools/runners/nix_provisioner.py
   - apps/backend/agents/nix_env.py  # only if the refusal is not reported
