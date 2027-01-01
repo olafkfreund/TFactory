@@ -61,10 +61,15 @@ scrub_hook_git_env()
 
 # A database of its own for every pytest worker: two workers that migrate the
 # same file break each other, and the one in the home directory is real (#2073).
+# xdist workers inherit the controller's environment: they share the folder, not
+# the file.
 if not os.environ.get("DATABASE_URL", "").strip():
     _DB_DIR = tempfile.mkdtemp(prefix="tfactory-tests-")
     atexit.register(shutil.rmtree, _DB_DIR, ignore_errors=True)
-    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB_DIR}/data.db"
+    os.environ["TFACTORY_TESTS_DB_DIR"] = _DB_DIR
+if _db_dir := os.environ.get("TFACTORY_TESTS_DB_DIR"):
+    _worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_db_dir}/{_worker}.db"
 
 # =============================================================================
 # SKIP WEB-SERVER TESTS WHEN THEIR DEPS LIVE IN A DIFFERENT VENV

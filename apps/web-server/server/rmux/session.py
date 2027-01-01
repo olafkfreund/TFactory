@@ -168,11 +168,13 @@ class SessionRegistry:
                 state.session_name,
                 exc_info=True,
             )
+        # A writer that never had a reader still waits in open(): let it through,
+        # it then finds its input closed and ends. Open until after the unlink, so
+        # a late writer does not wait for a deleted pipe (#2073).
+        reader = None
+        with contextlib.suppress(OSError):
+            reader = os.open(state.fifo_path, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            # A writer that never had a reader still waits in open(): let it
-            # through, it then finds its input closed and ends (#2073).
-            with contextlib.suppress(FileNotFoundError):
-                os.close(os.open(state.fifo_path, os.O_RDONLY | os.O_NONBLOCK))
             state.fifo_path.unlink(missing_ok=True)
         except OSError:
             logger.warning(
@@ -180,6 +182,9 @@ class SessionRegistry:
                 state.fifo_path,
                 exc_info=True,
             )
+        finally:
+            if reader is not None:
+                os.close(reader)
 
         logger.info(
             "rmux session reaped: spec_id=%s session=%s",
