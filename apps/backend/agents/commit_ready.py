@@ -7,7 +7,9 @@ starts the app, and the project's lint rules cover the new files too.
 from __future__ import annotations
 
 import ast
+import json
 import logging
+import re
 import subprocess
 import sys
 from functools import partial
@@ -112,6 +114,40 @@ def _linted(project_dir: Path, rel: str, source: str) -> str:
     if "ruff format" in _workflows(project_dir):
         ready = _ruff(project_dir, rel, ready, "format")
     return ready
+
+
+_PLAYWRIGHT_RE = re.compile(
+    r"""\b(?:from|import|require)\s*\(?\s*['"`]@playwright/test['"`]"""
+)
+
+
+def cannot_load(project_dir: Path, rel: str, source: str) -> str | None:
+    """Why the project's own test run cannot load this test, or None (#2050).
+
+    A Playwright spec committed into a project that does not depend on Playwright
+    breaks its ``npm test``. No package.json: not a node project, nothing to break.
+    """
+    lines = source.splitlines()
+    code = "\n".join(x for x in lines if not x.lstrip().startswith(("//", "*")))
+    if not _PLAYWRIGHT_RE.search(code):
+        return None
+    root = project_dir.resolve()
+    manifests = [
+        d / "package.json"
+        for d in (root / rel).parents
+        if d.is_relative_to(root) and (d / "package.json").is_file()
+    ]
+    for manifest in manifests:
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            listed = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        if "@playwright/test" in listed:
+            return None
+    if not manifests:
+        return None
+    return "package.json does not list @playwright/test"
 
 
 def commit_ready(project_dir: Path, rel: str, source: str) -> str:

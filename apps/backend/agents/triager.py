@@ -1365,7 +1365,8 @@ def _regenerated_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
         if (
             not isinstance(original, str)
             or not original.strip()
-            or entry.get("reason_kind") not in ("test_quality", "spec_contradiction")
+            or entry.get("reason_kind")
+            not in ("test_quality", "spec_contradiction", "test_fault")
             or entry.get("outcome") not in ("replaced", "kept_reject", "discarded")
             or "replacement_id" not in entry
             or any(
@@ -1528,7 +1529,8 @@ def _dedup_and_rank(keepers: list) -> tuple:
     """
     from agents.triage_dedup import dedup_candidates, rank_candidates
 
-    dedup_result = dedup_candidates(keepers)
+    # Of two equal tests, keep the one that can be committed.
+    dedup_result = dedup_candidates(sorted(keepers, key=lambda c: bool(_held_back(c))))
     ranked = rank_candidates(dedup_result.kept)
     committed = tuple(c for c in ranked if c.verdict_label == "accept")
     flagged = tuple(c for c in ranked if c.verdict_label == "flag")
@@ -1550,6 +1552,7 @@ def _render_and_write_report(
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
     not_run: Sequence[Any] = (),
+    not_committed: Sequence[dict[str, str]] = (),
 ) -> tuple:
     """Build the report and write triage_report.{json,md}; return (report, report_md).
 
@@ -1577,6 +1580,7 @@ def _render_and_write_report(
         rejected=tuple(rejects),
         skipped=tuple(skipped),
         not_run=tuple(not_run),
+        not_committed={e["path"]: e["reason"] for e in not_committed},
         collisions=dedup_result.collisions,
         dedup_input_count=len(keepers),
         decisions=decisions,
@@ -1728,45 +1732,94 @@ def _write_ac_fidelity(spec_dir, committed, flagged, rejects, source_suites=()) 
         return {}
 
 
-def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
+def _held_back(candidate: Any) -> str:
+    """Why an accepted or flagged test must not reach the branch (#2057), or ""."""
+    row = getattr(candidate, "verdict", None) or {}
+    if why := row.get("not_committed"):
+        return str(why)
+    stability = (row.get("signals_summary") or {}).get("stability")
+    if stability in (None, "stable", "not_run"):  # a lane that records none
+        return ""
+    return f"did not pass in every run (stability={stability})"
+
+
+def _run_git_side_effect(
+    project_dir, committed, flagged, source_meta, not_run: Sequence[Any] = ()
+) -> dict:
     """Commit accepted+flagged test files to the feature branch (dry-run by default).
 
     Returns a summary dict for status.json. Skips cleanly when there's nothing
     to commit, no branch in source.json, or no readable sources.
     """
+    # Held back by the evaluator, e.g. it does not compile (#2050).
+    held = [
+        {
+            "path": c.test_file,
+            "reason": f"did not run: {why.removeprefix('did not run: ')}",
+        }
+        for c in not_run
+        if (why := c.verdict.get("not_committed"))
+    ]
+    unfit = {c.test_file: why for c in (*committed, *flagged) if (why := _held_back(c))}
+    held += [{"path": p, "reason": w} for p, w in unfit.items()]
+    kept_back = {"not_committed": held} if held else {}
     if not (committed or flagged):
-        return {"skipped": True, "reason": "no side-effect path"}
+        return {"skipped": True, "reason": "no side-effect path", **kept_back}
     if source_meta.get("identity_missing"):
         return {
             "skipped": True,
             "reason": "no ingest identity record; nothing is pushed",
+            **kept_back,
         }
 
-    from agents.commit_ready import commit_ready  # noqa: PLC0415 - as below
+    from agents.commit_ready import cannot_load, commit_ready  # noqa: PLC0415
     from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
     # AIFactory's handoff writes the feature branch under `source_branch`
     # (task_control.create_spec_ingest_workspace); accept either key so the
     # accepted tests actually commit back to the PR branch (#964).
     branch = source_meta.get("branch") or source_meta.get("source_branch") or ""
+    readable = [
+        c
+        for c in (*committed, *flagged)
+        if c.source.strip() and c.test_file not in unfit
+    ]
+    # These stay in the report, with the reason, and are not committed (#2050).
+    left_out = {
+        c.test_file: why
+        for c in readable
+        if (why := cannot_load(Path(project_dir), c.test_file, c.source))
+    }
+    not_committed = held + [{"path": p, "reason": w} for p, w in left_out.items()]
     files_to_commit = tuple(
         (c.test_file, commit_ready(Path(project_dir), c.test_file, c.source))
-        for c in (*committed, *flagged)
-        if c.source.strip()
+        for c in readable
+        if c.test_file not in left_out
     )
+    if branch and readable and not files_to_commit:
+        return {
+            "skipped": True,
+            "reason": "the project cannot load any of the tests",
+            "not_committed": not_committed,
+        }
+    if branch and unfit and not files_to_commit:
+        return {"skipped": True, "reason": "no test is fit to commit", **kept_back}
     if not (branch and files_to_commit):
         return {
             "skipped": True,
             "reason": (
                 "no branch in source.json" if not branch else "no readable test sources"
             ),
+            **kept_back,
         }
     request = GitWriteRequest(
         repo_dir=project_dir,
         branch=branch,
         files=files_to_commit,
         commit_msg=(
-            f"tfactory: add {len(committed)} accepted + {len(flagged)} flagged tests"
+            "tfactory: add "
+            f"{sum(c.test_file in dict(files_to_commit) for c in committed)} accepted + "
+            f"{sum(c.test_file in dict(files_to_commit) for c in flagged)} flagged tests"
         ),
         expected_origin=source_meta.get("origin"),
     )
@@ -1779,6 +1832,7 @@ def _run_git_side_effect(project_dir, committed, flagged, source_meta) -> dict:
     )
     return {
         "skipped": False,
+        **({"not_committed": not_committed} if not_committed else {}),
         "dry_run": git_write_result.dry_run,
         "ok": git_write_result.ok,
         "committed_paths": list(git_write_result.committed_paths),
@@ -2176,7 +2230,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         # Read before the write-back moves it (#1908).
         tree_sha = _git_head(project_dir)
         git_result_summary = _run_git_side_effect(
-            project_dir, committed, flagged, source_meta
+            project_dir, committed, flagged, source_meta, not_run=not_run
         )
         delivery_error = _delivery_error(git_result_summary)
         # With no ingest record nothing was written, so nothing is "committed".
@@ -2197,11 +2251,18 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             source_suites=source_suites,
             test_changes=test_changes,
             not_run=not_run,
+            not_committed=git_result_summary.get("not_committed", []),
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
+        # An accepted test that is not committed verifies nothing (#2057).
+        unfit = tuple(c for c in committed if _held_back(c))
         ac_summary = _write_ac_fidelity(
-            spec_dir, committed, flagged, [*rejects, *not_run], source_suites
+            spec_dir,
+            tuple(c for c in committed if c not in unfit),
+            (*flagged, *unfit),
+            [*rejects, *not_run],
+            source_suites,
         )
 
         # 5-6. Remaining side-effects (dry-run by default per the no-auto-push
@@ -2229,16 +2290,17 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         generated_by_task = (
             source_meta.get("spec_id") or source_meta.get("task_id") or "unknown"
         )
+        in_project = [c for c in keepers if not _held_back(c)]
         _persist_catalog_mutation(
             spec_dir,
             catalog,
-            keepers,
+            in_project,
             skipped,
             decisions,
             generated_by_task,
             report.generated_at,
         )
-        _maybe_harvest(spec_dir, project_dir, keepers)
+        _maybe_harvest(spec_dir, project_dir, in_project)
 
         # 7. Record summaries in status.json.
         # #1260: two distinct concepts, two distinct names. `accepted_count` is
@@ -2247,7 +2309,9 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         source_passed = sum(row["verdict"] == "accept" for row in source_suites)
         source_failed = len(source_suites) - source_passed
         accepted_count = len(committed) + source_passed
-        committed_count = 0 if delivery_error else len(committed)
+        left_out = {e["path"] for e in git_result_summary.get("not_committed", [])}
+        landed = [c for c in committed if c.test_file not in left_out]
+        committed_count = 0 if delivery_error else len(landed)
         flagged_count = len(flagged)
         # A suite that never ran blocks the run but is not a rejected test.
         rejected_count = len(rejects) + sum(

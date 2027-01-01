@@ -51,6 +51,15 @@ When the cart is empty, the system shall disable checkout.
 """
 
 
+@pytest.fixture(autouse=True)
+def _plain_project(tmp_path, monkeypatch):
+    """The default project_root is ".", here TFactory itself: it asked GitHub (#2062)."""
+    project = tmp_path / "plain-project"
+    project.mkdir()
+    (project / "app.py").write_text("")
+    monkeypatch.chdir(project)
+
+
 def _ingest(tmp_path: Path, text: str, **kw):
     return create_spec_ingest_workspace(
         project_id="proj",

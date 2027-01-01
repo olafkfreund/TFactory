@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,6 +45,7 @@ __all__ = [
     "check_drift",
     "compute_manifest",
     "diff_manifest",
+    "lost_in_repair",
     "manifest_hash",
     "pin_manifest",
     "read_pinned_manifest",
@@ -121,6 +123,164 @@ def _python_assertions(source: str) -> list[str]:
 def _token_assertions(source: str) -> list[str]:
     """Fallback for non-Python suites: hash each assertion-token line."""
     return [_hash(re.sub(r"\s+", " ", m.strip())) for m in _TOKEN_RE.findall(source)]
+
+
+# ── A repair of a test that did not build (#2052) ──────────────────────
+# Whole statements, not lines: rustfmt and prettier spread one over several.
+
+_COMMENT_RE = re.compile(
+    r"(\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S
+)
+_STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'")
+# Rust apart: a lifetime (`'a`) opens no string, and `r#"..."#` may hold quotes.
+_LITERALS = {
+    ".go": _STRING_RE,
+    ".rs": re.compile(
+        r"\br(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
+    ),
+}
+_ASSERTION_STARTS = {
+    # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
+    ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
+    r"|(?:assert|require)\.\w+)\s*\(",
+    ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
+}
+_JS_STARTS = r"\b(?:expect|assert(?:\.\w+)?)\s*\("
+_TEST_NAMES = {
+    ".go": r"(?m)^func\s+((?:Test|Fuzz|Example)\w*)\s*\(",
+    ".rs": r"#\[(?:\w+::)*test\b[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?"
+    r"(?:async\s+)?fn\s+(\w+)",
+}
+_JS_NAMES = r"\b(?:it|test)(?:\.each\([^\n]*?\))?\(\s*(['\"`].*?['\"`])"
+# An expected panic is a check of the function it stands on.
+_RUST_PANICS_RE = re.compile(
+    r"(#\[should_panic\b(?:\"(?:\\.|[^\"\\])*\"|[^\]\"])*\])(?:\s*#\[[^\]]*\])*\s*"
+    r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+# What turns a test off without removing it.
+_OFF_RE = re.compile(
+    r"\.Skip(?:f|Now)?\(|\bos\.Exit\(|func\s+TestMain\b|#\[ignore|\.(?:skip|only|todo)\b"
+    r"|\bx(?:it|describe)\(|#\[cfg\(|//go:build|\bif\s+false\b"
+    # Only what leaves a test early: a helper's `return x` is an ordinary repair.
+    r"|\breturn\b(?=[ \t]*(?:[;}\r\n]|$))|\breturn[ \t]+Ok\(\(\)\)"
+)
+
+
+def _statement(
+    code: str, start: int, stop_at_brace: bool, strings: re.Pattern[str] = _STRING_RE
+) -> tuple[str, int]:
+    """The text from ``start`` to the end of its statement (or its ``{``), and where."""
+    depth, i = 0, start
+    while i < len(code):
+        if string := strings.match(code, i):
+            i = string.end()
+            continue
+        char = code[i]
+        # gofmt puts a space before the body's brace and none in `[]int{1}`.
+        if stop_at_brace and depth == 0 and char == "{" and code[i - 1].isspace():
+            break
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif (
+            depth == 0
+            # Go's `if got := f(); ok &&` + newline + `got != 3 {` is one check.
+            and not stop_at_brace
+            and char in ";\n"
+            and not code[i:].lstrip(";\n \t").startswith(".")
+        ):
+            break
+        i += 1
+    return _squeeze(code[start:i]), i
+
+
+def _squeeze(statement: str) -> str:
+    """Without layout: white space and trailing commas outside string literals."""
+    for layout in (r"\s+", r",(?=[)\]}])"):
+        statement = re.sub(
+            rf"({_STRING_RE.pattern})|{layout}", lambda m: m.group(1) or "", statement
+        )
+    return statement
+
+
+def _repair_facts(
+    suffix: str, source: str
+) -> tuple[Counter[str], list[tuple[str, str, range]], Counter[str]]:
+    """(test names, assertions, ways a test is turned off) in ``source``.
+
+    Each assertion is (what it calls, its whole text, its lines).
+    """
+    code = _COMMENT_RE.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), source)
+    if suffix == ".go" and "//go:build" in source:
+        code += "\n//go:build"
+    pattern = _ASSERTION_STARTS.get(suffix, _JS_STARTS)
+    if suffix == ".go":
+        names = re.findall(r"(\w+)\s+\*?testing\.(?:TB|T|B|F)\b", code)
+        pattern = pattern.replace("NAMES", "|".join(sorted({"t", *names})))
+    literals = _LITERALS.get(suffix)
+    quoted = [m.span() for m in literals.finditer(code)] if literals else []
+    asserts = []
+    for m in re.finditer(pattern, code):
+        if any(a <= m.start() < b for a, b in quoted):
+            continue  # text about a check is no check
+        text, end = _statement(
+            code, m.start(), m.group() == "if", literals or _STRING_RE
+        )
+        first = code.count("\n", 0, m.start()) + 1
+        lines = range(first, first + code.count("\n", m.start(), end) + 1)
+        asserts.append((re.sub(r"[\s(\[{]", "", m.group()), text, lines))
+    off = Counter(m.group() for m in _OFF_RE.finditer(code))
+    if suffix == ".rs":
+        for m in _RUST_PANICS_RE.finditer(code):
+            first = code.count("\n", 0, m.start()) + 1
+            what = f"{_squeeze(m[1])} {m[2]}"
+            asserts.append(("should_panic", what, range(first, first + 1)))
+        del off[".skip"]  # an iterator's, not a test's
+    return (
+        Counter(re.findall(_TEST_NAMES.get(suffix, _JS_NAMES), code)),
+        asserts,
+        off,
+    )
+
+
+def _named_lines(compiler_output: str, file_name: str) -> set[int]:
+    """The lines of ``file_name`` (or its staged copy) the compiler points at."""
+    if not file_name:
+        return set()
+    name = re.escape(file_name)
+    if file_name.endswith("_test.go"):
+        stem = re.escape(file_name.removesuffix("_test.go"))
+        name = rf"{stem}(?:_tfgen\d*)?_test\.go"
+    found = re.findall(rf"(?<![\w.-]){name}:(\d+)", compiler_output)
+    return {int(line) for line in found}
+
+
+def lost_in_repair(
+    suffix: str, before: str, after: str, compiler_output: str = "", file_name: str = ""
+) -> str | None:
+    """What a repaired test no longer checks, or None when it lost nothing.
+
+    An assertion may change only where ``compiler_output`` names one of its lines
+    in ``file_name``, and then still has to call the same thing.
+    shortcut: what it compares is not checked here (the caller keeps the expected
+    values); ``assert_eq!(a, a)`` on a named line passes.
+    """
+    names, asserts, off = _repair_facts(suffix, before)
+    names_now, asserts_now, off_now = _repair_facts(suffix, after)
+    if gone := names - names_now:
+        return f"test functions removed: {sorted(gone)}"
+    named = _named_lines(compiler_output, file_name)
+    fixed = Counter(text for _, text, lines in asserts if named.isdisjoint(lines))
+    if changed := fixed - Counter(text for _, text, _ in asserts_now):
+        return f"{sum(changed.values())} assertion(s) removed or changed"
+    if Counter(a[0] for a in asserts) - Counter(a[0] for a in asserts_now):
+        return "assertions removed or replaced by another kind"
+    if added := off_now - off:
+        return f"a test is turned off: {sorted(added)}"
+    return None
 
 
 def _assertions_for(path: Path, source: str) -> list[str]:

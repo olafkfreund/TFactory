@@ -123,6 +123,15 @@ def load_history(store_path: Path, test_id: str) -> FlakyHistory:
     return FlakyHistory(test_id=test_id, outcomes=outcomes)
 
 
+def drop_last(store_path: Path, test_id: str) -> None:
+    """Forget *test_id*'s newest outcome: the run it came from is being redone."""
+    data = _read_store(store_path)
+    entry = data.get(test_id)
+    if isinstance(entry, dict) and entry.get("outcomes"):
+        entry["outcomes"] = entry["outcomes"][:-1]
+        _write_store(store_path, data)
+
+
 def record_outcome(
     store_path: Path,
     test_id: str,

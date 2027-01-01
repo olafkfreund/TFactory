@@ -307,6 +307,12 @@ def apply_consistent_fail_reason(
             "and its assertions failed (subject behaviour is wrong), not an "
             "import/collection error"
         )
+    elif kind == "test_setup":
+        reason = (
+            f"consistent test failure across {runs} runs — pytest could not run "
+            "the test (missing plugin or fixture): a fault of the test, not of "
+            "the app"
+        )
     elif kind == "import":
         reason = (
             f"consistent test failure across {runs} runs — the test never "

@@ -90,6 +90,12 @@ context_block: |
     - Restore in afterEach with vi.restoreAllMocks()
     - NEVER share mock state between tests; reset in beforeEach
 
+  The app under test:
+    - Nothing is started for this test: there is no running app and no
+      `TFACTORY_TARGET_URL`.
+    - Import the app's exported functions or server and, for HTTP, listen on
+      port 0 inside the test and close it afterwards; or start the built program.
+
   Async tests:
     - Use async/await; NEVER return raw Promises
     - vi.useFakeTimers() for timer-dependent code; vi.advanceTimersByTime(n)

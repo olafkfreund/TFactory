@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from agents.nix_env import (
+    TEST_USER_PREAMBLE,
     _serve_prelude,
     detect_serve_command,
     parse_pytest_exits,
@@ -43,7 +44,10 @@ def test_serve_prelude_under_bash(tmp_path, serve_command, curl_exit, state, log
     assert "SECONDS+60" in prelude
     script = tmp_path / "serve.sh"
     script.write_text(
-        prelude.replace("SECONDS+60", "SECONDS+3")
+        # Its own log: tests run in parallel and the Job's /tmp is not shared.
+        prelude.replace("SECONDS+60", "SECONDS+3").replace(
+            "/tmp/tf_app.log", str(tmp_path / "app.log")
+        )
         + 'kill "$TF_SUT_PID" 2>/dev/null || true\n'
     )
     started = time.monotonic()
@@ -207,7 +211,7 @@ def test_unhealthy_dependency_reports_skipped_mutants_not_run(tmp_path, monkeypa
     mutant.write_text("def test_ok(): assert False\n")
     monkeypatch.setattr("agents.nix_env.nix_runner_from_env", lambda: sb)
     run_pytest_lane_via_nix(spec, project, test, reruns=3, mutant_files=[mutant])
-    skip = sb.script.split("else\n")[0]
+    skip = sb.script.split(TEST_USER_PREAMBLE)[-1].split("else\n")[0]
     assert "echo __MUT_RUN=1\necho __MUT_EXIT=127" in skip
     # 127 is a shell not-run code, which the evaluator maps to NOT_RUN, never KILLED
     assert parse_mut_exits("__MUT_RUN=1\n__MUT_EXIT=127\n") == [127]
@@ -330,7 +334,10 @@ def test_serve_prelude_sets_the_per_run_reason_on_failure(tmp_path):
     curl.chmod(0o755)
     script = tmp_path / "serve.sh"
     script.write_text(
-        _serve_prelude("sh -c 'echo boom >&2; exit 3'", "http://127.0.0.1:8200", "/")
+        # Its own log, as above.
+        _serve_prelude(
+            "sh -c 'echo boom >&2; exit 3'", "http://127.0.0.1:8200", "/"
+        ).replace("/tmp/tf_app.log", str(tmp_path / "app.log"))
         + 'echo "REASON=$TF_REASON"\n'
     )
     out = subprocess.run(
