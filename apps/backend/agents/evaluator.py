@@ -1946,6 +1946,18 @@ def _track_created() -> None:
     _RUN_FOUND.set(set())
 
 
+def _remove_created() -> None:
+    """Remove the files this run made in the checkout (#2076). No await: the
+    in-pod Triager is already scheduled and must start after this."""
+    for path in _RUN_CREATED.get():
+        try:
+            # A link, on the path or above it, is not what was written there.
+            if path.resolve() == path and path.is_file():
+                path.unlink()
+        except (OSError, RuntimeError) as exc:
+            _eval_log.warning("staged file not removed: %s: %s", path, exc)
+
+
 def _stage_browser_test(
     spec_dir: Path,
     project_dir: Path,
@@ -6020,6 +6032,9 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
+
+    finally:
+        _remove_created()
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────

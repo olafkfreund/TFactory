@@ -84,7 +84,13 @@ None yet.
 
 ## Evidence
 
-- (filled during implementation)
+- 1 red: `pytest tests/test_repair_uncompilable.py -k removes_only` → 2 failed (`a_tfgen1_test.go`, `c_test.go` left)
+- 1: `pytest tests/test_evaluator*.py tests/test_repair_uncompilable.py tests/test_format_tests.py tests/test_source_suite.py tests/test_nix_env.py` → 614 passed
+- O1: tests/test_repair_uncompilable.py
+- O2: tests/test_repair_uncompilable.py
+- ratchet against origin/dev: no new violations; `ruff check apps/backend tests scripts`: passed
+- Read, not run: the Job's artifact upload (`verify_artifacts.emit_verify_artifacts`) takes `findings/verdicts.json`,
+  `*.xml` under the spec dir and `findings/evidence/`; no staged test file is among them.
 
 ## Review triage
 
