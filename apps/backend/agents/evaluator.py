@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents import regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
+from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
@@ -3974,6 +3975,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # Also a file an earlier call staged: the lane moves only untracked ones.
         # The workspace is a fresh clone, so an untracked *_test.go there is ours.
         generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
+        format_staged(spec_dir, project_dir, "go", go, placed)  # #2072
         go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
         bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
     if kotlin:
@@ -4016,8 +4018,10 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         # `cargo test --workspace` covers a whole crate: one 3x pass per crate
         # root, each subtask graded on its own tests/<name>.rs target (#1578).
         generated_rs: set[Path] = set()
+        placed_rs: dict[str, str] = {}
         for st in rust:
-            _stage_go_test(spec_dir, project_dir, st, generated_rs)
+            placed_rs |= _stage_go_test(spec_dir, project_dir, st, generated_rs)
+        format_staged(spec_dir, project_dir, "rust", rust, placed_rs)  # #2072
         if staged_tests is not None:
             staged_tests |= generated_rs
         rust_runner = _resolve_rust_runner_fn(spec_dir, project_dir, generated_rs)

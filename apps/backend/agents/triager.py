@@ -1614,6 +1614,10 @@ def _render_and_write_report(
             report_md = f"{_ci}\n\n{report_md}"
     except Exception:  # noqa: BLE001, S110 - the lane section never breaks the report
         pass
+    from agents.format_tests import report_section as unformatted  # noqa: PLC0415
+
+    if section := unformatted(spec_dir, [c.test_file for c in (*committed, *flagged)]):
+        report_md = f"{report_md.rstrip()}\n\n{section}\n"
     (findings_dir / "triage_report.md").write_text(report_md)
     return report, report_md
 
