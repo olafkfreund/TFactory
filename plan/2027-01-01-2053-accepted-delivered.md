@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2053
 tiers:
   1: "standard — report shape and two readers, with regression tests"
