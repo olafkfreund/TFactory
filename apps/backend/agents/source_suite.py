@@ -25,11 +25,14 @@ _REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _TEST_PATH = re.compile(r"(?<![\w.])[^\s`'\"<>|;(),\[\]]+\.py\b")
 # The app's own Rust tests (#2059): the suite is the root crate or workspace.
 CARGO_SUITE = "Cargo.toml"
-# Only what the lane runs: another flag or a test filter would be another check.
-_CARGO_TEST = re.compile(
-    r"`cargo test(?: --workspace)?`"
-    r"|(?<!`)\bcargo\s+test(?:\s+--workspace)?"
-    r"(?=\s*(?:$|[.,;:)]|(?:passes|succeeds|must\s+pass|exits)\b))",
+# Only what the lane runs: another flag, filter or wrapper is another check.
+_CARGO_COMMAND = re.compile(r"cargo test(?: --workspace)?", re.I)
+# Unquoted, the words around it must show the command starts and ends there.
+_CARGO_PROSE = re.compile(
+    r"(?:^|[.:;,]\s+|(?<!rustup )\b(?:run|running|execute|and|then|that|with|command|"
+    r"verify|confirm|ensure)\s+)"
+    r"cargo\s+test(?:\s+--workspace)?"
+    r"(?=\s*(?:$|[.,;:)]|(?:and|passes|succeeds|must\s+pass|exits)\b))",
     re.I,
 )
 _REQUIRE = re.compile(
@@ -77,6 +80,13 @@ def approved_criteria(spec_dir: Path) -> list[tuple[str, str]]:
     return [(f"AC#{i}", text) for i, text in enumerate(texts, 1)]
 
 
+def _asks_cargo_test(criterion: str) -> bool:
+    """A quoted command is judged whole; the rest of the text as prose."""
+    if any(map(_CARGO_COMMAND.fullmatch, re.findall(r"`([^`]*)`", criterion))):
+        return True
+    return bool(_CARGO_PROSE.search(re.sub(r"`[^`]*`", "`", criterion)))
+
+
 def required_suites(spec_dir: Path) -> dict[str, dict[str, str]]:
     refs = {}
     for ac_id, criterion in approved_criteria(spec_dir):
@@ -87,7 +97,7 @@ def required_suites(spec_dir: Path) -> dict[str, dict[str, str]]:
             for p in _TEST_PATH.findall(criterion)
             if re.fullmatch(r"(?:test_.+|.+_test)\.py", PureWindowsPath(p).name)
         )
-        if _CARGO_TEST.search(criterion):
+        if _asks_cargo_test(criterion):
             paths[CARGO_SUITE] = None
         for i, path in enumerate(paths, 1):
             refs[f"{ac_id.lower().replace('#', '')}-source-suite-{i}"] = {
