@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from agents import format_tests, nix_env
-from agents.evaluator import _build_all_bundles, _drop_created, _track_created
+from agents.evaluator import _build_all_bundles, _track_created
 from agents.format_tests import format_staged, report_section
 from agents.triager import _render_and_write_report, _resolve_test_source
 from tools.git_writer import _write_files
@@ -292,9 +292,7 @@ def test_a_symlinked_test_is_left_alone(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("language", ["rust", "go"])
-def test_the_lane_runs_formatted_bytes_and_cleanup_still_removes_them(
-    tmp_path, monkeypatch, language
-):
+def test_the_lane_runs_formatted_bytes(tmp_path, monkeypatch, language):
     spec, project, rel, _box, _subs = _setup(tmp_path, monkeypatch, language)
     (project / rel).unlink()  # this run stages it
     ran: list[str] = []
@@ -306,7 +304,7 @@ def test_the_lane_runs_formatted_bytes_and_cleanup_still_removes_them(
     monkeypatch.setattr("agents.nix_rust_lane.run_cargo_lane_via_nix", _lane)
     monkeypatch.setattr("agents.nix_env.run_gotest_lane_via_nix", _lane)
     subtask = {"id": "t", "language": language, "files_to_create": [rel]}
-    created = _track_created(project)
+    _track_created()
 
     _build_all_bundles(
         spec,
@@ -321,8 +319,6 @@ def test_the_lane_runs_formatted_bytes_and_cleanup_still_removes_them(
 
     assert ran
     assert set(ran) == {"source\n// formatted\n"}
-    _drop_created(project, created)
-    assert not (project / rel).exists()
     assert not list(project.rglob(".tf_fmt-*"))
 
 
