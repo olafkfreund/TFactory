@@ -264,7 +264,7 @@ jobs:
       # passes on signatures the gate rejects (Factory#522).
       - name: Verify signature (self-test)
         run: |
-          cosign verify \
+          ./.github/scripts/retry-signature-check.sh cosign verify \
             --certificate-identity-regexp "^https://github\.com/${{ github.repository }}/\.github/workflows/portal-ui-runner-image\.yml@refs/heads/main$" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             "${IMAGE}@${{ steps.push.outputs.digest }}"
