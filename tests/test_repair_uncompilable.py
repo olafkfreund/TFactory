@@ -5,6 +5,7 @@ The compiler, vitest and Jest outputs are trimmed real ones.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
@@ -818,3 +819,29 @@ async def test_only_the_repaired_module_runs_again_and_history_is_the_last_run(
     assert {k: v["outcomes"] for k, v in history.items()} == {
         s["id"]: [True] for s in subs
     }
+
+
+@pytest.mark.parametrize("already_there", [False, True])
+@pytest.mark.parametrize("language,rel", [("go", "a_test.go"), ("rust", "tests/a.rs")])
+def test_the_record_names_only_files_this_run_created(
+    tmp_path, language, rel, already_there
+):
+    """#2059/#2072: also after the repair pass removed a file and staged it again."""
+    proj, spec = tmp_path / "proj", tmp_path / "spec"
+    proj.mkdir()
+    _write(spec, rel, GO_FIXED)
+    if already_there:
+        _write(proj, rel, GO_FIXED)
+    st = _sub(language, rel)
+
+    def _run() -> set:
+        evaluator._track_created()
+        evaluator._stage_go_test(spec, proj, st)
+        evaluator._unstage(proj, rel, GO_FIXED)
+        _write(spec, rel, GO_FIXED + "// repaired\n")
+        evaluator._stage_go_test(spec, proj, st)
+        return evaluator._RUN_CREATED.get()
+
+    created = contextvars.copy_context().run(_run)
+
+    assert (proj.resolve() / rel in created) is not already_there

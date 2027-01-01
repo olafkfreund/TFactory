@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,9 @@ from tools.git_writer import GitWriteRequest, write_tests_to_branch
 @pytest.fixture(autouse=True)
 def waits(monkeypatch):
     seen: list[int] = []
-    monkeypatch.setattr(git_retry.time, "sleep", seen.append)
+    monkeypatch.setattr(
+        git_retry, "time", SimpleNamespace(sleep=seen.append, monotonic=time.monotonic)
+    )
     return seen
 
 

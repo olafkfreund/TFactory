@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Fixed
+
+- A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
+- The signature checks after signing wait up to a minute for the registry, and the Release workflow can be
+  rerun when the tag is on the same commit and has no release yet.
+- The signature checks after signing wait up to a minute for the registry, and the Release workflow can be
+  rerun when the tag is on the same commit and has no release yet.
+- `triage_report.json` keeps accepted and delivered tests apart (#2053): `accepted` names every accepted test,
+  `committed` only those that reached the branch. The test results page shows both numbers and why a test was not
+  delivered. A dry run or a skipped write now reports nothing delivered, so `committed_count` reads 0 there.
+- The Rust lane uses the repository's committed `flake.nix` and no longer writes over it (#2059). The flake's builds
+  and `shellHook` run as the verify Job's root, as in the browser and Jest lanes.
+- A criterion that says `cargo test` passes has its own check: the app's tests run on the pinned revision, without
+  generated tests.
+- The Rust and Go tests TFactory adds are formatted with `cargo fmt` and `gofmt` before they run, so the tested and
+  committed files are the same. When that fails, the test is still delivered and the report says it is not formatted
+  (#2072).
+- A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
+- A rewritten Java or Kotlin test can replace the original (#2067): it gets a class name that Maven and Gradle run
+  (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
+  own failures. This covers a test rejected for its quality or for contradicting a criterion. A Java or Kotlin test
+  judged faulty itself is not rewritten and stays rejected: TFactory cannot prove that the rewrite checks the same thing.
+
 ## 0.15.8 - 2027-01-01
 
 ### Fixed

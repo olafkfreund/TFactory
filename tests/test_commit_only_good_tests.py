@@ -498,3 +498,38 @@ def test_the_own_output_is_shown_and_the_run_evidence_stays():
     )
     assert none.failure_messages == ""
     assert "README.md" in evaluator._failing_output_excerpt(none)
+
+
+_JVM_REPORTS = Path(__file__).parent / "fixtures" / "jvm_reports"
+
+
+def _graded(report: str, name: str) -> StabilityResult:
+    run = StabilityRun(returncode=1, stdout_tail="the whole build failed")
+    shared = StabilityResult(
+        verdict=StabilityVerdict.CONSISTENT_FAIL, runs=(run,), seed=1, rerun_count=1
+    )
+    return evaluator._per_class_stability(
+        shared, [report], {"files_to_create": [f"src/test/java/demo/{name}.java"]}
+    )
+
+
+@pytest.mark.parametrize("build", ["maven", "gradle"])
+def test_a_failed_java_class_shows_only_its_own_failures(build):
+    report = (_JVM_REPORTS / f"{build}-junit.xml").read_text()
+    said = _graded(report, "WidgetTest").failure_messages
+    assert "widget & name" in said and "inner boom" in said  # its nested class too
+    passed = _graded(report, "WidgetRegen1Test")
+    assert passed.verdict == StabilityVerdict.STABLE
+    assert passed.failure_messages == ""
+
+
+def test_a_failed_kotlin_class_shows_its_own_failure():
+    report = (_JVM_REPORTS / "gradle-junit.xml").read_text()
+    said = _graded(report, "GadgetRegen1Test").failure_messages
+    assert "expected: <1> but was: <2>" in said and "inner boom" not in said
+
+
+def test_two_classes_of_one_name_quote_neither():
+    case = '<testcase name="a" classname="{}.XTest"><failure>boom</failure></testcase>'
+    report = f"<testsuites>{case.format('a')}{case.format('b')}</testsuites>"
+    assert _graded(report, "XTest").failure_messages == ""

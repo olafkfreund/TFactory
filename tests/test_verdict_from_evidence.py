@@ -400,7 +400,7 @@ def test_the_stamped_test_file_is_delivered(tmp_path, monkeypatch, seal_identity
     status = json.loads((spec_dir / "status.json").read_text())
     assert status["git_writer"]["ok"] is True, status["git_writer"]
     report = json.loads((spec_dir / "findings" / "triage_report.json").read_text())
-    [committed] = report["committed"]
+    [committed] = report["accepted"]  # a dry run delivers nothing
     assert committed["test_file"] == "tests/test_t1.py"
     markdown = (spec_dir / "findings" / "triage_report.md").read_text()
     assert "tests/test_t1.py" in markdown

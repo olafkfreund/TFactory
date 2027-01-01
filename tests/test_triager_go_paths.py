@@ -116,7 +116,9 @@ async def test_only_readable_source_is_delivered_in_mixed_batch(
     (tmp_path / "tests" / "case_2_test.go").write_text("")
     (tmp_path / "tests" / "case_3_test.go").write_text(" \n\t")
     (tmp_path / "tests" / "case_4_test.go").write_bytes(b"\xff")
-    write = Mock(return_value=GitWriteResult(committed_paths=("case_0_test.go",)))
+    write = Mock(
+        return_value=GitWriteResult(dry_run=False, committed_paths=("case_0_test.go",))
+    )
     monkeypatch.setattr(git_writer, "write_tests_to_branch", write)
 
     assert await run_triager(tmp_path, tmp_path) is True
