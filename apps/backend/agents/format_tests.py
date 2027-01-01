@@ -1,27 +1,34 @@
 """Format the Rust and Go tests TFactory adds, before they run (#2072).
 
-A short Nix Job prints each formatted file; the bytes are written to the spec
-dir and to the staged copy, so what runs is what is committed. A failure keeps
-the file as it is and is recorded in ``status.json`` ``unformatted_tests``.
+The formatter never sees the project. A short Nix Job gets a throwaway folder
+with TFactory's own flake, the test files and, for Rust, the project's
+``rustfmt.toml``; it prints each formatted file, and the bytes are written to the
+spec dir and to the staged copy, so what runs is what is committed. A failure
+keeps the file as it is and is recorded in ``status.json`` ``unformatted_tests``.
 """
 
 from __future__ import annotations
 
 import base64
-import contextlib
 import logging
+import os
 import re
+import shutil
+import tempfile
+import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from agents import nix_env, nix_rust_lane
-from agents.nix_env import _shquote
+from agents import nix_env
 from agents.workspace_status import read_status, write_status_patch
+from tools.runners.nix_provisioner import generate_flake, generate_lock
 
 _log = logging.getLogger(__name__)
 
-_COPY = "/tmp/tf_fmt"  # noqa: S108 - inside the Job container
+_MAX_SETTINGS = 65536  # bytes of a Cargo.toml or rustfmt.toml we will read
+_EDITIONS = ("2015", "2018", "2021", "2024")
+_RUSTFMT_TOML = (".rustfmt.toml", "rustfmt.toml")  # rustfmt's own order
 _RESULT_RE = re.compile(r"(?m)^__TF_FMT_FILE=(\d+) ([A-Za-z0-9+/=]+)$")
 
 
@@ -44,108 +51,173 @@ def _placed_tests(
     suffix: str,
     subtasks: Iterable[Mapping[str, Any]],
     placed: Mapping[str, str],
-) -> list[_Test]:
-    found = []
+) -> tuple[list[_Test], dict[str, str]]:
+    """The staged tests this run created, and why each other one is left alone."""
+    found: list[_Test] = []
+    kept: dict[str, str] = {}
     for st in subtasks:
         for name in st.get("files_to_create") or []:
             rel = Path(name).as_posix()
             if not rel.endswith(suffix) or rel not in placed:
                 continue
-            source, staged = (
-                _own(spec_dir, rel),
-                _own(Path(project_dir), placed[rel]),
-            )
-            if source and staged:
+            source = _own(spec_dir, rel)
+            staged = _own(Path(project_dir), placed[rel])
+            if not (source and staged):
+                continue
+            # A file git tracks is the project's, also when its text is ours.
+            if nix_env._git_tracks(Path(project_dir), placed[rel]) is False:
                 found.append(_Test(rel, source, staged))
-    return found
+            else:
+                kept[rel] = "git does not show this file as new in the checkout"
+    return found, kept
 
 
-def _job_script(language: str, crate: str, rels: list[str]) -> str:
-    """Print each file of ``rels`` (checkout paths) formatted, base64 encoded."""
-    mount = nix_env._NIX_MOUNT
-    head = "#!/usr/bin/env bash\nset +e\n" + nix_env.TEST_USER_PREAMBLE
-    if language == "go":  # gofmt writes to stdout and changes nothing
-        return head + "".join(
-            f"gofmt {_shquote(f'{mount}/{rel}')} > {_COPY}.go && "
-            f'echo "__TF_FMT_FILE={n} $(base64 -w0 {_COPY}.go)"\n'
-            for n, rel in enumerate(rels)
-        )
-    # cargo fmt reads the crate's edition and rustfmt.toml. It rewrites the whole
-    # crate, so it works on a copy.
-    return (
-        head
-        + f"rm -rf {_COPY} && cp -r {_shquote(mount)} {_COPY} "
-        + f"&& cd {_shquote(f'{_COPY}/{crate}')} || exit 1\n"
-        + f"export CARGO_HOME={_COPY}_cargo\n"
-        + "cargo fmt 2>&1\necho __TF_FMT_EXIT=$?\n"
-        + "".join(
-            f'echo "__TF_FMT_FILE={n} $(base64 -w0 {_shquote(f"{_COPY}/{rel}")})"\n'
-            for n, rel in enumerate(rels)
-        )
-    )
+def _setting(root: Path, path: Path) -> str:
+    """The text of a project settings file: regular, inside ``root`` and small."""
+    rel = path.relative_to(root).as_posix()
+    if not _own(root, rel) or path.stat().st_size > _MAX_SETTINGS:
+        raise ValueError(f"{rel} is not a small regular file of the project")
+    return path.read_text(encoding="utf-8")
 
 
-def _environment(spec_dir: Path, language: str) -> dict[str, Any]:
+def _edition(root: Path, test: Path) -> str:
+    """The edition of the crate that holds ``test``, as cargo reads it."""
+    value: object = None
+    inherited = False
+    for folder in test.parents:
+        manifest = folder / "Cargo.toml"
+        if manifest.is_file():
+            data = tomllib.loads(_setting(root, manifest))
+            if not inherited and "package" in data:
+                value = data["package"].get("edition", "2015")
+                if value != {"workspace": True}:
+                    break
+                inherited, value = True, None
+            if inherited and "workspace" in data:
+                value = data["workspace"].get("package", {}).get("edition")
+                break
+        if folder == root:
+            break
+    if value not in _EDITIONS:
+        raise ValueError("no Cargo.toml gives a known edition")
+    return str(value)
+
+
+def _rustfmt_toml(root: Path, test: Path) -> Path | None:
+    for folder in test.parents:
+        for name in _RUSTFMT_TOML:
+            if (folder / name).exists() or (folder / name).is_symlink():
+                return folder / name
+        if folder == root:
+            break
+    return None
+
+
+def _command(root: Path, work: Path, n: int, test: _Test) -> str:
+    """Copy what file ``n`` needs into ``work``; the shell line that formats it."""
+    given = f"in/{n}{test.staged.suffix}"
+    (work / "in").mkdir(exist_ok=True)
+    shutil.copyfile(test.staged, work / given)
+    if test.staged.suffix == ".go":
+        tool = "gofmt"
+    else:
+        # On stdin rustfmt does not follow `mod x;` to files it was not given.
+        tool = f"rustfmt --edition {_edition(root, test.staged)}"
+        if toml := _rustfmt_toml(root, test.staged):
+            (work / f"cfg/{n}").mkdir(parents=True)
+            text = _setting(root, toml)
+            (work / f"cfg/{n}" / toml.name).write_text(text, encoding="utf-8")
+            tool += f" --config-path cfg/{n}"
+    return f'{tool} < {given} > out && echo "__TF_FMT_FILE={n} $(base64 -w0 out)"\n'
+
+
+def _environment(language: str) -> dict[str, Any]:
+    """TFactory's own toolchain: never the contract's or the project's."""
     if language == "go":
-        return nix_env.go_environment(spec_dir)  # pkgs.go has gofmt
-    env = nix_rust_lane.rust_environment(spec_dir)
-    # rustc and cargo do not bring rustfmt with them.
-    packages = [*(env.get("system_packages") or []), "rustfmt"]
-    return {**env, "system_packages": packages}
+        return {"language": "go"}  # pkgs.go has gofmt
+    return {"language": "rust", "system_packages": ["rustfmt"]}
 
 
-def _run_job(spec_dir: Path, project_dir: Path, language: str, script: str) -> str:
+def _run_job(work: Path, language: str, commands: str) -> str:
     sandbox = nix_env.nix_runner_from_env()
     if sandbox is None:
         raise RuntimeError("no Nix sandbox is configured")
-    plan = nix_env.materialize_flake(
-        spec_dir, project_dir, env=_environment(spec_dir, language)
-    )
-    if plan is None:
-        raise RuntimeError("no Nix environment for the formatter")
-    job = Path(project_dir) / nix_env._JOB_SCRIPT
     mount = nix_env._NIX_MOUNT
-    try:
-        job.write_text(script, encoding="utf-8")
-        command = (
-            f"nix develop path:{mount}#default --command "
-            f"bash {mount}/{nix_env._JOB_SCRIPT}"
-        )
-        res = sandbox.run([command], workdir=str(project_dir), timeout=600)
-        return res.stdout or ""
-    finally:
-        with contextlib.suppress(OSError):
-            job.unlink(missing_ok=True)
-        nix_env._drop_generated_flake(plan)
-
-
-def _apply(tests: list[_Test], language: str, output: str) -> dict[str, str]:
-    """Write what came back; ``{rel: why}`` for each file not shown formatted."""
-    done = dict(_RESULT_RE.findall(output))
-    exit_code = (
-        nix_env._parse_exit_marker(output, "__TF_FMT_EXIT=")
-        if language == "rust"
-        else 0
+    (work / "flake.nix").write_text(
+        generate_flake(_environment(language)), encoding="utf-8"
     )
-    failed = {}
-    for n, test in enumerate(tests):
-        new = base64.b64decode(done.get(str(n), ""), validate=True)
-        if not new:
-            failed[test.rel] = "the formatter failed or is missing"
-            continue
-        # cargo fmt exits 1 for one broken file and still formats the others.
-        if exit_code and new == test.staged.read_bytes():
-            failed[test.rel] = f"cargo fmt failed (exit {exit_code})"
-            continue
-        new.decode("utf-8")
-        test.source.write_bytes(new)
-        test.staged.write_bytes(new)
+    if lock := generate_lock():
+        (work / "flake.lock").write_text(lock, encoding="utf-8")
+    (work / nix_env._JOB_SCRIPT).write_text(
+        # `true`: one file that does not format must not fail the others.
+        f"#!/usr/bin/env bash\nset +e\ncd {mount} || exit 1\n{commands}true\n",
+        encoding="utf-8",
+    )
+    job = (
+        f"nix develop path:{mount}#default --command bash {mount}/{nix_env._JOB_SCRIPT}"
+    )
+    res = sandbox.run([job], workdir=str(work), timeout=600)
+    if res.returncode:
+        raise RuntimeError(f"the formatter job failed (exit {res.returncode})")
+    return res.stdout or ""
+
+
+def _install(test: _Test, new: bytes) -> None:
+    """Put ``new`` in both copies, or leave both as they were."""
+    targets = (test.source, test.staged)
+    old = [path.read_bytes() for path in targets]
+    ready: list[Path] = []
+    done = 0
+    try:
+        for path in targets:  # both written before either is replaced
+            handle, name = tempfile.mkstemp(prefix=".tf_fmt-", dir=path.parent)
+            ready.append(Path(name))
+            with os.fdopen(handle, "wb") as out:
+                out.write(new)
+            shutil.copymode(path, name)
+        for temp, path in zip(ready, targets, strict=True):
+            temp.replace(path)
+            done += 1
+    except OSError:
+        for path, before in zip(targets[:done], old, strict=False):
+            path.write_bytes(before)
+        raise
+    finally:
+        for temp in ready:
+            temp.unlink(missing_ok=True)
+
+
+def _format(project_dir: Path, language: str, tests: list[_Test]) -> dict[str, str]:
+    """Format ``tests`` in one Job; ``{rel: why}`` for each file left as it was."""
+    root = Path(project_dir).resolve()
+    failed: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="tf_fmt-") as folder:
+        work = Path(folder)
+        commands: dict[int, str] = {}
+        for n, test in enumerate(tests):
+            try:
+                commands[n] = _command(root, work, n, test)
+            except (OSError, ValueError, AttributeError) as exc:
+                failed[test.rel] = " ".join(str(exc).split())[:200]
+        if not commands:
+            return failed
+        output = _run_job(work, language, "".join(commands.values()))
+    done = dict(_RESULT_RE.findall(output))
+    for n in commands:
+        test = tests[n]
+        try:
+            new = base64.b64decode(done.get(str(n), ""), validate=True)
+            if not new:
+                raise ValueError("the formatter failed or is missing")
+            new.decode("utf-8")
+            _install(test, new)
+        except (OSError, ValueError) as exc:
+            failed[test.rel] = " ".join(str(exc).split())[:200]
     return failed
 
 
-def _record(spec_dir: Path, tests: list[_Test], failed: Mapping[str, str]) -> None:
+def _record(spec_dir: Path, seen: set[str], failed: Mapping[str, str]) -> None:
     before = read_status(spec_dir).get("unformatted_tests") or {}
-    seen = {t.rel for t in tests}
     now = {k: v for k, v in before.items() if k not in seen} | dict(failed)
     if now != before:
         write_status_patch(spec_dir, "evaluator", unformatted_tests=now)
@@ -160,33 +232,22 @@ def format_staged(
 ) -> None:
     """Format the staged ``language`` ("rust" or "go") tests. Never raises.
 
-    ``placed`` is ``{spec-dir path: path it is staged at}``. One Job per crate or
-    Go module; none when no test of this language was staged.
+    ``placed`` is ``{spec-dir path: path it is staged at}``. One Job per
+    language, and none when no test of it was staged.
     """
-    suffix, find = (
-        (".go", nix_env._go_module_dir)
-        if language == "go"
-        else (".rs", nix_rust_lane._cargo_crate_dir)
-    )
+    suffix = ".go" if language == "go" else ".rs"
     try:
-        root = Path(project_dir).resolve()
-        tests = _placed_tests(spec_dir, project_dir, suffix, subtasks, placed)
-        groups: dict[str, list[_Test]] = {}
-        for test in tests:
-            crate = find(project_dir, test.staged).relative_to(root).as_posix()
-            groups.setdefault(crate, []).append(test)
-        failed: dict[str, str] = {}
-        for crate, group in groups.items():
-            rels = [t.staged.relative_to(project_dir).as_posix() for t in group]
+        tests, failed = _placed_tests(spec_dir, project_dir, suffix, subtasks, placed)
+        seen = {t.rel for t in tests} | set(failed)
+        if tests:
             try:
-                script = _job_script(language, crate, rels)
-                output = _run_job(spec_dir, project_dir, language, script)
-                failed |= _apply(group, language, output)
+                failed |= _format(project_dir, language, tests)
             except Exception as exc:  # noqa: BLE001 - the test is delivered as it is
                 _log.warning("format: %s tests not formatted: %s", language, exc)
-                failed |= {t.rel: " ".join(str(exc).split())[:200] for t in group}
-        if tests:
-            _record(spec_dir, tests, failed)
+                why = " ".join(str(exc).split())[:200]
+                failed |= {t.rel: why for t in tests}
+        if seen:
+            _record(spec_dir, seen, failed)
     except Exception as exc:  # noqa: BLE001 - formatting never fails a run
         _log.warning("format: %s tests not formatted: %s", language, exc)
 

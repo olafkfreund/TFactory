@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The Rust and Go tests TFactory adds are formatted with `cargo fmt` and `gofmt` before they run, so the tested and
+- The Rust and Go tests TFactory adds are formatted with `rustfmt` and `gofmt` before they run, so the tested and
   committed files are the same. When that fails, the test is still delivered and the report says it is not formatted
   (#2072).
 

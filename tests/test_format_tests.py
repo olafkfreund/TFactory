@@ -4,36 +4,48 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 from agents import format_tests, nix_env
 from agents.evaluator import _build_all_bundles
 from agents.format_tests import format_staged, report_section
-from agents.triager import _render_and_write_report
+from agents.triager import _render_and_write_report, _resolve_test_source
+from tools.git_writer import _write_files
 from tools.runners.docker_runner import DockerRunResult
 
 
 class _Sandbox:
     """Answers the format Job; "formats" by adding a line to each file it names."""
 
-    def __init__(self, project: Path, *, exit_code: int = 0, answer: bool = True):
-        self.project, self.exit_code, self.answer = project, exit_code, answer
+    def __init__(self, *, returncode: int = 0, answer: bool = True):
+        self.returncode, self.answer = returncode, answer
         self.scripts: list[str] = []
+        self.workdirs: list[Path] = []
+        self.seen: list[dict[str, str]] = []  # what each Job was given
 
     def run(self, commands, *, workdir, timeout):
-        script = (self.project / nix_env._JOB_SCRIPT).read_text()
+        work = Path(workdir)
+        script = (work / nix_env._JOB_SCRIPT).read_text()
         self.scripts.append(script)
-        out = [f"__TF_FMT_EXIT={self.exit_code}"]
-        named = re.findall(r"'/(?:tmp/tf_fmt|work)/([^']+\.(?:rs|go))'", script)
-        for n, rel in enumerate(named):
-            source = (self.project / rel).read_bytes()
+        self.workdirs.append(work)
+        self.seen.append(
+            {
+                p.relative_to(work).as_posix(): p.read_text()
+                for p in work.rglob("*")
+                if p.is_file()
+            }
+        )
+        out = []
+        for name, n in re.findall(r"< (in/\d+\.\w+) .*?__TF_FMT_FILE=(\d+)", script):
             if self.answer:
-                done = base64.b64encode(source + b"// formatted\n").decode()
-                out.append(f"__TF_FMT_FILE={n} {done}")
+                done = (work / name).read_bytes() + b"// formatted\n"
+                out.append(f"__TF_FMT_FILE={n} {base64.b64encode(done).decode()}")
         return DockerRunResult(
-            returncode=0,
+            returncode=self.returncode,
             stdout="\n".join(out) + "\n",
             stderr="",
             junit_xml_path=None,
@@ -46,13 +58,13 @@ def _setup(tmp_path: Path, monkeypatch, language: str, **sandbox):
     spec, project = tmp_path / "spec", tmp_path / "project"
     spec.mkdir()
     project.mkdir()
-    (project / "Cargo.toml").write_text('[package]\nname = "x"\n')
+    (project / "Cargo.toml").write_text('[package]\nname = "x"\nedition = "2021"\n')
     (project / "go.mod").write_text("module x\n")
     rel = "tests/a.rs" if language == "rust" else "a_test.go"
     for root in (spec, project):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("source\n")
-    box = _Sandbox(project, **sandbox)
+    box = _Sandbox(**sandbox)
     monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: box)
     return spec, project, rel, box, [{"id": "t", "files_to_create": [rel]}]
 
@@ -69,18 +81,142 @@ def _unformatted(spec: Path) -> dict:
 @pytest.mark.parametrize("language", ["rust", "go"])
 def test_run_and_commit_copies_get_the_same_bytes(tmp_path, monkeypatch, language):
     spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, language)
-    (project / "keep.txt").write_text("project file\n")
 
     format_staged(spec, project, language, subs, {rel: rel})
 
     assert (spec / rel).read_text() == "source\n// formatted\n"
     assert (project / rel).read_bytes() == (spec / rel).read_bytes()
-    assert (project / "keep.txt").read_text() == "project file\n"
-    assert not (project / nix_env._JOB_SCRIPT).exists()
-    assert not (project / "flake.nix").exists()
-    assert ("cargo fmt" in box.scripts[0]) is (language == "rust")
+    assert ("rustfmt --edition 2021 " in box.scripts[0]) is (language == "rust")
     assert ("gofmt" in box.scripts[0]) is (language == "go")
     assert not _unformatted(spec)
+
+
+def test_the_formatter_never_sees_the_project(tmp_path, monkeypatch):
+    spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "rust")
+    (project / "flake.nix").write_text("the project's flake\n")
+    (project / "src.rs").write_text("project code\n")
+    outside = tmp_path / "outside"
+    outside.write_text("untouched\n")
+    (project / nix_env._JOB_SCRIPT).symlink_to(outside)
+    before = sorted(project.rglob("*"))
+
+    format_staged(spec, project, "rust", subs, {rel: rel})
+
+    assert outside.read_text() == "untouched\n"
+    assert sorted(project.rglob("*")) == before
+    assert (project / "flake.nix").read_text() == "the project's flake\n"
+    assert not box.workdirs[0].is_relative_to(project)
+    assert not box.workdirs[0].exists()
+    assert sorted(box.seen[0]) == [
+        nix_env._JOB_SCRIPT,
+        "flake.lock",
+        "flake.nix",
+        "in/0.rs",
+    ]
+    assert "GENERATED by RFC-0005" in box.seen[0]["flake.nix"]
+    assert "pkgs.rustfmt" in box.seen[0]["flake.nix"]
+
+
+def test_rustfmt_gets_the_crates_edition_and_config(tmp_path, monkeypatch):
+    spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "rust")
+    (project / "Cargo.toml").write_text('[workspace.package]\nedition = "2024"\n')
+    crate = project / "crate"
+    (crate / "tests").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text("[package]\nedition.workspace = true\n")
+    (crate / "tests/a.rs").write_text("source\n")
+    (project / ".rustfmt.toml").write_text("tab_spaces = 2\n")
+
+    format_staged(spec, project, "rust", subs, {rel: "crate/tests/a.rs"})
+
+    assert "--edition 2024 --config-path cfg/0 < in/0.rs" in box.scripts[0]
+    assert box.seen[0]["cfg/0/.rustfmt.toml"] == "tab_spaces = 2\n"
+
+
+@pytest.mark.parametrize("bad", ["edition", "symlink", "size"])
+def test_an_unsafe_setting_leaves_the_test_alone(tmp_path, monkeypatch, bad):
+    spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "rust")
+    if bad == "edition":
+        (project / "Cargo.toml").write_text('[package]\nedition = "1; rm"\n')
+    elif bad == "symlink":
+        (tmp_path / "secret").write_text("x\n")
+        (project / "rustfmt.toml").symlink_to(tmp_path / "secret")
+    else:
+        (project / "rustfmt.toml").write_text("#" * 100_000)
+
+    format_staged(spec, project, "rust", subs, {rel: rel})
+
+    assert (spec / rel).read_text() == "source\n"
+    assert rel in _unformatted(spec)
+
+
+def test_a_failed_job_changes_nothing(tmp_path, monkeypatch):
+    spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "go", returncode=1)
+
+    format_staged(spec, project, "go", subs, {rel: rel})
+
+    assert (spec / rel).read_text() == "source\n"
+    assert (project / rel).read_text() == "source\n"
+    assert rel in _unformatted(spec)
+
+
+def test_a_failed_install_restores_both_files(tmp_path, monkeypatch):
+    spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "go")
+    real, calls = os.replace, []
+
+    def _replace(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", _replace)
+
+    format_staged(spec, project, "go", subs, {rel: rel})
+
+    assert (spec / rel).read_text() == "source\n"
+    assert (project / rel).read_text() == "source\n"
+    assert rel in _unformatted(spec)
+    assert sorted(p.name for p in project.iterdir()) == [
+        "Cargo.toml",
+        "a_test.go",
+        "go.mod",
+    ]
+
+
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def test_a_project_owned_test_with_our_text_is_not_touched(tmp_path, monkeypatch):
+    spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "go")
+    _git(project, "init", "-q")
+    _git(project, "add", rel)
+
+    format_staged(spec, project, "go", subs, {rel: rel})
+
+    assert (project / rel).read_text() == "source\n"
+    assert (spec / rel).read_text() == "source\n"
+    assert box.scripts == []
+
+
+def test_crlf_reaches_the_commit(tmp_path):
+    spec, repo = tmp_path / "spec", tmp_path / "repo"
+    (spec / "tests").mkdir(parents=True)
+    repo.mkdir()
+    (spec / "tests/a.rs").write_bytes(b"fn a() {}\r\n")
+    _git(repo, "init", "-q", "-b", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+
+    source, rel = _resolve_test_source(spec, "tests/a.rs")
+    written: list[str] = []
+    assert not _write_files(repo, [(Path(rel), source)], written)
+
+    assert (repo / rel).read_bytes() == b"fn a() {}\r\n"
 
 
 def test_renamed_go_file_and_its_source_match(tmp_path, monkeypatch):
@@ -102,19 +238,8 @@ def test_nothing_placed_for_the_language_starts_no_job(tmp_path, monkeypatch):
     assert box.scripts == []
 
 
-@pytest.mark.parametrize("sandbox", [{"answer": False}, {"exit_code": 101}])
-def test_a_failing_formatter_is_recorded(tmp_path, monkeypatch, sandbox):
-    spec, project, rel, box, subs = _setup(tmp_path, monkeypatch, "rust", **sandbox)
-    if "exit_code" in sandbox:  # cargo fmt that changes nothing and fails
-        box.run = lambda *_a, **_k: DockerRunResult(
-            0,
-            "__TF_FMT_EXIT=101\n__TF_FMT_FILE=0 "
-            + base64.b64encode(b"source\n").decode(),
-            "",
-            None,
-            None,
-            [],
-        )
+def test_a_formatter_with_no_answer_is_recorded(tmp_path, monkeypatch):
+    spec, project, rel, _box, subs = _setup(tmp_path, monkeypatch, "rust", answer=False)
 
     format_staged(spec, project, "rust", subs, {rel: rel})
 
