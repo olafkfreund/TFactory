@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2044
 spec: spec/2027-01-01-2044-signature-retry.md
 tiers:
