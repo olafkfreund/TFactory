@@ -23,9 +23,17 @@ from spec_sources import (
 
 _REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _TEST_PATH = re.compile(r"(?<![\w.])[^\s`'\"<>|;(),\[\]]+\.py\b")
+# The app's own Rust tests (#2059): the suite is the root crate or workspace.
+CARGO_SUITE = "Cargo.toml"
+_CARGO_TEST = re.compile(r"\bcargo\s+test\b", re.I)
 _REQUIRE = re.compile(
     r"\b(?:pytest|pass(?:es|ing)?|run(?:s|ning)?|execute[sd]?)\b", re.I
 )
+
+
+def suite_toolchain(path: str) -> tuple[str, str]:
+    """(language, framework) that runs a required suite."""
+    return ("rust", "cargo-test") if path == CARGO_SUITE else ("python", "pytest")
 
 
 def approved_criteria(spec_dir: Path) -> list[tuple[str, str]]:
@@ -73,6 +81,8 @@ def required_suites(spec_dir: Path) -> dict[str, dict[str, str]]:
             for p in _TEST_PATH.findall(criterion)
             if re.fullmatch(r"(?:test_.+|.+_test)\.py", PureWindowsPath(p).name)
         )
+        if _CARGO_TEST.search(criterion):
+            paths[CARGO_SUITE] = None
         for i, path in enumerate(paths, 1):
             refs[f"{ac_id.lower().replace('#', '')}-source-suite-{i}"] = {
                 "ac_id": ac_id,
@@ -106,7 +116,7 @@ def validate_source_file(project_dir: Path, rel: str, sha: str) -> bytes:
         or path.is_absolute()
         or ".." in path.parts
         or rel != path.as_posix()
-        or path.suffix != ".py"
+        or not (path.suffix == ".py" or rel == CARGO_SUITE)
         or rel.startswith("-")
     ):
         raise ValueError(f"unsafe source suite path {rel!r}")
@@ -190,7 +200,7 @@ def validate_suite_plan(
                     or (ac_id, criterion) != (ref["ac_id"], ref["criterion"])
                     or st.get("status") != "completed"
                     or (st.get("lane"), st.get("language"), st.get("framework"))
-                    != ("unit", "python", "pytest")
+                    != ("unit", *suite_toolchain(ref["path"]))
                     or paths
                 ):
                     raise ValueError(f"invalid source suite binding for {tid!r}")

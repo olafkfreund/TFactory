@@ -50,6 +50,7 @@ from .source_suite import (
     generated_path_conflicts,
     pinned_revision,
     required_suites,
+    suite_toolchain,
     validate_source_file,
     validate_suite_plan,
 )
@@ -261,8 +262,8 @@ def _bind_source_suites(
                 description=f"Run checked-in {ref['path']}",
                 status=SubtaskStatus.COMPLETED,
                 lane=Lane.UNIT,
-                language="python",
-                framework="pytest",
+                language=suite_toolchain(ref["path"])[0],
+                framework=suite_toolchain(ref["path"])[1],
                 rationale=ref["criterion"],
                 source_suite=ref,
             )
@@ -894,9 +895,10 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
     refs = required_suites(spec_dir)
     if refs:
         prompt += (
-            "\n\nTFactory binds checked-in pytest suites for these approved criteria. "
-            "Keep their criterion phases but do not generate pytest subtasks or "
-            "declare source_suite fields for them (preserve existing bindings on replan). "
+            "\n\nTFactory binds checked-in test suites (pytest files, or the app's own "
+            "`cargo test`) for these approved criteria. Keep their criterion phases but "
+            "do not generate subtasks that only run them again, or declare source_suite "
+            "fields for them (preserve existing bindings on replan). "
             "Plan other criteria as usual.\n" + json.dumps(list(refs.values()))
         )
     client = await _resolve_planner_client(spec_dir, project_dir)

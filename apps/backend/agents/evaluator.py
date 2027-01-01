@@ -51,8 +51,10 @@ import shutil
 import stat
 import subprocess
 import traceback
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -111,6 +113,7 @@ from agents.nix_env import (
     run_pytest_lane_via_nix,
 )
 from agents.source_suite import (
+    CARGO_SUITE,
     approved_criteria,
     generated_path_conflicts,
     pinned_revision,
@@ -3743,6 +3746,44 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     return "`" + " | ".join(picked)[:_EXCERPT_CHARS].replace("`", "'") + "`"
 
 
+def _run_cargo_suite(spec_dir: Path, project_dir: Path, sha: str) -> DockerRunResult:
+    """``cargo test`` on a copy of the pinned revision, without generated tests."""
+    from agents.nix_rust_lane import run_cargo_lane_via_nix  # noqa: PLC0415
+
+    # A sibling, so the Job can co-mount it from the workspaces volume.
+    scratch = Path(project_dir).parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    try:
+        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        result = run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
+        if result is None:
+            raise RuntimeError("no Nix sandbox for the cargo suite")
+        return result
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# What a run staged in the checkout, for the passes that do not get it passed in.
+_RUN_STAGED: ContextVar[set[Path]] = ContextVar("tfactory_run_staged")
+
+
+def _drop_staged(project_dir: Path, staged: set[Path]) -> None:
+    """Take out of the checkout what this run put there and git does not track."""
+    from agents.nix_env import _git_tracks  # noqa: PLC0415
+
+    root = Path(project_dir).resolve()
+    for path in (*staged, root / _GOTEST_STAGE):
+        real = path.parent.resolve() / path.name
+        if not real.is_relative_to(root):
+            continue
+        if _git_tracks(root, real.relative_to(root).as_posix()) is not False:
+            continue
+        with contextlib.suppress(OSError):
+            if real.is_dir() and not real.is_symlink():
+                shutil.rmtree(real)
+            else:
+                real.unlink(missing_ok=True)
+
+
 def _build_source_suite_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -3752,7 +3793,8 @@ def _build_source_suite_bundle(
     rel = ref["path"]
     file = project_dir / rel
     evidence: dict[str, Any] = dict(ref)
-    reason = "required pytest suite did not produce passing test evidence"
+    suite = "cargo" if rel == CARGO_SUITE else "pytest"
+    reason = f"required {suite} suite did not produce passing test evidence"
     passed = never_ran = False
     try:
         sha = pinned_revision(spec_dir)
@@ -3763,10 +3805,13 @@ def _build_source_suite_bundle(
         evidence["blob_sha256"] = hashlib.sha256(
             validate_source_file(project_dir, rel, sha)
         ).hexdigest()
-        runner = _resolve_runner_fn(
-            spec_dir, project_dir, subtask=st, source_revision=sha
-        )
-        result = runner(file, project_dir, DEFAULT_SEED)
+        if rel == CARGO_SUITE:
+            result = _run_cargo_suite(spec_dir, project_dir, sha)
+        else:
+            runner = _resolve_runner_fn(
+                spec_dir, project_dir, subtask=st, source_revision=sha
+            )
+            result = runner(file, project_dir, DEFAULT_SEED)
         evidence["returncode"] = result.returncode
         junit = getattr(result, "junit_xml_path", None)
         if junit is not None:
@@ -3778,17 +3823,26 @@ def _build_source_suite_bundle(
             evidence.update(executed=executed, failed=failed)
             evidence["junit"] = junit.relative_to(spec_dir).as_posix()
             passed = result.returncode == 0 and executed > 0 and failed == 0
+        elif rel == CARGO_SUITE:
+            from agents.nix_rust_lane import parse_cargo_test_output  # noqa: PLC0415
+
+            counts = parse_cargo_test_output(result.stdout or "")
+            evidence.update(
+                executed=counts.passed + counts.failed, failed=counts.failed
+            )
+            # cargo_verdict already refuses a zero exit without a passed test.
+            passed = result.returncode == 0 and counts.passed > 0
         validate_source_file(project_dir, rel, sha)
         never_ran = lane_never_ran(result.stdout or "")
         if passed:
-            reason = "required pytest suite passed at the ingested revision"
+            reason = f"required {suite} suite passed at the ingested revision"
         elif never_ran:
-            reason = "required pytest suite did not run: the lane never ran"
+            reason = f"required {suite} suite did not run: the lane never ran"
         elif result.returncode:
-            reason = f"required pytest suite exited {result.returncode}"
+            reason = f"required {suite} suite exited {result.returncode}"
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
-        reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+        reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
         "test_file": rel,
@@ -4181,6 +4235,7 @@ def _rerun_lane(  # noqa: PLR0913 - what a second lane run needs
     lane: str,
     subs: list[dict[str, Any]],
     placed: dict[str, str],
+    staged_tests: set[Path] | None = None,
 ) -> list[EvaluatorSignals]:
     """``bundles`` with those of ``subs`` measured again."""
     from agents.flaky_history import drop_last  # noqa: PLC0415
@@ -4202,6 +4257,7 @@ def _rerun_lane(  # noqa: PLR0913 - what a second lane run needs
         subs if lane == "jest" else [],
         subs if lane == "go" else [],
         rust=subs if lane == "rust" else [],
+        staged_tests=staged_tests,
         placed=placed,
     )
     fresh = {b.test_id: b for b in again}
@@ -4216,6 +4272,7 @@ async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
     placed: dict[str, str],
     *,
     verbose: bool,
+    staged_tests: set[Path] | None = None,
 ) -> list[EvaluatorSignals]:
     """Send a generated test that does not build back to its author (#2052).
 
@@ -4264,7 +4321,9 @@ async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
             subs = [
                 st for st in lanes[lane] if _root_of(lane, project_dir, st) in changed
             ]
-            bundles = _rerun_lane(spec_dir, project_dir, bundles, lane, subs, placed)
+            bundles = _rerun_lane(
+                spec_dir, project_dir, bundles, lane, subs, placed, staged_tests
+            )
     return [
         replace(
             b,
@@ -5317,12 +5376,12 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
     sources: dict[str, str] = {}
     workspace = await asyncio.to_thread(spec_dir.resolve)
     verdicts_written = False
+    staged_tests: set[Path] = set()
     try:
         entries, generated, head, checkout = await _collect_replacements(
             spec_dir, project_dir, doc, eligible, verbose, attempted, sources
         )
         final_rows = list(rows)
-        staged_tests: set[Path] = set()
         replacements, browser = _replacement_bundles(
             spec_dir, project_dir, generated, staged_tests
         )
@@ -5392,6 +5451,7 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
             if not verdicts_written or entry["outcome"] != "replaced":
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
+        _RUN_STAGED.get(set()).update(staged_tests)
 
 
 def _append_source_verdicts(
@@ -5774,6 +5834,8 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    staged: set[Path] = set()
+    _RUN_STAGED.set(staged)
     try:
         _write_status_patch(
             spec_dir,
@@ -5880,6 +5942,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             java_completed,
             shell_completed,
             rust_completed,
+            staged_tests=staged,
             placed=placed,
         )
         bundles = await _repair_uncompilable(
@@ -5889,6 +5952,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             {"go": go_completed, "rust": rust_completed, "jest": jest_completed},
             placed,
             verbose=verbose,
+            staged_tests=staged,
         )
 
         # 3b. Persist failing-run output for post-mortem (#1195). The judge
@@ -5933,6 +5997,10 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
+
+    finally:
+        # No await since the Triager was scheduled, so it has not started yet.
+        _drop_staged(project_dir, staged)
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────
