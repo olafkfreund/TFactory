@@ -837,57 +837,36 @@ class WidgetTest {
 }
 """
 
-MOCKMVC = """class ApiTest {
-  @Test
-  void lists() throws Exception {
-    mvc.perform(get("/w")).andExpect(status().isOk()).andExpect(jsonPath("$.n").value(1));
-    checkBody(1);
-  }
-
-  void checkBody(int n) { assertEquals(n, count()); }
-}
-"""
-
-ROWS = """class SumTest {
-  @ParameterizedTest
-  @CsvSource({"1,2,3", "2,2,4"})
-  void sums(int a, int b, int c) {
-    assertEquals(c, a + b);
-  }
-}
-"""
-
 
 def _renamed(source):
     return source.replace("class WidgetTest", "class WidgetRegen1Test")
+
+
+def _sleep(source, before, line="Thread.sleep(100);"):
+    assert before in source
+    return source.replace(before, f"{line}\n    {before}", 1)
 
 
 @pytest.mark.parametrize(
     "old,new,name",
     [
         (JAVA, JAVA, "WidgetRegen1Test.java"),
-        # A setup variable under another name, a wait, a fixture method.
-        (JAVA, JAVA.replace("start", "first"), "WidgetRegen1Test.java"),
+        (KOTLIN, KOTLIN, "WidgetRegen1Test.kt"),
+        # A wait is the one thing a rewrite may add.
+        (JAVA, _sleep(JAVA, "assertAll("), "WidgetRegen1Test.java"),
         (
             JAVA,
-            JAVA.replace(
-                "var widget = new Widget(start);",
-                "var widget = new Widget(start);\n    widget.awaitReady();",
+            _sleep(JAVA, "assertAll(").replace(
+                "void adds()", "void adds() throws InterruptedException"
             ),
             "WidgetRegen1Test.java",
         ),
+        # Layout and comments are no code.
         (
             JAVA,
-            JAVA.replace("  @Test", "  @BeforeEach\n  void up() {}\n\n  @Test"),
+            JAVA.replace("int start = 1;", "int  start = 1; // one"),
             "WidgetRegen1Test.java",
         ),
-        (
-            KOTLIN,
-            KOTLIN.replace("Widget(1)", "Widget(1).also { it.awaitReady() }"),
-            "WidgetRegen1Test.kt",
-        ),
-        (MOCKMVC, MOCKMVC.replace('"/w"', '"/w").accept("json"'), "ApiRegen1Test.java"),
-        (ROWS, ROWS, "SumRegen1Test.java"),
     ],
 )
 def test_jvm_rewrite_that_keeps_the_checks(old, new, name):
@@ -899,53 +878,72 @@ def _java(old, new):
     return (JAVA, JAVA.replace(old, new), "WidgetRegen1Test.java")
 
 
+def _kt(body, new_body, before=""):
+    frame = "class WidgetTest {{\n{}  @Test fun a() {{\n{}\n  }}\n}}\n"
+    return (
+        frame.format(before, body),
+        frame.format(before, new_body),
+        "WidgetRegen1Test.kt",
+    )
+
+
+_CHECK = 'assertEquals(WANTED, widget.add(2), "sum");'
+
+
 @pytest.mark.parametrize(
     "old,new,name",
     [
-        # A loosened expected value: in the constant, the list, the literal.
         _java("WANTED = 3", "WANTED = 4"),
-        _java("WANTED = 3", "WANTED = other(3)"),
         _java('"a", "b"', '"a"'),
         _java("assertEquals(WANTED,", "assertNotEquals(WANTED,"),
-        # Removed inside assertAll.
         _java(",\n        () -> assertTrue(widget.ready())", ""),
-        # Turned off, or no longer able to fail.
         _java("  @Test", "  @Disabled\n  @Test"),
-        _java("class WidgetTest {", "@Disabled\nclass WidgetTest {"),
-        _java("  @Test", "  @org.junit.jupiter.api.Disabled\n  @Test"),
-        _java("  @Test", '  @Tag("slow")\n  @Test'),
-        _java("  @Test", "  @Test(expected = Throwable.class)"),
-        _java("int start = 1;", "int start = 1;\n    assumeTrue(false);"),
-        _java("int start = 1;", "int start = 1;\n    if (start > 0) return;"),
-        _java(
-            'assertEquals(WANTED, widget.add(2), "sum");',
-            'try { assertEquals(WANTED, widget.add(2), "sum"); } catch (Error e) {}',
-        ),
         _java("  @Test\n", ""),
-        _java("void adds()", "void addsLess()"),
-        # Moved into a method nothing runs.
-        _java(
-            '    assertEquals(WANTED, widget.add(2), "sum");\n',
-            '  }\n  void unused(Widget widget) {\n    assertEquals(WANTED, widget.add(2), "sum");\n',
-        ),
-        (KOTLIN, KOTLIN.replace("listOf(3)", "listOf(4)"), "WidgetRegen1Test.kt"),
+        _java("start", "first"),
+        _java("int start = 1;", "int start = 1;\n    widget.add(1);"),
+        _java("int start = 1;", "int start = 1;\n    var WANTED = 2;"),
+        _java("int start = 1;", "int start = 1;\n    return;"),
+        # A wait only as a statement of its own, of a fixed length.
+        _java("int start = 1;", "int start = 1;\n    Thread.sleep(widget.add(1));"),
+        _java(_CHECK, "if (start > 1)\n    Thread.sleep(1);\n    " + _CHECK),
+        # Moved where nothing runs it, or where its failure passes.
+        _java(_CHECK, f"Runnable unused = () -> {{ {_CHECK} }};"),
+        _java(_CHECK, f"assertThrows(AssertionError.class, () -> {{ {_CHECK} }});"),
+        # A wider catch.
         (
-            KOTLIN,
-            KOTLIN.replace("IllegalStateException>", "Exception>"),
-            "WidgetRegen1Test.kt",
+            JAVA.replace(_CHECK, f"try {{ {_CHECK} }} catch (RuntimeException e) {{}}"),
+            JAVA.replace(_CHECK, f"try {{ {_CHECK} }} catch (Throwable e) {{}}"),
+            "WidgetRegen1Test.java",
         ),
-        (KOTLIN, KOTLIN.replace("@Test", "@Ignore @Test"), "WidgetRegen1Test.kt"),
+        # Turned off where another test was.
         (
-            MOCKMVC,
-            MOCKMVC.replace('.andExpect(jsonPath("$.n").value(1))', ""),
-            "ApiRegen1Test.java",
+            "class WidgetTest { @Disabled @Test void a() { x(); } @Test void b() { y(); } }",
+            "class WidgetTest { @Test void a() { x(); } @Disabled @Test void b() { y(); } }",
+            "WidgetRegen1Test.java",
         ),
-        (MOCKMVC, MOCKMVC.replace("    checkBody(1);\n", ""), "ApiRegen1Test.java"),
-        (ROWS, ROWS.replace(', "2,2,4"', ""), "SumRegen1Test.java"),
-        (ROWS, ROWS.replace('"2,2,4"', '"0,0,0"'), "SumRegen1Test.java"),
-        # Not read, so not sure.
-        ("class ATest { @Test void a() { run(); } }",) * 2 + ("ARegen1Test.java",),
-        ("class ATest { @Test fun a() { x shouldBe 1 } }",) * 2 + ("ARegen1Test.kt",),
+        # A helper's call is only text now.
+        (
+            "class WidgetTest { @Test void a() { verifyIt(); } void verifyIt() {} }",
+            'class WidgetTest { @Test void a() { log("verifyIt()"); } void verifyIt() {} }',
+            "WidgetRegen1Test.java",
+        ),
+        # Kotlin block comments nest.
+        _kt("    assertTrue(x)", "    /* /* */ assertTrue(x) */"),
+        _kt("    hard.assertThat(x).isTrue()", "    soft.assertThat(x).isTrue()"),
+        _kt("    requireNotNull(x)\n    assertTrue(y)", "    assertTrue(y)"),
+        _java(_CHECK, "WANTED++;\n    " + _CHECK),
+        # The class name inside a string is a value.
+        (
+            'class WidgetTest { @Test void a() { assertEquals("ARegen1", x); } }',
+            'class WidgetTest { @Test void a() { assertEquals("A", x); } }',
+            "WidgetRegen1Test.java",
+        ),
+        # Kotlin reads line breaks.
+        _kt("    return assertTrue(x)", "    return\n    assertTrue(x)"),
+        # No waits for Kotlin.
+        _kt("    assertTrue(x)", "    Thread.sleep(1)\n    assertTrue(x)"),
+        # Java reads \u escapes anywhere, comments too.
+        _java("int start = 1;", "int start = 1; // \\u000a return;"),
     ],
 )
 def test_jvm_rewrite_that_is_refused(old, new, name):

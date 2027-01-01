@@ -6,7 +6,8 @@
 
 - A wrong generated Java or Kotlin test can be repaired (#2067). The rewrite gets a class name that Maven and Gradle run
   (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
-  own failures. A rewrite of a faulty test has to keep every check and value, and is refused when that cannot be told.
+  own failures. A rewrite of a faulty test is accepted only
+  when its code is the original's, in Java also with added waits (`Thread.sleep`).
 
 ## 0.15.8 - 2027-01-01
 

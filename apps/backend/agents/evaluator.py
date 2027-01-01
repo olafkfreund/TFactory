@@ -4852,6 +4852,11 @@ def _prepare_replacement(
             f"The original stays in the build: name the class {replacement.stem}, "
             "and nest any other type or give it a name the original does not use. "
         )
+        if fault:  # what rewrite_checks accepts
+            instruction += (
+                "TFactory can only accept the same code, in Java also with added "
+                "`Thread.sleep(<number>);` statements: change nothing else. "
+            )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
         f"Rejection reasons: {json.dumps(row.get('reasons'))}\n"

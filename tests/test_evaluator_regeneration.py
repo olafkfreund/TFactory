@@ -1167,6 +1167,17 @@ def test_a_java_rewrite_takes_its_files_class_name(tmp_path):
     )
 
 
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+def test_only_code_takes_the_new_class_name(tmp_path, suffix):
+    path = tmp_path / f"WidgetRegen1Test.{suffix}"
+    block = '"""\n  a "quoted" WidgetTest\n  """'
+    path.write_text(f"class WidgetTest {{ val s = {block} /* WidgetTest */ }}")
+    gen_functional._rename_jvm_class(path, Path(f"src/WidgetTest.{suffix}"))
+    assert path.read_text() == (
+        f"class WidgetRegen1Test {{ val s = {block} /* WidgetTest */ }}"
+    )
+
+
 @pytest.mark.parametrize("stage", [".tf_maven", ".tf_gradle"])
 def test_the_jvm_lanes_own_report_is_not_a_product_change(tmp_path, stage):
     root = _checkout_with(tmp_path)

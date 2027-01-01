@@ -1382,12 +1382,18 @@ def _rename_jvm_class(path: Path, original: Path) -> None:
     """The original stays in the build: the rewrite takes its file's name."""
     if path.suffix not in (".java", ".kt"):
         return
-    renamed = re.sub(
-        rf'("(?:\\.|[^"\\\n])*")|(?<![@\w]){re.escape(original.stem)}\b',
-        lambda m: m[1] or path.stem,
-        path.read_text(),
-    )
-    path.write_text(renamed)
+    from agents.rewrite_checks import jvm_tokens  # noqa: PLC0415 - lazy
+
+    source = path.read_text()
+    try:
+        tokens = jvm_tokens(source, path.suffix == ".kt")
+    except ValueError:
+        return  # unreadable: it does not compile either
+    for token in reversed(tokens):  # only code: never a string or a comment
+        if token.text == original.stem:
+            end = token.start + len(token.text)
+            source = source[: token.start] + path.stem + source[end:]
+    path.write_text(source)
 
 
 async def regenerate_test(

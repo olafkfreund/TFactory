@@ -139,45 +139,14 @@ _LITERALS = {
         r"\br(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.[^']*|[^'\\\n])'", re.S
     ),
 }
-# Java and Kotlin: text blocks and raw strings come before plain ones.
-_JVM_STRING = (
-    r"\"\"\"(?:\\.|[^\\])*?\"\"\"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.[^'\n]*|[^'\\\n])'"
-)
-_JVM_COMMENT_RE = re.compile(rf"({_JVM_STRING}|`[^`\n]*`)|//[^\n]*|/\*.*?\*/", re.S)
-_LITERALS[".java"] = _LITERALS[".kt"] = re.compile(_JVM_STRING, re.S)
 _ASSERTION_STARTS = {
     # NAMES: what the file calls its testing parameters (t, tb, tt, ...).
     ".go": r"\bif\b|\b(?:(?:NAMES)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)"
     r"|(?:assert|require)\.\w+)\s*\(",
     ".rs": r"\b(?:assert|assert_eq|assert_ne|debug_assert\w*|panic)!\s*(?=[(\[{])",
 }
-# What checks in JUnit, AssertJ, Mockito, MockMvc, REST Assured and their kin.
-_ASSERTION_STARTS[".java"] = _ASSERTION_STARTS[".kt"] = (
-    r"\b(?:assert|Assert|expect|verify|check|then|andExpect)\w*"
-    r"\s*(?:<[^<>()]*(?:<[^<>()]*>)?>\s*)?(?=[({])|\bfail\s*\(|\bassert\b(?=[ \t]+[^\s=])"
-)
-# An annotation that holds expected values: `@Test(expected = ...)`, `@CsvSource`.
-_JVM_ANNOTATED = r"@(?:[\w.]+\.)?(?:Test|\w+Source)\s*(?=\()"
-_JVM_TEST = (
-    r"@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
-    r"(?:\s*\((?:[^()]|\([^()]*\))*\))?(?:\s*@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?)*"
-    r"[\w\s<>\[\],.?]*?\b(?:void|fun)\s+(\w+|`[^`\n]+`)\s*\("
-)
-_JVM_METHOD_RE = re.compile(r"\b(?:void|fun)\s+(?:<[^>]*>\s*)?(\w+|`[^`\n]+`)\s*\(")
-# Anything that may keep a check from running or from failing. An annotation not
-# listed here counts: `@Disabled`, `@Ignore`, `@Enabled...`, `@Tag`, a custom one.
-_JVM_OFF_RE = re.compile(
-    r"@(?!(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|BeforeEach|AfterEach"
-    r"|BeforeAll|AfterAll|Before|After|BeforeClass|AfterClass|Timeout|TempDir|Nested"
-    r"|DisplayName|Override|Throws|SuppressWarnings|JvmStatic)\b)[\w.:]+"
-    r"|@(?:[\w.]+\.)?Test\s*\([^)]*\)"
-    r"|\bassum\w+\s*\(|\bSystem\.exit\(|\bexitProcess\(|\brunCatching\b|\benabled\s*=\s*false"
-    r"|\b(?:if|switch|when|catch)\b(?=\s*[({])"
-)
 _JS_STARTS = r"\b(?:expect|assert(?:\.\w+)?)\s*\("
 _TEST_NAMES = {
-    ".java": _JVM_TEST,
-    ".kt": _JVM_TEST,
     ".go": r"(?m)^func\s+((?:Test|Fuzz|Example)\w*)\s*\(",
     ".rs": r"#\[(?:\w+::)*test\b[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?"
     r"(?:async\s+)?fn\s+(\w+)",
@@ -198,11 +167,7 @@ _OFF_RE = re.compile(
 
 
 def _statement(
-    code: str,
-    start: int,
-    stop_at_brace: bool,
-    strings: re.Pattern[str] = _STRING_RE,
-    ends: str = ";\n",
+    code: str, start: int, stop_at_brace: bool, strings: re.Pattern[str] = _STRING_RE
 ) -> tuple[str, int]:
     """The text from ``start`` to the end of its statement (or its ``{``), and where."""
     depth, i = 0, start
@@ -224,9 +189,8 @@ def _statement(
             depth == 0
             # Go's `if got := f(); ok &&` + newline + `got != 3 {` is one check.
             and not stop_at_brace
-            and char in ends
+            and char in ";\n"
             and not code[i:].lstrip(";\n \t").startswith(".")
-            and not code[:i].rstrip().endswith(".")
         ):
             break
         i += 1
@@ -249,9 +213,7 @@ def _repair_facts(
 
     Each assertion is (what it calls, its whole text, its lines).
     """
-    jvm = suffix in (".java", ".kt")
-    comments = _JVM_COMMENT_RE if jvm else _COMMENT_RE
-    code = comments.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), source)
+    code = _COMMENT_RE.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), source)
     if suffix == ".go" and "//go:build" in source:
         code += "\n//go:build"
     pattern = _ASSERTION_STARTS.get(suffix, _JS_STARTS)
@@ -265,29 +227,12 @@ def _repair_facts(
         if any(a <= m.start() < b for a, b in quoted):
             continue  # text about a check is no check
         text, end = _statement(
-            code,
-            m.start(),
-            m.group() == "if",
-            literals or _STRING_RE,
-            ";" if suffix == ".java" else ";\n",  # Java ends a statement with `;`
+            code, m.start(), m.group() == "if", literals or _STRING_RE
         )
-        if jvm:  # a check moved to another method is not the same check
-            before = _JVM_METHOD_RE.findall(code[: m.start()])
-            text = f"{before[-1] if before else ''}:{text}"
         first = code.count("\n", 0, m.start()) + 1
         lines = range(first, first + code.count("\n", m.start(), end) + 1)
         asserts.append((re.sub(r"[\s(\[{]", "", m.group()), text, lines))
     off = Counter(m.group() for m in _OFF_RE.finditer(code))
-    if jvm:
-        bare = literals.sub('""', code) if literals else code
-        off += Counter(m.group() for m in _JVM_OFF_RE.finditer(bare))
-        for m in re.finditer(_JVM_ANNOTATED, code):
-            if any(a <= m.start() < b for a, b in quoted):
-                continue
-            text, end = _statement(code, m.start(), False, literals or _STRING_RE)
-            first = code.count("\n", 0, m.start()) + 1
-            lines = range(first, first + code.count("\n", m.start(), end) + 1)
-            asserts.append(("annotation", text, lines))
     if suffix == ".rs":
         for m in _RUST_PANICS_RE.finditer(code):
             first = code.count("\n", 0, m.start()) + 1
