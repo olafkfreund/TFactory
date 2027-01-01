@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 from agents.nix_env import (
     _NIX_JOB_LOCK,
     _nix_dispatch_gate,
@@ -2032,3 +2033,98 @@ def test_a_refused_python_version_ends_each_lane_with_the_message(
         assert bundle.stability.verdict == StabilityVerdict.ERROR
         assert "3.11, 3.12" in bundle.stability.error_message
     assert not ran_elsewhere
+
+
+def _refused_python(spec: Path, project: Path, monkeypatch) -> list:
+    """A Python 3.9 contract with a Nix runner; returns what ran elsewhere."""
+    from agents import evaluator
+
+    (spec / "tests").mkdir(parents=True)
+    project.mkdir()
+    (project / "app.py").write_text("def one():\n    return 1\n")
+    _write_contract(
+        spec,
+        {
+            "language": "python",
+            "toolchain": {"python": "3.9"},
+            "provisioning": {"method": "nix", "generated": True},
+        },
+    )
+    monkeypatch.setenv("TFACTORY_NIX_RUNNER_IMAGE", "img:latest")
+    monkeypatch.delenv("TFACTORY_VERIFY_BACKEND", raising=False)
+    ran: list = []
+
+    def _elsewhere(*args, **_kwargs):
+        ran.append(args)
+        raise AssertionError("fell back to another runner")
+
+    monkeypatch.setattr(evaluator, "_host_runner_mode", lambda: True)
+    monkeypatch.setattr(evaluator, "_run_pytest_on_host", _elsewhere)
+    monkeypatch.setattr(
+        evaluator, "_resolve_browser_runner_fn", lambda *a, **k: _elsewhere
+    )
+    return ran
+
+
+@pytest.mark.parametrize("lane", ["unit", "api", "browser"])
+async def test_the_saved_verdict_names_the_refused_python(tmp_path, monkeypatch, lane):
+    """#2077 review: not earlier evidence, not another runner, and say why."""
+    from agents import evaluator
+
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    ran = _refused_python(spec, project, monkeypatch)
+    name = "tests/app.spec.ts" if lane == "browser" else "tests/test_a.py"
+    (spec / name).write_text("def test_one():\n    assert True\n")
+    (spec / "findings").mkdir()
+    (spec / "findings" / "browser_evidence.json").write_text('{"app.spec.ts": true}')
+    subtask = {
+        "id": "a",
+        "lane": lane,
+        "status": "completed",
+        "files_to_create": [name],
+    }
+    plan = {"phases": [{"phase": 1, "name": "p", "subtasks": [subtask]}]}
+    (spec / "test_plan.json").write_text(json.dumps(plan))
+    row = {"test_id": "a", "test_file": name, "verdict": "accept", "reasons": ["ok"]}
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    async def _resolve(*_a, **_k):
+        return _Client()
+
+    async def _judge(_client, _prompt, spec_dir, _verbose):
+        doc = {"verdicts": [{**row, "signals_summary": {}}]}
+        (spec_dir / "findings" / "verdicts.json").write_text(json.dumps(doc))
+        return "complete", "ok", {}
+
+    monkeypatch.setattr(evaluator, "_resolve_evaluator_client", _resolve)
+    monkeypatch.setattr(evaluator, "_invoke_session", _judge)
+    monkeypatch.setattr(evaluator, "_advance_to_triager", lambda *_: None)
+
+    assert await evaluator.run_evaluator(spec, project)
+
+    [saved] = json.loads((spec / "findings" / "verdicts.json").read_text())["verdicts"]
+    assert saved["verdict"] != "accept"
+    assert any("3.11, 3.12" in reason for reason in saved["reasons"]), saved
+    assert not ran
+
+
+def test_a_browser_rerun_of_a_refused_python_carries_the_message(tmp_path, monkeypatch):
+    from agents import evaluator
+    from agents.stability_runner import StabilityVerdict
+
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    ran = _refused_python(spec, project, monkeypatch)
+    (spec / "tests" / "app.spec.ts").write_text("// rewritten\n")
+    subtask = {"id": "a", "lane": "browser", "files_to_create": ["tests/app.spec.ts"]}
+
+    [bundle] = evaluator._rerun_browser_lane(spec, project, [subtask], set())
+
+    assert bundle.stability.verdict == StabilityVerdict.ERROR
+    assert "3.11, 3.12" in bundle.stability.error_message
+    assert not ran
