@@ -80,7 +80,8 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- A file is removed only while its bytes equal the spec-dir file it was staged from, so an edit made during the run
+  stays. A copy whose spec-dir file changed without a new staging stays too.
 
 ## Evidence
 
@@ -88,10 +89,13 @@ None yet.
 - 1: `pytest tests/test_evaluator*.py tests/test_repair_uncompilable.py tests/test_format_tests.py tests/test_source_suite.py tests/test_nix_env.py` → 614 passed
 - O1: tests/test_repair_uncompilable.py
 - O2: tests/test_repair_uncompilable.py
+- F1 red: `pytest tests/test_repair_uncompilable.py -k removes_only` → 2 failed (`e_test.go`, edited, was removed)
+- F1: the same set of test files → 614 passed
 - ratchet against origin/dev: no new violations; `ruff check apps/backend tests scripts`: passed
 - Read, not run: the Job's artifact upload (`verify_artifacts.emit_verify_artifacts`) takes `findings/verdicts.json`,
   `*.xml` under the spec dir and `findings/evidence/`; no staged test file is among them.
 
 ## Review triage
 
-- (filled after review)
+- codex-diff r1: 1 findings
+- codex-diff r1 F1 [blocker] a file changed during the run was removed => fixed (apps/backend/agents/evaluator.py)

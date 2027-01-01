@@ -387,7 +387,7 @@ async def test_the_evaluator_removes_only_what_it_staged(tmp_path, monkeypatch, 
     subprocess.run(["git", "init", "-q", str(proj)], check=True)
     subprocess.run(["git", "-C", str(proj), "add", "a_test.go"], check=True)
     subs = []
-    for n, name in enumerate(("a", "b", "c", "d"), start=1):
+    for n, name in enumerate(("a", "b", "c", "d", "e"), start=1):
         _write(
             spec, f"{name}_test.go", GO_FIXED.replace("TestA", f"Test{name.upper()}")
         )
@@ -402,11 +402,21 @@ async def test_the_evaluator_removes_only_what_it_staged(tmp_path, monkeypatch, 
     kept = {p: p.read_bytes() for p in proj.glob("*_test.go")}
     staged = []
 
+    def _format(spec_dir, project_dir, language, subtasks, placed, created):
+        for source, copy in placed.items():
+            if (proj.resolve() / copy) in created:  # as format_staged does
+                for path in (spec_dir / source, project_dir / copy):
+                    path.write_text(path.read_text() + "// formatted\n")
+
+    monkeypatch.setattr(evaluator, "format_staged", _format)
+
     async def _judge(*_a):
         staged.extend(sorted(p.name for p in proj.glob("*_test.go")))
         # a staged path that is a link by now is not ours to remove
         (proj / "d_test.go").unlink()
         (proj / "d_test.go").symlink_to("go.mod")
+        # and one that was edited meanwhile is the editor's now
+        (proj / "e_test.go").write_text("package main\n// edited\n")
         if raises:
             raise RuntimeError("judge")
         return True
@@ -417,13 +427,15 @@ async def test_the_evaluator_removes_only_what_it_staged(tmp_path, monkeypatch, 
 
     assert await evaluator.run_evaluator(spec, proj) is not raises
 
-    assert {"a_tfgen1_test.go", "c_test.go", "d_test.go"} <= set(staged)
+    assert {"a_tfgen1_test.go", "c_test.go", "d_test.go", "e_test.go"} <= set(staged)
     assert {p.name for p in proj.glob("*_test.go")} == {
         "a_test.go",
         "b_test.go",
         "d_test.go",
+        "e_test.go",
     }
     assert (proj / "d_test.go").is_symlink()
+    assert (proj / "e_test.go").read_text() == "package main\n// edited\n"
     assert {p: p.read_bytes() for p in kept} == kept
 
 
