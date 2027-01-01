@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- A wrong generated Java or Kotlin test can be repaired (#2067). The rewrite gets a class name that Maven and Gradle run
+  (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
+  own failures. A rewrite of a faulty test has to keep every check and value, and is refused when that cannot be told.
+
 ## 0.15.8 - 2027-01-01
 
 ### Fixed

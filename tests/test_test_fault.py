@@ -798,3 +798,155 @@ def test_rerun_that_dies_early_hands_back_nothing_old(tmp_path, monkeypatch):
     )
     assert out["results"] == {} and out["screenshots"] == []
     assert not (findings / "browser_evidence.json").exists()
+
+
+JAVA = """package demo;
+
+import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
+
+class WidgetTest {
+  static final int WANTED = 3;
+
+  @Test
+  void adds() {
+    int start = 1;
+    var widget = new Widget(start);
+    assertEquals(WANTED, widget.add(2), "sum");
+    assertAll(
+        () -> assertEquals("w", widget.name()),
+        () -> assertTrue(widget.ready()));
+    assertThat(widget.tags())
+        .containsExactly("a", "b");
+  }
+}
+"""
+
+KOTLIN = """package demo
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class WidgetTest {
+    @Test fun `adds with spaces`() {
+        val wanted = listOf(3)
+        val widget = Widget(1)
+        assertEquals(wanted, widget.add(2))
+        assertFailsWith<IllegalStateException> { widget.add(-1) }
+    }
+}
+"""
+
+MOCKMVC = """class ApiTest {
+  @Test
+  void lists() throws Exception {
+    mvc.perform(get("/w")).andExpect(status().isOk()).andExpect(jsonPath("$.n").value(1));
+    checkBody(1);
+  }
+
+  void checkBody(int n) { assertEquals(n, count()); }
+}
+"""
+
+ROWS = """class SumTest {
+  @ParameterizedTest
+  @CsvSource({"1,2,3", "2,2,4"})
+  void sums(int a, int b, int c) {
+    assertEquals(c, a + b);
+  }
+}
+"""
+
+
+def _renamed(source):
+    return source.replace("class WidgetTest", "class WidgetRegen1Test")
+
+
+@pytest.mark.parametrize(
+    "old,new,name",
+    [
+        (JAVA, JAVA, "WidgetRegen1Test.java"),
+        # A setup variable under another name, a wait, a fixture method.
+        (JAVA, JAVA.replace("start", "first"), "WidgetRegen1Test.java"),
+        (
+            JAVA,
+            JAVA.replace(
+                "var widget = new Widget(start);",
+                "var widget = new Widget(start);\n    widget.awaitReady();",
+            ),
+            "WidgetRegen1Test.java",
+        ),
+        (
+            JAVA,
+            JAVA.replace("  @Test", "  @BeforeEach\n  void up() {}\n\n  @Test"),
+            "WidgetRegen1Test.java",
+        ),
+        (
+            KOTLIN,
+            KOTLIN.replace("Widget(1)", "Widget(1).also { it.awaitReady() }"),
+            "WidgetRegen1Test.kt",
+        ),
+        (MOCKMVC, MOCKMVC.replace('"/w"', '"/w").accept("json"'), "ApiRegen1Test.java"),
+        (ROWS, ROWS, "SumRegen1Test.java"),
+    ],
+)
+def test_jvm_rewrite_that_keeps_the_checks(old, new, name):
+    assert regeneration.lost_checks(old, _renamed(new), name) is None
+
+
+def _java(old, new):
+    assert old in JAVA
+    return (JAVA, JAVA.replace(old, new), "WidgetRegen1Test.java")
+
+
+@pytest.mark.parametrize(
+    "old,new,name",
+    [
+        # A loosened expected value: in the constant, the list, the literal.
+        _java("WANTED = 3", "WANTED = 4"),
+        _java("WANTED = 3", "WANTED = other(3)"),
+        _java('"a", "b"', '"a"'),
+        _java("assertEquals(WANTED,", "assertNotEquals(WANTED,"),
+        # Removed inside assertAll.
+        _java(",\n        () -> assertTrue(widget.ready())", ""),
+        # Turned off, or no longer able to fail.
+        _java("  @Test", "  @Disabled\n  @Test"),
+        _java("class WidgetTest {", "@Disabled\nclass WidgetTest {"),
+        _java("  @Test", "  @org.junit.jupiter.api.Disabled\n  @Test"),
+        _java("  @Test", '  @Tag("slow")\n  @Test'),
+        _java("  @Test", "  @Test(expected = Throwable.class)"),
+        _java("int start = 1;", "int start = 1;\n    assumeTrue(false);"),
+        _java("int start = 1;", "int start = 1;\n    if (start > 0) return;"),
+        _java(
+            'assertEquals(WANTED, widget.add(2), "sum");',
+            'try { assertEquals(WANTED, widget.add(2), "sum"); } catch (Error e) {}',
+        ),
+        _java("  @Test\n", ""),
+        _java("void adds()", "void addsLess()"),
+        # Moved into a method nothing runs.
+        _java(
+            '    assertEquals(WANTED, widget.add(2), "sum");\n',
+            '  }\n  void unused(Widget widget) {\n    assertEquals(WANTED, widget.add(2), "sum");\n',
+        ),
+        (KOTLIN, KOTLIN.replace("listOf(3)", "listOf(4)"), "WidgetRegen1Test.kt"),
+        (
+            KOTLIN,
+            KOTLIN.replace("IllegalStateException>", "Exception>"),
+            "WidgetRegen1Test.kt",
+        ),
+        (KOTLIN, KOTLIN.replace("@Test", "@Ignore @Test"), "WidgetRegen1Test.kt"),
+        (
+            MOCKMVC,
+            MOCKMVC.replace('.andExpect(jsonPath("$.n").value(1))', ""),
+            "ApiRegen1Test.java",
+        ),
+        (MOCKMVC, MOCKMVC.replace("    checkBody(1);\n", ""), "ApiRegen1Test.java"),
+        (ROWS, ROWS.replace(', "2,2,4"', ""), "SumRegen1Test.java"),
+        (ROWS, ROWS.replace('"2,2,4"', '"0,0,0"'), "SumRegen1Test.java"),
+        # Not read, so not sure.
+        ("class ATest { @Test void a() { run(); } }",) * 2 + ("ARegen1Test.java",),
+        ("class ATest { @Test fun a() { x shouldBe 1 } }",) * 2 + ("ARegen1Test.kt",),
+    ],
+)
+def test_jvm_rewrite_that_is_refused(old, new, name):
+    assert regeneration.lost_checks(old, _renamed(new), name)

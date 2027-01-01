@@ -1135,3 +1135,58 @@ def test_test_setup_failure_is_rewritten_without_votes(scenario):
     # The stub's original holds no test: the rewrite cannot be compared to it.
     assert entry["outcome"] == "kept_reject"
     assert entry["reason"].startswith("no checks found")
+
+
+@pytest.mark.parametrize(
+    ("original", "rewrite"),
+    [
+        ("WidgetTest.java", "WidgetRegen1Test.java"),
+        ("WidgetTests.java", "WidgetRegen1Tests.java"),
+        ("WidgetTestCase.java", "WidgetRegen1TestCase.java"),
+        ("WidgetIT.java", "WidgetRegen1IT.java"),
+        ("TestWidget.java", "TestWidgetRegen1.java"),
+        ("WidgetTest.kt", "WidgetRegen1Test.kt"),
+        ("widget_test.py", "widget_test_regen1.py"),
+        ("a_test.go", "a_regen1_test.go"),
+    ],
+)
+def test_a_rewrite_has_a_name_the_build_finds(original, rewrite):
+    got = gen_functional._regenerated_test_path(Path("src/test") / original)
+    assert got == Path("src/test") / rewrite
+
+
+def test_a_java_rewrite_takes_its_files_class_name(tmp_path):
+    path = tmp_path / "WidgetRegen1Test.java"
+    path.write_text(
+        'class WidgetTest { String s = "WidgetTest"; Object c = WidgetTest.class; }'
+    )
+    gen_functional._rename_jvm_class(path, Path("src/WidgetTest.java"))
+    assert path.read_text() == (
+        'class WidgetRegen1Test { String s = "WidgetTest"; '
+        "Object c = WidgetRegen1Test.class; }"
+    )
+
+
+@pytest.mark.parametrize("stage", [".tf_maven", ".tf_gradle"])
+def test_the_jvm_lanes_own_report_is_not_a_product_change(tmp_path, stage):
+    root = _checkout_with(tmp_path)
+    (root / stage).mkdir()
+    (root / stage / "junit.xml").write_text("times")
+    assert evaluator._checkout_snapshot(root) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "tracked"),
+    [
+        (".tf_maven/junit.xml", True),
+        (".tf_gradle/junit.xml", True),
+        (".tf_maven/settings.xml", False),
+        ("sub/.tf_gradle/junit.xml", False),
+    ],
+)
+def test_other_files_beside_the_jvm_reports_are_a_change(tmp_path, name, tracked):
+    root = _checkout_with(tmp_path, *([name] if tracked else []))
+    before = evaluator._checkout_snapshot(root)
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("changed")
+    assert evaluator._checkout_snapshot(root) != before

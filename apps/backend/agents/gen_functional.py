@@ -1369,7 +1369,25 @@ def _regenerated_test_path(original: Path) -> Path:
             original.name.removesuffix("_test.go") + suffix + "_test.go"
         )
     stem, dot, extension = original.name.partition(".")
+    if original.suffix in (".java", ".kt"):
+        # Surefire finds a class by its name's end, and file and class agree.
+        named = re.sub(r"(TestCase|Tests|Test|IT)$", r"Regen1\1", stem)
+        return original.with_name(
+            (named if named != stem else stem + "Regen1") + dot + extension
+        )
     return original.with_name(stem + suffix + dot + extension)
+
+
+def _rename_jvm_class(path: Path, original: Path) -> None:
+    """The original stays in the build: the rewrite takes its file's name."""
+    if path.suffix not in (".java", ".kt"):
+        return
+    renamed = re.sub(
+        rf'("(?:\\.|[^"\\\n])*")|(?<![@\w]){re.escape(original.stem)}\b',
+        lambda m: m[1] or path.stem,
+        path.read_text(),
+    )
+    path.write_text(renamed)
 
 
 async def regenerate_test(
@@ -1431,6 +1449,7 @@ async def regenerate_test(
         ):
             return None
 
+        _rename_jvm_class(test_path, Path(files[0]))
         result = GeneratedTest(test_id, test_file, replacement_data)
         cleanup_path = None
         return result

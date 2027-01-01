@@ -14,7 +14,14 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import cast
 
-from agents.handback.assertion_manifest import _STRING_RE, _repair_facts, lost_in_repair
+from agents.handback.assertion_manifest import (
+    _JVM_COMMENT_RE,
+    _JVM_METHOD_RE,
+    _LITERALS,
+    _STRING_RE,
+    _repair_facts,
+    lost_in_repair,
+)
 
 
 @dataclass
@@ -392,7 +399,8 @@ _GO_RENAMED_RE = re.compile(
 
 
 def _lost_statements(suffix: str, original: str, rewrite: str) -> str | None:
-    """``lost_checks`` for Go and Rust: whole test names and assertions (#2066).
+    """``lost_checks`` for Go, Rust, Java and Kotlin: whole test names and
+    assertions (#2066, #2067).
 
     shortcut: an expected value kept in a variable or a table is not compared; the
     judges see the diff and all have to say that it checks as much.
@@ -409,8 +417,58 @@ def _lost_statements(suffix: str, original: str, rewrite: str) -> str | None:
     return f"replacement: {lost}" if lost else None
 
 
+# What gen_functional._regenerated_test_path puts into a Java or Kotlin class name.
+_JVM_RENAMED_RE = re.compile(r"(?<=\w)Regen1(?=(?:TestCase|Tests|Test|IT)?\b)")
+_JVM_VALUE_RE = re.compile(
+    rf"{_LITERALS['.java'].pattern}|\b(?:\d[\w.]*|true|false|null)\b", re.S
+)
+# A name declared as a literal or a literal collection.
+_JVM_PINNABLE_RE = re.compile(
+    r"\b(\w+)(?:\s*:\s*[\w<>?, ]+)?\s*=(?!=)\s*(?=[\"'\d{-]|true\b|false\b|null\b"
+    r"|new\s+[\w.]+(?:\[\])+\s*\{|(?:List|Set|Map)\.of\(|Arrays\.asList\("
+    r"|(?:list|set|map|array|\w+Array)Of\()"
+)
+
+
+def _jvm_unsure(original: str, rewrite: str) -> str | None:
+    """What the assertion texts of a Java or Kotlin test do not show.
+
+    shortcut: any literal the rewrite no longer has refuses it, also a changed
+    piece of test data; a syntax tree would tell the two apart.
+    """
+    old, new = (
+        _JVM_COMMENT_RE.sub(lambda m: m[1] or " ", s) for s in (original, rewrite)
+    )
+    if re.search(r"\bshould[A-Z]?\w*\s", old):
+        return "no checks found: infix `should` checks cannot be compared"
+    if Counter(_JVM_VALUE_RE.findall(old)) - Counter(_JVM_VALUE_RE.findall(new)):
+        return "replacement changed or dropped a value"
+    # Names a check reads: every value they are given has to stay.
+    checked: set[str] = set()
+    lines = old.splitlines()
+    for _, _, span in _repair_facts(".java", old)[1]:
+        checked |= set(re.findall(r"\w+", " ".join(lines[i - 1] for i in span)))
+    pinned = checked & set(_JVM_PINNABLE_RE.findall(old))
+    for name in pinned:
+        given = rf"\b{name}\b(?:\s*:\s*[\w<>?, ]+)?\s*[-+*/]?=(?!=)\s*([^;\n]*)"
+        if Counter(re.findall(given, old)) != Counter(re.findall(given, new)):
+            return "replacement changed an expected value"
+    # A helper may hold checks: it is still called as often.
+    for helper in set(_JVM_METHOD_RE.findall(old)):
+        call = rf"(?<![\w`]){re.escape(helper)}\s*\("
+        if len(re.findall(call, new)) < len(re.findall(call, old)):
+            return "replacement dropped a call"
+    return None
+
+
 def lost_checks(original: str, rewrite: str, name: str) -> str | None:
     """Why a rewrite of a faulty test may not replace it, or None."""
+    if name.endswith((".java", ".kt")):
+        original, rewrite = (_JVM_RENAMED_RE.sub("", s) for s in (original, rewrite))
+        suffix = name[name.rindex(".") :]
+        return _lost_statements(suffix, original, rewrite) or _jvm_unsure(
+            original, rewrite
+        )
     if name.endswith((".go", ".rs")):
         return _lost_statements(name[-3:], original, rewrite)
     if name.endswith(".py"):
