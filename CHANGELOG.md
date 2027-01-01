@@ -4,10 +4,10 @@
 
 ### Fixed
 
-- A wrong generated Java or Kotlin test can be repaired (#2067). The rewrite gets a class name that Maven and Gradle run
+- A rewritten Java or Kotlin test can replace the original (#2067): it gets a class name that Maven and Gradle run
   (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
-  own failures. A rewrite of a faulty test is accepted only
-  when its code is the original's, in Java also with added waits (`Thread.sleep`).
+  own failures. This covers a test rejected for its quality or for contradicting a criterion. A Java or Kotlin test
+  judged faulty itself is not rewritten and stays rejected: TFactory cannot prove that the rewrite checks the same thing.
 
 ## 0.15.8 - 2027-01-01
 

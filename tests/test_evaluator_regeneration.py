@@ -1155,27 +1155,91 @@ def test_a_rewrite_has_a_name_the_build_finds(original, rewrite):
     assert got == Path("src/test") / rewrite
 
 
+def _renamed(tmp_path, suffix, source):
+    path = tmp_path / f"WidgetRegen1Test.{suffix}"
+    path.write_text(source)
+    ok = gen_functional._rename_jvm_class(path, Path(f"src/WidgetTest.{suffix}"))
+    return ok, path.read_text()
+
+
 def test_a_java_rewrite_takes_its_files_class_name(tmp_path):
-    path = tmp_path / "WidgetRegen1Test.java"
-    path.write_text(
+    source = (
         'class WidgetTest { String s = "WidgetTest"; Object c = WidgetTest.class; }'
     )
-    gen_functional._rename_jvm_class(path, Path("src/WidgetTest.java"))
-    assert path.read_text() == (
+    assert _renamed(tmp_path, "java", source) == (
+        True,
         'class WidgetRegen1Test { String s = "WidgetTest"; '
-        "Object c = WidgetRegen1Test.class; }"
+        "Object c = WidgetRegen1Test.class; }",
     )
 
 
 @pytest.mark.parametrize("suffix", ["java", "kt"])
 def test_only_code_takes_the_new_class_name(tmp_path, suffix):
-    path = tmp_path / f"WidgetRegen1Test.{suffix}"
     block = '"""\n  a "quoted" WidgetTest\n  """'
-    path.write_text(f"class WidgetTest {{ val s = {block} /* WidgetTest */ }}")
-    gen_functional._rename_jvm_class(path, Path(f"src/WidgetTest.{suffix}"))
-    assert path.read_text() == (
-        f"class WidgetRegen1Test {{ val s = {block} /* WidgetTest */ }}"
+    source = f"class WidgetTest {{ val s = {block} /* WidgetTest */ }}"
+    assert _renamed(tmp_path, suffix, source) == (
+        True,
+        f"class WidgetRegen1Test {{ val s = {block} /* WidgetTest */ }}",
     )
+
+
+def test_a_class_name_in_backticks_is_renamed(tmp_path):
+    source = "class `WidgetTest` { val c = WidgetTest::class }"
+    assert _renamed(tmp_path, "kt", source) == (
+        True,
+        "class `WidgetRegen1Test` { val c = WidgetRegen1Test::class }",
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source"),
+    [
+        # Java reads \u escapes anywhere: a lexer cannot say what is code.
+        ("java", "class WidgetTest { // \\u000a int x; }"),
+        ("kt", 'class WidgetTest { val s = "$WidgetTest" }'),
+        ("kt", 'class WidgetTest { val s = "${ WidgetTest.X }" }'),
+        # A member of something else that has the name.
+        ("java", "class WidgetTest { boolean b = Flags.WidgetTest; }"),
+        ("kt", "class WidgetTest { val b = flags?.WidgetTest }"),
+        ("kt", "class WidgetTest { val b = flags.`WidgetTest` }"),
+        # The file does not declare the class it names: whose is it?
+        ("java", "class WidgetRegen1Test { int x = WidgetTest.X; }"),
+        ("java", "class WidgetTest { /* open"),
+    ],
+)
+def test_an_unsure_rename_is_refused(tmp_path, suffix, source):
+    assert _renamed(tmp_path, suffix, source) == (False, source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+async def test_a_faulty_jvm_test_is_not_rewritten(tmp_path, monkeypatch, suffix):
+    rel = f"src/test/WidgetTest.{suffix}"
+    st = {"id": "a", "files_to_create": [rel]}
+    (tmp_path / "test_plan.json").write_text(
+        json.dumps({"phases": [{"subtasks": [st]}]})
+    )
+    monkeypatch.setattr(evaluator, "_git_head", lambda _: "head")
+    monkeypatch.setattr(evaluator, "_checkout_snapshot", lambda *_: [])
+    monkeypatch.setattr(
+        gen_functional, "regenerate_test", lambda *_a, **_k: pytest.fail("rewritten")
+    )
+    row = _row("a")
+    doc = {"verdicts": [row]}
+    entries, generated, _, _ = await evaluator._collect_replacements(
+        tmp_path,
+        tmp_path,
+        doc,
+        [regeneration.Candidate("a", regeneration.REASON_TEST_FAULT)],
+        False,
+        {},
+        {},
+    )
+    why = "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    assert not generated
+    assert (entries[0]["outcome"], entries[0]["reason"]) == ("kept_reject", why)
+    assert row["verdict"] == "reject"
+    assert regeneration.check_merge_invariant([row], [row], entries) is None
 
 
 @pytest.mark.parametrize("stage", [".tf_maven", ".tf_gradle"])
