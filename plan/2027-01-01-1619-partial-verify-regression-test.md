@@ -62,6 +62,10 @@ None.
 ## Evidence
 
 - Draft test on a4c40340: 2 passed. With `TFACTORY_AUTO_EVALUATE=0`: 2 failed.
+- Final file: 2 passed. With `planner._advance_to_evaluator` made to return at once: 2 failed (then restored).
+- 20 runs with `-n 8`: 2 passed each time.
+- With the planner, evaluator, verify-dispatch and dispatch-off-loop tests: 365 passed.
+- `ruff check apps/backend tests scripts` and format: clean. Ratchet: no changed files under `apps/backend`.
 
 ## Review triage
 
