@@ -85,7 +85,7 @@ def test_the_projects_lint_rules_are_applied(tmp_path):
 def test_ruff_formats_only_when_the_project_does(tmp_path):
     (tmp_path / "ruff.toml").write_text("")
     source = "def test_a():\n    assert  1\n"
-    assert commit_ready(tmp_path, "test_a.py", source) == source
+    assert commit_ready(tmp_path, "test_a.py", source).startswith(source)
     flow = tmp_path / ".github" / "workflows"
     flow.mkdir(parents=True)
     (flow / "ci.yml").write_text("run: ruff format --check .\n")
@@ -117,13 +117,39 @@ def test_a_ruff_module_of_the_project_does_not_run(tmp_path):
 def test_unsafe_fixes_of_the_project_stay_off(tmp_path):
     source = "def test_a():\n    x = 1\n    assert True\n"
     (tmp_path / "ruff.toml").write_text('unsafe-fixes = true\n[lint]\nselect=["F"]\n')
-    assert commit_ready(tmp_path, "test_a.py", source) == source
+    assert commit_ready(tmp_path, "test_a.py", source).startswith(source)
+
+
+def test_no_rule_of_the_project_is_broken(tmp_path):
+    """#2104: also by what ruff cannot fix safely."""
+    (tmp_path / "ruff.toml").write_text('[lint]\nselect = ["ALL"]\n')
+    flow = tmp_path / ".github" / "workflows"
+    flow.mkdir(parents=True)
+    (flow / "ci.yml").write_text("run: ruff check . && ruff format --check .\n")
+    source = (
+        "#!/usr/bin/env python\n"
+        "def test_a():\n    try:\n        assert  1\n    except Exception:\n        pass"
+    )
+    ready = commit_ready(tmp_path, "test_a.py", source)
+    assert ready.startswith("#!/usr/bin/env python\n")
+    assert commit_ready(tmp_path, "test_a.py", ready) == ready
+    (tmp_path / "test_a.py").write_text(ready)
+    for command in (["check"], ["format", "--check"]):
+        lint = [sys.executable, "-m", "ruff", *command, "--no-cache", "."]
+        assert subprocess.run(lint, cwd=tmp_path, check=False).returncode == 0
 
 
 def test_ruff_with_its_default_rules_counts(tmp_path):
     flow = tmp_path / ".github" / "workflows"
     flow.mkdir(parents=True)
     (flow / "ci.yml").write_text("run: ruff check .\n")
+    assert "import re" not in commit_ready(
+        tmp_path, "test_a.py", "import re\n\nA = 1\n"
+    )
+
+
+def test_ruff_as_a_commit_hook_counts(tmp_path):
+    (tmp_path / ".pre-commit-config.yaml").write_text("- id: ruff-check\n")
     assert "import re" not in commit_ready(
         tmp_path, "test_a.py", "import re\n\nA = 1\n"
     )
