@@ -24,6 +24,12 @@ from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]
 from agents.committed_env import is_committed, verified_checkout
+from agents.deploy_policy import (
+    deploy_requirement_from_contract,
+    deployment_block_from_contract,
+    record_no_deploy_result,
+    reset_deploy_verification,
+)
 from tools.runners.deploy_runner import KUSTOMIZATIONS, StepResult
 from tools.runners.lane_dispatch import dispatch_deploy_lane
 
@@ -235,12 +241,6 @@ def maybe_run_deploy_lane(
     absent from the runner is an honest ``not_run``, never a silent pass).
     """
     try:
-        from agents.deploy_policy import (  # noqa: PLC0415 - lazy, avoids import cycle
-            deploy_requirement_from_contract,
-            deployment_block_from_contract,
-            record_no_deploy_result,
-            reset_deploy_verification,
-        )
         from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
 
         reset_deploy_verification(Path(spec_dir))

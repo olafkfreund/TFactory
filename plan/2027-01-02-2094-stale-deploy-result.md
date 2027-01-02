@@ -72,6 +72,7 @@ Revert the commit. A record without `levels` is no proof for the old code either
 ## Deviations
 - `tests/test_handback_rerun.py` was missing from the file list; it has the test for the rerun.
 - After the review: the result is also dropped when a correction moves the task to another commit (`advance_to_fix`).
+- `deploy_lane.py` imports `deploy_policy` at the top (CodeQL): the error handler also needs it, and there is no import cycle.
 
 ## Evidence
 
