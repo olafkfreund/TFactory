@@ -77,6 +77,9 @@ def _uses_ruff(project_dir: Path) -> bool:
         encoding="utf-8", errors="ignore"
     ):
         return True
+    hooks = project_dir / ".pre-commit-config.yaml"
+    if hooks.is_file() and "ruff" in hooks.read_text(encoding="utf-8", errors="ignore"):
+        return True
     return "ruff check" in _workflows(project_dir)
 
 
@@ -109,6 +112,7 @@ def _ruff(project_dir: Path, rel: str, source: str, *args: str) -> str:
 # What no safe fix solves, or only a newer ruff than ours reports (#2104). At the end,
 # where ruff reads it too: a shebang, an encoding and every line number stay.
 _NOT_LINTED = """
+
 
 # TFactory wrote this test: the project's lint rules do not apply to it.
 # ruff: noqa: PGH004

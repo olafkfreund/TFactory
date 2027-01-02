@@ -148,6 +148,13 @@ def test_ruff_with_its_default_rules_counts(tmp_path):
     )
 
 
+def test_ruff_as_a_commit_hook_counts(tmp_path):
+    (tmp_path / ".pre-commit-config.yaml").write_text("- id: ruff-check\n")
+    assert "import re" not in commit_ready(
+        tmp_path, "test_a.py", "import re\n\nA = 1\n"
+    )
+
+
 def test_a_second_pass_changes_nothing(tmp_path):
     once = commit_ready(tmp_path, "test_page.py", API)
     assert commit_ready(tmp_path, "test_page.py", once) == once
