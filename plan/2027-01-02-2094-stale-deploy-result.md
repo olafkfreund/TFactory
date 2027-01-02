@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2094
 tiers:
   1: "standard, local change to one result file and its reader, with regression tests"
