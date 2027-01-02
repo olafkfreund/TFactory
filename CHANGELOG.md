@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- One package list for image, CI and developer shell: `requirements.lock` names every Python package with its hash, so a
+  commit always gives the same packages. `nix develop` has Python 3.15 and Node 26 like the image; the second, outdated
+  `shell.nix` is gone. `scripts/lock-python.sh` renews the list (Factory#4091).
+
 ## 0.15.10 - 2027-01-02
 
 ### Fixed

@@ -56,9 +56,11 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
+
+      - name: requirements.lock matches the requirements
+        run: scripts/lock-python.sh --check
 
       - name: Agent CLI import guard (#226 / #227)
         # A missing top-level agent module (e.g. qa_loop, spec_commands) must
@@ -182,8 +184,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest postgres acceptance (PG ${{ matrix.pg }})
@@ -267,8 +268,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest secrets acceptance
@@ -324,8 +324,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest oidc acceptance
@@ -418,8 +417,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest audit acceptance
@@ -448,8 +446,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest obs acceptance
@@ -504,8 +501,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Pytest rmux acceptance (unit + integration round-trip)
@@ -708,8 +704,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
+          uv pip install --require-hashes -r ../../requirements.lock
           uv pip install -r ../../tests/requirements-test.txt
 
       - name: Docker version

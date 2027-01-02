@@ -35,16 +35,15 @@ not.
 nix develop
 
 # (inside the shell)
-tfactory-minimal-venv   # creates apps/backend/.venv with just pytest+pytest-asyncio
+bootstrap-venv          # creates apps/backend/.venv with the locked packages
 tfactory-test           # runs the non-SDK backend suite
-
-# For the full backend SDK install (graphiti, claude-agent-sdk, etc.):
-bootstrap-venv
 ```
 
-The dev shell brings in Python 3.13, Node 22, uv, git, gh, just, ripgrep, jq and
-docker-client, plus four shell functions: `bootstrap-venv`,
-`tfactory-minimal-venv`, `tfactory-test`, `verify-fork`.
+The dev shell brings in Python 3.15 and Node 26 (the versions of the image), uv, git, gh,
+just, ripgrep, jq and docker-client, plus the commands `bootstrap-venv`, `ladybug-install`
+(the graph memory's database), `tfactory-test` and `verify-fork`.
+`requirements.lock` names the exact Python packages of image, CI and shell; after a change
+in a `requirements.txt`, run `scripts/lock-python.sh`.
 
 For auto-loading via `direnv`:
 

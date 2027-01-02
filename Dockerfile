@@ -273,16 +273,13 @@ RUN python3 -m venv /home/projects/MagesticAI/.venv
 # branch for the claude-agent-sdk; PFactory carries that identical branch and
 # still removes pip, so this keeps the three services consistent.
 # real_ladybug has no cp315 wheel: docker/base.Dockerfile builds one into
-# /opt/wheels, and --only-binary keeps the compile out of this image (Factory#4000).
-# Install that wheel by path first: --find-links alone would let a newer PyPI
-# release win over the hash-pinned build. A 3.14 base has none and uses PyPI.
-RUN if ls /opt/wheels/real_ladybug-*.whl >/dev/null 2>&1; then \
-      /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir /opt/wheels/real_ladybug-*.whl; \
-    fi
-RUN /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir \
-        --find-links /opt/wheels --only-binary real-ladybug \
-        -r /home/projects/MagesticAI/apps/web-server/requirements.txt \
-        -r /home/projects/MagesticAI/apps/backend/requirements.txt \
+# /opt/wheels (Factory#4000). Everything else comes from the lock, so a commit always
+# gives the same packages, and ready-made, because building one would fetch unlocked
+# build tools (Factory#4091).
+RUN /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir --only-binary=:all: \
+        --require-hashes -r /home/projects/MagesticAI/requirements.lock \
+ && /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir --no-index --no-deps \
+        /opt/wheels/real_ladybug-*.whl \
  && /home/projects/MagesticAI/.venv/bin/pip uninstall -y pip
 
 # Wolfi packages are installed in docker/base.Dockerfile.

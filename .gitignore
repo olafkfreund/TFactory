@@ -59,8 +59,6 @@ Thumbs.db
 # Nix
 result
 result-*
-.devenv/
-.devenv.flake.nix
 
 # Jekyll local builds (Pages builds remotely)
 docs/_site/
