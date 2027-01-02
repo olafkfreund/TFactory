@@ -36,8 +36,11 @@ requirement is never relaxed on the strength of missing metrics.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 __all__ = [
     "DEPLOY_LANE",
@@ -46,7 +49,10 @@ __all__ = [
     "deploy_requirement_from_contract",
     "deployment_block_from_contract",
     "evaluate_deploy_gate",
+    "missing_deploy_proof",
     "read_deploy_verification",
+    "record_no_deploy_result",
+    "reset_deploy_verification",
 ]
 
 DEPLOY_LANE = "deploy"
@@ -174,6 +180,7 @@ def evaluate_deploy_gate(
     if not isinstance(deploy_verification, dict) or not deploy_verification.get(
         "levels"
     ):
+        why = (deploy_verification or {}).get("reason")
         return {
             "required": True,
             "blocks_merge": True,
@@ -181,7 +188,7 @@ def evaluate_deploy_gate(
                 "deploy lane required ("
                 + ", ".join(req.reasons)
                 + ") but no deploy verification was produced — DRY-RUN deploy "
-                "proof is missing"
+                "proof is missing" + (f": {why}" if why else "")
             ),
             "achieved_level": "VAL-0",
             "human_approval_required": human_approval,
@@ -226,6 +233,41 @@ def read_deploy_verification(spec_dir: Path | str) -> dict | None:
     except (OSError, ValueError):
         return None
     return None
+
+
+def record_no_deploy_result(spec_dir: Path, reason: str) -> None:
+    """Say why there is no deploy result; without ``levels`` the gate blocks."""
+    try:
+        path = spec_dir / "findings" / "deploy_verification.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"reason": reason}))
+    except OSError as exc:
+        _log.warning("deploy_verification.json write failed for %s: %s", spec_dir, exc)
+
+
+def reset_deploy_verification(spec_dir: Path) -> None:
+    """Drop the deploy result of an earlier evaluation (#2094).
+
+    A required lane leaves a record instead: a verify Job's files are copied over
+    the old ones, so a file that is only deleted there would come back.
+    Raises ``OSError`` when the old file cannot be removed.
+    """
+    from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
+
+    (spec_dir / "findings" / "deploy_verification.json").unlink(missing_ok=True)
+    if deploy_requirement_from_contract(read_task_contract(spec_dir)).required:
+        record_no_deploy_result(spec_dir, "no result from this evaluation")
+
+
+def missing_deploy_proof(spec_dir: Path) -> str | None:
+    """Why a required deploy lane has no result, for the report; else ``None``."""
+    from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
+
+    found = read_deploy_verification(spec_dir)
+    if found and found.get("levels"):
+        return None
+    gate = evaluate_deploy_gate(read_task_contract(spec_dir), found)
+    return str(gate["reason"]) if gate["required"] else None
 
 
 def deploy_gate_for_spec(contract: dict | None, spec_dir: Path | str) -> dict:
