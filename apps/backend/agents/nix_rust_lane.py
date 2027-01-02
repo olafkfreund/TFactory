@@ -228,7 +228,7 @@ def run_cargo_lane_via_nix(
     Returns None when the sandbox isn't configured (caller falls back).
     """
     mount = nix_env._NIX_MOUNT
-    sandbox: ExecutionSandbox | None = nix_env.nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = nix_env.lane_runner(spec_dir)
     if sandbox is None:
         nix_env._log.info(
             "run_cargo_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping"
@@ -251,17 +251,18 @@ def run_cargo_lane_via_nix(
         app = committed_env.lane_env(spec_dir, pd, owner_dir)
         committed_env.require_folder(app, pd, "rust", rel)
         locked = committed_env.for_language(app, "rust")
-        (pd / nix_env._JOB_SCRIPT).write_text(
+        script = nix_env.write_job_script(
+            pd,
             cargo_job_script(
                 mount, rel, {}, committed_env.enter_lane(locked, pd, _CARGO_SRC_DIR)
             ),
-            encoding="utf-8",
+            fresh=app is not None,
         )
         # A repo flake without a lock must not leave one in the checkout.
         job_cmd = committed_env.job_command(
             app,
             f"nix develop path:{mount}#default --no-write-lock-file "
-            f"--command bash {mount}/{nix_env._JOB_SCRIPT}",
+            f"--command bash {mount}/{script}",
         )
         res, marks = nix_env.run_setting_aside(
             lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=900),

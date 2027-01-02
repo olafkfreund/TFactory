@@ -656,7 +656,6 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
             sandbox_creds = resolve_sandbox_credentials(
                 project_dir_arg, spec_dir, network
             )
-            extra_env.update(sandbox_creds.env)
             # Test-target login credentials (#107): a ref-auth target's
             # username/secret, resolved + injected as env (egress-gated like #73).
             from tools.runners.sandbox_credentials import (
@@ -669,6 +668,15 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 spec_dir,
                 network,
             )
+            try:
+                committed_env.refuse_credentials(
+                    spec_dir, {*sandbox_creds.env, *test_creds.env}
+                )
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
+            extra_env.update(sandbox_creds.env)
             extra_env.update(test_creds.env)
             # RFC-0016 #469: nixjob is the DEFAULT verify path. Run the lane inside
             # the per-task Nix dev shell as a k8s Job (toolchain from the flake, no
@@ -2198,6 +2206,21 @@ def _browser_evidence_stability(
     )
 
 
+def _refused_target(spec_dir: Path, subtask: dict[str, Any]) -> StabilityResult | None:
+    """Not run: an app with a committed environment cannot be tested on this target."""
+    try:
+        committed_env.refuse_target(spec_dir, _resolve_target(spec_dir, subtask) or {})
+    except ProvisionError as exc:
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR,
+            runs=(),
+            seed=DEFAULT_SEED,
+            rerun_count=0,
+            error_message=str(exc),
+        )
+    return None
+
+
 def _build_browser_signal_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -2208,7 +2231,9 @@ def _build_browser_signal_bundle(
     """Signal bundle for a Browser-lane subtask: stability from the Nix-Job junit
     (the real signal in k3d) when available, else 3× Playwright via the runner;
     coverage skipped (Decision 11), mutation skipped (no TS mutation here)."""
-    stability = _browser_evidence_stability(spec_dir, subtask, findings)
+    stability = _refused_target(spec_dir, subtask)
+    if stability is None:
+        stability = _browser_evidence_stability(spec_dir, subtask, findings)
     if stability is None:
         stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
     return EvaluatorSignals(
@@ -2239,7 +2264,9 @@ def _build_api_signal_bundle(
     """Signal bundle for an api-lane subtask: 3× stability via pytest/httpx
     against the host-served app, coverage skipped (the SUT runs out-of-process),
     mutation skipped."""
-    stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
+    stability = _refused_target(spec_dir, subtask) or _stability_for_subtask(
+        spec_dir, project_dir, subtask, runner_fn
+    )
     return EvaluatorSignals(
         test_id=subtask["id"],
         test_file=spec_dir / subtask["files_to_create"][0],
@@ -3608,6 +3635,8 @@ def _build_kube_or_static_bundle(
     static target URL. ``make_runner(url)`` builds the runner_fn and
     ``make_bundle(runner_fn)`` builds the EvaluatorSignals bundle.
     """
+    if _refused_target(spec_dir, st) is not None:
+        return make_bundle(make_runner(None))  # the bundle says why, nothing starts
     target = _resolve_target(spec_dir, st)
     rt = _kube_runtime_for(target)
     if rt is not None:

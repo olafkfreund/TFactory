@@ -271,6 +271,7 @@ def maybe_run_deploy_lane(
                     files=files,
                     required_scans=required_scans,
                     target_level=requirement.target_level,
+                    sandbox=nix_env.lane_runner(Path(spec_dir)),
                 )
                 if nix_result is not None:
                     verification: dict[str, object] = nix_result.verification

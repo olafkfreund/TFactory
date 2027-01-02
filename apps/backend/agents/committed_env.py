@@ -33,7 +33,7 @@ from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.nix_provisioner import DEFAULT_NIXPKGS, ProvisionError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
 _log = logging.getLogger(__name__)
 P = ParamSpec("P")
@@ -42,11 +42,12 @@ R = TypeVar("R")
 PHASE = "committed_env"
 # TFactory's own places inside the Job, outside the app's files.
 APP_ENV = "/tmp/tf_app_env"  # noqa: S108 - a path inside the Job
-# What a lane may be told; every other variable comes from a credential.
-_PLAIN_ENV = frozenset(
+# What a lane may be told. A second net for callers that did not ask the target.
+PLAIN_ENV = frozenset(
     {"PYTHONHASHSEED", "PYTHONPATH", "TFACTORY_TARGET_URL", "APP_URL"}
 )
 _RECORD = "committed_env.json"
+_MAX_LOCK = 64 << 20  # it is read whole; real ones are a few megabytes
 _FLAKE_FILES = ("flake.nix", "flake.lock")
 _SKIPPED_FOLDERS = frozenset({"node_modules", "vendor", "target", "dist", "build"})
 _TEST_GROUPS = ("test", "tests", "testing")
@@ -203,9 +204,12 @@ def _digest(
         raise CommittedEnvError(f"{path} {state}; the app's commit must contain it")
     if here.resolve() != checkout.resolve() / path:
         raise CommittedEnvError(f"{path} is a symbolic link; it must be a regular file")
+    size = int(_git(repo, "cat-file", "-s", f"{commit}:./{path}"))
+    if size > _MAX_LOCK:
+        raise CommittedEnvError(f"{path} is too large ({size} bytes)")
     blob = _git(repo, "cat-file", "blob", f"{commit}:./{path}")
     try:
-        same = here.read_bytes() == blob
+        same = here.stat().st_size == size and here.read_bytes() == blob
     except OSError:
         same = False
     if not same:
@@ -314,14 +318,37 @@ def _is_workspace(lock: Path, folder: str, env: CommittedEnv) -> bool:
     return named and inner in linked
 
 
-def refuse_credentials(spec_dir: Path, extra_env: Mapping[str, str] | None) -> None:
-    """A lane that installs the app's packages gets no credentials of a target."""
-    names = sorted(set(extra_env or ()) - _PLAIN_ENV)
-    if names and is_committed(spec_dir):
+def refuse_credentials(spec_dir: Path, names: Iterable[str]) -> None:
+    """A lane that installs the app's packages gets no credentials of a target.
+
+    ``names`` are the variables that would hold them, whatever they are called.
+    """
+    if (given := sorted(names)) and is_committed(spec_dir):
         raise CommittedEnvError(
-            f"{NOT_RUN}this lane needs credentials ({', '.join(names)}), and a lane "
+            f"{NOT_RUN}this lane needs credentials ({', '.join(given)}), and a lane "
             "that installs packages from the app's locks runs without credentials"
         )
+
+
+def refuse_target(spec_dir: Path, target: Mapping[str, Any]) -> None:
+    """Refuse a target by what .tfactory.yml declares, before anything is started."""
+    if not is_committed(spec_dir):
+        return
+    if target.get("type") == "docker_run":
+        raise CommittedEnvError(
+            f"{NOT_RUN}a docker_run target does not use the app's flake.nix"
+        )
+    auth = target.get("auth") or {}
+    if auth.get("type") == "ref":  # the only one whose login reaches a lane
+        refuse_credentials(spec_dir, [f"test_credentials {auth.get('ref')}"])
+
+
+def require_inside(spec_dir: Path, checkout: Path, path: Path) -> None:
+    """A test of the app itself must be a file of the snapshot."""
+    if is_committed(spec_dir) and not (
+        path.is_file() and path.resolve().is_relative_to(checkout.resolve())
+    ):
+        raise CommittedEnvError(f"{NOT_RUN}{path.name} is not in the commit")
 
 
 def require_folder(
@@ -382,6 +409,24 @@ def verified_checkout(
         drop_snapshot(folder)
 
 
+def clear(path: Path) -> None:
+    """Make a name of TFactory's free. The commit can have it, also as a link."""
+    if path.is_symlink():
+        path.unlink()
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def copy_for_lane(source: Path, folder: Path) -> None:
+    """Copy the files of the commit, without what has a name of TFactory's."""
+    from agents.nix_env import OWN_NAMES  # noqa: PLC0415 - nix_env imports this module
+
+    def skip(where: str, _names: list[str]) -> set[str]:
+        return {".git", *OWN_NAMES} if Path(where) == source else {".git"}
+
+    shutil.copytree(source, folder, symlinks=True, ignore=skip)
+
+
 def in_own_copy(lane: Callable[P, R]) -> Callable[P, R]:
     """Every run of ``lane`` gets a copy of ``project_dir``, staged tests included.
 
@@ -407,13 +452,8 @@ def in_own_copy(lane: Callable[P, R]) -> Callable[P, R]:
 
         try:
             try:
-                shutil.copytree(
-                    source,
-                    folder,
-                    symlinks=True,
-                    ignore=shutil.ignore_patterns(".git"),
-                )
-            except (OSError, shutil.Error) as exc:
+                copy_for_lane(source, folder)
+            except OSError as exc:
                 raise CommittedEnvError(
                     f"{NOT_RUN}no copy for the lane: {exc}"
                 ) from exc
@@ -427,15 +467,20 @@ def in_own_copy(lane: Callable[P, R]) -> Callable[P, R]:
             if given.get("generated"):
                 given["generated"] = [moved(path) for path in given["generated"]]
             result = lane(*call.args, **call.kwargs)
-            return cast("R", _keep_reports(result, folder, source))
+            return cast("R", _keep_reports(result, folder))
         finally:
             drop_snapshot(folder)
 
     return run
 
 
-def _keep_reports(result: Any, folder: Path, source: Path) -> Any:
-    """Move the report files of a result out of the copy, which goes away."""
+def _keep_reports(result: Any, folder: Path) -> Any:
+    """Move the report files of a result to a folder of this run alone."""
+    from agents.nix_env import (  # noqa: PLC0415 - nix_env imports this module
+        _new_junit_artifacts_dir,
+    )
+
+    place: Path | None = None
     kept: dict[str, Path | None] = {}
     for name in ("junit_xml_path", "coverage_xml_path"):
         path = getattr(result, name, None)
@@ -444,9 +489,8 @@ def _keep_reports(result: Any, folder: Path, source: Path) -> Any:
         # The app's code ran there: a link could lead anywhere on this computer.
         kept[name] = None
         if path.is_file() and path.resolve() == path:
-            kept[name] = target = source / path.relative_to(folder)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
+            place = place or _new_junit_artifacts_dir()
+            kept[name] = Path(shutil.copyfile(path, place / path.name))
     return replace(result, **kept) if kept else result
 
 
@@ -538,17 +582,20 @@ def for_language(env: CommittedEnv | None, *languages: str) -> CommittedEnv | No
     return env if env is not None and env.language in languages else None
 
 
-def has_package(env: CommittedEnv, project_dir: Path, folder: str, name: str) -> bool:
-    """Whether npm installs ``name`` where a test in ``folder`` finds it."""
+def find_package(
+    env: CommittedEnv, project_dir: Path, folder: str, name: str
+) -> str | None:
+    """Where npm installs ``name`` for a package in ``folder``, None when it does not."""
     lock = Path(project_dir) / env.folder / "package-lock.json"
     try:
         packages = json.loads(lock.read_text("utf-8")).get("packages") or {}
     except (OSError, ValueError, AttributeError):
-        return False
+        return None
     inner = os.path.relpath(folder, env.folder)
-    return f"node_modules/{name}" in packages or (
-        f"{inner}/node_modules/{name}" in packages
-    )
+    for place in (f"{inner}/node_modules/{name}", f"node_modules/{name}"):
+        if place in packages:
+            return PurePosixPath(env.folder, place).as_posix()
+    return None
 
 
 def job_command(env: CommittedEnv | None, command: str, *tools: str) -> str:
@@ -609,32 +656,30 @@ def _shell_failure(output: str) -> str:
     return f"the shell of flake.nix does not start: {tail}"
 
 
-def _try_install(env: CommittedEnv, project_dir: Path) -> None:
+def _try_install(spec_dir: Path, env: CommittedEnv, project_dir: Path) -> None:
     """Install from the locks once, in a Job with a fresh copy of the commit."""
     from agents import nix_env  # noqa: PLC0415 - nix_env imports this module
 
-    sandbox = nix_env.nix_runner_from_env()
+    sandbox = nix_env.lane_runner(Path(spec_dir))
     if sandbox is None:
         raise CommittedEnvError(
             "flake.nix needs a Nix runner and TFACTORY_NIX_RUNNER_IMAGE is not set"
         )
-    if hasattr(sandbox, "with_manifest_kw"):
-        # Locked packages are public: the check runs without credentials.
-        sandbox = sandbox.with_manifest_kw(nix_github_secret=None)
     mount = nix_env._NIX_MOUNT
     scratch = _beside(project_dir)
     try:
         write_snapshot(project_dir, env.commit, scratch)
-        (scratch / nix_env._JOB_SCRIPT).write_text(
+        script = nix_env.write_job_script(
+            scratch,
             "#!/usr/bin/env bash\nset +e\n"
             + nix_env.TEST_USER_PREAMBLE
             + f"echo {_ENTERED}\n(\n{locked_install(env, scratch, mount)}) 2>&1\n"
             + f"echo {_EXIT}$?\n",
-            encoding="utf-8",
+            fresh=True,
         )
         command = (
             f"nix develop path:{mount}#default --no-update-lock-file "
-            f"--command bash {mount}/{nix_env._JOB_SCRIPT}"
+            f"--command bash {mount}/{script}"
         )
         with nix_env._nix_dispatch_gate():
             res = sandbox.run([command], workdir=str(scratch), timeout=900)
@@ -702,7 +747,7 @@ def _check(spec_dir: Path, project_dir: Path) -> None:
     image = os.environ.get("TFACTORY_NIX_RUNNER_IMAGE") or ""
     record = {**asdict(env), "image": image}
     if record != earlier:
-        _try_install(env, project_dir)
+        _try_install(spec_dir, env, project_dir)
     write_json_atomic(path, record)
 
 

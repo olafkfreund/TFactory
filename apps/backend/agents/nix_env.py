@@ -475,6 +475,26 @@ def nix_runner_from_env() -> KubeJobSandbox | None:
     )
 
 
+def lane_runner(spec_dir: Path) -> Any:
+    """The sandbox for every lane, None when it isn't configured.
+
+    What an app with a committed environment installs is public: its lanes, and the
+    check before them, run without credentials.
+    """
+    sandbox: Any = nix_runner_from_env()
+    if committed_env.is_committed(spec_dir) and hasattr(sandbox, "with_manifest_kw"):
+        return sandbox.with_manifest_kw(nix_github_secret=None)
+    return sandbox
+
+
+def write_job_script(folder: Path, text: str, *, fresh: bool) -> str:
+    """Write a Job's script and return its name: a new, unused one when ``fresh``."""
+    if fresh:
+        return _write_new(folder, _JOB_SCRIPT, text).name
+    (folder / _JOB_SCRIPT).write_text(text, encoding="utf-8")
+    return _JOB_SCRIPT
+
+
 _JOB_SCRIPT = "_tf_nix_job.sh"
 _E2E_STAGE = ".tf_e2e"  # staged generated browser specs (in the worktree)
 _PW_CONFIG = "_tf_pw.config.ts"
@@ -887,7 +907,7 @@ def _own_playwright(
         app is None
         or app.language != "javascript"
         or app.folder == "."
-        or not committed_env.has_package(
+        or not committed_env.find_package(
             app, project_dir, app.folder, "@playwright/test"
         )
     ):
@@ -1108,12 +1128,14 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
     )
     # Consume the engine purely through the unified seam (#426): this lane works
     # with any ExecutionSandbox the factory returns, not just KubeJobSandbox.
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_pytest_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
     committed = committed_env.is_committed(spec_dir)
-    committed_env.refuse_credentials(spec_dir, extra_env)
+    committed_env.refuse_credentials(
+        spec_dir, set(extra_env or ()) - committed_env.PLAIN_ENV
+    )
     sandbox, services = _with_sidecars(sandbox, services)
 
     # #623: isolate every run in a per-run scratch COPY of the checkout, instead of
@@ -1142,12 +1164,13 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             stage_pinned_checkout(
                 src, scratch, source_path, source_revision, exact=committed
             )
+        elif committed:
+            committed_env.copy_for_lane(src, scratch)
         else:
             # Copy the SUT into the scratch (skip .git + any prior lane artifacts).
             shutil.copytree(
                 src,
                 scratch,
-                symlinks=committed,
                 ignore=shutil.ignore_patterns(
                     ".git",
                     _PYTEST_STAGE,
@@ -1186,7 +1209,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         )
         stage = pd / _PYTEST_STAGE
         if committed:  # the commit may hold a report of its own
-            shutil.rmtree(stage, ignore_errors=True)
+            committed_env.clear(stage)
         stage.mkdir(parents=True, exist_ok=True)
         # The Job runs as a non-root uid against the co-mounted scratch; make the
         # staging dir writable so pytest can drop junit/coverage there.
@@ -1271,7 +1294,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             active=bool(svc_prelude or serve_prelude),
             mutants=len(mutant_names),
         )
-        (pd / _JOB_SCRIPT).write_text(
+        script = write_job_script(
+            pd,
             "#!/usr/bin/env bash\nset +e\n"
             # The browser lane stays root: Chromium's sandbox and caches.
             + ("" if lane == "browser" else TEST_USER_PREAMBLE)
@@ -1289,11 +1313,11 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             + serve_prelude
             + pytest_cmd
             + "\n",
-            encoding="utf-8",
+            fresh=app is not None,
         )
         job_cmd = committed_env.job_command(
             app,
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
+            f"nix develop path:{mount}#default --command bash {mount}/{script}",
         )
         # A per-task Nix build can fail transiently (the nixpkgs fetch can flake).
         # Retry ONLY when pytest never emitted its exit marker (a build/setup
@@ -1684,11 +1708,13 @@ def run_gotest_lane_via_nix(
     """
     mount = _NIX_MOUNT
     env = go_environment(spec_dir)
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_gotest_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
-    committed_env.refuse_credentials(spec_dir, extra_env)
+    committed_env.refuse_credentials(
+        spec_dir, set(extra_env or ()) - committed_env.PLAIN_ENV
+    )
     plan = materialize_flake(spec_dir, project_dir, env=env)
     if plan is None:
         return None
@@ -1727,18 +1753,19 @@ def run_gotest_lane_via_nix(
             f"echo __GOTEST_EXIT=$?; "
             f"gocover-cobertura < {sd}/cover.out > {sd}/coverage.xml 2>/dev/null || true"
         )
-        (pd / _JOB_SCRIPT).write_text(
+        script = write_job_script(
+            pd,
             "#!/usr/bin/env bash\nset +e\n"
             + TEST_USER_PREAMBLE
             + committed_env.enter_lane(committed_env.for_language(app, "go"), pd, mount)
             + exports
             + gotest_cmd
             + "\n",
-            encoding="utf-8",
+            fresh=app is not None,
         )
         job_cmd = committed_env.job_command(
             app,
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
+            f"nix develop path:{mount}#default --command bash {mount}/{script}",
             "gotestsum",
             "gocover-cobertura",
         )
@@ -1942,7 +1969,7 @@ def run_gradle_lane_via_nix(  # noqa: PLR0913 - explicit keyword-only lane knobs
     Returns None when the sandbox isn't configured (caller falls back).
     """
     mount = _NIX_MOUNT
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_gradle_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
@@ -2049,7 +2076,7 @@ def run_maven_lane_via_nix(
     Returns None when the sandbox isn't configured (caller falls back).
     """
     mount = _NIX_MOUNT
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_maven_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
@@ -2110,6 +2137,10 @@ def run_maven_lane_via_nix(
 # is not at the mercy of npm's latest.
 _JEST_BIN = "./node_modules/.bin/jest"
 _JEST_NPM_PKGS = "jest@29 ts-jest@29 typescript@5 @types/jest@29"
+
+
+# Folders and files a lane makes in its checkout under a fixed name.
+OWN_NAMES = (_PYTEST_STAGE, _GOTEST_STAGE, _E2E_STAGE, _DEPLOY_STAGE, _PW_CONFIG)
 
 
 def _write_new(directory: Path, name: str, text: str) -> Path:
@@ -2452,7 +2483,7 @@ def _locked_jest(
     """(our config file, the install, one run): the app's jest, else one outside it."""
     package = _package_dir(pd, rel)
     own, own_ts = (
-        committed_env.has_package(app, pd, package, name)
+        committed_env.find_package(app, pd, package, name)
         for name in ("jest", "ts-jest")
     )
     helpers = (
@@ -2463,7 +2494,10 @@ def _locked_jest(
         app, pd, _NIX_MOUNT, package=package, helpers="" if own and own_ts else helpers
     )
     outside = f"{_JEST_HOME}/node_modules"
-    config = _write_jest_config(pd, "ts-jest" if own_ts else f"{outside}/ts-jest")
+    # The config lies at the root, so a bare name is not found in a subfolder.
+    config = _write_jest_config(
+        pd, f"{_NIX_MOUNT}/{own_ts}" if own_ts else f"{outside}/ts-jest"
+    )
     one = (
         f"cd {_NIX_MOUNT} && {'jest' if own else f'{outside}/.bin/jest'} --ci --forceExit "
         f"--config {config.name} {_shquote(rel)} 2>&1; echo __PYTEST_EXIT=$?"
@@ -2495,7 +2529,7 @@ def run_jest_lane_via_nix(
     Returns None when the sandbox isn't configured (caller falls back).
     """
     mount = _NIX_MOUNT
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_jest_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
@@ -2595,13 +2629,14 @@ def run_jest_lane_via_nix(
             )
             + _type_check_cmd(pd, rel)
         )
-        (pd / _JOB_SCRIPT).write_text(
+        script = write_job_script(
+            pd,
             "#!/usr/bin/env bash\nset +e\n" + TEST_USER_PREAMBLE + jest_cmd + "\n",
-            encoding="utf-8",
+            fresh=app is not None,
         )
         job_cmd = committed_env.job_command(
             app,
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
+            f"nix develop path:{mount}#default --command bash {mount}/{script}",
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
         committed_env.require_installed(
@@ -2795,6 +2830,9 @@ def _run_deploy_job(
     # Write the generated deploy flake into a dedicated subdir so it never
     # overwrites an app-owned flake.nix at the worktree root.
     flake_dir = workdir / _DEPLOY_STAGE
+    committed = committed_env.origin(workdir)[1] is not None
+    if committed:
+        committed_env.clear(flake_dir)
     flake_dir.mkdir(parents=True, exist_ok=True)
     tools = [t for t in _DEPLOY_NIX_TOOLS if t in {step.tool for step in steps}]
     (flake_dir / _FLAKE).write_text(
@@ -2810,18 +2848,20 @@ def _run_deploy_job(
         body.append(f"echo __DEPLOY_STEP_{i}_BEGIN")
         # 2>&1: the error lines must stay between the step's markers.
         body.append(f"{argv} 2>&1; echo __DEPLOY_STEP_{i}_EXIT=$?")
-    (workdir / _JOB_SCRIPT).write_text(
-        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n", encoding="utf-8"
+    script = write_job_script(
+        workdir,
+        "#!/usr/bin/env bash\nset +e\n" + "\n".join(body) + "\n",
+        fresh=committed,
     )
 
     job_cmd = (
         f"nix develop path:{mount}/{_DEPLOY_STAGE}#default "
-        f"--command bash {mount}/{_JOB_SCRIPT}"
+        f"--command bash {mount}/{script}"
     )
     try:
         res = sandbox.run([job_cmd], workdir=str(workdir), timeout=timeout)
     finally:
-        (workdir / _JOB_SCRIPT).unlink(missing_ok=True)
+        (workdir / script).unlink(missing_ok=True)
 
     out = res.stdout or ""
     lost = lane_not_collected(out)  # last line only: step output cannot forge it
@@ -3211,6 +3251,7 @@ def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:
 
 # In findings/: what the sandbox said when the browser lane never got its workspace.
 BROWSER_NOT_RUN = "browser_not_run.txt"
+_EVIDENCE = "browser_evidence.json"
 
 
 def _require_evidence(
@@ -3225,7 +3266,6 @@ def _require_evidence(
         raise
 
 
-@committed_env.in_own_copy
 def run_browser_evidence(
     spec_dir: Path,
     project_dir: Path,
@@ -3242,6 +3282,24 @@ def run_browser_evidence(
     configured, or there are no generated browser specs to run (caller records
     the gap honestly). Proven live 2026-06-17.
     """
+    if committed_env.is_committed(spec_dir):
+        # However this run ends, what an earlier one found is not its result.
+        earlier = (rerun[0] if rerun else Path(spec_dir) / "findings") / _EVIDENCE
+        earlier.unlink(missing_ok=True)
+    return _browser_evidence_job(
+        spec_dir, project_dir, port=port, mount=mount, rerun=rerun
+    )
+
+
+@committed_env.in_own_copy
+def _browser_evidence_job(
+    spec_dir: Path,
+    project_dir: Path,
+    *,
+    port: int,
+    mount: str,
+    rerun: tuple[Path, set[Path]] | None,
+) -> dict[str, Any] | None:
     env = environment_from_contract(spec_dir)
     # A rerun has its own evidence folder and runs only the named specs (#2054).
     findings, only = rerun or (Path(spec_dir) / "findings", None)
@@ -3253,7 +3311,7 @@ def run_browser_evidence(
     fresh = rerun or committed_env.is_committed(spec_dir)
     shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if fresh else _SHOTS
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
-    sandbox: ExecutionSandbox | None = nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:
         _log.info("run_browser_evidence: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
@@ -3310,12 +3368,14 @@ def run_browser_evidence(
                 shots_dir=shots_dir,
             ),
         ]
-        (Path(project_dir) / _JOB_SCRIPT).write_text(
-            "#!/usr/bin/env bash\nset -e\n" + "\n".join(steps) + "\n", encoding="utf-8"
+        script = write_job_script(
+            Path(project_dir),
+            "#!/usr/bin/env bash\nset -e\n" + "\n".join(steps) + "\n",
+            fresh=app is not None,
         )
         job_cmd = committed_env.job_command(
             app,
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
+            f"nix develop path:{mount}#default --command bash {mount}/{script}",
         )
         res = sandbox.run([job_cmd], workdir=str(project_dir), timeout=900)
         ran = (Path(project_dir) / shots_dir / "junit.xml").is_file()
@@ -3346,7 +3406,7 @@ def run_browser_evidence(
         not_run.write_text(res.stdout, encoding="utf-8")
     if results:
         findings.mkdir(parents=True, exist_ok=True)
-        (findings / "browser_evidence.json").write_text(json.dumps(results, indent=2))
+        (findings / _EVIDENCE).write_text(json.dumps(results, indent=2))
     ok = browser_lane_ok(results, res.returncode)
     return {
         "ok": ok,

@@ -160,6 +160,10 @@ def is_check(script: str) -> bool:
     return script.endswith(f"echo {getattr(committed_env, '_EXIT', '?')}$?\n")
 
 
+def _script(commands: list[str], work: Path) -> Path:
+    return work / commands[0].rsplit("bash /work/", 1)[1]
+
+
 class LocalJob:
     """Runs a job's script here. Like the real sandbox it needs a loop of its own."""
 
@@ -175,7 +179,7 @@ class LocalJob:
         async def job() -> SimpleNamespace:
             return self._run(commands, Path(workdir))
 
-        script = (Path(workdir) / nix_env._JOB_SCRIPT).read_text()
+        script = _script(commands, Path(workdir)).read_text()
         if not is_check(script):
             # The evaluator calls its lanes on the loop; the real sandbox takes a
             # thread for those. The check itself gets no such help.
@@ -188,7 +192,7 @@ class LocalJob:
         self.trees.append(
             {p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file()}
         )
-        script = work / nix_env._JOB_SCRIPT
+        script = _script(commands, work)
         self.scripts.append(script.read_text())
         if self.lane and not is_check(self.scripts[-1]):
             return SimpleNamespace(
@@ -1279,3 +1283,343 @@ def test_the_deploy_lane_never_runs_on_the_host(tmp_path, job, monkeypatch):
     assert deploy_lane.maybe_run_deploy_lane(spec, app) is not None
     kept = (spec / "findings" / "deploy_verification.json").read_text()
     assert "flake.nix" in kept and "passed" not in kept
+
+
+# ── The second review ────────────────────────────────────────────────────
+
+
+def _corpus(name: str):
+    from agents.regression.corpus import CorpusEntry
+
+    return CorpusEntry("t", name, "pytest", "unit", "python")
+
+
+def test_the_regression_test_itself_is_the_commits(tmp_path, job):
+    from agents.regression.nix_runner import NixJobRunner
+
+    spec, app = make_app(tmp_path, "python")
+    _write(app, {"tests/test_old.py": "def test_x(): assert 1\n"})
+    _commit(app)
+    _write(app, {"tests/test_old.py": "changed\n", "tests/test_new.py": "new\n"})
+    seen: list[str] = []
+
+    def lane(work: Path, _script: str) -> str:
+        seen.append((work / "tests/test_old.py").read_text())
+        return "1 passed\n__PYTEST_EXIT=0\n"
+
+    job.lane = lane
+    runner = NixJobRunner(spec, app)
+    assert runner.run(_corpus("tests/test_old.py")).status.value == "passed"
+    assert seen == ["def test_x(): assert 1\n"]
+    for name in ("tests/test_new.py", "../app/tests/test_old.py", str(app / "x.py")):
+        with pytest.raises(ProvisionError, match="^not run: .*not in the commit"):
+            runner.run(_corpus(name))
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("end", ["no runner", "no copy", "no specs", "job died"])
+def test_earlier_browser_evidence_never_counts(tmp_path, job, monkeypatch, end):
+    spec, app = make_app(tmp_path, "javascript")
+    evidence = spec / "findings" / "browser_evidence.json"
+    _write(spec, {"findings/browser_evidence.json": '{"x.spec.ts": true}'})
+    if end != "no specs":
+        _write(spec, {"tests/x.spec.ts": ""})
+    if end == "no runner":
+        monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: None)
+    if end == "no copy":
+        monkeypatch.setattr(committed_env.shutil, "copytree", lambda *_a, **_k: _full())
+    job.lane = lambda *_a: "__TF_ENV_ENTERED__\n__TF_ENV_READY__\ncrashed\n"
+    if end == "no copy":
+        with pytest.raises(ProvisionError, match="^not run: no copy"):
+            nix_env.run_browser_evidence(spec, app)
+    else:
+        nix_env.run_browser_evidence(spec, app)
+    assert not evidence.exists()
+
+
+def _full() -> None:
+    raise OSError("disk full")
+
+
+def test_without_the_switch_browser_evidence_stays_as_today(tmp_path, job):
+    spec, app = tmp_path / "spec", tmp_path / "app"
+    _contract(spec, "javascript")
+    _write(app, {"package.json": "{}"})
+    _write(spec, {"findings/browser_evidence.json": "{}"})
+    nix_env.run_browser_evidence(spec, app)
+    assert (spec / "findings" / "browser_evidence.json").exists()
+
+
+def _target(spec: Path, **target: object) -> dict:
+    """An api test of a completed plan, with this target in .tfactory.yml."""
+    config = {
+        "default_target": "t",
+        "targets": [{"name": "t", **target}],
+        "test_credentials": {
+            "login": {
+                "ref": "env:SOME_LOGIN",
+                "as_secret": "APP_URL",
+                "username_ref": "env:SOME_USER",
+                "as_username": "PYTHONPATH",
+            }
+        },
+    }
+    _write(spec, {"context/tfactory_yml.json": json.dumps(config)})
+    _write(spec, {"tests/test_x.py": "def test_x(): pass\n"})
+    return {
+        "id": "st0",
+        "lane": "api",
+        "language": "python",
+        "framework": "pytest",
+        "files_to_create": ["tests/test_x.py"],
+    }
+
+
+LOGIN = {
+    "type": "http",
+    "base_url": "http://x",
+    "auth": {"type": "ref", "ref": "login"},
+}
+IMAGE_TARGET = {"type": "docker_run", "image": "x", "ports": []}
+
+
+def _bundle(spec: Path, app: Path, subtask: dict):
+    browser = subtask["lane"] == "browser"
+    build = evaluator._build_browser_signal_bundle if browser else None
+    build = build or evaluator._build_api_signal_bundle
+    return evaluator._build_kube_or_static_bundle(
+        spec,
+        app,
+        subtask,
+        make_runner=lambda url: evaluator._resolve_runner_fn(
+            spec, app, network="host", target_url=url, subtask=subtask
+        ),
+        make_bundle=lambda runner: build(spec, app, subtask, runner),
+    )
+
+
+@pytest.mark.parametrize("lane", ["api", "browser"])
+@pytest.mark.parametrize(
+    ("target", "said"), [(LOGIN, "credentials"), (IMAGE_TARGET, "docker_run")]
+)
+def test_a_target_the_lane_may_not_use_is_not_run(
+    tmp_path, job, monkeypatch, lane, target, said
+):
+    """Decided on what .tfactory.yml declares: the names here are harmless ones."""
+    spec, app = make_app(tmp_path, "python")
+    subtask = _target(spec, **target) | {"lane": lane}
+    _write(spec, {"findings/browser_evidence.json": '{"test_x.py": true}'})
+    started = lambda *_a, **_k: pytest.fail("it was started")  # noqa: E731
+    monkeypatch.setattr(evaluator, "_docker_run_runtime_for", started)
+    monkeypatch.setattr(evaluator, "_gate_target_health", started)
+    job.lane = lambda *_a: pytest.fail("the lane ran")
+    stability = _bundle(spec, app, subtask).stability
+    assert stability.verdict.value == "error"
+    assert stability.error_message.startswith("not run: ")
+    assert said in stability.error_message
+
+
+def test_without_the_switch_a_target_is_used_as_today(tmp_path, monkeypatch):
+    spec, app = tmp_path / "spec", tmp_path / "app"
+    _contract(spec, "python")
+    for target in (LOGIN, IMAGE_TARGET):
+        assert evaluator._refused_target(spec, _target(spec, **target)) is None
+
+
+@pytest.mark.parametrize("which", ["cloud", "login"])
+def test_what_the_broker_gave_stops_the_lane(tmp_path, job, monkeypatch, which):
+    from tools.runners import sandbox_credentials as creds
+
+    spec, app = make_app(tmp_path, "python")
+    _write(spec, {"tests/test_x.py": ""})
+    wiped: list[str] = []
+    broker = SimpleNamespace(close=lambda: wiped.append(which))
+    given = creds.SandboxCredentials(env={"APP_URL": "hidden-value"}, broker=broker)
+    none = creds.SandboxCredentials()
+    for name, at in (("resolve_sandbox_credentials", "cloud"),) + (
+        ("resolve_test_target_credentials", "login"),
+    ):
+        result = given if which == at else none
+        monkeypatch.setattr(creds, name, lambda *_a, result=result: result)
+    runner = evaluator._resolve_runner_fn(spec, app, network="host", target_url="u")
+    with pytest.raises(ProvisionError, match="^not run: .*credentials") as exc:
+        runner(spec / "tests/test_x.py", app, 0)
+    assert "hidden-value" not in str(exc.value)
+    assert wiped == [which] and job.jobs == []
+
+
+class SecretJob(LocalJob):
+    """A runner that has a credential until a lane asks for one without."""
+
+    def __init__(self, tmp_path: Path, log: list[bool]):
+        super().__init__(tmp_path)
+        self.log, self.kw = log, {"nix_github_secret": ("a", "b")}
+
+    def with_manifest_kw(self, **kw: object) -> SecretJob:
+        clone = SecretJob(self.tmp, self.log)
+        clone.lane, clone.jobs, clone.scripts = self.lane, self.jobs, self.scripts
+        clone.kw = self.kw | kw
+        return clone
+
+    def run(self, commands, *, workdir=None, timeout=0):
+        self.log.append(bool(self.kw["nix_github_secret"]))
+        return super().run(commands, workdir=workdir, timeout=timeout)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+@pytest.mark.parametrize("lane", LANES)
+def test_every_lane_runs_without_credentials(
+    tmp_path, job, monkeypatch, lane, committed
+):
+    log: list[bool] = []
+    sandbox = SecretJob(tmp_path, log)
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: sandbox)
+    spec, app = make_app(tmp_path, LANES[lane][0])
+    if not committed:
+        _contract(spec, LANES[lane][0])
+    run_lane(lane, spec, app, sandbox)
+    assert log and set(log) == {not committed}
+
+
+def test_the_deploy_lane_runs_without_credentials(tmp_path, job, monkeypatch):
+    from agents.deploy_lane import maybe_run_deploy_lane
+
+    log: list[bool] = []
+    sandbox = SecretJob(tmp_path, log)
+    sandbox.lane = lambda *_a: "__DEPLOY_STEP_0_BEGIN\n__DEPLOY_STEP_0_EXIT=0\n"
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: sandbox)
+    spec, app = make_app(tmp_path, "python")
+    # Names of TFactory's own files in the commit: never used, never followed.
+    _write(app, {"main.tf": "# x\n", "keep/flake.nix": "kept\n", "own.sh": "kept\n"})
+    (app / ".tf_deploy").symlink_to("keep")
+    (app / nix_env._JOB_SCRIPT).symlink_to("own.sh")
+    _commit(app)
+    contract = spec / "context" / "task_contract.json"
+    doc = json.loads(contract.read_text()) | {"deployment": {"risk_class": "high"}}
+    contract.write_text(json.dumps(doc))
+    seen: list[tuple[str, str]] = []
+
+    def lane(work: Path, _script: str) -> str:
+        seen.append(
+            ((work / "own.sh").read_text(), (work / "keep/flake.nix").read_text())
+        )
+        return ""
+
+    sandbox.lane = lane
+    maybe_run_deploy_lane(spec, app)
+    assert log and not any(log)
+    assert set(seen) == {("kept\n", "kept\n")}
+
+
+def test_no_lane_asks_for_the_plain_runner():
+    """A new lane takes `lane_runner`. The others here run no code of an app."""
+    root = Path(nix_env.__file__).parent
+    found = {
+        path.relative_to(root).as_posix(): n
+        for path in root.rglob("*.py")
+        if (n := path.read_text().count("nix_runner_from_env()"))
+    }
+    assert found == {
+        "nix_env.py": 3,  # itself, lane_runner, and a deploy lane that is given none
+        "format_tests.py": 1,  # formats TFactory's own tests
+        "evaluator.py": 1,  # only asks whether there is one
+        "verify_dispatch.py": 3,  # starts TFactory itself
+    }
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_name_of_ours_in_the_commit_is_never_used(tmp_path, job, lane):
+    """A commit can hold any name, also as a link to a file of the app."""
+    spec, app = make_app(tmp_path, LANES[lane][0])
+    _write(app, {"own.sh": "kept\n", "kept/junit.xml": "kept\n"})
+    (app / nix_env._JOB_SCRIPT).symlink_to("own.sh")
+    for name in (".tf_pytest", ".tf_gotest", ".tf_e2e"):
+        (app / name).symlink_to("kept")
+    (app / "_tf_pw.config.ts").symlink_to("own.sh")
+    _commit(app)
+    seen: list[bool] = []
+    printed = LANES[lane][2]
+
+    def run(work: Path, _script: str) -> str:
+        assert (work / "own.sh").read_text() == "kept\n"
+        assert [p.name for p in (work / "kept").iterdir()] == ["junit.xml"]
+        assert (work / "kept/junit.xml").read_text() == "kept\n"
+        seen.append(True)
+        return printed
+
+    job.lane = run
+    with committed_env.verified_checkout(spec, app) as folder:
+        command, _text = run_lane(lane, spec, folder, job)
+        assert not command.endswith(f"/work/{nix_env._JOB_SCRIPT}")
+        assert (folder / "own.sh").read_text() == "kept\n"
+        assert [p.name for p in (folder / "kept").iterdir()] == ["junit.xml"]
+    assert seen
+
+
+def test_the_script_of_the_check_has_an_unused_name(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    (app / nix_env._JOB_SCRIPT).symlink_to("app_mod.py")
+    _commit(app)
+    assert committed_env.halt_if_not_reproducible(spec, app) is False, _status(spec)
+    assert not job.jobs[0].endswith(f"/work/{nix_env._JOB_SCRIPT}")
+
+
+def test_reports_lie_outside_the_snapshot(tmp_path, job):
+    spec, app = make_app(tmp_path, "go")
+    (app / ".tf_gotest").symlink_to("lib-of-app")
+    _write(app, {"lib-of-app/junit.xml": "the app's\n"})
+    _commit(app)
+
+    def lane(work: Path, _script: str) -> str:
+        (work / ".tf_gotest" / "junit.xml").write_text(f"<r n='{len(job.jobs)}'/>")
+        return "__GOTEST_EXIT=0\n"
+
+    job.lane = lane
+    with committed_env.verified_checkout(spec, app) as folder:
+        first = nix_env.run_gotest_lane_via_nix(spec, folder)
+        second = nix_env.run_gotest_lane_via_nix(spec, folder)
+        assert (folder / "lib-of-app/junit.xml").read_text() == "the app's\n"
+        assert not first.junit_xml_path.is_relative_to(folder)
+    assert first.junit_xml_path != second.junit_xml_path
+    assert first.junit_xml_path.read_text() == "<r n='1'/>"
+
+
+@pytest.mark.parametrize(
+    ("installed", "expected"),
+    [
+        ("node_modules/ts-jest", "/work/web/node_modules/ts-jest"),
+        ("pkg/node_modules/ts-jest", "/work/web/pkg/node_modules/ts-jest"),
+    ],
+)
+def test_the_apps_own_ts_jest_is_found_in_its_folder(
+    tmp_path, job, installed, expected
+):
+    spec, app = make_app(tmp_path, "javascript")
+    (app / "web").mkdir()
+    for name in ("package.json", "package-lock.json", "lib"):
+        (app / name).rename(app / "web" / name)
+    lock = json.loads((app / "web/package-lock.json").read_text())
+    lock["packages"][""]["workspaces"] = ["pkg"]
+    lock["packages"]["node_modules/pkg"] = {"resolved": "pkg", "link": True}
+    lock["packages"] |= {installed: {}, "node_modules/jest": {}}
+    (app / "web/package-lock.json").write_text(json.dumps(lock))
+    _write(app, {"web/pkg/package.json": "{}"})
+    _commit(app)
+    _write(spec, {"web/pkg/tests/x.test.ts": ""})
+    configs: list[str] = []
+
+    def lane(work: Path, _script: str) -> str:
+        configs.extend(p.read_text() for p in work.glob("_tf_jest*"))
+        return "__PYTEST_EXIT=0\n"
+
+    job.lane = lane
+    test = spec / "web/pkg/tests/x.test.ts"
+    nix_env.run_jest_lane_via_nix(test, app, spec, framework="jest")
+    assert f"['{expected}'," in configs[0]
+
+
+def test_a_huge_lock_is_refused_before_it_is_read(tmp_path, job, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    monkeypatch.setattr(committed_env, "_MAX_LOCK", 10, raising=False)
+    message = _stopped(spec, app)
+    assert "flake.nix" in message and "too large" in message
