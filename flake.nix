@@ -34,16 +34,21 @@
                 exit 1
               fi
               uv pip install --python apps/backend/.venv/bin/python --require-hashes -r requirements.lock
-              # Not limited by the lock: the lint rules need an older ruff than the image has.
-              uv pip install --python apps/backend/.venv/bin/python -r tests/requirements-test.txt
+              uv pip install --python apps/backend/.venv/bin/python -r tests/requirements-test.txt -c requirements.lock
               echo "Done. Run tfactory-test to exercise the suite."
-              apps/backend/.venv/bin/python -c 'import real_ladybug' 2>/dev/null ||
-                echo "The graph memory needs one more package: run ladybug-install."
+              version=$(sed -n 's/.*real_ladybug==\([^ ]*\) .*/\1/p' docker/base.Dockerfile)
+              apps/backend/.venv/bin/python -c "from importlib.metadata import version as v; assert v('real_ladybug') == '$version'" 2>/dev/null ||
+                echo "The graph memory needs real_ladybug $version: run ladybug-install."
             '')
             # real_ladybug has no ready-made Python 3.15 package, and building it takes 20 minutes:
             # take the one in the released image (x86-64 Linux), in the version of this commit.
             (command "ladybug-install" ''
               version=$(sed -n 's/.*real_ladybug==\([^ ]*\) .*/\1/p' docker/base.Dockerfile)
+              if [ "$(uname -sm)" != "Linux x86_64" ]; then
+                echo "No ready-made package for this computer. Build it (20 minutes, needs cmake and a C++ compiler):" >&2
+                echo "  uv pip install --python apps/backend/.venv/bin/python real_ladybug==$version" >&2
+                exit 1
+              fi
               dir=$(mktemp -d)
               id=$(docker create --pull always ghcr.io/olafkfreund/tfactory:latest)
               trap 'docker rm "$id" >/dev/null; rm -r "$dir"' EXIT

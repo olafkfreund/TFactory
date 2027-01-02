@@ -9,6 +9,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 _INPUTS = ("apps/backend/requirements.txt", "apps/web-server/requirements.txt")
 # docker/base.Dockerfile builds the first (Factory#4000); the second is for Python < 3.11.
 _NOT_LOCKED = {"real-ladybug", "tomli"}
+# These CI jobs do not start the service.
+_TOOLS_ONLY = {"helm-acceptance", "evidence-acceptance"}
 
 
 def _read(path: str) -> str:
@@ -42,17 +44,21 @@ def test_the_wheel_of_the_base_image_satisfies_the_requirement() -> None:
 
 
 def test_every_ci_job_on_the_shipped_python_installs_the_lock() -> None:
-    jobs = re.split(
-        r"^(?=  [a-z0-9-]+:$)", _read(".github/workflows/ci.yml"), flags=re.M
-    )
-    shipped = [job for job in jobs if 'python-version: "3.15"' in job]
-    assert shipped
-    for job in shipped:
-        assert "uv pip install -r requirements.txt" not in job, job.splitlines()[0]
-        if "web-server" in job and "uv pip install" in job:
-            assert "--require-hashes -r ../../requirements.lock" in job, (
-                job.splitlines()[0]
-            )
+    installs = {}
+    for workflow in ("ci.yml", "pr-review-tests.yml"):
+        text = _read(f".github/workflows/{workflow}")
+        for job in re.split(r"^(?=  [a-z0-9-]+:$)", text, flags=re.M):
+            if 'python-version: "3.15"' in job and "uv pip install" in job:
+                installs[job.split(":")[0].strip()] = re.findall(
+                    r"uv pip install (.*)", job
+                )
+    assert len(installs) > 8
+    lock = "../../requirements.lock"
+    service = f"--require-hashes -r {lock}"
+    tools = f"-r ../../tests/requirements-test.txt -c {lock}"
+    for name, lines in installs.items():
+        expected = [tools] if name in _TOOLS_ONLY else [service, tools]
+        assert lines == expected, name
 
 
 def test_the_shell_has_the_python_and_node_of_the_image() -> None:
@@ -63,3 +69,8 @@ def test_the_shell_has_the_python_and_node_of_the_image() -> None:
     assert set(re.findall(r"^FROM \S*node:(\d+)", _read("Dockerfile"), re.M)) == {
         _read(".nvmrc").strip()
     }
+
+
+def test_the_test_files_the_shell_names_exist() -> None:
+    named = re.findall(r"tests/test_\w+\.py", _read("flake.nix"))
+    assert named and [path for path in named if not (_ROOT / path).is_file()] == []

@@ -110,7 +110,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Measure coverage on head and base
         id: coverage

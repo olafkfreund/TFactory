@@ -203,9 +203,9 @@ def test_the_application_installs_the_wheel_the_base_builds() -> None:
     ]
     # Everything else from the lock, by hash and ready-made (Factory#4091).
     lock = "/home/projects/MagesticAI/requirements.lock"
-    assert steps[:2] == [
+    assert [steps[0], steps[2]] == [
         f"--no-cache-dir --only-binary=:all: --require-hashes -r {lock}",
-        "--no-cache-dir --no-index --no-deps /opt/wheels/real_ladybug-*.whl",
+        "--no-cache-dir --no-index --no-deps --find-links /opt/wheels -r /tmp/ladybug.txt",
     ]
 
 

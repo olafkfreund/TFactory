@@ -57,7 +57,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: requirements.lock matches the requirements
         run: scripts/lock-python.sh --check
@@ -185,7 +185,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest postgres acceptance (PG ${{ matrix.pg }})
         env:
@@ -269,7 +269,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest secrets acceptance
         env:
@@ -325,7 +325,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest oidc acceptance
         env:
@@ -385,7 +385,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest helm acceptance
         env:
@@ -418,7 +418,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest audit acceptance
         env:
@@ -447,7 +447,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest obs acceptance
         env:
@@ -502,7 +502,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest rmux acceptance (unit + integration round-trip)
         env:
@@ -534,7 +534,7 @@ jobs:
         working-directory: apps/backend
         run: |
           uv venv
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Pytest evidence acceptance
         env:
@@ -705,7 +705,7 @@ jobs:
         run: |
           uv venv
           uv pip install --require-hashes -r ../../requirements.lock
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Docker version
         run: docker version

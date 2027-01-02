@@ -278,8 +278,9 @@ RUN python3 -m venv /home/projects/MagesticAI/.venv
 # build tools (Factory#4091).
 RUN /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir --only-binary=:all: \
         --require-hashes -r /home/projects/MagesticAI/requirements.lock \
+ && grep '^real_ladybug' /home/projects/MagesticAI/apps/backend/requirements.txt > /tmp/ladybug.txt \
  && /home/projects/MagesticAI/.venv/bin/pip install --no-cache-dir --no-index --no-deps \
-        /opt/wheels/real_ladybug-*.whl \
+        --find-links /opt/wheels -r /tmp/ladybug.txt \
  && /home/projects/MagesticAI/.venv/bin/pip uninstall -y pip
 
 # Wolfi packages are installed in docker/base.Dockerfile.
