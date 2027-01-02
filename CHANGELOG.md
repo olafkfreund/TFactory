@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 - 2027-01-02
+
 ### Added
 
 - An app that commits its own `flake.nix`, `flake.lock` and language lock is tested with exactly those (Factory#4091).
