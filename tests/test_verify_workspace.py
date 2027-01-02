@@ -628,6 +628,37 @@ def test_restore_brings_back_the_jobs_spec_tree(
     assert not spec.joinpath(vw.PUSHED_BACK_MARKER).exists()
 
 
+def test_restore_drops_what_the_jobs_evaluation_removed(
+    fake_s3: _FakeS3, data_root: Path, tmp_path: Path
+) -> None:
+    """The copy only adds files, so an old one would count again (#2095)."""
+    spec = data_root / _SPEC_REL
+    _write(spec / "findings" / "runs" / "t1" / "coverage.xml", "the Job's")
+    uri = _pack(data_root)
+    _job_runs(tmp_path, uri)
+    old = ("criterion_conflict.json", "runs/t1/old.xml", "runs/t2/coverage.xml")
+    for name in (*old, "test_change_guard.json"):
+        _write(spec / "findings" / name, "old")
+
+    assert _restore(data_root, uri) is True
+
+    assert [n for n in old if (spec / "findings" / n).exists()] == []
+    assert (spec / "findings" / "runs" / "t1" / "coverage.xml").is_file()
+    assert (spec / "findings" / "test_change_guard.json").is_file()
+
+
+def test_restore_drops_verdicts_the_job_does_not_have(
+    fake_s3: _FakeS3, data_root: Path, tmp_path: Path
+) -> None:
+    """A Job that stopped early must not leave the last run's verdicts (#1866)."""
+    from agents.evaluation_files import drop_missing
+
+    write = data_root / _SPEC_REL / "findings" / "verdicts.json"
+    _write(write, "old")
+    drop_missing(tmp_path, data_root / _SPEC_REL)
+    assert not write.exists()
+
+
 def test_restore_never_touches_the_worktree_or_the_base_clone(
     fake_s3: _FakeS3, data_root: Path, tmp_path: Path
 ) -> None:

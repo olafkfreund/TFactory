@@ -3305,11 +3305,9 @@ def _browser_evidence_job(
     findings, only = rerun or (Path(spec_dir) / "findings", None)
     not_run = findings / BROWSER_NOT_RUN
     not_run.unlink(missing_ok=True)
-    # A rerun writes to a fresh folder: a job that dies early must not hand back
-    # the first run's files, which its user may have left undeletable.
-    # So does an app with a committed environment: it may have a report of its own.
-    fresh = rerun or committed_env.is_committed(spec_dir)
-    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if fresh else _SHOTS
+    # Always a fresh folder: a run without a report must not hand back an earlier
+    # one's, which its user may have left undeletable, or the project's own.
+    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}"
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:

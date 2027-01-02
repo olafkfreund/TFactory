@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -846,6 +847,7 @@ def _fingerprint(lane: str, tmp_path: Path, job: LocalJob) -> str:
     files = APPS[LANES[lane][0]] | {"requirements.txt": "x==1\n"}
     _write(app, files)
     command, script = run_lane(lane, spec, app, job)
+    script = re.sub(r"shots-[0-9a-f]{8}", "shots", script)  # a new name each run
     return hashlib.sha256(f"{command}\n{script}".encode()).hexdigest()[:16]
 
 

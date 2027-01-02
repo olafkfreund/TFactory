@@ -15,6 +15,7 @@ files:
   - tests/test_evaluation_files.py
   - tests/test_verify_workspace.py
   - tests/test_lane_not_packed.py
+  - tests/test_committed_env.py
   - tests/test_deploy_lane.py
   - tests/test_handback_rerun.py
   - CHANGELOG.md
@@ -87,5 +88,7 @@ The tests above and the whole suite.
 Revert the commit.
 
 ## Deviations
+- `tests/test_committed_env.py` was not in the file list. It compares each job with the one before Factory#4091; the new
+  folder name is mapped back to the old one there, and the value it compares with is unchanged.
 
 ## Evidence

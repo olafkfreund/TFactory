@@ -28,7 +28,6 @@ from agents.deploy_policy import (
     deploy_requirement_from_contract,
     deployment_block_from_contract,
     record_no_deploy_result,
-    reset_deploy_verification,
 )
 from tools.runners.deploy_runner import KUSTOMIZATIONS, StepResult
 from tools.runners.lane_dispatch import dispatch_deploy_lane
@@ -243,7 +242,6 @@ def maybe_run_deploy_lane(
     try:
         from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
 
-        reset_deploy_verification(Path(spec_dir))
         contract = read_task_contract(Path(spec_dir))
         requirement = deploy_requirement_from_contract(contract)
         if not requirement.required:

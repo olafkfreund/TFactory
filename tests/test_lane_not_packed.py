@@ -298,3 +298,30 @@ def test_browser_lane_that_never_ran_is_not_run(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(nix_env, "nix_runner_from_env", lambda: None)
     nix_env.run_browser_evidence(spec, project)
     assert not (spec / "findings" / nix_env.BROWSER_NOT_RUN).exists()
+
+
+def test_an_old_browser_report_in_the_checkout_is_not_graded(
+    monkeypatch, tmp_path
+) -> None:
+    """The specs ran, but left no report of their own (#2095)."""
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    (project / "shots").mkdir(parents=True)
+    (project / "shots" / "junit.xml").write_text(
+        '<testsuites><testsuite name="a.spec.ts" tests="1" failures="0" errors="0"/>'
+        "</testsuites>"
+    )
+    plan = nix_env.NixPlan(project, [], [], "none", generated=False)
+    monkeypatch.setattr(nix_env, "materialize_flake", lambda *a, **k: plan)
+    monkeypatch.setattr(nix_env, "_stage_browser_specs", lambda *a: 1)
+
+    class _Sandbox:
+        def run(self, *_a: object, **_k: object) -> DockerRunResult:
+            return DockerRunResult(1, "crashed", "", 0.1, None, None)
+
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", _Sandbox)
+
+    evidence = nix_env.run_browser_evidence(spec, project)
+
+    assert evidence is not None and evidence["results"] == {}
+    assert evidence["ok"] is False
+    assert not (spec / "findings" / "browser_evidence.json").exists()
