@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A test lane survives a short outage of the cluster's API server: failed calls are tried again for about half a
+  minute. One `500` used to end the stability check of a passing test as an error. (#2086)
 - UI: the Settings header shows the project name, not the pod path; small badges use the caption size; toggles have names. (#1660)
 - CI tests the service on Python 3.15, the version the image ships; one job stays on 3.12 (Factory#4000).
 
