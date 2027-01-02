@@ -51,6 +51,48 @@ def _seed(root, project_id="proj", spec_id="001-x", status="triaged"):
     return sd
 
 
+def test_rerun_drops_what_the_last_evaluation_made(tmp_path, monkeypatch):
+    """A rerun can end before its evaluator (#2094, #2095)."""
+    from tests.test_evaluation_files import KEPT, OLD, left, write_findings
+
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")
+    _register(tmp_path)
+    sd = _seed(tmp_path)
+    write_findings(sd, (*OLD, *KEPT, "verdicts.json"))
+
+    rerun_pipeline("proj", "001-x", lane="unit", root=tmp_path)
+
+    assert left(sd, OLD) == []
+    assert left(sd, (*KEPT, "verdicts.json")) == [*KEPT, "verdicts.json"]
+
+
+def test_a_fix_commit_drops_the_old_deploy_result(tmp_path, monkeypatch):
+    """A correction that is then refused sends its event without a rerun (#2094)."""
+    from agents.handback import rerun
+    from agents.tools_pkg.tools import task_control
+
+    sd = _seed(tmp_path)
+    for folder in ("context", "findings"):
+        (sd / folder).mkdir()
+    (sd / "context" / "task_contract.json").write_text(
+        json.dumps({"contract_version": "2", "deployment": {"risk_class": "high"}})
+    )
+    proof = sd / "findings" / "deploy_verification.json"
+    proof.write_text(json.dumps({"achieved_level": "VAL-2", "levels": [{}]}))
+    evidence = sd / "findings" / "browser_evidence.json"  # of the verdicts that stay
+    evidence.write_text("{}")
+    monkeypatch.setattr(rerun, "_revision_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(rerun, "_project_root", lambda *_a: tmp_path)
+    monkeypatch.setattr(
+        task_control, "_add_spec_worktree", lambda *_a, **_k: (None, None)
+    )
+
+    assert rerun.advance_to_fix(sd, "proj", "a" * 40, "feature/x") is None
+
+    assert not proof.exists()
+    assert evidence.exists()
+
+
 def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_AUTO_PLAN", "0")  # don't fire the Planner
     _register(tmp_path)

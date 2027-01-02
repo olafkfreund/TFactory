@@ -60,7 +60,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from agents import regeneration, safe_xml
+from agents import committed_env, evaluation_files, regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
 from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
@@ -334,6 +334,8 @@ def _nix_verify_mode(
     unavailable at run time, the caller falls back to host/docker — a config gap
     must never hard-fail the lane.
     """
+    if committed_env.is_committed(spec_dir):
+        return True
     backend = os.environ.get("TFACTORY_VERIFY_BACKEND", "").strip().lower()
     if backend in ("docker", "host"):
         return False
@@ -654,7 +656,6 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
             sandbox_creds = resolve_sandbox_credentials(
                 project_dir_arg, spec_dir, network
             )
-            extra_env.update(sandbox_creds.env)
             # Test-target login credentials (#107): a ref-auth target's
             # username/secret, resolved + injected as env (egress-gated like #73).
             from tools.runners.sandbox_credentials import (
@@ -667,6 +668,15 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 spec_dir,
                 network,
             )
+            try:
+                committed_env.refuse_credentials(
+                    spec_dir, {*sandbox_creds.env, *test_creds.env}
+                )
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
+            extra_env.update(sandbox_creds.env)
             extra_env.update(test_creds.env)
             # RFC-0016 #469: nixjob is the DEFAULT verify path. Run the lane inside
             # the per-task Nix dev shell as a k8s Job (toolchain from the flake, no
@@ -712,6 +722,12 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 sandbox_creds.wipe()
                 test_creds.wipe()
                 return nix_res
+            try:
+                committed_env.refuse_other_runner(spec_dir, "the host or Docker")
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
             # No container runtime (k3d pod) → run pytest on the host instead, so
             # the generated tests actually execute and produce verdicts. (Same
             # result shape; secrets still wiped.)
@@ -2051,6 +2067,7 @@ def _resolve_browser_runner_fn(
     from tools.runners.docker_runner import DockerRunner, DockerRunResult
 
     def _run(test_file: Path, project_dir_arg: Path, seed: int) -> DockerRunResult:
+        committed_env.refuse_other_runner(spec_dir, "Docker")
         # relative path of the spec inside the project checkout
         try:
             rel = str(
@@ -2189,6 +2206,21 @@ def _browser_evidence_stability(
     )
 
 
+def _refused_target(spec_dir: Path, subtask: dict[str, Any]) -> StabilityResult | None:
+    """Not run: an app with a committed environment cannot be tested on this target."""
+    try:
+        committed_env.refuse_target(spec_dir, _resolve_target(spec_dir, subtask) or {})
+    except ProvisionError as exc:
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR,
+            runs=(),
+            seed=DEFAULT_SEED,
+            rerun_count=0,
+            error_message=str(exc),
+        )
+    return None
+
+
 def _build_browser_signal_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -2199,7 +2231,9 @@ def _build_browser_signal_bundle(
     """Signal bundle for a Browser-lane subtask: stability from the Nix-Job junit
     (the real signal in k3d) when available, else 3× Playwright via the runner;
     coverage skipped (Decision 11), mutation skipped (no TS mutation here)."""
-    stability = _browser_evidence_stability(spec_dir, subtask, findings)
+    stability = _refused_target(spec_dir, subtask)
+    if stability is None:
+        stability = _browser_evidence_stability(spec_dir, subtask, findings)
     if stability is None:
         stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
     return EvaluatorSignals(
@@ -2230,7 +2264,9 @@ def _build_api_signal_bundle(
     """Signal bundle for an api-lane subtask: 3× stability via pytest/httpx
     against the host-served app, coverage skipped (the SUT runs out-of-process),
     mutation skipped."""
-    stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
+    stability = _refused_target(spec_dir, subtask) or _stability_for_subtask(
+        spec_dir, project_dir, subtask, runner_fn
+    )
     return EvaluatorSignals(
         test_id=subtask["id"],
         test_file=spec_dir / subtask["files_to_create"][0],
@@ -2344,6 +2380,7 @@ def _resolve_jest_runner_fn(
             )
             if nix_res is not None:
                 return nix_res
+        committed_env.refuse_other_runner(spec_dir, "Docker")
         scratch = Path(_tmp.mkdtemp(prefix="tf-jest-"))
         try:
             # Copy the SUT (.ts modules + jest/ts config) into scratch root, then
@@ -3598,6 +3635,8 @@ def _build_kube_or_static_bundle(
     static target URL. ``make_runner(url)`` builds the runner_fn and
     ``make_bundle(runner_fn)`` builds the EvaluatorSignals bundle.
     """
+    if _refused_target(spec_dir, st) is not None:
+        return make_bundle(make_runner(None))  # the bundle says why, nothing starts
     target = _resolve_target(spec_dir, st)
     rt = _kube_runtime_for(target)
     if rt is not None:
@@ -3823,7 +3862,13 @@ def _run_cargo_suite(
     # A sibling, so the Job can co-mount it from the workspaces volume.
     scratch = Path(tempfile.mkdtemp(prefix="_nixrun-", dir=Path(project_dir).parent))
     try:
-        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        stage_pinned_checkout(
+            project_dir,
+            scratch,
+            CARGO_SUITE,
+            sha,
+            exact=committed_env.is_committed(spec_dir),
+        )
         return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -3856,6 +3901,8 @@ def _build_source_suite_bundle(
     project_dir: Path,
     st: dict[str, Any],
 ) -> EvaluatorSignals:
+    # It checks the revision in git, and always runs in a copy of its own.
+    project_dir, _commit = committed_env.origin(project_dir)
     ref = st["source_suite"]
     rel = ref["path"]
     file = project_dir / rel
@@ -3898,6 +3945,7 @@ def _build_source_suite_bundle(
             evidence["diagnostic"] = scrub_log_text(output).strip()[-600:]
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
+        never_ran = never_ran or str(exc).startswith(NOT_RUN)
         reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
@@ -4815,6 +4863,9 @@ def _enrich_evaluator_verdicts(
 
 
 def _git_head(project_dir: Path) -> str | None:
+    _repo, commit = committed_env.origin(project_dir)
+    if commit is not None:
+        return commit
     try:
         result = subprocess.run(  # noqa: S603 - fixed argv for a local read
             ["git", "-C", str(project_dir), "rev-parse", "HEAD"],  # noqa: S607
@@ -4851,6 +4902,22 @@ def _checkout_snapshot(
 ) -> _CheckoutSnapshot | None:
     try:
         root = project_dir.resolve()
+        # TFactory's own state (spec workspace, status.json, findings) is not product.
+        state_dir = root / ".tfactory"
+        # Nor are the reports the lanes write there, unless the product tracks them.
+        reports = {
+            root / _GOTEST_STAGE / name
+            for name in ("junit.xml", "cover.out", "coverage.xml")
+        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
+        if committed_env.origin(root)[1] is not None:  # no git there: every file
+            return [
+                (path, b"", _checkout_path_hash(path))
+                for path in sorted(root.rglob("*"))
+                if (path.is_symlink() or not path.is_dir())
+                and path not in excluded
+                and path not in reports
+                and not path.is_relative_to(state_dir)
+            ]
         result = subprocess.run(  # noqa: S603 - fixed argv for a local read
             [  # noqa: S607 - use Git from PATH, as in _git_head
                 "git",
@@ -4868,13 +4935,6 @@ def _checkout_snapshot(
             timeout=30,
         )
         snapshot: _CheckoutSnapshot = []
-        # TFactory's own state (spec workspace, status.json, findings) is not product.
-        state_dir = root / ".tfactory"
-        # Nor are the reports the lanes write there, unless the product tracks them.
-        reports = {
-            root / _GOTEST_STAGE / name
-            for name in ("junit.xml", "cover.out", "coverage.xml")
-        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
             if entry[:2] == b"??" and path in reports:
@@ -5587,6 +5647,7 @@ async def _run_evaluator_session(
     project_dir: Path,
     bundles: list[EvaluatorSignals],
     verbose: bool,
+    triage_dir: Path | None = None,
 ) -> bool:
     """Invoke the judge LLM best-of-N (#649) and write the voted verdicts.json.
 
@@ -5692,7 +5753,7 @@ async def _run_evaluator_session(
     )
     # Forward-chain to the Triager (Task 8, #9). Gated by ``TFACTORY_AUTO_TRIAGE``
     # env; tests pin it off to keep this layer deterministic.
-    _advance_to_triager(spec_dir, project_dir)
+    _advance_to_triager(spec_dir, triage_dir or project_dir)
     return True
 
 
@@ -5808,6 +5869,12 @@ def _maybe_run_equivalence_lane(spec_dir: Path, project_dir: Path) -> None:
         _record_equivalence_not_measured(spec_dir, reason, verdict="not_run")
         return
 
+    if committed_env.is_committed(spec_dir):
+        reason = "the equivalence lane runs in an image, not in the app's flake.nix"
+        _eval_log.info("equivalence lane: %s", reason)
+        _record_equivalence_not_measured(spec_dir, reason, verdict="not_run")
+        return
+
     try:
         from agents.equivalence_lane import run_from_spec
 
@@ -5854,7 +5921,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
 
 
 @jobs_lane_evaluation
-async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestration of all evaluator lanes
+async def run_evaluator(
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -5893,11 +5960,17 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
         halt_if_services_declared,
     )
 
+    evaluation_files.clear(spec_dir)
     if source_identity.halt(spec_dir, "evaluator"):
         return False
 
     # An earlier run's verdicts must never be triaged as this run's (#1866).
     (spec_dir / "findings" / "verdicts.json").unlink(missing_ok=True)
+
+    if await asyncio.to_thread(
+        committed_env.halt_if_not_reproducible, spec_dir, project_dir
+    ):
+        return False
 
     if halt_if_services_declared(spec_dir, project_dir):
         return True
@@ -5908,6 +5981,22 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    try:
+        with committed_env.verified_checkout(spec_dir, project_dir) as checkout:
+            return await _evaluate(spec_dir, checkout, mode, verbose, project_dir)
+    except committed_env.CommittedEnvError as exc:
+        committed_env.stop(spec_dir, str(exc))
+        return False
+
+
+async def _evaluate(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
+    spec_dir: Path,
+    project_dir: Path,
+    mode: str,
+    verbose: bool,
+    task_dir: Path,
+) -> bool:
+    """Run the lanes in ``project_dir``; the triage works on ``task_dir``."""
     _track_created()
     try:
         _write_status_patch(
@@ -6048,10 +6137,12 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
                 verdicts_count=len(source_rows),
                 tests_evaluated=len(source_rows),
             )
-            _advance_to_triager(spec_dir, project_dir)
+            _advance_to_triager(spec_dir, task_dir)
             ok = True
         else:
-            ok = await _run_evaluator_session(spec_dir, project_dir, bundles, verbose)
+            ok = await _run_evaluator_session(
+                spec_dir, project_dir, bundles, verbose, task_dir
+            )
         # 6. RFC-0010 differential/equivalence lane (opt-in). Runs the legacy
         #    oracle vs the new impl over the golden corpus and merges its VAL-2
         #    verdicts. Guarded by env + the contract carrying an equivalence

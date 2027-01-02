@@ -735,7 +735,7 @@ def test_the_cargo_scratch_directory_is_made_before_it_is_used(tmp_path, monkeyp
     project.mkdir()
     seen: list[tuple[bool, Path]] = []
 
-    def _stage(_root, scratch, *_a):
+    def _stage(_root, scratch, *_a, **_k):
         seen.append((scratch.is_dir(), scratch.parent))
         raise ValueError("stop here")
 

@@ -483,3 +483,47 @@ def test_manifests_beside_a_root_chart_keep_their_steps(tmp_path: Path) -> None:
 def test_chart_below_a_kustomization_keeps_the_helm_step(tmp_path: Path) -> None:
     found = _found(tmp_path, {"kustomization.yaml": "", "app/Chart.yaml": ""})
     assert found == {"kustomization.yaml", "app/Chart.yaml"}
+
+
+# ── an evaluation uses only its own result (#2094) ───────────────────────
+
+
+def _old_proof(tmp_path: Path, deployment: dict | None) -> tuple[Path, Path]:
+    """A spec with a passing result of an earlier evaluation, and its project."""
+    spec_dir, project_dir = tmp_path / "spec", tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "main.tf").write_text('resource "null_resource" "x" {}')
+    _write_contract(spec_dir, deployment)
+    (spec_dir / "findings").mkdir()
+    (spec_dir / _PROOF).write_text(
+        json.dumps({"achieved_level": "VAL-2", "levels": [{"level": "VAL-2"}]})
+    )
+    return spec_dir, project_dir
+
+
+def _gate(spec_dir: Path) -> dict:
+    from agents.deploy_policy import deploy_gate_for_spec
+    from agents.task_contract import read_task_contract
+
+    return deploy_gate_for_spec(read_task_contract(spec_dir), spec_dir)
+
+
+def test_a_failed_lane_does_not_use_the_old_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    spec_dir, project_dir = _old_proof(tmp_path, {"risk_class": "high"})
+
+    def _broken(_argv: tuple[str, ...]) -> StepResult:
+        raise RuntimeError("--token=s3cret")
+
+    result = maybe_run_deploy_lane(
+        spec_dir, project_dir, run_fn=_broken, tool_available=lambda _t: True
+    )
+
+    assert result is None
+    gate = _gate(spec_dir)
+    assert gate["blocks_merge"] is True
+    assert gate["achieved_level"] == "VAL-0"
+    assert "RuntimeError" in gate["reason"]
+    assert "s3cret" not in (spec_dir / _PROOF).read_text()
+    assert "deploy lane failed" in caplog.text

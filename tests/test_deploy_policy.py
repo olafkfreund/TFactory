@@ -194,3 +194,14 @@ def test_dispatch_persists_deploy_verification(tmp_path):
     assert out.exists()
     block = json.loads(out.read_text())
     assert block["achieved_level"] == "VAL-2"
+
+
+# ── no result of this evaluation (#2094) ─────────────────────────────────
+
+
+def test_gate_adds_why_there_is_no_result():
+    contract = {"deployment": {"risk_class": "high"}}
+    verdict = evaluate_deploy_gate(contract, {"reason": "the lane broke"})
+    assert verdict["blocks_merge"] is True
+    assert verdict["achieved_level"] == "VAL-0"
+    assert verdict["reason"].endswith("is missing: the lane broke")

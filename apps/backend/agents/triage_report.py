@@ -116,6 +116,10 @@ class TriageReport:
     source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     # #1647: files the correction declared as test changes.
     test_changes: tuple[dict[str, Any], ...] = ()
+    # Factory#4091: the commit, locks and image of an app with a committed environment.
+    environment: dict[str, Any] | None = None
+    # #2094: why a required deploy lane gave no result.
+    deploy_not_proven: str | None = None
 
     @property
     def accepted_count(self) -> int:
@@ -216,6 +220,8 @@ def build_report(
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
+    environment: dict[str, Any] | None = None,
+    deploy_not_proven: str | None = None,
 ) -> TriageReport:
     """Construct a TriageReport from the Triager's commit-5 working set.
 
@@ -265,6 +271,8 @@ def build_report(
         regenerated=tuple(regenerated),
         source_suites=tuple(source_suites),
         test_changes=tuple(test_changes),
+        environment=environment,
+        deploy_not_proven=deploy_not_proven,
     )
 
 
@@ -404,6 +412,10 @@ def render_json(report: TriageReport) -> str:
         doc["source_suites"] = list(report.source_suites)
     if report.test_changes:
         doc["test_changes"] = list(report.test_changes)
+    if report.environment:
+        doc["environment"] = report.environment
+    if report.deploy_not_proven:
+        doc["deploy_not_proven"] = report.deploy_not_proven
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
@@ -566,6 +578,22 @@ def _not_committed_md(report: TriageReport) -> str:
     )
 
 
+def _environment_md(environment: dict[str, Any]) -> str:
+    lines = [f"- Commit: `{_md_text(environment['commit'], 64)}`"]
+    lines += [
+        f"- `{_md_text(path, 200)}`: SHA-256 `{_md_text(digest, 64)}`"
+        for path, digest in environment["files"].items()
+    ]
+    image = _md_text(environment["image"], 300) or "none"
+    lines.append(f"- Runner image: `{image}`")
+    if environment["image_digest"] == "no digest":
+        lines[-1] += " (no digest, so the image can change)"
+    lines += [
+        f"- Not locked: `{_md_text(path, 200)}`" for path in environment["not_locked"]
+    ]
+    return "\n".join(lines)
+
+
 def render_markdown(report: TriageReport) -> str:
     """Render the TriageReport as human-readable Markdown.
 
@@ -671,6 +699,16 @@ def render_markdown(report: TriageReport) -> str:
         parts.append(f"_Covers: `{report.component_ref}`_\n")
     parts += [
         _section("Summary", summary_table),
+        *(
+            [_section("Environment", _environment_md(report.environment))]
+            if report.environment
+            else []
+        ),
+        *(
+            [_section("Deploy not proven", _md_text(report.deploy_not_proven, 500))]
+            if report.deploy_not_proven
+            else []
+        ),
         _section(
             "Accepted but NOT committed (delivery failed)"
             if report.delivery_error

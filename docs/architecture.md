@@ -499,7 +499,7 @@ command line (Actions script-injection fix).
 
 - **factory-core shared lib**. Hard-fork trade-off — accepted infra drift for clean separation. May extract later.
 
-## Development environment (Nix / devenv)
+## Development environment (Nix)
 
 TFactory ships a `flake.nix` declaring a `devShells.default` that gives
 you a reproducible NixOS-friendly dev shell. Entry is a single command:
@@ -516,11 +516,11 @@ direnv allow
 
 What's in the shell:
 
-- **Python 3.13** + `uv` for venv management
-- **Node.js 22** for the frontend + portal
+- **Python 3.15** (as in the image) + `uv` for venv management
+- **Node.js 26** for the frontend + portal
 - **`docker-client`** (the daemon lives on the host) for `DockerRunner` (Task 4)
 - **`git`, `gh`, `just`, `ripgrep`, `jq`** — the tools `verify-fork.sh` and friends expect
-- Shell functions: **`bootstrap-venv`** (full backend install), **`tfactory-minimal-venv`** (just pytest), **`tfactory-test`** (run the non-SDK suite), **`verify-fork`**
+- Commands: **`bootstrap-venv`** (full backend install from `requirements.lock`), **`ladybug-install`** (the graph memory's database), **`tfactory-test`** (run the non-SDK suite), **`verify-fork`**
 
 Env defaults (overridable per-shell):
 
@@ -529,9 +529,7 @@ Env defaults (overridable per-shell):
 - `TFACTORY_AUTO_PLAN=0` (off by default for deterministic tests; production sets to `1`)
 
 `nix flake check` validates the shell builds across `x86_64-linux`.
-`nix fmt` formats `.nix` files via `nixpkgs-fmt`. The legacy `shell.nix`
-remains for `nix-shell` users; new development should prefer the flake
-path.
+`nix fmt` formats `.nix` files via `nixpkgs-fmt`.
 
 ## Cross-references
 

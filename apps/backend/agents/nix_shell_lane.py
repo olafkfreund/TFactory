@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agents import nix_env
+from agents import committed_env, nix_env
 from agents.nix_env import _shquote
 from tools.runners.docker_runner import DockerRunResult
 
@@ -123,8 +123,11 @@ def file_output(stdout: str) -> dict[str, str]:
     return {p: text for p, _rc, text in _split_files(stdout)}
 
 
-def bats_job_script(run_dir: str, extra_env: dict[str, str]) -> str:
-    """Build a Job script that checks tools and runs against a writable copy."""
+def bats_job_script(run_dir: str, extra_env: dict[str, str], install: str = "") -> str:
+    """Build a Job script that checks tools and runs against a writable copy.
+
+    ``install`` brings the packages of an app with a committed lock, in ``run_dir``.
+    """
     exports = "".join(f"export {k}={_shquote(str(v))}\n" for k, v in extra_env.items())
     run_q = _shquote(run_dir)
     return (
@@ -141,6 +144,7 @@ def bats_job_script(run_dir: str, extra_env: dict[str, str]) -> str:
         + f'cp -r {run_q}/. "$src"/ && cd "$src" || '
         + "{ echo 'could not copy shell project'; echo __BATS_EXIT=1; "
         + "echo __SHELLCHECK_EXIT=1; exit 0; }\n"
+        + install
         + "export BATS_TMPDIR=/tmp\n"
         + "mapfile -d '' -t bats_files < <(find . -type d -name .git -prune -o "
         + "-type f -name '*.bats' -print0 | sort -z)\n"
@@ -201,6 +205,7 @@ def shell_environment(spec_dir: Path, project_dir: Path) -> dict[str, Any]:
     }
 
 
+@committed_env.in_own_copy
 def run_bats_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
@@ -217,12 +222,15 @@ def run_bats_lane_via_nix(
     Returns None when the sandbox isn't configured (caller falls back).
     """
     mount = nix_env._NIX_MOUNT
-    sandbox: ExecutionSandbox | None = nix_env.nix_runner_from_env()
+    sandbox: ExecutionSandbox | None = nix_env.lane_runner(spec_dir)
     if sandbox is None:
         nix_env._log.info(
             "run_bats_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping"
         )
         return None
+    committed_env.refuse_credentials(
+        spec_dir, set(extra_env or ()) - committed_env.PLAIN_ENV
+    )
     plan = nix_env.materialize_flake(
         spec_dir, project_dir, env=shell_environment(spec_dir, project_dir)
     )
@@ -234,11 +242,28 @@ def run_bats_lane_via_nix(
         # Always the project root: the flake (repo-owned or generated) is
         # materialized there, so entering a nested directory's own flake would
         # never match the devShell `nix develop` enters.
-        (pd / nix_env._JOB_SCRIPT).write_text(
-            bats_job_script(mount, extra_env or {}), encoding="utf-8"
+        app = committed_env.lane_env(spec_dir, pd)
+        install = committed_env.enter_lane(app, pd, mount)
+        if app is not None and app.language == "javascript":
+            # A link: the search for .bats files must not find those of a package.
+            modules = f"{app.folder}/node_modules"
+            install += f"[ ! -d {_shquote(f'{mount}/{modules}')} ] || "
+            install += f"ln -s {_shquote(f'{mount}/{modules}')} {_shquote(modules)}\n"
+        script = nix_env.write_job_script(
+            pd,
+            bats_job_script(mount, extra_env or {}, install),
+            fresh=app is not None,
         )
-        job_cmd = f"nix develop path:{mount}#default --command bash {mount}/{nix_env._JOB_SCRIPT}"
+        job_cmd = committed_env.job_command(
+            app,
+            f"nix develop path:{mount}#default --command bash {mount}/{script}",
+            "bats",
+            "shellcheck",
+        )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
+        committed_env.require_installed(
+            app, res.stdout, "__BATS_EXIT=" in (res.stdout or "")
+        )
     finally:
         with contextlib.suppress(OSError):
             (pd / nix_env._JOB_SCRIPT).unlink(missing_ok=True)

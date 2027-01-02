@@ -365,7 +365,7 @@ async def test_the_evaluator_repairs_before_any_judge(tmp_path, monkeypatch):
     _session(monkeypatch, GO_FIXED)
     seen = []
 
-    async def _judge(_spec, _proj, bundles, _verbose):
+    async def _judge(_spec, _proj, bundles, *_rest):
         seen.extend(b.stability.verdict for b in bundles)
         return True
 

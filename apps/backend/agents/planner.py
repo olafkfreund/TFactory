@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:
     from test_plan import ImplementationPlan, Subtask
 
-from agents import source_identity
+from agents import committed_env, source_identity
 from phase_config import DEFAULT_PHASE_MODELS, get_phase_model, resolve_model_id
 
 from .ac_fidelity import _split_ac
@@ -1328,6 +1328,11 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
 
     # The commit this run tests, sent in the handback (#1744).
     _write_status_patch(spec_dir, tested_sha=_head_sha(project_dir))
+
+    if await asyncio.to_thread(
+        committed_env.halt_if_not_reproducible, spec_dir, project_dir
+    ):
+        return False
 
     from agents.services_gate import (  # noqa: PLC0415 - lazy by design
         halt_if_services_declared,

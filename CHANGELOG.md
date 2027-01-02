@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.16.0 - 2027-01-02
+
+### Added
+
+- An app that commits its own `flake.nix`, `flake.lock` and language lock is tested with exactly those (Factory#4091).
+  A missing, untracked or outdated file stops the task, and the message names it. The report names the commit, the
+  SHA-256 of each file and the runner image. This needs `environment.provisioning.committed: true` in the contract.
+- One package list for image, CI and developer shell: `requirements.lock` names every Python package with its hash, so a
+  commit always gives the same packages. `nix develop` has Python 3.15 and Node 26 like the image; the second, outdated
+  `shell.nix` is gone. `scripts/lock-python.sh` renews the list (Factory#4091).
+
+### Fixed
+
+- A test whose only check is an expected error (`pytest.raises`) is checked for its strength, too. It used to be accepted
+  only with a note. A broad error, or one the test raises itself, still is. (#2091)
+- A deploy check uses only the result of the same evaluation. After a failed or skipped check, the result of an earlier
+  evaluation used to count for the new commit. The triage report now says why a required deploy is not proven. (#2094)
+- An evaluation uses only the findings it made itself. A solved conflict between acceptance criteria no longer sends the
+  run to a person, and old reviews, browser results and coverage no longer count for a new commit. (#2095)
+
 ## 0.15.10 - 2027-01-02
 
 ### Fixed

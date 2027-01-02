@@ -195,18 +195,18 @@ def test_the_application_installs_the_wheel_the_base_builds() -> None:
     assert "--require-hashes" in base
     assert re.search(r"real_ladybug==[\d.]+ --hash=sha256:[0-9a-f]{64}\b", base)
     app = _instructions((_ROOT / "Dockerfile").read_text())
-    install = [
-        ln
-        for ln in app.splitlines()
-        if "pip install" in ln and "requirements.txt" in ln
-    ]
+    install = [ln for ln in app.splitlines() if "pip install" in ln]
     assert len(install) == 1, install
-    assert "--find-links /opt/wheels" in install[0]
-    assert "--only-binary real-ladybug" in install[0]
-    # find-links does not prefer the local wheel: it must be installed by path,
-    # before the requirements can pick a newer release from the index.
-    by_path = re.search(r"pip install [^\n;]*/opt/wheels/real_ladybug-\*\.whl", app)
-    assert by_path and by_path.start() < app.index(install[0])
+    steps = [
+        " ".join(step.partition("pip install ")[2].split())
+        for step in install[0].split("&&")
+    ]
+    # Everything else from the lock, by hash and ready-made (Factory#4091).
+    lock = "/home/projects/MagesticAI/requirements.lock"
+    assert [steps[0], steps[2]] == [
+        f"--no-cache-dir --only-binary=:all: --require-hashes -r {lock}",
+        "--no-cache-dir --no-index --no-deps --find-links /opt/wheels -r /tmp/ladybug.txt",
+    ]
 
 
 def test_base_bumps_merge_themselves_only_while_the_required_job_builds_them() -> None:
