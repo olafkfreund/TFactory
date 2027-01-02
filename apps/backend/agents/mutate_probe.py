@@ -22,6 +22,8 @@ Mutation operators (one per probe; we pick the cheapest applicable):
   ``True``  → ``False``
   ``False`` → ``True``
   numeric literal → ``literal + 1`` (1 → 2, 0 → 1, -3 → -2)
+  ``pytest.raises(SomeError)`` → an error nobody raises; only when the whole
+  file has nothing else to change (#2091)
 
 The probe applies ONE mutation per candidate (the first applicable one
 found by AST walk) — same logic mutation testing tools like mutmut and
@@ -203,6 +205,37 @@ class _AssertMutator(ast.NodeTransformer):
         return node
 
 
+class _RaisesMutator(ast.NodeTransformer):
+    """Replace the first expected, named error by one that nobody raises."""
+
+    _OTHER = "type('_NobodyRaisesThis', (Exception,), {})"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mutation: MutationApplied | None = None
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        name = ast.unparse(node.func)
+        if self.mutation or name not in {"raises", "pytest.raises"} or not node.args:
+            return self.generic_visit(node)
+        # A plain exception accepts almost anything: its strength stays unverified.
+        named = {n.id for n in ast.walk(node.args[0]) if isinstance(n, ast.Name)}
+        named |= {
+            n.attr for n in ast.walk(node.args[0]) if isinstance(n, ast.Attribute)
+        }
+        if named & {"Exception", "BaseException"}:
+            return node
+        before = ast.unparse(node)
+        node.args[0] = ast.parse(self._OTHER, mode="eval").body
+        self.mutation = MutationApplied(
+            operator="Raises->other",
+            lineno=node.lineno,
+            before=before,
+            after=ast.unparse(node),
+        )
+        return node
+
+
 def mutate_source(source: str) -> tuple[str | None, MutationApplied | None]:
     """Apply ONE mutation to the first applicable assertion.
 
@@ -279,12 +312,23 @@ def mutate_source_candidates(source: str) -> list[tuple[str, MutationApplied]]:
     except SyntaxError:
         return []
 
-    names = [fn.name for fn in _test_function_defs(base_tree)]
+    # One caught mutant counts for the whole file, and an expected error is always
+    # caught: beside other checks it would hide a weak one.
+    return _candidates(source, base_tree, _AssertMutator) or _candidates(
+        source, base_tree, _RaisesMutator
+    )
+
+
+def _candidates(
+    source: str,
+    base_tree: ast.Module,
+    mutator_type: type[_AssertMutator | _RaisesMutator],
+) -> list[tuple[str, MutationApplied]]:
     candidates: list[tuple[str, MutationApplied]] = []
-    for name in names:
+    for name in [fn.name for fn in _test_function_defs(base_tree)]:
         tree = ast.parse(source)  # fresh tree so mutations don't accumulate
         target = next(fn for fn in _test_function_defs(tree) if fn.name == name)
-        mutator = _AssertMutator()
+        mutator = mutator_type()
         mutator.visit(target)
         if mutator.mutation is None:
             continue

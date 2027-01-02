@@ -25,6 +25,8 @@ Two surfaces under test:
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -550,3 +552,53 @@ def test_run_mutate_probe_short_circuits_on_first_kill(
     assert result.verdict == MutationVerdict.KILLED
     # Probed test_a (survived) then test_b (killed) — stopped before c.
     assert call_count == 2
+
+
+# ─── An expected error as the only check (#2091) ───────────────────────
+
+
+def _run_with_pytest(test_file: Path, project_dir: Path, _seed: int) -> _FakeRunResult:
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    done = subprocess.run([*command, str(test_file)], cwd=project_dir, check=False)
+    return _FakeRunResult(done.returncode)
+
+
+@pytest.mark.parametrize(
+    "expected",
+    ["pytest.raises(KeyError)", "raises((KeyError, OSError), match='a')"],
+)
+def test_an_expected_error_is_probed(tmp_path: Path, expected: str) -> None:
+    source = (
+        "import pytest\nfrom pytest import raises\n\n"
+        f"def test_x():\n    with {expected}:\n        {{}}['a']\n"
+    )
+    test_file = tmp_path / "test_gen.py"
+    test_file.write_text(source)
+    assert _run_with_pytest(test_file, tmp_path, 0).returncode == 0
+    mutant = tmp_path / "test_mutant.py"
+    result = run_mutate_probe(
+        test_file, tmp_path, _run_with_pytest, write_mutant_to=mutant
+    )
+    assert result.verdict == MutationVerdict.KILLED
+    assert result.mutation is not None
+    assert result.mutation.operator == "Raises->other"
+    assert result.mutation.before == expected
+    compile(mutant.read_text(), "mutant", "exec")
+
+
+@pytest.mark.parametrize(
+    "expected",
+    ["Exception", "BaseException", "(KeyError, Exception)", "builtins.Exception"],
+)
+def test_an_expected_plain_exception_stays_unverified(expected: str) -> None:
+    source = f"def test_x():\n    with pytest.raises({expected}):\n        f()\n"
+    assert mutate_source_candidates(source) == []
+
+
+def test_an_expected_error_does_not_hide_a_weak_neighbour() -> None:
+    source = (
+        "def test_weak():\n    assert f() == f()\n\n"
+        "def test_x():\n    with pytest.raises(KeyError):\n        f()\n"
+    )
+    found = [applied.operator for _, applied in mutate_source_candidates(source)]
+    assert found == ["Eq->NotEq"]
