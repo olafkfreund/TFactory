@@ -5174,7 +5174,9 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
     plan = _read_plan(spec_dir) or {}
-    approved = approved_criteria(spec_dir)
+    intake = spec_dir / "context" / "aifactory_spec.md"
+    spec = intake.read_text() if intake.is_file() else ""
+    approved = [text for _, text in approved_criteria(spec_dir)]
     head = _git_head(project_dir)
     checkout = _checkout_snapshot(project_dir) if head is not None else None
     cap = regeneration.MAX_REGENERATIONS_PER_RUN
@@ -5210,7 +5212,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
             entry["reason"] = "original subtask missing" if subtask is None else why
             continue
         entry["planned_criterion"] = regeneration.planned_criterion(
-            plan, subtask, approved
+            subtask, spec, approved
         )
         _write_status_patch(
             spec_dir,

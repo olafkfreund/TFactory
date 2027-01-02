@@ -410,7 +410,7 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
     (spec / "context").mkdir()
     (spec / "context/aifactory_spec.md").write_text(
         f"## Acceptance Criteria\n- {approved}\n"
-        + (f"- {planned}\n" if planned else "")
+        + (f"- AC2: {planned}\n" if planned else "")
     )
     product = project / "product.py"
     product.write_text(
@@ -422,18 +422,13 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
         "lane": "unit",
         "status": "completed",
         "language": "python",
-        "rationale": approved,
+        "rationale": "AC#2: refused" if planned else approved,
         "files_to_create": ["tests/test_original.py"],
     }
     (spec / "test_plan.json").write_text(
         json.dumps(
             {
-                "phases": [
-                    {
-                        "name": "AC#2: refused" if planned else f"AC#1: {approved}",
-                        "subtasks": [st],
-                    }
-                ],
+                "phases": [{"name": f"AC#1: {approved}", "subtasks": [st]}],
             }
         )
     )

@@ -25,6 +25,12 @@ REASON_TEST_FAULT = "test_fault"
 # What a judge may blame on the test itself (#2054).
 FAULT_CAUSES = frozenset({"locator", "setup", "timing", "test_data"})
 
+# "AC#12: text", "- **AC#12:** text", "- AC12: text"
+_AC_LABEL = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?\s*AC\s*#?\s*(\d+)\s*[:.\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
+)
+
 
 def normalize_quote(text: object) -> str:
     """Collapse whitespace and lowercase a quote, returning empty for non-strings."""
@@ -156,23 +162,26 @@ def _split_contradiction(  # noqa: PLR0911 - reject each malformed or ambiguous 
 
 
 def planned_criterion(
-    plan: Mapping[str, Any], subtask: object, approved: Sequence[tuple[str, str]]
+    subtask: Mapping[str, Any], spec: str, ac_texts: Sequence[str]
 ) -> str | None:
-    """The approved text of the criterion the plan gave a test, found by number only:
-    the plan's own wording is the model's (#2100)."""
-    for phase in plan.get("phases") or []:
-        if isinstance(phase, dict) and any(
-            st is subtask for st in phase.get("subtasks") or []
-        ):
-            number = _AC_PREFIX.match(str(phase.get("name") or ""))
-            if number is None:
-                return None
-            text = dict(approved).get("AC#" + re.sub(r"\D", "", number[1]))
-            texts = [(t, t) for _, t in approved]
-            if text in conflicted_ac_ids(detect_criterion_conflicts(texts)):
-                return None
-            return text
-    return None
+    """The approved criterion the plan gave a test, or None when that is not certain.
+
+    Only the number comes from the plan, whose wording is the model's. The intake's
+    own label says what it stands for: a position in ``ac_texts`` may be off (#2100).
+    """
+    planned = _AC_LABEL.match(str(subtask.get("rationale") or ""))
+    if planned is None:
+        return None
+    labelled = {
+        normalize_quote(line[2])
+        for line in map(_AC_LABEL.match, spec.splitlines())
+        if line is not None and int(line[1]) == int(planned[1])
+    }
+    texts = {text for text in ac_texts if normalize_quote(text) in labelled}
+    conflicts = detect_criterion_conflicts([(text, text) for text in ac_texts])
+    if len(texts) != 1 or texts & conflicted_ac_ids(conflicts):
+        return None
+    return texts.pop()
 
 
 def split_replacement_quote(

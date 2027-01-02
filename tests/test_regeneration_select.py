@@ -384,25 +384,28 @@ def test_split_replacement_may_prove_the_criterion_its_test_was_planned_for():
     assert split_replacement_quote("test-a", mixed, acs, both) is None
 
 
+INTAKE = f"- **AC#1:** {AC}\n- **AC#2:** {OTHER_AC}\n"
+
+
 @pytest.mark.parametrize(
-    ("name", "expected"),
+    ("rationale", "intake", "expected"),
     [
-        ("AC#2: the model's own words", OTHER_AC),
-        ("AC 2 - other words", OTHER_AC),
-        ("AC#9: unknown", None),
-        (OTHER_AC, None),
-        ("Replan 1", None),
+        ("AC#2: the model's own words", INTAKE, OTHER_AC),
+        ("AC 2 - other words", f"- AC2: {OTHER_AC}\n", OTHER_AC),
+        # the position in the approved list says nothing
+        ("AC#7: x", f"- AC7: {AC}\n", AC),
+        ("AC#2: x", f"- {AC}\n- {OTHER_AC}\n", None),
+        # one label for two approved criteria
+        ("AC#2: x", INTAKE + f"- AC2: {AC}\n", None),
+        ("AC#9: unknown", INTAKE, None),
+        (OTHER_AC, INTAKE, None),
+        (None, INTAKE, None),
     ],
 )
-def test_planned_criterion_comes_from_the_approved_list(name, expected):
+def test_planned_criterion_comes_from_the_intakes_own_label(
+    rationale, intake, expected
+):
     from agents.regeneration import planned_criterion
 
-    subtask = {"id": "test-a"}
-    plan = {
-        "phases": [
-            {"name": "AC#1: x", "subtasks": [dict(subtask)]},
-            {"name": name, "subtasks": [subtask]},
-        ]
-    }
-    approved = [("AC#1", AC), ("AC#2", OTHER_AC)]
-    assert planned_criterion(plan, subtask, approved) == expected
+    subtask = {"id": "test-a", "rationale": rationale}
+    assert planned_criterion(subtask, intake, [AC, OTHER_AC]) == expected
