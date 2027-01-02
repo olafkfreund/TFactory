@@ -29,6 +29,13 @@ _log = logging.getLogger(__name__)
 _MAX_SETTINGS = 65536  # bytes of a Cargo.toml or rustfmt.toml we will read
 _EDITIONS = ("2015", "2018", "2021", "2024")
 _RUSTFMT_TOML = (".rustfmt.toml", "rustfmt.toml")  # rustfmt's own order
+_EXEMPT = (
+    b"# Written by TFactory. The project's style rules do not apply to this file.\n",
+    b"# ruff: noqa: PGH004\n",  # a rule against the next line
+    b"# ruff: noqa\n",
+    b"# fmt: off\n",
+)
+_FIRST_RE = re.compile(rb"#!|#.*coding[:=]")
 _RESULT_RE = re.compile(r"(?m)^__TF_FMT_FILE=(\d+) ([A-Za-z0-9+/=]+)$")
 
 
@@ -266,6 +273,31 @@ def format_staged(  # noqa: PLR0913 - what to format, and where
             _record(spec_dir, seen, failed)
     except Exception as exc:  # noqa: BLE001 - formatting never fails a run
         _log.warning("format: %s tests not formatted: %s", language, exc)
+
+
+def exempt_python(
+    spec_dir: Path, project_dir: Path, subtasks: Iterable[Mapping[str, Any]]
+) -> None:
+    """Exempt TFactory's own Python tests from the project's style checks (#2104).
+
+    Before they run, so what runs is what is committed. Never raises.
+    """
+    for name in (n for st in subtasks for n in st.get("files_to_create") or []):
+        try:
+            path = _own(spec_dir, name) if name.endswith(".py") else None
+            # What the project already has at this path is not ours.
+            if path is None or (Path(project_dir) / name).exists():
+                continue
+            lines = path.read_bytes().splitlines(keepends=True)
+            if _EXEMPT[0] in lines:
+                continue
+            # A shebang and an encoding count only on the first two lines.
+            top = 0
+            while top < min(2, len(lines)) and _FIRST_RE.match(lines[top]):
+                top += 1
+            path.write_bytes(b"".join([*lines[:top], *_EXEMPT, *lines[top:]]))
+        except OSError as exc:
+            _log.warning("format: %s not exempted from style checks: %s", name, exc)
 
 
 def report_section(spec_dir: Path, files: Iterable[str]) -> str:

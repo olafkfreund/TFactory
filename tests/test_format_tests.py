@@ -7,12 +7,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from agents import format_tests, nix_env
+from agents import evaluator, format_tests, nix_env
 from agents.evaluator import _build_all_bundles, _track_created
-from agents.format_tests import format_staged, report_section
+from agents.format_tests import exempt_python, format_staged, report_section
 from agents.triager import _render_and_write_report, _resolve_test_source
 from tools.runners.docker_runner import DockerRunResult
 
@@ -397,3 +398,59 @@ def test_the_report_names_an_unformatted_test(tmp_path, monkeypatch):
     )
 
     assert "## Not formatted" in report_md
+
+
+_PY = "import os\nx = {  'a':1 }\ntry:\n    pass\nexcept Exception:\n    pass\n"
+
+
+@pytest.mark.parametrize(
+    "first", ["", "#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n"]
+)
+def test_a_python_test_passes_every_style_rule(tmp_path, monkeypatch, first):
+    """Through the function that runs every lane, so a repaired test gets it too."""
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    for root in (spec, project):
+        (root / "tests").mkdir(parents=True)
+    (spec / "tests/test_new.py").write_text(first + _PY)
+    (project / "ruff.toml").write_text('[lint]\nselect = ["ALL"]\n')
+    subtask = {"id": "t", "files_to_create": ["tests/test_new.py"]}
+    ran = []
+    monkeypatch.setattr(evaluator, "_resolve_runner_fn", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        evaluator,
+        "_build_signal_bundle",
+        lambda s, *_a: ran.append((s / "tests/test_new.py").read_text()),
+    )
+
+    for _ in range(2):  # a second pass adds nothing
+        _build_all_bundles(spec, project, [subtask], [], [], [], [])
+
+    text = (spec / "tests/test_new.py").read_text()
+    assert ran == [text, text]
+    assert text.startswith(first + "# Written by TFactory.")
+    assert text.endswith(_PY)
+    (project / "tests/test_new.py").write_text(text)
+    for command in (["check"], ["format", "--check"]):
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "ruff", *command, "--no-cache", "."],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout
+
+
+def test_a_test_of_the_project_keeps_its_style(tmp_path):
+    spec, project = tmp_path / "spec", tmp_path / "project"
+    for root in (spec, project):
+        root.mkdir()
+        (root / "test_a.py").write_text(_PY)
+    (spec / "a.spec.ts").write_text("x")
+
+    exempt_python(
+        spec, project, [{"files_to_create": ["test_a.py", "a.spec.ts", "no.py"]}]
+    )
+
+    assert (spec / "test_a.py").read_text() == _PY
+    assert (spec / "a.spec.ts").read_text() == "x"
