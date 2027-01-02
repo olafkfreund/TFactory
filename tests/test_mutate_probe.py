@@ -565,12 +565,15 @@ def _run_with_pytest(test_file: Path, project_dir: Path, _seed: int) -> _FakeRun
 
 @pytest.mark.parametrize(
     "expected",
-    ["pytest.raises(KeyError)", "raises((KeyError, OSError), match='a')"],
+    [
+        "pytest.raises(KeyError)",
+        "pytest.raises((KeyError, OSError), match='a')",
+        "pytest.raises(expected_exception=KeyError)",
+    ],
 )
 def test_an_expected_error_is_probed(tmp_path: Path, expected: str) -> None:
     source = (
-        "import pytest\nfrom pytest import raises\n\n"
-        f"def test_x():\n    with {expected}:\n        {{}}['a']\n"
+        f"import pytest\n\ndef test_x():\n    with {expected}:\n        {{}}['a']\n"
     )
     test_file = tmp_path / "test_gen.py"
     test_file.write_text(source)
@@ -586,19 +589,40 @@ def test_an_expected_error_is_probed(tmp_path: Path, expected: str) -> None:
     compile(mutant.read_text(), "mutant", "exec")
 
 
+_EXPECTS = "    with pytest.raises({}):\n        f()\n"
+
+
 @pytest.mark.parametrize(
-    "expected",
-    ["Exception", "BaseException", "(KeyError, Exception)", "builtins.Exception"],
+    "source",
+    [
+        "def test_x():\n" + _EXPECTS.format("Exception"),
+        "def test_x():\n" + _EXPECTS.format("BaseException"),
+        "def test_x():\n" + _EXPECTS.format("(KeyError, Exception)"),
+        "def test_x():\n" + _EXPECTS.format("builtins.Exception"),
+        # Another name for something that may be broad.
+        "from builtins import Exception as E\n\ndef test_x():\n" + _EXPECTS.format("E"),
+        "E = Exception\n\ndef test_x():\n" + _EXPECTS.format("E"),
+        # The test raises the error itself.
+        "def test_x():\n    with pytest.raises(KeyError):\n        raise KeyError\n",
+        # Perhaps only one of the two runs.
+        "def test_x():\n" + _EXPECTS.format("KeyError") + _EXPECTS.format("OSError"),
+        # A helper of the project.
+        "def test_x():\n    with raises(KeyError):\n        f()\n",
+        # The second test stays unverified, so the file does, too.
+        "def test_x():\n"
+        + _EXPECTS.format("KeyError")
+        + "\ndef test_y():\n"
+        + _EXPECTS.format("Exception"),
+    ],
 )
-def test_an_expected_plain_exception_stays_unverified(expected: str) -> None:
-    source = f"def test_x():\n    with pytest.raises({expected}):\n        f()\n"
+def test_an_error_that_proves_little_stays_unverified(source: str) -> None:
     assert mutate_source_candidates(source) == []
 
 
 def test_an_expected_error_does_not_hide_a_weak_neighbour() -> None:
     source = (
         "def test_weak():\n    assert f() == f()\n\n"
-        "def test_x():\n    with pytest.raises(KeyError):\n        f()\n"
+        "def test_x():\n" + _EXPECTS.format("KeyError")
     )
     found = [applied.operator for _, applied in mutate_source_candidates(source)]
     assert found == ["Eq->NotEq"]

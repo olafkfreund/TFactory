@@ -11,7 +11,7 @@
 ### Fixed
 
 - A test whose only check is an expected error (`pytest.raises`) is checked for its strength, too. It used to be accepted
-  only with a note. (#2091)
+  only with a note. A broad error, or one the test raises itself, still is. (#2091)
 
 ## 0.15.10 - 2027-01-02
 
