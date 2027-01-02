@@ -146,7 +146,7 @@ languages and additional pipelines hook into the same five-lane spine through ne
 git clone https://github.com/olafkfreund/TFactory
 cd TFactory
 nix develop
-tfactory-minimal-venv   # creates apps/backend/.venv
+bootstrap-venv          # creates apps/backend/.venv
 tfactory-test           # backend suite, seconds
 ```
 

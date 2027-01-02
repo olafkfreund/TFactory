@@ -44,6 +44,7 @@ def spent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     )
     (spec / "status.json").write_text(json.dumps({"status": "replan_needed"}))
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TFACTORY_AUTO_PLAN", "1")  # the developer shell sets 0
     monkeypatch.setenv("TFACTORY_AUTO_EVALUATE", "1")
     monkeypatch.setenv("TFACTORY_AUTO_TRIAGE", "0")
     _install_runner_mock(monkeypatch)
