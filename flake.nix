@@ -94,6 +94,8 @@
             # The daemon must be running on the host; this is the CLI shim.
             docker-client
 
+            openssl # the host's own does not fit the libraries on LD_LIBRARY_PATH
+
           ]);
 
           # ────────────────────────────────────────────────────────────
