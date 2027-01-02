@@ -198,7 +198,11 @@ def split_replacement_quote(
         if row.get("verdict") == "accept":
             quote = row.get("acceptance_criterion")
             criterion = matching_criterion(quote, ac_texts)
-            if criterion is None or criterion not in allowed:
+            if (
+                not isinstance(quote, str)
+                or criterion is None
+                or criterion not in allowed
+            ):
                 return None
             named.add(criterion)
             quotes.append(quote)
