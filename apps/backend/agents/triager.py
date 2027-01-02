@@ -621,6 +621,20 @@ def _delivery_error(git_writer: object) -> str | None:
     return None
 
 
+def _delivered_paths(git_writer: dict[str, Any]) -> frozenset[str]:
+    """What the writer put on the branch: nothing on a dry run or a skip (#2053)."""
+    if git_writer.get("ok") is not True or git_writer.get("dry_run"):
+        return frozenset()
+    return frozenset(git_writer.get("committed_paths") or ())
+
+
+def _not_delivered_reason(git_writer: dict[str, Any]) -> str | None:
+    """Why no write ran; None when one did, or failed (that is delivery_error)."""
+    if git_writer.get("skipped"):
+        return str(git_writer.get("reason") or "the write was skipped")[:300]
+    return "dry run" if git_writer.get("dry_run") else None
+
+
 def _delivery_verdict(status: dict[str, Any]) -> tuple[str, str] | None:
     """#1260 — the ``(outcome, halt_reason)`` for a run whose delivery failed.
 
@@ -681,7 +695,7 @@ def _status_verdict(
     verdicts and non-zero counts, so neither rule above can see it.
     """
     if status.get("source_suites_failed"):
-        return "failure", "source_suite_failed: required pytest suite did not pass"
+        return "failure", "source_suite_failed: required test suite did not pass"
     if status_value == "triaged":
         accepted = evidence["accepted"] - int(status.get("source_suites_passed") or 0)
         flagged = evidence["flagged"]
@@ -1446,9 +1460,7 @@ def _source_suite_evidence(
             "verdict": "reject",
             "source_suite": dict(ref, source_sha=sha),
         }
-        add_system_reason(
-            missing, "required pytest suite evidence is missing or invalid"
-        )
+        add_system_reason(missing, "required test suite evidence is missing or invalid")
         rows.append(missing)
     return rows
 
@@ -1548,6 +1560,8 @@ def _render_and_write_report(
     keepers,
     decisions,
     delivery_error: str | None = None,
+    delivered_paths: frozenset[str] | None = None,
+    not_delivered_reason: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -1587,6 +1601,8 @@ def _render_and_write_report(
         spec_dir=spec_dir,
         component_ref=component_ref,
         delivery_error=delivery_error,
+        delivered_paths=delivered_paths,
+        not_delivered_reason=not_delivered_reason,
         regenerated=regenerated,
         source_suites=source_suites,
         test_changes=test_changes,
@@ -1614,6 +1630,10 @@ def _render_and_write_report(
             report_md = f"{_ci}\n\n{report_md}"
     except Exception:  # noqa: BLE001, S110 - the lane section never breaks the report
         pass
+    from agents.format_tests import report_section as unformatted  # noqa: PLC0415
+
+    if section := unformatted(spec_dir, [c.test_file for c in (*committed, *flagged)]):
+        report_md = f"{report_md.rstrip()}\n\n{section}\n"
     (findings_dir / "triage_report.md").write_text(report_md)
     return report, report_md
 
@@ -2252,6 +2272,8 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
             test_changes=test_changes,
             not_run=not_run,
             not_committed=git_result_summary.get("not_committed", []),
+            delivered_paths=_delivered_paths(git_result_summary),
+            not_delivered_reason=_not_delivered_reason(git_result_summary),
         )
 
         # 4b. AC fidelity: which acceptance criteria are actually verified (honest).
@@ -2309,9 +2331,7 @@ async def run_triager(  # noqa: PLR0915 - preserve the order of verdict and repo
         source_passed = sum(row["verdict"] == "accept" for row in source_suites)
         source_failed = len(source_suites) - source_passed
         accepted_count = len(committed) + source_passed
-        left_out = {e["path"] for e in git_result_summary.get("not_committed", [])}
-        landed = [c for c in committed if c.test_file not in left_out]
-        committed_count = 0 if delivery_error else len(landed)
+        committed_count = len(report.delivered)
         flagged_count = len(flagged)
         # A suite that never ran blocks the run but is not a rejected test.
         rejected_count = len(rejects) + sum(

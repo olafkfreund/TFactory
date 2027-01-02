@@ -1,7 +1,10 @@
 """Pure cargo-test lane helpers."""
 
+import subprocess
 from pathlib import Path
 
+import pytest
+from agents import nix_env
 from agents.nix_rust_lane import (
     CargoCounts,
     _cargo_crate_dir,
@@ -9,7 +12,9 @@ from agents.nix_rust_lane import (
     cargo_ran_targets,
     cargo_verdict,
     parse_cargo_test_output,
+    run_cargo_lane_via_nix,
 )
+from tools.runners.kube_sandbox import JobRunResult
 
 
 def test_parse_cargo_test_output_across_binaries_and_doc_tests():
@@ -144,7 +149,10 @@ def test_run_cargo_lane_applies_the_evidence_rule(tmp_path, monkeypatch):
     res = nix_rust_lane.run_cargo_lane_via_nix(tmp_path, tmp_path)
     assert res is not None
     assert res.returncode == 1 and "zero tests" in res.stderr
-    assert "nix develop path:/work#default --command bash" in sandbox.commands[0]
+    assert (
+        "nix develop path:/work#default --no-write-lock-file --command bash"
+        in sandbox.commands[0]
+    )
     assert not (tmp_path / nix_env._JOB_SCRIPT).exists()  # script cleaned up
     assert not (tmp_path / "flake.nix").exists()  # generated flake dropped
 
@@ -187,3 +195,40 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
         "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured\n"
     )
     assert cargo_ran_targets(failing) == {"tests/bad.rs"}
+
+
+def _rust_repo(tmp_path: Path, flake: str | None) -> tuple[Path, Path]:
+    root, spec = tmp_path / "project", tmp_path / "spec"
+    root.mkdir()
+    spec.mkdir()
+    (root / "Cargo.toml").write_text('[package]\nname = "tally"\n')
+    if flake is not None:
+        (root / "flake.nix").write_text(flake)
+    for args in (["init", "-q", "--template="], ["add", "."]):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    return root, spec
+
+
+@pytest.mark.parametrize("flake", ["{ the app's own }", None])
+def test_the_repo_flake_is_used_and_left_unchanged(tmp_path, monkeypatch, flake):
+    """#2059: the lane wrote its own flake over a committed one."""
+    root, spec = _rust_repo(tmp_path, flake)
+    seen: list[tuple[str, str]] = []
+
+    class Sandbox:
+        def run(self, commands, *, workdir=None, timeout=300):
+            seen.append((commands[0], (root / "flake.nix").read_text()))
+            return JobRunResult(ok=True, exit_code=0, output="__CARGO_EXIT=0\n")
+
+    monkeypatch.setattr(nix_env, "nix_runner_from_env", Sandbox)
+    run_cargo_lane_via_nix(spec, root)
+
+    [(command, used)] = seen
+    assert "--no-write-lock-file" in command
+    if flake is None:
+        assert "pkgs.cargo" in used
+        assert not (root / "flake.nix").exists()
+    else:
+        assert used == flake
+        assert (root / "flake.nix").read_text() == flake
+        assert not (root / "flake.lock").exists()
