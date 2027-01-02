@@ -68,6 +68,7 @@ from agents.task_contract import validate_task_contract
 from agents.workspace_status import now_iso as _now_iso
 from core.file_utils import atomic_write, write_json_atomic
 from repo_ref import project_of, provider_of
+from tools.git_retry import retry_network
 
 try:
     from claude_agent_sdk import tool
@@ -305,7 +306,8 @@ def _locate_local(args: dict[str, Any]) -> tuple[tuple[str, str] | None, str | N
 _REPO_DESC = (
     "GitHub repo to verify, owner/name or https URL. The cluster TFactory "
     "(TFACTORY_API_URL) clones it itself and checks out the ref; the project's "
-    "local root_path is not used."
+    "local root_path is not used. gitlab:/azure_devops: values are only "
+    "recorded: the registered project's clone is verified."
 )
 _SPEC_TEXT_DESC = (
     "Cluster mode only: the acceptance-criteria text of the spec (the cluster "
@@ -313,6 +315,14 @@ _SPEC_TEXT_DESC = (
 )
 _PID_DESC = (
     "Optional project id or name; needed when the same spec id exists in two projects"
+)
+
+
+# The GitHub shapes the ingest route checks out (specs.py ``_GITHUB_SLUG_RE``).
+# Any other unqualified value is only recorded, and the registered clone verified.
+# ``gitlab:`` / ``azure_devops:`` are record-only on purpose (#1901).
+_GITHUB_REPO_RE = re.compile(
+    r"(?:https://github\.com/|git@github\.com:)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(?:\.git)?/?"
 )
 
 
@@ -373,7 +383,10 @@ async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str,
     """Cluster branch of both creation tools: preview first, then one ingest POST."""
     project_id, spec_id = args["project_id"], args["spec_id"]
     confirm = bool(args.get("confirm", False))
-    tree = "cluster_clone" if args.get("repo") else "cluster_project"
+    repo = args.get("repo")
+    tree = (
+        "cluster_clone" if repo and provider_of(repo) == "github" else "cluster_project"
+    )
     if from_spec:
         ref = args.get("ref") or args.get("branch")
         spec_text = args["spec_text"]
@@ -413,7 +426,18 @@ async def _cluster_create(args: dict[str, Any], *, from_spec: bool) -> dict[str,
     try:
         return _format_json(await _remote_ingest(payload, tree))
     except Exception as exc:  # noqa: BLE001 - MCPHTTPError et al: one line
-        return _format_error(str(exc))
+        msg = str(exc)
+        # 504 / 524: a proxy in front of the web-server gave up first.
+        if any(
+            s in msg
+            for s in (" timed out after ", "returned HTTP 504:", "returned HTTP 524:")
+        ):
+            msg += (
+                f". The cluster may still be cloning: wait, then check task_status "
+                f"for {spec_id!r}. Call again only if it is still unknown after "
+                "several minutes."
+            )
+        return _format_error(msg)
 
 
 async def _cluster_get(args: dict[str, Any], report: str | None) -> dict[str, Any]:
@@ -447,6 +471,40 @@ async def _cluster_get(args: dict[str, Any], report: str | None) -> dict[str, An
     return _format_json({**body, "tree": "cluster"})
 
 
+def _rerun_note(planner_scheduled: object) -> str:
+    if planner_scheduled:
+        return "Rerun recorded; Planner re-fired (auto-chains the pipeline)."
+    return (
+        "Rerun recorded. Planner not auto-fired "
+        "(TFACTORY_AUTO_PLAN=0 or planner unavailable)."
+    )
+
+
+async def _cluster_rerun(args: dict[str, Any], lane: str) -> dict[str, Any]:
+    """Cluster branch of task_rerun; the server's rerun always resets ``unit``."""
+    task_id = args["task_id"]
+    if lane != "unit":
+        return _format_error(
+            "a lane cannot be chosen through TFACTORY_API_URL: the server rerun "
+            "takes none, so leave lane out"
+        )
+    try:
+        located, err = await _remote_locate(args)
+        if located is None:
+            return _format_error(err or f"unknown task_id: {task_id!r}")
+        res = await _api("POST", _spec_task_path(located) + "/rerun")
+    except Exception as exc:  # noqa: BLE001 - MCPHTTPError et al: one line
+        return _format_error(str(exc))
+    return _format_json(
+        {
+            **res,
+            "task_id": task_id,
+            "note": _rerun_note(res["planner_scheduled"]),
+            "tree": "cluster",
+        }
+    )
+
+
 async def _cluster_task_list(
     project_id: str | None, status: str | None, limit: int
 ) -> dict[str, Any]:
@@ -473,6 +531,21 @@ def _verify_args_error(args: dict[str, Any]) -> str | None:
             "repo needs a cluster TFactory: set TFACTORY_API_URL (and "
             "TFACTORY_MCP_KEY) in the MCP server environment, or omit repo to "
             "use a local project checkout"
+        )
+    repo = args.get("repo")
+    if (
+        repo
+        and provider_of(repo) == "github"
+        and not _GITHUB_REPO_RE.fullmatch(repo.strip())
+    ):
+        return (
+            "repo must be a GitHub owner/name or https URL, or gitlab:/"
+            f"azure_devops: qualified, got {repo!r}"
+        )
+    if args.get("pr_number") and not (args.get("branch") or args.get("ref")):
+        return (
+            "pr_number does not select the checkout: pass the pull request's "
+            "branch as branch (or ref), else that branch is not selected"
         )
     if args.get("branch") and args.get("ref"):
         return "send either branch or ref, not both"
@@ -571,7 +644,9 @@ def _pin_spec_ref_to_sha(
     """Verify ``sha`` exists in ``base_clone`` (fetching if absent) and pin ref."""
     has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
-        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
+        retry_network(
+            lambda: git("fetch", "--no-tags", "--no-write-fetch-head", "origin", branch)
+        )
         has_commit = git("cat-file", "-e", f"{sha}^{{commit}}")
     if has_commit.returncode != 0:
         return (
@@ -803,8 +878,10 @@ def _replace_spec_worktree(  # noqa: PLR0913 - body of _add_spec_worktree, same 
             # Fetch the build branch into a ref scoped to THIS spec, so no two specs
             # share FETCH_HEAD. --force overwrites a prior ref on a rerun/retry, then
             # resolve it to the pinned sha the worktree will be added from.
-            fetch = git(
-                "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+            fetch = retry_network(
+                lambda: git(
+                    "fetch", "--no-tags", "--force", "origin", f"{branch}:{spec_ref}"
+                )
             )
             wrote_ref = fetch.returncode == 0
             # ^{commit} peels an annotated tag to its commit, which is what HEAD lands on.
@@ -866,14 +943,16 @@ def _default_branch(
     env.update(git_env or {})
     argv = ["git", "-C", str(base_clone), "ls-remote", "--symref", "origin", "HEAD"]
     try:
-        out = subprocess.run(  # noqa: S603 — fixed argv, no request data
-            argv,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=str(base_clone),
-            env=env,
+        out = retry_network(
+            lambda: subprocess.run(  # noqa: S603 — fixed argv, no request data
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(base_clone),
+                env=env,
+            )
         )
     except Exception as exc:  # noqa: BLE001 — reported as a failed ingest
         return f"could not ask origin for its default branch: {exc}", ""
@@ -883,6 +962,74 @@ def _default_branch(
             return None, head.removeprefix("ref: refs/heads/")
     err = out.stderr.strip()[:200] or "no symbolic HEAD"
     return f"could not resolve origin's default branch: {err}", ""
+
+
+def _snapshot_quality_gate(
+    base_clone: Path, context_dir: Path, *, git_env: dict[str, str] | None = None
+) -> str | None:
+    """Keep ``quality_gate:`` from origin's default branch for the Triager (#1908).
+
+    Not from the commit under test: its author could loosen their own gate. A
+    file of its own, so no other reader of ``tfactory_yml.json`` changes.
+    Returns a warning, or None; without the file the gate stays disabled."""
+    warning, name = _default_branch(base_clone, git_env=git_env)
+    if warning:
+        return f"quality gate policy not read: {warning}"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    env.update(git_env or {})
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 — fixed argv; the ref name is prefixed
+            ["git", "-C", str(base_clone), *args],  # noqa: S607
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+
+    # One ref per spec, and no shared ref on the side (--refmap=): two ingests of
+    # a project must not fight over one ref.
+    ref = f"refs/tfactory/gate/{context_dir.parent.name}"
+    try:
+        fetch = retry_network(
+            lambda: _git(
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "origin",
+                f"+refs/heads/{name}:{ref}",
+            )
+        )
+        if fetch.returncode != 0:
+            return f"quality gate policy not read: {fetch.stderr.strip()[:200]}"
+        listed = _git("ls-tree", "--name-only", ref, "--", ".tfactory.yml")
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return None  # no .tfactory.yml on the default branch
+        blob = _git("cat-file", "blob", f"{ref}:.tfactory.yml")
+        if blob.returncode != 0:
+            return f"quality gate policy not read: {blob.stderr.strip()[:200]}"
+        import yaml  # type: ignore[import-untyped]  # noqa: PLC0415
+        from tfactory_yml.parser import load_tfactory_yml_text  # noqa: PLC0415
+
+        # An empty file counts as no file, as for the file loader.
+        empty = yaml.safe_load(blob.stdout) is None
+        gate = None if empty else load_tfactory_yml_text(blob.stdout).quality_gate
+        if gate is not None:
+            (context_dir / "quality_gate.json").write_text(
+                json.dumps({"quality_gate": gate.model_dump(mode="json")}, indent=2)
+            )
+    except Exception as exc:  # noqa: BLE001 — the gate must never fail an ingest
+        return f"quality gate policy not read: {str(exc)[:200]}"
+    finally:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _git("update-ref", "-d", ref)
+    return None
 
 
 def _correlation_from_contract(contract: dict[str, Any] | None) -> int | None:
@@ -1089,18 +1236,73 @@ def restore_interrupted(spec_dir: Path) -> None:
 def _announces_failure(
     create: Callable[..., dict[str, Any]],
 ) -> Callable[..., dict[str, Any]]:
-    """Announce a failed ingest once the task lock is released (#1846)."""
+    """Announce a failed ingest once the task lock is released (#1846).
+
+    A caller that holds the lock itself (``locked``) announces it (#1952).
+    """
 
     @functools.wraps(create)
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = create(*args, **kwargs)
-        if result["status"] == "failed":
+        if result["status"] == "failed" and not kwargs.get("locked"):
             from agents.workspace_status import notify_terminal  # noqa: PLC0415
 
             notify_terminal(Path(result["spec_dir"]))
         return result
 
     return wrapper
+
+
+class HandoverNotTestedError(RuntimeError):
+    """A known task's new commit was not taken. Its message goes to the sender and
+    must not start with "spec already exists", which reads as delivered (#1952).
+
+    ``detail`` is one of the fixed messages of its callers: safe to show a sender."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _contains(clone: Path, sha: str, head: str) -> bool:
+    """True when ``sha`` is ``head`` or an ancestor of it."""
+    if not (sha and head):
+        return False
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return (
+            subprocess.run(  # noqa: S603 - fixed argv; sha is checked hex
+                ["git", "-C", str(clone), "merge-base", "--is-ancestor", sha, head],  # noqa: S607
+                check=False,
+                capture_output=True,
+                timeout=60,
+                env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            ).returncode
+            == 0
+        )
+    return False
+
+
+def _carry_previous_run(old: Path, new: Path, status: dict[str, Any]) -> None:
+    """Keep a replaced attempt's result as ``new``'s previous run (#1952)."""
+    from agents.handback.rerun import _RUN_REPORTS, _keep_previous_run  # noqa: PLC0415
+    from agents.workspace_status import read_status  # noqa: PLC0415
+
+    before, after = old / "findings", new / "findings"
+    if (before / "previous_run").is_dir():
+        shutil.copytree(before / "previous_run", after / "previous_run", symlinks=True)
+    for name in ("verdicts.json", *_RUN_REPORTS):
+        if (before / name).is_file():
+            shutil.copy2(before / name, after / name, follow_symlinks=False)
+    kept = read_status(old)
+    _keep_previous_run(new, kept)
+    # A late reaper of an ended attempt's verify Job leaves this one alone.
+    # A stopped attempt had none, so its count is only kept.
+    count = int(kept.get("rerun_count") or 0) + (kept.get("phase") != "stopped")
+    if count:
+        status["rerun_count"] = count
+    (after / "verdicts.json").unlink(missing_ok=True)
+    if "previous_run" in kept:
+        status["previous_run"] = kept["previous_run"]
 
 
 @_announces_failure
@@ -1128,6 +1330,8 @@ def create_spec_ingest_workspace(
     pr_number: int | None = None,
     correlation_key: str | None = None,
     git_env: dict[str, str] | None = None,
+    requested_sha: str | None = None,
+    live_work: str | None = None,
 ) -> dict[str, Any]:
     """Create a TFactory workspace from a raw acceptance-criteria spec.
 
@@ -1140,8 +1344,15 @@ def create_spec_ingest_workspace(
     Parsing happens BEFORE any directory is created, so an unusable spec fails
     without leaving a half-built workspace.
 
+    An existing attempt is replaced when it is stopped, or when it has ended and
+    ``requested_sha`` (the sender's full commit) is not the commit it was for
+    (#1952). Its verdicts and reports move to ``findings/previous_run``. An ended
+    attempt is kept when the checkout fails or does not contain that commit, or
+    when ``live_work`` says something may still work on it.
+
     Raises:
         FileExistsError: the spec_dir already exists.
+        HandoverNotTestedError: an ended attempt was kept for one of those reasons.
         ValueError: the spec can't be parsed or has no acceptance criteria, or
             the contract fails the schema in enforce mode
             (``TFACTORY_CONTRACT_SCHEMA_MODE``; default ``enforce``, #1427), or
@@ -1153,10 +1364,16 @@ def create_spec_ingest_workspace(
 
     warnings: list[str] = []
     spec_dir = _spec_dir(project_id, spec_id, root)
-    replace_stopped = False
+    replace_old = False
+    requested_sha = (requested_sha or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", requested_sha):
+        requested_sha = ""
     _recover(spec_dir, project_root, git_env)
     if spec_dir.exists():
-        from agents.workspace_status import read_status  # noqa: PLC0415
+        from agents.workspace_status import (  # noqa: PLC0415
+            TERMINAL_STATUSES,
+            read_status,
+        )
 
         def _is_stopped(attempt: Path) -> bool:
             # Only an attempt that IS stopped is replaced (#1785). stopped_at
@@ -1167,18 +1384,49 @@ def create_spec_ingest_workspace(
                 old.get("status") == "planner_failed" and old.get("phase") == "stopped"
             )
 
-        replace_stopped = _is_stopped(spec_dir)
-        if replace_stopped and read_status(spec_dir).get("stop_state"):
+        # A status alone does not prove the run is over: ``live_work`` is that
+        # check. ``stalled`` may still recover, so it is not here.
+        ended = TERMINAL_STATUSES | {"evaluator_failed", "evaluated_empty", "stuck"}
+
+        def _is_new_commit(attempt: Path) -> bool:
+            if not requested_sha:
+                return False
+            old = source_identity.load(attempt, spec_dir)
+            if old.get("identity_missing"):  # its commit is unknown: keep it
+                return False
+            known = (old.get("source_sha"), old.get("requested_sha"))
+            return requested_sha not in known
+
+        def _is_replaceable(attempt: Path) -> bool:
+            return _is_stopped(attempt) or (
+                read_status(attempt).get("status") in ended and _is_new_commit(attempt)
+            )
+
+        def _refusal(attempt: Path) -> Exception:
+            # A commit that was not taken must not read as delivered.
+            if _is_new_commit(attempt):
+                return HandoverNotTestedError(
+                    "the named commit was not tested: the earlier run has not "
+                    "ended; it is unchanged, send the commit again after it ends"
+                )
+            return FileExistsError(f"spec_dir already exists: {spec_dir}")
+
+        replace_old = _is_replaceable(spec_dir)
+        if replace_old and (
+            read_status(spec_dir).get("stop_state") or not _is_stopped(spec_dir)
+        ):
             # cancel_pending counts only while that planner is alive in this
             # process; after a restart the mark is stale and must not block.
             try:
                 from agents.planner import live_planner  # noqa: PLC0415
 
-                replace_stopped = live_planner(spec_dir) is None
+                replace_old = live_planner(spec_dir) is None
             except ImportError:  # minimal venv: no planner can be running
                 pass
-        if not replace_stopped:
-            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
+        if not replace_old:
+            raise _refusal(spec_dir)
+        if live_work and not _is_stopped(spec_dir):
+            raise HandoverNotTestedError(live_work)
 
     try:
         fmt_enum = SpecFormat(fmt) if fmt else None
@@ -1248,7 +1496,7 @@ def create_spec_ingest_workspace(
             else:  # enforce, and any unknown value fails closed
                 raise ValueError(f"task contract signature invalid: {codes}")
 
-    if replace_stopped:
+    if replace_old:
         # One rename, so two re-ingests in this process cannot both take the old
         # workspace; the target is outside specs/ so no listing sees a workspace
         # that is being deleted. Another process (a rerun) may have restarted
@@ -1260,8 +1508,8 @@ def create_spec_ingest_workspace(
         old_record = aside.with_name(f"{aside.name}.identity.json")
         aside.parent.mkdir(exist_ok=True)
     base_clone = Path(project_root).expanduser().resolve()
-    task_lock.start(spec_dir, aside if replace_stopped else None)
-    if replace_stopped:
+    task_lock.start(spec_dir, aside if replace_old else None)
+    if replace_old:
         try:
             repaired = _move_attempt(spec_dir, aside)
         except task_lock.TaskBusyError:
@@ -1270,12 +1518,13 @@ def create_spec_ingest_workspace(
         except OSError as exc:
             task_lock.abandon(spec_dir)
             raise FileExistsError(f"spec_dir already exists: {spec_dir}") from exc
-        if not (repaired and _is_stopped(aside)):
+        if not (repaired and _is_replaceable(aside)):
+            refusal = _refusal(aside)
             _move_attempt(aside, spec_dir)
             task_lock.abandon(spec_dir)
             if not repaired:  # a new checkout here would drop the registration
                 raise task_lock.unlockable(spec_id)
-            raise FileExistsError(f"spec_dir already exists: {spec_dir}")
+            raise refusal
 
     try:
         spec_dir.mkdir(parents=True, exist_ok=True)
@@ -1375,6 +1624,22 @@ def create_spec_ingest_workspace(
                 tail = str(corr).rsplit("#", 1)[-1] if corr is not None else ""
                 if tail.isdigit():
                     github_issue = int(tail)
+        contained = not checkout_failed_reason and _contains(
+            base_clone, requested_sha, source_sha
+        )
+        old_source = source_identity.load(aside, spec_dir) if replace_old else {}
+        # An ended run is only given up for another tree that has the named
+        # commit; the except below gives it back.
+        if replace_old and not _is_stopped(aside):
+            if not contained:
+                raise HandoverNotTestedError(
+                    "the named commit was not tested: it could not be checked "
+                    "out from source_branch or ref; the earlier run is "
+                    "unchanged, send it again"
+                )
+            if source_sha == old_source.get("source_sha"):  # tested already
+                raise FileExistsError(f"spec_dir already exists: {spec_dir}")
+
         source = {
             "mode": "spec_ingest",
             "project_id": project_id,
@@ -1420,11 +1685,24 @@ def create_spec_ingest_workspace(
             "originator": originator or None,
             "agent_identity": agent_identity or None,
         }
+        if contained:
+            source["requested_sha"] = requested_sha
+        if replace_old:
+            # A new commit does not restart the correction loop (#1952), and the
+            # PR attached after the earlier ingest still gets the verdict.
+            for key in (
+                "correction_cycle",
+                "last_failure_signature",
+                "round1_ledger",
+                "pr_number",
+            ):
+                if source.get(key) is None and old_source.get(key) is not None:
+                    source[key] = old_source[key]
         # The authority for every later stage (#1825): without it, fail the ingest.
         # Before source.json, so a killed ingest never leaves this attempt beside
         # the replaced one's record.
         try:
-            if replace_stopped:
+            if replace_old:
                 record_file = source_identity.record_path(spec_dir)
                 with contextlib.suppress(FileNotFoundError):
                     record_file.rename(old_record)
@@ -1436,10 +1714,20 @@ def create_spec_ingest_workspace(
                 or source_identity.origin_url(base_clone),
             )
         except (OSError, ValueError):
-            if not replace_stopped:
+            if not replace_old:
                 _rollback_handover(spec_dir, project_root, spec_id)
             raise
         (context_dir / "source.json").write_text(json.dumps(source, indent=2))
+        if (
+            not checkout_failed_reason
+            and (base_clone / ".git").exists()
+            and (
+                gate_warning := _snapshot_quality_gate(
+                    base_clone, context_dir, git_env=git_env
+                )
+            )
+        ):
+            warnings.append(gate_warning)
 
         status: dict[str, Any] = {
             "task_id": spec_id,
@@ -1483,20 +1771,22 @@ def create_spec_ingest_workspace(
         from agents.workspace_status import owe_completion  # noqa: PLC0415
 
         owe_completion(status, None)
+        if replace_old:
+            _carry_previous_run(aside, spec_dir, status)
         write_json_atomic(_status_file(project_id, spec_id, root), status)
     except BaseException:
-        # A failed write gives the stopped attempt back, so it can be retried.
-        if replace_stopped:
+        # A failed write gives the old attempt back, so it can be retried.
+        if replace_old:
             try:
                 _recover(spec_dir, project_root, git_env)
             except Exception:
                 # The marker stays: the next ingest repeats the recovery.
                 logging.getLogger(__name__).exception(
-                    "stopped attempt %r not given back; it is in %s", spec_id, aside
+                    "old attempt %r not given back; it is in %s", spec_id, aside
                 )
         raise
     task_lock.finish(spec_dir)
-    if replace_stopped:
+    if replace_old:
         _git_worktree(base_clone, "prune")  # the discarded attempt's registration
 
     planner_scheduled = False
@@ -1684,7 +1974,10 @@ def create_task_control_tools() -> list:
                 },
                 "pr_number": {
                     "type": "integer",
-                    "description": "Optional PR number the verdict is posted back to",
+                    "description": (
+                        "Optional PR number the verdict is posted back to; "
+                        "needs branch or ref"
+                    ),
                 },
                 "spec_text": {
                     "type": "string",
@@ -1963,7 +2256,10 @@ def create_task_control_tools() -> list:
                 },
                 "pr_number": {
                     "type": "integer",
-                    "description": "Optional PR number the verdict is posted back to",
+                    "description": (
+                        "Optional PR number the verdict is posted back to; "
+                        "needs branch or ref"
+                    ),
                 },
                 "branch": {
                     "type": "string",
@@ -2356,7 +2652,10 @@ def create_task_control_tools() -> list:
                 "lane": {
                     "type": "string",
                     "default": "unit",
-                    "description": "Lane to reset before the rerun (v0.2 lit lanes)",
+                    "description": (
+                        "Lane to reset before the rerun (v0.2 lit lanes). "
+                        "With TFACTORY_API_URL leave it out."
+                    ),
                 },
             },
             "required": ["task_id"],
@@ -2373,10 +2672,7 @@ def create_task_control_tools() -> list:
                 f"SAST/DAST/Fuzz are out of scope (see Decision 2)."
             )
         if _cluster_mode():
-            return _format_error(
-                "task_rerun is not available through TFACTORY_API_URL yet; "
-                "create a new task instead"
-            )
+            return await _cluster_rerun(args, lane)
         located, err = _locate_local(args)
         if located is None:
             return _format_error(err or "unknown task_id")
@@ -2402,12 +2698,7 @@ def create_task_control_tools() -> list:
             return _format_error(str(exc))
 
         result["task_id"] = task_id  # preserve the MCP tool's bare-id contract
-        result["note"] = (
-            "Rerun recorded; Planner re-fired (auto-chains the pipeline)."
-            if result["planner_scheduled"]
-            else "Rerun recorded. Planner not auto-fired "
-            "(TFACTORY_AUTO_PLAN=0 or planner unavailable)."
-        )
+        result["note"] = _rerun_note(result["planner_scheduled"])
         return _format_json(result)
 
     tools.append(task_rerun)

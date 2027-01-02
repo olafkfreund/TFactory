@@ -34,7 +34,7 @@ import weakref
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from test_plan import ImplementationPlan, Subtask
@@ -50,10 +50,17 @@ from .source_suite import (
     generated_path_conflicts,
     pinned_revision,
     required_suites,
+    suite_toolchain,
     validate_source_file,
     validate_suite_plan,
 )
-from .workspace_status import now_iso, read_status, write_status_patch
+from .workspace_status import (
+    STOP_ACCEPTED,
+    now_iso,
+    read_status,
+    stop_accepted,
+    write_status_patch,
+)
 
 _planner_log = _logging.getLogger(__name__ + ".tfactory")
 
@@ -68,21 +75,8 @@ def _read_status(spec_dir: Path) -> dict:
     return read_status(spec_dir)
 
 
-# Planners whose stop was answered "stopping" (202): the stop stands, so nothing
-# they produce later is recorded or starts a stage (#1785).
-_STOP_ACCEPTED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
-
-
-def _stop_accepted() -> bool:
-    """Whether the caller is a planner that outlived an accepted stop."""
-    try:
-        return asyncio.current_task() in _STOP_ACCEPTED
-    except RuntimeError:  # no running loop, so not a planner task
-        return False
-
-
 def _write_status_patch(spec_dir: Path, **fields: object) -> None:
-    if _stop_accepted():
+    if stop_accepted():
         _planner_log.info("[planner] stopped, write dropped spec=%s", spec_dir.name)
         return
     write_status_patch(spec_dir, "planner", **fields)
@@ -268,8 +262,8 @@ def _bind_source_suites(
                 description=f"Run checked-in {ref['path']}",
                 status=SubtaskStatus.COMPLETED,
                 lane=Lane.UNIT,
-                language="python",
-                framework="pytest",
+                language=suite_toolchain(ref["path"])[0],
+                framework=suite_toolchain(ref["path"])[1],
                 rationale=ref["criterion"],
                 source_suite=ref,
             )
@@ -343,6 +337,7 @@ def _validate_emitted_plan(  # noqa: PLR0911 - distinct validation errors
     # TFactory#1616: a framework with exactly one lane (jest: unit) declared on
     # another lane is unambiguous, so the lane is rewritten rather than rejected.
     changed = _normalise_js_test_paths(plan, registry, project_dir)
+    changed = _normalise_same_test_names(plan, project_dir) or changed
     if _normalise_single_lane(plan, registry) or changed:
         plan.save(plan_file)
 
@@ -508,6 +503,51 @@ def _normalise_js_test_paths(plan: Any, registry: Any, project_dir: Path) -> boo
     return changed
 
 
+def _python_test_files(project_dir: Path) -> dict[str, set[str]]:
+    """File name -> paths of the project's Python tests, dependencies left out."""
+    found: dict[str, set[str]] = {}
+    for folder, dirs, files in os.walk(project_dir):
+        dirs[:] = [
+            d for d in dirs if d[0] != "." and d not in ("node_modules", "venv", "env")
+        ]
+        for name in files:
+            if name.endswith(".py") and ("test_" in name or "_test" in name):
+                rel = Path(folder, name).relative_to(project_dir).as_posix()
+                found.setdefault(name, set()).add(rel)
+    return found
+
+
+def _normalise_same_test_names(plan: Any, project_dir: Path) -> bool:
+    """Give each planned Python test its own file name (#2041): pytest stops at the
+    second ``test_summary.py`` of a project whose test folders are no packages.
+    True when anything changed."""
+    taken = _python_test_files(project_dir)
+    subtasks = [st for phase in plan.phases for st in phase.subtasks]
+    planned = {Path(rel).name for st in subtasks for rel in st.files_to_create or []}
+    changed = False
+    for st in subtasks:
+        new = []
+        for rel in st.files_to_create or []:
+            path, n = Path(rel), 1
+            while path.suffix == ".py" and (
+                taken.get(path.name, set()) - {path.as_posix()}
+                or (n > 1 and path.name in planned)
+            ):
+                # "_tf": never the name of a test the project wrote itself, and the
+                # same name when the test is planned again.
+                stem = Path(rel).stem.removeprefix("test_")
+                number = n if n > 1 else ""
+                path = path.with_name(f"test_{path.parent.name}_{stem}_tf{number}.py")
+                n += 1
+            taken.setdefault(path.name, set()).add(path.as_posix())
+            planned.add(path.name)
+            new.append(path.as_posix() if path != Path(rel) else rel)
+        if new != (st.files_to_create or []):
+            st.files_to_create = new
+            changed = True
+    return changed
+
+
 def _matches_conventions(desc: Any, rel: str, project_dir: Path) -> bool:
     if any(_glob_matches(pat, rel) for pat in desc.test_path_conventions):
         return True
@@ -660,8 +700,19 @@ def _find_subtask_by_id(plan, subtask_id: str):
     return None, None
 
 
-def _bump_replan_count_and_maybe_stuck(plan, subtask_id: str) -> tuple[int, bool]:
-    """Bump replan_count on the original subtask; mark stuck at ≥ 2.
+def _bump_replan_count_and_maybe_stuck(
+    plan,
+    subtask_id: str,
+    seen_count: int | None = None,
+    reason: str | None = None,
+    replaced: bool = True,
+) -> tuple[int, bool]:
+    """Count the rejection and retire the original subtask (stuck at ≥ 2).
+
+    ``seen_count`` is the count when the rejection was recorded, so a model edit
+    or a second run of the same replan cannot count one rejection twice.
+    Without a replacement (``replaced`` false) the original is not retired, so
+    its criterion is not lost; the count still bounds the loop.
 
     Returns ``(new_count, became_stuck)``. Caller is responsible for
     saving the plan back.
@@ -674,12 +725,19 @@ def _bump_replan_count_and_maybe_stuck(plan, subtask_id: str) -> tuple[int, bool
     if subtask is None:
         # The original subtask no longer exists — defensive no-op.
         return 0, False
-    subtask.replan_count = (subtask.replan_count or 0) + 1
+    if seen_count is None:  # request written before #1910
+        seen_count = subtask.replan_count or 0
+    subtask.replan_count = seen_count + 1
+    # The model rewrites the plan and may drop the reason.
+    subtask.replan_reason = subtask.replan_reason or reason
     became_stuck = subtask.replan_count >= _STUCK_AFTER_REPLANS
     if became_stuck:
         # STUCK is a first-class SubtaskStatus member; it serialises as
         # "stuck" via to_dict and round-trips through from_dict.
         subtask.status = SubtaskStatus.STUCK
+    elif replaced:
+        # A replan replaces this one, or the budget ends the run; never retry it.
+        subtask.fail(f"rejected, not generated again: {subtask.replan_reason}")
     return subtask.replan_count, became_stuck
 
 
@@ -710,6 +768,29 @@ def _check_existing_phases_preserved(
     if len(new_phases) > 1:
         return False, f"agent added {len(new_phases)} new phases; expected 1 replan-N"
     return True, ""
+
+
+def _restore_existing_subtasks(plan_before, plan_after) -> None:
+    """Keep the pre-session subtasks; take only the new ones from the model.
+
+    The model rewrites the whole plan and can drop an earlier rejection's count
+    or status, which would generate a retired subtask again (#1910). New ones go
+    last, so the cap never cuts an older one, and start uncounted and pending.
+    """
+    from test_plan import SubtaskStatus  # noqa: PLC0415 - keeps the module light
+
+    seen = {s.id for p in plan_before.phases for s in p.subtasks}
+    old = _existing_phase_ids(plan_before)
+    new = [s for p in plan_after.phases for s in p.subtasks if s.id not in seen]
+    for subtask in new:
+        subtask.replan_count = 0
+        subtask.status = SubtaskStatus.PENDING
+    added = [p for p in plan_after.phases if p.phase not in old]
+    for phase in added:
+        phase.subtasks = []
+    plan_after.phases = plan_before.phases + added
+    if plan_after.phases:
+        plan_after.phases[-1].subtasks += new
 
 
 def _session_error_text(error_info: object, when: str) -> str:
@@ -782,6 +863,16 @@ def _planning_reached_a_model(spec_dir: Path) -> bool:
     return False
 
 
+# Planners asked to stop, from the cancel on: the session can swallow the cancel.
+_STOP_REQUESTED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
+
+def _end_if_stop_requested() -> None:
+    """End a planner that was asked to stop before it pays for another session."""
+    if asyncio.current_task() in _STOP_REQUESTED:
+        raise asyncio.CancelledError
+
+
 async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a planner session can end
     spec_dir: Path,
     project_dir: Path,
@@ -804,9 +895,10 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
     refs = required_suites(spec_dir)
     if refs:
         prompt += (
-            "\n\nTFactory binds checked-in pytest suites for these approved criteria. "
-            "Keep their criterion phases but do not generate pytest subtasks or "
-            "declare source_suite fields for them (preserve existing bindings on replan). "
+            "\n\nTFactory binds checked-in test suites (pytest files, or the app's own "
+            "`cargo test`) for these approved criteria. Keep their criterion phases but "
+            "do not generate subtasks that only run them again, or declare source_suite "
+            "fields for them (preserve existing bindings on replan). "
             "Plan other criteria as usual.\n" + json.dumps(list(refs.values()))
         )
     client = await _resolve_planner_client(spec_dir, project_dir)
@@ -856,6 +948,7 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
         )
         return False, None
 
+    _end_if_stop_requested()
     _planner_log.warning(
         "planner: first session produced %s (%s); retrying once", err_kind, plan
     )
@@ -877,6 +970,7 @@ async def _run_session_with_retry(  # noqa: PLR0911 - one guard clause per way a
     if ok:
         return True, plan
 
+    _end_if_stop_requested()
     # #785: the configured per-phase planning model produced no valid plan even
     # after a retry — e.g. a broken provider (Gemini CLI's trust gate / an invalid
     # GEMINI_API_KEY) that emits nothing. Rather than dead-end the whole run at
@@ -962,21 +1056,38 @@ def _apply_auth_and_truncate(
     return warnings, subtask_count
 
 
+def _total_replans(plan: "ImplementationPlan") -> int:
+    return sum(s.replan_count or 0 for p in plan.phases for s in p.subtasks)
+
+
 async def _finalize_replan(
-    spec_dir: Path, project_dir: Path, plan_after, replan_request: dict
+    spec_dir: Path,
+    project_dir: Path,
+    plan_after: "ImplementationPlan",
+    replan_request: dict,
+    *,
+    replaced: bool = True,
 ) -> None:
-    """Bump replan_count, truncate if over budget, persist, and chain forward.
+    """Bump replan_count, truncate if over the cap, persist, and chain forward.
 
     Covers replan steps 6-8: replan-count bookkeeping (incl. stuck detection),
-    over-budget truncation, plan persistence, the terminal status patch, and
+    over-cap truncation, plan persistence, the terminal status patch, and
     scheduling Gen-Functional to pick up the new replan-N subtask.
     """
     original_subtask_id = replan_request["subtask_id"]
     new_count, became_stuck = _bump_replan_count_and_maybe_stuck(
-        plan_after, original_subtask_id
+        plan_after,
+        original_subtask_id,
+        replan_request.get("replan_count"),
+        replan_request.get("reason"),
+        replaced,
     )
 
     warnings: list[str] = []
+    if not replaced:
+        warnings.append(
+            f"replan added no replacement for subtask {original_subtask_id!r}"
+        )
     if new_count == 0:
         warnings.append(
             f"replan_request.subtask_id={original_subtask_id!r} not found "
@@ -988,12 +1099,16 @@ async def _finalize_replan(
             f"{new_count} — Triager will omit from commit phase"
         )
 
+    total_replans = _total_replans(plan_after)
+    # Each counted rejection adds one replacement, which must not be cut off a
+    # full plan (#1910). The replan budget bounds the extra room.
+    cap = _HARD_SUBTASK_CAP + min(total_replans, _GLOBAL_REPLAN_BUDGET)
     subtask_count = _count_subtasks(plan_after)
-    if subtask_count > _HARD_SUBTASK_CAP:
-        dropped = _truncate_subtasks(plan_after, _HARD_SUBTASK_CAP)
+    if subtask_count > cap:
+        dropped = _truncate_subtasks(plan_after, cap)
         warnings.append(
             f"plan grew to {subtask_count} subtasks post-replan; truncated "
-            f"to {_HARD_SUBTASK_CAP} (dropped {dropped})"
+            f"to {cap} (dropped {dropped})"
         )
         subtask_count = _count_subtasks(plan_after)
 
@@ -1002,16 +1117,11 @@ async def _finalize_replan(
     # Global replan budget: bound the plan<->generate loop so a run can't
     # oscillate forever (it would otherwise sit "running" until something else
     # kills it). Fail loudly with the budget in the status so it's diagnosable.
-    total_replans = sum(
-        (getattr(s, "replan_count", 0) or 0)
-        for p in plan_after.phases
-        for s in p.subtasks
-    )
     if total_replans >= _GLOBAL_REPLAN_BUDGET:
         # (B) #707: the plan<->generate loop is exhausted, but earlier runs may
         # have committed real test files for subtasks that are now COMPLETED.
         # Verify what we CAN rather than failing the whole spec with nothing —
-        # a couple of stuck subtasks must not zero out the spec's verify.
+        # a couple of rejected subtasks must not zero out the spec's verify.
         committed = _committed_test_subtasks_for_verify(spec_dir, plan_after)
         base_warnings = [
             *warnings,
@@ -1034,7 +1144,7 @@ async def _finalize_replan(
                 planner_warnings=[
                     *base_warnings,
                     f"verifying {len(committed)} committed test(s) despite the "
-                    "exhausted budget; remaining subtasks are stuck",
+                    "exhausted budget; remaining subtasks were rejected or not generated",
                 ],
                 # #1023: record the count, like the equivalent partial-verify
                 # path in gen_functional does. Without it the field keeps
@@ -1290,6 +1400,43 @@ async def run_planner(  # noqa: PLR0911 - early-exit guards
         return False
 
 
+async def _run_replan_session(
+    spec_dir: Path,
+    project_dir: Path,
+    verbose: bool,
+    plan_before: "ImplementationPlan",
+) -> "ImplementationPlan | None":
+    """Amend the plan in one replan session; None once the failure is recorded."""
+    # 3. Build the replan prompt, invoke the session, validate, retry once.
+    from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
+
+    prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
+    ok_after, plan_after = await _run_session_with_retry(
+        spec_dir,
+        project_dir,
+        prompt,
+        verbose,
+        session_error_phase="planner_replan_session_error",
+        invalid_after_retry_prefix="planner_replan_invalid_",
+    )
+    if not ok_after or plan_after is None:
+        return None
+
+    # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
+    preserve_ok, preserve_err = _check_existing_phases_preserved(
+        plan_before, plan_after
+    )
+    if not preserve_ok:
+        _write_status_patch(
+            spec_dir,
+            status="planner_failed",
+            phase="planner_replan_phases_lost",
+            planner_error=preserve_err,
+        )
+        return None
+    return cast("ImplementationPlan", plan_after)
+
+
 async def _run_planner_replan(
     spec_dir: Path,
     project_dir: Path,
@@ -1301,7 +1448,7 @@ async def _run_planner_replan(
       - Reads context/replan_request.json for the rejection details
       - Verifies the existing test_plan.json before the session
       - Verifies the agent preserved existing phases after the session
-      - Bumps replan_count on the original (rejected) subtask
+      - Bumps replan_count (once per rejection) on the original (rejected) subtask
       - Marks the original subtask stuck if replan_count >= 2
 
     Returns True on success, False on hard failure. Failures leave
@@ -1316,7 +1463,7 @@ async def _run_planner_replan(
 
         # 1. Load + validate replan_request.json
         rr_ok, rr_err, replan_request = _load_replan_request(spec_dir)
-        if not rr_ok:
+        if not rr_ok or replan_request is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1328,10 +1475,10 @@ async def _run_planner_replan(
         # 2. Load the existing test_plan.json — replan MUST have an
         #    existing plan to amend; if it's missing, the caller should
         #    invoke initial mode instead.
-        ok_before, kind_before, plan_before = _validate_emitted_plan(
+        ok_before, kind_before, validated = _validate_emitted_plan(
             spec_dir, project_dir
         )
-        if not ok_before:
+        if not ok_before or validated is None:
             _write_status_patch(
                 spec_dir,
                 status="planner_failed",
@@ -1342,36 +1489,41 @@ async def _run_planner_replan(
             )
             return False
 
-        # 3. Build the replan prompt, invoke the session, validate, retry once.
-        from prompts_pkg.prompts import get_tfactory_planner_replan_prompt
+        plan_before = cast("ImplementationPlan", validated)
 
-        prompt = get_tfactory_planner_replan_prompt(spec_dir, project_dir)
-        ok_after, plan_after = await _run_session_with_retry(
-            spec_dir,
-            project_dir,
-            prompt,
-            verbose,
-            session_error_phase="planner_replan_session_error",
-            invalid_after_retry_prefix="planner_replan_invalid_",
-        )
-        if not ok_after:
-            return False
+        # A rejection that spends the budget gets no session: its replacement
+        # could never be generated. Retire the original and stop (#1910).
+        total = _total_replans(plan_before)
+        _, original = _find_subtask_by_id(plan_before, replan_request["subtask_id"])
+        if original is not None:
+            seen = replan_request.get("replan_count")
+            if seen is not None:
+                total += seen + 1 - original.replan_count
+            else:
+                total += 1
+        if total >= _GLOBAL_REPLAN_BUDGET:
+            await _finalize_replan(spec_dir, project_dir, plan_before, replan_request)
+            return True
 
-        # 4. Verify the agent preserved existing phases (didn't rewrite the plan).
-        preserve_ok, preserve_err = _check_existing_phases_preserved(
-            plan_before, plan_after
+        # 3 + 4. Run the session and check it kept the existing phases.
+        plan_after = await _run_replan_session(
+            spec_dir, project_dir, verbose, plan_before
         )
-        if not preserve_ok:
-            _write_status_patch(
-                spec_dir,
-                status="planner_failed",
-                phase="planner_replan_phases_lost",
-                planner_error=preserve_err,
-            )
+        if plan_after is None:
             return False
 
         # 5. Bump replan-count, truncate if over budget, persist, chain forward.
-        await _finalize_replan(spec_dir, project_dir, plan_after, replan_request)
+        before_ids = {s.id for p in plan_before.phases for s in p.subtasks}
+        _restore_existing_subtasks(plan_before, plan_after)
+        await _finalize_replan(
+            spec_dir,
+            project_dir,
+            plan_after,
+            replan_request,
+            replaced=any(
+                s.id not in before_ids for p in plan_after.phases for s in p.subtasks
+            ),
+        )
         return True
 
     except Exception as exc:
@@ -1451,7 +1603,7 @@ def _advance_to_gen_functional(spec_dir: Path, project_dir: Path) -> None:
     the operator can drive Gen-Functional manually if the auto-fire
     path is unavailable.
     """
-    if _stop_accepted():
+    if stop_accepted():
         return
     try:
         from agents.gen_functional import schedule_gen_functional
@@ -1488,7 +1640,7 @@ async def _advance_to_evaluator(spec_dir: Path, project_dir: Path) -> None:
     dispatch behaviour is identical. Best-effort + lazy import (same shape as
     ``_advance_to_gen_functional``).
     """
-    if _stop_accepted():
+    if stop_accepted():
         return
     try:
         # lazy import avoids the planner<->gen_functional cycle
@@ -1555,18 +1707,66 @@ _STOP_TIMEOUT_S = 30.0
 
 # Statuses a planner that did not produce a plan leaves behind.
 _UNFINISHED = frozenset({"pending", "planning", "planner_failed", "failed"})
+# Statuses under which a running generator still has tests to write.
+_BEFORE_TESTS = frozenset(
+    {"pending", "planning", "planned", "planned_empty", "generating"}
+)
+
+
+def _running_tasks(spec_dir: Path) -> list[asyncio.Task[Any]]:
+    """The running planner and generator tasks of ``spec_dir`` in THIS process."""
+    from agents.gen_functional import (  # noqa: PLC0415 - circular import
+        _BG_GEN_FUNCTIONAL_TASKS,
+    )
+
+    names = {f"planner:{spec_dir}", f"generator:{spec_dir}"}
+    return [
+        t
+        for t in (*_BG_PLANNER_TASKS, *_BG_GEN_FUNCTIONAL_TASKS)
+        if t.get_name() in names and not t.done()
+    ]
+
+
+def _is_generator(task: asyncio.Task[Any]) -> bool:
+    return task.get_name().startswith("generator:")
 
 
 def live_planner(spec_dir: Path) -> asyncio.Task[Any] | None:
-    """The running background planner of ``spec_dir`` in THIS process, if any."""
-    name = f"planner:{spec_dir}"
+    """A running planner of ``spec_dir``, or a stopped generator still unwinding."""
     return next(
-        (t for t in _BG_PLANNER_TASKS if t.get_name() == name and not t.done()), None
+        (
+            t
+            for t in _running_tasks(spec_dir)
+            if not _is_generator(t) or t in STOP_ACCEPTED
+        ),
+        None,
+    )
+
+
+def _outran_stop(task: asyncio.Task[Any], after: dict[str, Any]) -> bool:
+    """Whether the planner's own outcome stands despite the stop.
+
+    Only a planner that ended cleanly WITH a plan outran the stop. The agent
+    session's cleanup can turn the cancel into another error, or swallow it;
+    the spec is then left unfinished, and that is the stop's doing.
+    A dispatch it made that has already failed is not ours to overwrite either.
+    """
+    dispatch_failed = after.get("status") == "failed" and str(
+        after.get("phase")
+    ).startswith("verify_")
+    return dispatch_failed or (
+        task.done()
+        and not task.cancelled()
+        and task.exception() is None
+        and after.get("status") not in _UNFINISHED
     )
 
 
 async def stop_planner(spec_dir: Path) -> str | None:
-    """Cancel ``spec_dir``'s background planner (#1785).
+    """Cancel ``spec_dir``'s background planner (#1785) and generator (#1995).
+
+    A generator's stop stands from the cancel on; a planner's only after
+    ``"stopping"``, because one that finished its plan is not overwritten.
 
     Returns ``"stopped"`` once the planner has unwound, ``"stopping"`` when it
     has not ended within ``_STOP_TIMEOUT_S`` (the status then carries
@@ -1580,41 +1780,42 @@ async def stop_planner(spec_dir: Path) -> str | None:
 
     if spec_dir in DISPATCHING:
         return "dispatching"
-    task = live_planner(spec_dir)
-    if task is None:
+    # A generator that has written its outcome only hands over to the next stage
+    # (or has done so): nothing is left to stop, and its outcome stands.
+    finished = _read_status(spec_dir).get("status") not in _BEFORE_TESTS
+    tasks = [
+        t
+        for t in _running_tasks(spec_dir)
+        if not (finished and _is_generator(t)) or t in STOP_ACCEPTED
+    ]
+    if not tasks:
         return None
-    task.cancel()
-    done, _ = await asyncio.wait({task}, timeout=_STOP_TIMEOUT_S)
+    generating = any(_is_generator(t) for t in tasks)
+    for task in tasks:
+        (STOP_ACCEPTED if _is_generator(task) else _STOP_REQUESTED).add(task)
+        task.cancel()
+    _, pending = await asyncio.wait(tasks, timeout=_STOP_TIMEOUT_S)
     if spec_dir in DISPATCHING:
         return "dispatching"
     after = _read_status(spec_dir)
-    # Only a planner that ended cleanly WITH a plan outran the stop. The agent
-    # session's cleanup can turn the cancel into another error, or swallow it;
-    # the spec is then left unfinished, and that is this stop's doing.
-    # A dispatch it made that has already failed is not ours to overwrite either.
-    dispatch_failed = after.get("status") == "failed" and str(
-        after.get("phase")
-    ).startswith("verify_")
-    if dispatch_failed or (
-        done
-        and not task.cancelled()
-        and task.exception() is None
-        and after.get("status") not in _UNFINISHED
-    ):
-        return None
+    if not generating and _outran_stop(tasks[0], after):
+        # It may have started a generator on its way out: stop that one.
+        return await stop_planner(spec_dir) if _running_tasks(spec_dir) else None
     _write_status_patch(
         spec_dir,
         status="planner_failed",
         phase="stopped",
         planner_error="stopped by request",
         stopped_at=now_iso(),
-        stop_state=None if done else "cancel_pending",
+        stop_state="cancel_pending" if pending else None,
     )
-    if done:
+    if not pending:
         return "stopped"
 
     def _settle(_t: asyncio.Task[Any]) -> None:
-        # The planner has ended: nothing is pending, so a re-ingest may replace it.
+        # All have ended: nothing is pending, so a re-ingest may replace it.
+        if not all(t.done() for t in pending):
+            return
         try:
             write_status_patch(
                 spec_dir,
@@ -1627,6 +1828,7 @@ async def stop_planner(spec_dir: Path) -> str | None:
         except Exception:  # noqa: BLE001 - a done-callback must never raise
             _planner_log.exception("[planner] could not clear the pending stop mark")
 
-    _STOP_ACCEPTED.add(task)
-    task.add_done_callback(_settle)
+    for task in pending:
+        STOP_ACCEPTED.add(task)
+        task.add_done_callback(_settle)
     return "stopping"

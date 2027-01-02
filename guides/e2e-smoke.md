@@ -276,7 +276,8 @@ Track in follow-up issues; not blockers for `v0.1.0-mvp` shipping.
 - **Live log streaming.** The WS endpoint (Task 9 commit 3) sends ONE
   payload on connect — a snapshot of the last 200 lines per file. Live
   tail-as-file-grows would need a `watchdog`-backed loop on the backend.
-  Deferred — operators can refresh the tab to see new lines.
+  Deferred — the portal's Logs tab reconnects with each detail poll (5 s)
+  while the run is active, to take a new snapshot; there is no server push.
 - **Per-test coverage XML wiring.** The Evaluator's `coverage_delta`
   primitive is fully tested but the **input** (per-test coverage XML
   files at `findings/runs/<test_id>/coverage.xml`) isn't emitted by the
@@ -307,12 +308,10 @@ Track in follow-up issues; not blockers for `v0.1.0-mvp` shipping.
 
 ### Known reliability questions
 
-- **Replan loop bound.** If Gen-Functional rejects → Planner replan →
-  Gen-Functional rejects → loop continues until `replan_count >= 2`
-  (Task 5 commit 5 stuck-at-2 logic). What if the LLM keeps hallucinating
-  *different* ghost targets? Each gets a new `replan_count=0`. The
-  whole-task budget is implicit (per-subtask × subtask-count); add an
-  explicit per-task ceiling in Phase 2.
+- **Replan loop bound.** A rejected subtask is replaced by the Planner's
+  replan and is not generated again. A task gets 12 counted rejections in
+  total (`_GLOBAL_REPLAN_BUDGET`); the last one starts no Planner session, and
+  the task then verifies what is committed or fails.
 - **Verdict-from-Evaluator validation gaps.** The validator
   (`_validate_verdicts`) checks the top-level array + verdict-value enum
   + test_id presence. It does NOT enforce that the Evaluator's verdict

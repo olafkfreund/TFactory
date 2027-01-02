@@ -102,6 +102,39 @@ Either way it fetches the ref into a detached per-run worktree and records
 ingest also takes `source_branch` (the AIFactory build handoff); send `ref` or
 `source_branch`, not both — both is a `400`.
 
+With `TFACTORY_API_URL` set, the MCP tool sends the spec to that TFactory, and
+`repo` (a GitHub `owner/name` or https URL) makes it clone that repository;
+`branch` is an alias of `ref`. A `gitlab:` or `azure_devops:` value is only
+recorded (the registered project's clone is verified). Any other `repo` value is
+refused. `pr_number`
+only says where the verdict is posted, so the tool refuses it without `branch`
+or `ref` instead of verifying the default branch. The clone can take minutes:
+if the call times out, wait and check `task_status`; call again only if the task
+is still unknown after several minutes.
+
+A `spec_id` TFactory already knows answers `409`. Two cases replace the
+earlier attempt instead: it was stopped, or the HTTP body names a full
+`source_sha` that the attempt was not for, the checkout of `source_branch` /
+`ref` contains that commit, and the attempt has ended (`triaged`,
+`triaged_empty`, `triager_failed`, `failed`, `planner_failed`,
+`gen_functional_failed`, `generated_empty`, `evaluator_failed`,
+`evaluated_empty` or `stuck`). A `stalled` run can still recover, so rerun or delete it
+instead. A checkout of the tree that was already tested is not tested again. The
+PR attached to the earlier attempt stays attached. The earlier verdicts and reports
+of a run that had verdicts are then served as the previous run (`GET
+/api/tfactory/tasks/{spec_id}/previous-run/verdicts.json` and
+`.../triage-report.md`). A run with no verdict keeps the older previous run; its
+own reports stay in `findings/` as `<name>.superseded`. Its other files are
+removed. While something may still work on the run, or that cannot be checked
+(the same rule as for deleting a task: a verify Job or its result, a review, a
+planner, a queued task), a new commit is refused too. Nothing is queued: the
+sender sends it again after the run ends (in AIFactory, "Send to TFactory").
+A repeat answers `spec already exists`. A new commit that was not taken (the run
+has not ended or may still be working, the checkout failed, or the commit is not
+pushed) gets a `409` that says so instead, and the earlier attempt is
+unchanged. An attempt from before TFactory kept an ingest
+identity record is never replaced this way.
+
 ```bash
 curl -H "Authorization: Bearer acw_…" -H "Content-Type: application/json" \
   -d '{"project_id":"demo","spec_id":"login-1","spec_text":"Feature: Login\n  Scenario: ok\n    Then a session is created","target_paths":["src/auth.py"]}' \

@@ -79,6 +79,8 @@ _GC_TERMINAL_STATUSES = frozenset(
 )
 
 _DEFAULT_ROOT = Path.home() / ".tfactory"
+# The verify stages: in a server process, or in a k8s Job (#1972).
+_VERIFY_STATUSES = frozenset({"evaluating", "triaging"})
 
 
 def _stale_seconds() -> float:
@@ -175,17 +177,38 @@ def purge_old_instances(
     return removed
 
 
-def _in_process(status: dict[str, Any]) -> bool:
+def _verify_in_server(spec_dir: Path, status: dict[str, Any]) -> bool:
+    """True for a verify stage that a server process runs itself (#1972).
+
+    Only a server process stamps an owner; a Job-backed spec keeps that stamp but
+    has a k8s-job ref, and belongs to the Job reaper. An unreadable ref is left.
+    """
+    if not status.get("owner_instance"):
+        return False
+    from agents import verify_dispatch as vd  # noqa: PLC0415 - heavy
+
+    try:
+        ref = vd._read_spec_worker_ref(spec_dir / vd.SPEC_WORKER_REF_FILE)
+    except (OSError, ValueError):
+        return False
+    return not ref or ref.get("kind") != "k8s-job"
+
+
+def _in_process(spec_dir: Path, status: dict[str, Any]) -> bool:
     """True while a process, not a Job, is all that will move this task on."""
     current = status.get("status")
     if current == "generated":  # resting, unless a verify is being started (#1857)
         return status.get("verify_pending") is True
+    if current in _VERIFY_STATUSES:
+        return _verify_in_server(spec_dir, status)
     return current in INLINE_STATUSES
 
 
-def _still_owned(prior: str, owner: str | None, status: dict[str, Any]) -> bool:
+def _still_owned(
+    spec_dir: Path, prior: str, owner: str | None, status: dict[str, Any]
+) -> bool:
     return (
-        _in_process(status)
+        _in_process(spec_dir, status)
         and status.get("status") == prior
         and status.get("owner_instance") == owner
     )
@@ -225,7 +248,7 @@ def drain_own_inline_stages(  # noqa: PLR0913 - sleep/monotonic are test seams
                     if patch_status_if(
                         spec_dir,
                         "liveness",
-                        partial(_still_owned, prior, instance_id),
+                        partial(_still_owned, spec_dir, prior, instance_id),
                         status="failed",
                         orphaned_from=prior,
                         phase="control_plane_restart",
@@ -368,6 +391,8 @@ def reconcile_inline_orphans(
     spec sits at ``planning`` / ``generating`` forever, indistinguishable from
     "still working".
 
+    The evaluator and the triager run here too unless verify is a k8s Job (#1972).
+
     Skip stages owned by this process or a process with a fresh heartbeat.
     Ownerless legacy stages get a grace period based on ``updated_at``.
     Job-backed stages are excluded; the #767 reaper owns them.
@@ -386,7 +411,7 @@ def reconcile_inline_orphans(
             continue
         if not isinstance(status, dict):
             continue
-        if not _in_process(status):
+        if not _in_process(spec_dir, status):
             continue
         prior = str(status.get("status"))
         owner = status.get("owner_instance")
@@ -420,7 +445,7 @@ def reconcile_inline_orphans(
             failed = patch_status_if(
                 spec_dir,
                 "liveness",
-                partial(_still_owned, prior, owner),
+                partial(_still_owned, spec_dir, prior, owner),
                 notify=False,
                 status="failed",
                 orphaned_from=prior,
@@ -500,7 +525,8 @@ def gc_terminal_worktrees(
     .worktree``; the working tree is duplicated (objects live in the shared base
     clone), so on a small workspaces PVC (#781) they accumulate. Once a spec is
     terminal (:data:`_GC_TERMINAL_STATUSES`) no verify will touch it again, so the
-    worktree is safe to remove. The side paths a replacement can leave behind,
+    worktree is safe to remove, except for a run a restart interrupted, which
+    keeps it for the rerun (#1972). The side paths a replacement can leave behind,
     ``.worktree.next`` and ``.worktree.stale`` (#1788), go with it (#1793).
 
     Best-effort and fail-safe: only the spec's own working trees and their
@@ -531,6 +557,9 @@ def gc_terminal_worktrees(
         if not isinstance(status, dict):
             continue
         if status.get("status") not in _GC_TERMINAL_STATUSES:
+            continue
+        # A run a restart cut off is there to be run again, on this worktree (#1972).
+        if status.get("phase") == "control_plane_restart":
             continue
         try:
             with _spec_worktree_lock(spec_dir / ".worktree", blocking=False) as held:

@@ -59,7 +59,7 @@ RUN mkdir -p apps/web-server/static \
 # digest as frontend-build, so both move together in one Dependabot bump.
 FROM docker.io/node:26-bookworm-slim@sha256:c8fedd782bcd1b68d8a7d1ed2577b5f820eba820871323f605292651ff11e3c6 AS node-runtime
 
-FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261223-1a139cb@sha256:9a43d9df91b259d0223640808a0e77e10e8eb7a01b97ab7bda9e881eb0c6fc71 AS runtime
+FROM ghcr.io/olafkfreund/tfactory-base:runtime-20261228-27df6d6@sha256:76cbffe8e6c884135cff996385477a6740f8a16adffef088265f39306e640b09 AS runtime
 
 USER root
 
@@ -77,13 +77,13 @@ COPY docker/npm-tar-compat.cjs /tmp/npm-tar-compat.cjs
 RUN --mount=type=bind,from=node-runtime,source=/usr/local/lib/node_modules/npm,target=/tmp/npm-original \
     M=/usr/local/lib/node_modules/npm \
  && mkdir -p "$M" && cp -a /tmp/npm-original/. "$M/" \
- && node "$M/bin/npm-cli.js" pack tar@8.0.2 --ignore-scripts --pack-destination /tmp --cache /tmp/npm-tar-cache >/dev/null \
- && node -e "const fs=require('node:fs'), crypto=require('node:crypto'); require('node:assert/strict').equal(crypto.createHash('sha512').update(fs.readFileSync('/tmp/tar-8.0.2.tgz')).digest('base64'),'1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==')" \
+ && node "$M/bin/npm-cli.js" pack tar@8.1.5 --ignore-scripts --pack-destination /tmp --cache /tmp/npm-tar-cache >/dev/null \
+ && node -e "const fs=require('node:fs'), crypto=require('node:crypto'); require('node:assert/strict').equal(crypto.createHash('sha512').update(fs.readFileSync('/tmp/tar-8.1.5.tgz')).digest('base64'),'59kJNNa8gqGzB/R+qFijxZx6HY0ItDoEutkEG9BY00b4vbJ9F3QdP4jLg9LkP6sG0fPSBL9wVSCrEhFRHEbjaA==')" \
  && node /tmp/npm-tar-compat.cjs "$M" \
  && rm -rf "$M/node_modules/tar" && mkdir "$M/node_modules/tar" \
- && tar xzf /tmp/tar-8.0.2.tgz -C "$M/node_modules/tar" --strip-components=1 \
- && node -e "require('node:assert/strict').equal(require(process.argv[1]).version,'8.0.2')" "$M/node_modules/tar/package.json" \
- && rm -rf /tmp/npm-tar-cache /tmp/tar-8.0.2.tgz /tmp/npm-tar-compat.cjs
+ && tar xzf /tmp/tar-8.1.5.tgz -C "$M/node_modules/tar" --strip-components=1 \
+ && node -e "require('node:assert/strict').equal(require(process.argv[1]).version,'8.1.5')" "$M/node_modules/tar/package.json" \
+ && rm -rf /tmp/npm-tar-cache /tmp/tar-8.1.5.tgz /tmp/npm-tar-compat.cjs
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 # .nvmrc is the one declaration of the Node major: fail the build on drift.
@@ -240,8 +240,8 @@ RUN mkdir -p /home/nonroot/.npm-global \
 # because nothing asserted the CLI works. Full path, since PATH is set for the
 # runtime user rather than for RUN.
 RUN npm install -g \
-        @anthropic-ai/claude-code@2.1.353 \
-        @openai/codex@0.179.0 \
+        @anthropic-ai/claude-code@2.1.358 \
+        @openai/codex@0.180.0 \
         @google/gemini-cli@0.74.1 \
  && node /home/nonroot/.npm-global/lib/node_modules/@anthropic-ai/claude-code/install.cjs \
  && /home/nonroot/.npm-global/bin/claude --version \

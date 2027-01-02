@@ -52,7 +52,7 @@ The Triager is the last agent in the pipeline and the only one with side-effects
 
 **triage_report.{md,json}** (`triage_report.py`) — the human-readable + machine-readable renderable report written to `findings/`. When there's no PR# in `source.json`, a `pr_comment_body.md` is written instead of posting.
 
-**Side-effect helpers (dry-run-first)** — `git_writer.py` commits accepted tests to the AIFactory feature branch; `pr_comment.py` runs `gh pr comment --body-file -`. Both no-op (log only) unless their env flag is set.
+**Side-effect helpers (dry-run-first)** — `git_writer.py` commits accepted tests to the AIFactory feature branch; `pr_comment.py` runs `gh pr comment --body-file -`, or rewrites the comment an earlier run added. Both no-op (log only) unless their env flag is set.
 
 **RFC-0001 completion-event envelope** — emitted on terminal status (`triaged` / `triaged_empty` / `triager_failed`): `schema_version`, `event`, `service`, `correlation_id`, `outcome` + legacy flat fields. Delivered via `TFACTORY_COMPLETION_WEBHOOK` (POST JSON) and/or `TFACTORY_COMPLETION_SENTINEL=1` (writes `findings/COMPLETED.json`). See `docs/completion-event-envelope.md`.
 

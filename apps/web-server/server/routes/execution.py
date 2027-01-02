@@ -18,12 +18,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.database.engine import get_db
 from server.error_ref import client_error
+from server.services.agent_service import TaskBusyError, get_agent_service
+from server.services.auto_fix_service import (
+    HANDED_OVER,
+    AlreadyStartedError,
+    _read_task_metadata,
+    is_handed_over,
+    release_unconfirmed_hand_over,
+)
+from server.services.delegation_runner import _hand_over_claim, hand_over_running
 
-from ..services.agent_service import get_agent_service
 from ..websockets.events import emit_task_status
 from ._specpath import safe_component
 from .project_authz import (
     authorized_task_ref,
+    guarded_by,
+    project_guard_for,
     require_project_role,
     require_task_access,
     resolve_project_id,
@@ -98,6 +108,7 @@ class RunningTasksResponse(BaseModel):
 
 
 @router.get("/running", response_model=RunningTasksResponse)
+@guarded_by(visible_project_ids)
 async def get_running_tasks(
     request: Request = None,  # type: ignore[assignment]
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -162,6 +173,9 @@ def _ingest_path(task_id: str, visible: set[str] | None = None) -> Path | None:
     return path if path.is_file() else None
 
 
+# Returns normally when `ingest_missing` is set: a handler using this must check
+# that flag.
+@project_guard_for("task_id")
 async def _status_access(
     task_id: str,
     request: Request,
@@ -276,6 +290,51 @@ async def is_task_running(task_id: str):
     }
 
 
+def _task_busy() -> HTTPException:
+    """409 for a second start while the first is starting or running (#1958)."""
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Task is already starting or running",
+    )
+
+
+def _handed_over() -> HTTPException:
+    """409 for a task a coding agent has, or may have (#1973)."""
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=HANDED_OVER)
+
+
+# TFactory has no coder of its own (#1114): the way out is AIFactory (#1981).
+_BUILD_THERE = "TFactory does not write code itself: to have it built, use AIFactory."
+NO_LINKED_ISSUE = (
+    "Not started: this task is set to be delegated, but it has no linked issue. "
+    "Start the issue with Auto-Fix to delegate it. " + _BUILD_THERE
+)
+NO_AGENT = (
+    "Not started: this task is set to be delegated, but this project's provider "
+    "has no coding agent. " + _BUILD_THERE
+)
+NO_SPEC = (
+    "Not started: this task is set to be delegated, but it has no spec to hand "
+    "over. Create the task again."
+)
+NOT_APPROVED = (
+    "Not started: this task is set to be delegated, but it needs a review before "
+    "coding and is not approved. Approve it with "
+    "POST /api/tasks/{task_id}/approve-plan, then press Start."
+)
+PRESS_START = (
+    "This task is set to be delegated: nothing was started here. "
+    "Press Start to hand it over."
+)
+
+
+def _issue_number(value: object) -> int | None:
+    """A linked issue's number: a positive int or digit string, never a bool."""
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
 @router.post("/{task_id}/start", dependencies=[Depends(require_task_access("member"))])
 async def start_task(task_id: str, request: StartTaskRequest, raw_request: Request):
     """Start execution of a task.
@@ -316,6 +375,60 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             detail="Task/spec not found",
         )
 
+    # Check if plan was manually approved - if so, use --force to bypass review check
+    force_execution = False
+    review_state_file = spec_dir / "review_state.json"
+    if review_state_file.exists():
+        try:
+            review_data = json.loads(review_state_file.read_text())
+            if review_data.get("approved", False):
+                force_execution = True
+                logger.info(
+                    "[StartTask] Plan was manually approved for %s, using --force",
+                    sanitize_log(task_id),
+                )
+        except (json.JSONDecodeError, OSError):
+            pass  # unreadable: treated as not approved, run.py checks it again
+
+    # One check before anything is written: a second start changes no file (#1958).
+    # A running task with an approved plan still stops and starts again below.
+    agent_service = get_agent_service()
+    if agent_service.is_starting(task_id) or (
+        agent_service.is_running(task_id) and not force_execution
+    ):
+        raise _task_busy()
+
+    # Being handed over: change nothing, also not for an approved plan (#1973).
+    if hand_over_running(project_path, spec_id):
+        raise _task_busy()
+
+    # A coding agent has it: a local run would fail and hide that (#1973).
+    if is_handed_over(project_id, spec_dir):
+        raise _handed_over()
+    delegation = _read_task_metadata(spec_dir)
+    settings = projects[project_id].get("settings") or {}
+    provider_type = (settings.get("gitProvider") or "github").lower()
+    wants_delegation = bool(delegation.get("enableDelegation"))
+    issue_number = _issue_number(delegation.get("githubIssueNumber"))
+    delegates = (
+        wants_delegation
+        and provider_type in ("github", "gitlab")
+        and issue_number is not None
+    )
+    # A task to delegate is never built here; a refusal writes nothing (#1981).
+    if wants_delegation and not delegates:
+        has_agent = provider_type in ("github", "gitlab")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=NO_LINKED_ISSUE if has_agent else NO_AGENT,
+        )
+    # The planner-only run makes the plan itself, so a failed one is retried.
+    plans_itself = (
+        delegates
+        and (spec_dir / "spec.md").exists()
+        and (force_execution or not delegation.get("requireReviewBeforeCoding"))
+    )
+
     # Fix 3: Check if a VALID test_plan.json exists - if not, run spec creation first
     # This handles the case where projects.py created the spec directory but spec_runner.py hasn't run yet
     # A valid plan MUST have "phases" array - minimal plans with just {"status": "..."} are invalid
@@ -330,8 +443,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     plan_is_valid = False
     if test_plan.exists():
         try:
-            import json
-
             plan_data = json.loads(test_plan.read_text())
             # Valid plan must have "phases" key (even if empty array)
             plan_is_valid = "phases" in plan_data and isinstance(
@@ -351,9 +462,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             logger.warning(f"[StartTask] Failed to parse test_plan.json: {e}")
             plan_is_valid = False
 
-    if not test_plan.exists() or not plan_is_valid:
+    if not plans_itself and (not test_plan.exists() or not plan_is_valid):
         # Need to run spec creation first - read title/description from requirements.json
-        import json
         from datetime import datetime
 
         logger.info(
@@ -463,6 +573,13 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
         else:
             # === STANDARD PATH: Run full spec creation ===
+            # Spec creation runs run.py: never for a task to delegate (#1981).
+            if wants_delegation:
+                reviewing = (spec_dir / "spec.md").exists()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=NOT_APPROVED if reviewing else NO_SPEC,
+                )
             agent_service = get_agent_service()
 
             try:
@@ -501,6 +618,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                     "task_id": task_id,
                     "message": "Spec creation started (no implementation plan found)",
                 }
+            except TaskBusyError as e:
+                raise _task_busy() from e
             except Exception as e:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -509,8 +628,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
     # Sync runtime options to task_metadata.json for backend to read
     # This ensures model/thinking/baseBranch overrides are available to run.py
-    import json
-
     task_metadata_file = spec_dir / "task_metadata.json"
     task_metadata = {}
     if task_metadata_file.exists():
@@ -542,52 +659,23 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             effective_mode = "quick"
             logger.info("[StartTask] Auto-derived quick mode from simple complexity")
 
-    agent_service = get_agent_service()
-
-    # Check if plan was manually approved - if so, use --force to bypass review check
-    force_execution = False
-    review_state_file = spec_dir / "review_state.json"
-    if review_state_file.exists():
+    if agent_service.is_running(task_id) and force_execution:
+        # Plan was approved — clean up stale spec creation process before starting execution
+        logger.info(
+            "[StartTask] Cleaning up stale spec creation process for approved task %s",
+            sanitize_log(task_id),
+        )
         try:
-            review_data = json.loads(review_state_file.read_text())
-            if review_data.get("approved", False):
-                force_execution = True
-                logger.info(
-                    "[StartTask] Plan was manually approved for %s, using --force",
-                    sanitize_log(task_id),
-                )
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    if agent_service.is_running(task_id):
-        if force_execution:
-            # Plan was approved — clean up stale spec creation process before starting execution
-            logger.info(
-                "[StartTask] Cleaning up stale spec creation process for approved task %s",
-                sanitize_log(task_id),
-            )
-            try:
-                await agent_service.stop_task(task_id)
-            except Exception as stop_err:
-                logger.warning(f"[StartTask] Failed to stop stale process: {stop_err}")
-                agent_service.running_tasks.pop(task_id, None)
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Task is already running",
-            )
+            await agent_service.stop_task(task_id)
+        except Exception as stop_err:
+            logger.warning(f"[StartTask] Failed to stop stale process: {stop_err}")
+            agent_service.running_tasks.pop(task_id, None)
 
     # If review is required but not yet approved, set human_review status
     # and return early WITHOUT starting the subprocess (which would just exit)
     if not force_execution:
-        task_metadata_file = spec_dir / "task_metadata.json"
-        require_review = False
-        if task_metadata_file.exists():
-            try:
-                tm = json.loads(task_metadata_file.read_text())
-                require_review = tm.get("requireReviewBeforeCoding", False)
-            except (json.JSONDecodeError, OSError):
-                pass
+        # Both files, as above: an older task has the choice only in requirements.json.
+        require_review = _read_task_metadata(spec_dir).get("requireReviewBeforeCoding")
 
         if require_review:
             try:
@@ -623,20 +711,13 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
     # Copilot delegation AND the project's git provider is GitHub AND we
     # know which issue this task came from, hand off to the shared
     # delegation runner instead of running the local coder/QA pipeline.
-    settings = projects[project_id].get("settings") or {}
-    provider_type = (settings.get("gitProvider") or "github").lower()
-    wants_delegation = bool(task_metadata.get("enableDelegation"))
-    issue_number = task_metadata.get("githubIssueNumber")
-    if isinstance(issue_number, str) and issue_number.isdigit():
-        issue_number = int(issue_number)
+    if delegates:
+        from server.services.delegation_runner import (
+            PlannerFailedError,
+            run_delegation,
+        )
 
-    if (
-        wants_delegation
-        and provider_type in ("github", "gitlab")
-        and isinstance(issue_number, int)
-    ):
         from ..services.auto_fix_service import _provider_for
-        from ..services.delegation_runner import run_delegation
 
         try:
             provider = _provider_for(project_id)
@@ -644,9 +725,18 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
                 project_id=project_id,
                 project_path=project_path,
                 spec_id=spec_id,
-                issue_number=int(issue_number),
+                issue_number=int(str(issue_number)),
                 provider=provider,
             )
+        except TaskBusyError as e:
+            raise _task_busy() from e
+        except AlreadyStartedError as e:
+            raise _handed_over() from e
+        except PlannerFailedError as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Not delegated: {e.reason}. Start the task to retry.",
+            ) from e
         except Exception as e:
             logger.exception(
                 f"[StartTask] Delegation failed for {sanitize_log(task_id)}"
@@ -664,13 +754,6 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
             "commentSkippedAsDuplicate": result["commentSkippedAsDuplicate"],
             "copilotAssigned": result["copilotAssigned"],
         }
-
-    if wants_delegation and not isinstance(issue_number, int):
-        logger.warning(
-            "[StartTask] Task %s has enableDelegation=true but no githubIssueNumber "
-            "in metadata — falling through to local execution",
-            sanitize_log(task_id),
-        )
 
     try:
         await agent_service.start_task_execution(
@@ -700,6 +783,8 @@ async def start_task(task_id: str, request: StartTaskRequest, raw_request: Reque
 
         # Emit status change for real-time frontend update
         await emit_task_status(task_id, "in_progress")
+    except TaskBusyError as e:
+        raise _task_busy() from e
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -878,6 +963,19 @@ async def _recover_ingested_task(ingest_dir: Path) -> dict[str, Any]:
     }
 
 
+def _release_hand_over(project_id: str, project_path: Path, spec_dir: Path) -> None:
+    """Recover is the way back from an unconfirmed hand-over (#1973)."""
+    from agents import task_lock  # noqa: PLC0415 - backend path
+
+    try:
+        with _hand_over_claim(project_path, spec_dir.name):
+            release_unconfirmed_hand_over(project_id, spec_dir)
+    except task_lock.TaskBusyError as e:
+        raise _task_busy() from e
+    except AlreadyStartedError as e:
+        raise _handed_over() from e
+
+
 async def _recover_planner_task(
     task_id: str, request: RecoverTaskRequest
 ) -> dict[str, Any]:
@@ -906,6 +1004,8 @@ async def _recover_planner_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task/spec not found",
         )
+
+    _release_hand_over(project_id, project_path, spec_dir)
 
     # Clean up from running_tasks if present
     agent_service = get_agent_service()
@@ -940,9 +1040,14 @@ async def _recover_planner_task(
 
     # Reset status from request body or default to backlog
     reset_status = request.targetStatus or "backlog"
-    auto_restart = request.autoRestart
+    # A task to delegate is never built here: Start delegates it again (#1973).
+    auto_restart = request.autoRestart and not _read_task_metadata(spec_dir).get(
+        "enableDelegation"
+    )
     auto_restarted = False
-    auto_restart_error = None
+    auto_restart_error = (
+        PRESS_START if request.autoRestart and not auto_restart else None
+    )
 
     # Reset any reviewReason when moving out of human review states
     if reset_status in ("backlog", "in_progress", "ai_review", "done"):
@@ -1021,6 +1126,7 @@ async def apply_correction(task_id: str, request: Request) -> None:
 
 
 @router.post("/create-and-run")
+@guarded_by(require_project_role)
 async def create_and_run_task(
     project_id: str,
     title: str,

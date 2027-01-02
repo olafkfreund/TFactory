@@ -187,7 +187,8 @@ async def request(method: str, path: str, **kwargs: Any) -> dict[str, Any] | lis
         ) from exc
     except httpx.TimeoutException as exc:
         raise MCPHTTPError(
-            f"TFactory web-server at {base} timed out after {DEFAULT_TIMEOUT}s"
+            f"TFactory web-server at {base} timed out after "
+            f"{kwargs.get('timeout') or DEFAULT_TIMEOUT}s"
         ) from exc
 
     if response.status_code == 401:

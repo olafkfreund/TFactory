@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from core.child_env import git_env
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,11 +24,14 @@ from server.database.engine import get_db
 from server.error_ref import client_error
 from server.pty.access import project_id_for_path
 from server.routes.project_authz import (
+    ADMIN_ONLY,
     ProjectAccessChecker,
     contains_id,
     creator_org,
+    guarded_by,
     is_id_shaped,
     is_service_principal,
+    require_deployment_admin,
     require_project_role,
     visible_project_ids,
 )
@@ -463,7 +467,9 @@ def _check_claim(
 # --------------------------------------------------------------------------
 
 
-async def _resolve_git_credential(cred_id: str) -> tuple[str, str] | None:
+async def _resolve_git_credential(
+    cred_id: str, org_id: str | None
+) -> tuple[str, str] | None:
     """Look up a stored Git credential by id and return (username, token).
 
     Returns ``None`` (rather than raising) if the credential doesn't
@@ -483,6 +489,9 @@ async def _resolve_git_credential(cred_id: str) -> tuple[str, str] | None:
         cred = result.scalar_one_or_none()
         if cred is None:
             return None
+        # Only the operator (shared token, local mode) has no organisation.
+        if org_id is not None and cred.org_id != org_id:
+            return None
         if cred.kind != "pat":
             # Deploy Keys + GitHub App tokens are out of scope for V1.
             return None
@@ -491,6 +500,7 @@ async def _resolve_git_credential(cred_id: str) -> tuple[str, str] | None:
 
 
 @router.get("")
+@guarded_by(visible_project_ids)
 async def list_projects(
     request: Request = None,  # type: ignore[assignment]
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -535,7 +545,8 @@ class ScanProjectsRequest(BaseModel):
     )
 
 
-@router.post("/scan")
+@router.post("/scan", dependencies=ADMIN_ONLY)
+@guarded_by(creator_org)
 async def scan_for_projects(
     request: ScanProjectsRequest,
     http_request: Request = None,  # type: ignore[assignment]
@@ -681,6 +692,7 @@ async def scan_for_projects(
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
+@guarded_by(creator_org)
 async def add_project(
     project: ProjectCreate,
     request: Request,
@@ -699,7 +711,9 @@ async def add_project(
 
             target = workspace_root() / slug_from_git_url(project.gitUrl)
         else:
-            # Local registration accepts a chosen path after org and claim checks.
+            # A chosen host path makes its files readable through the project,
+            # so only a deployment administrator may name one.
+            await require_deployment_admin(request, db)
             target = allowed_project_path(project.path or "")
             project = project.model_copy(update={"path": target})
         target = trusted_project_root(str(target), must_exist=False)
@@ -788,7 +802,7 @@ async def create_project(
         # gitCredentialId, fetch the (username, token) tuple from the
         # git_credentials table and pass it to the clone service.
         credential = (
-            await _resolve_git_credential(project.gitCredentialId)
+            await _resolve_git_credential(project.gitCredentialId, org_id)
             if project.gitCredentialId
             else pod_github_credential(project.gitUrl)
         )
@@ -870,8 +884,21 @@ async def update_project(
     project_id: str,
     project: ProjectCreate,
     request: Request = None,  # type: ignore[assignment]
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """Update a project's metadata."""
+    principal = getattr(getattr(request, "state", None), "user", None)
+    # Repointing a project is the same as registering a host path. Sending the
+    # path it already has repoints nothing.
+    current = load_projects().get(project_id, {}).get("path")
+    moved = bool(
+        project.path
+        and (
+            not current or Path(project.path).resolve() != Path(current).resolve()  # noqa: ASYNC240
+        )
+    )
+    if moved and not is_service_principal(principal):
+        await require_deployment_admin(request, db)
     with registry_lock:
         projects = load_projects()
         if project_id not in projects:
@@ -883,8 +910,7 @@ async def update_project(
         # Update fields
         project_data = projects[project_id]
         old_name = _record_name(project_data)
-        if project.path:
-            principal = getattr(getattr(request, "state", None), "user", None)
+        if project.path and moved:
             checked = (
                 project.path
                 if is_service_principal(principal)
@@ -1185,6 +1211,7 @@ async def list_project_worktrees(project_id: str):
             capture_output=True,
             text=True,
             timeout=5,
+            env=git_env(),
         )
         base_branch = (
             base_result.stdout.strip() if base_result.returncode == 0 else "main"
@@ -1200,6 +1227,7 @@ async def list_project_worktrees(project_id: str):
             capture_output=True,
             text=True,
             timeout=10,
+            env=git_env(),
         )
         if result.returncode != 0:
             return {"worktrees": []}
@@ -1241,11 +1269,17 @@ async def list_project_worktrees(project_id: str):
             try:
                 # Get commit count
                 commit_result = subprocess.run(
-                    ["git", "rev-list", "--count", f"{base_branch}..{branch}"],
+                    [
+                        "git",
+                        "rev-list",
+                        "--count",
+                        f"{base_branch}..{branch}",
+                    ],
                     cwd=wt_path,
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    env=git_env(),
                 )
                 commit_count = (
                     int(commit_result.stdout.strip())
@@ -1255,11 +1289,19 @@ async def list_project_worktrees(project_id: str):
 
                 # Get diff stats
                 diff_result = subprocess.run(
-                    ["git", "diff", "--shortstat", f"{base_branch}...{branch}"],
+                    [
+                        "git",
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--shortstat",
+                        f"{base_branch}...{branch}",
+                    ],
                     cwd=wt_path,
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    env=git_env(),
                 )
 
                 files_changed = 0

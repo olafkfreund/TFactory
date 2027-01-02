@@ -31,7 +31,7 @@ def _row(test_id, verdict="reject", quote=None):
     return row
 
 
-def _bundle(test_id, path, stability, mutation, failure_kind=None):
+def _bundle(test_id, path, stability, mutation, failure_kind=None, mutation_step=True):
     return evaluator.EvaluatorSignals(
         test_id,
         path,
@@ -39,6 +39,7 @@ def _bundle(test_id, path, stability, mutation, failure_kind=None):
         rationale=AC,
         stability=SimpleNamespace(verdict=stability, failure_kind=failure_kind),
         mutation=SimpleNamespace(verdict=mutation) if mutation is not None else None,
+        mutation_step=mutation_step,
     )
 
 
@@ -211,7 +212,7 @@ def scenario(tmp_path, monkeypatch):
             dict(subtask, id=replacement_id, files_to_create=[test_file]),
         )
 
-    def build(spec_dir, project_dir, *lanes, staged_tests=None):
+    def build(spec_dir, project_dir, *lanes, staged_tests=None, browser_findings=None):
         assert spec_dir == spec and project_dir == project
         subtasks = [subtask for lane in lanes for subtask in lane]
         assert subtasks
@@ -875,6 +876,65 @@ def test_replacement_gate(row, stability, mutation, lane, expected):
     assert reason
 
 
+@pytest.mark.parametrize(
+    ("stability", "lane", "counts"),
+    [
+        ("stable", "unit", True),
+        ("stable", "functional", True),
+        ("stable", None, False),
+        ("flaky", "unit", False),
+        ("consistent_fail", "unit", False),
+    ],
+)
+def test_a_language_without_a_mutation_step_needs_no_mutation(stability, lane, counts):
+    bundle = _bundle("x", Path("unused"), stability, None, mutation_step=False)
+    got = regeneration.replacement_gate({"verdict": "accept"}, bundle, lane)
+    assert got[:2] == (counts, False)
+
+
+def _in_git(root: Path, *args: str) -> None:
+    who = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    off = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(root), *who, *off, *args], check=True)
+
+
+def _checkout_with(root: Path, *tracked: str) -> Path:
+    _in_git(root, "init", "-q", "--template=")
+    for name in ("product.go", *tracked):
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text("first")
+    _in_git(root, "add", ".")
+    _in_git(root, "commit", "-qm", "fixture")
+    return root
+
+
+@pytest.mark.parametrize("name", ["junit.xml", "cover.out", "coverage.xml"])
+def test_the_go_lanes_own_reports_are_not_a_product_change(tmp_path, name):
+    root = _checkout_with(tmp_path)
+    before = evaluator._checkout_snapshot(root)
+    (root / ".tf_gotest").mkdir()
+    (root / ".tf_gotest" / name).write_text("times")
+    assert evaluator._checkout_snapshot(root) == before == []
+
+
+@pytest.mark.parametrize(
+    ("name", "tracked"),
+    [
+        (".tf_gotest/junit.xml", True),
+        (".tf_gotest/config", False),
+        (".tf_other/junit.xml", False),
+        ("sub/.tf_gotest/junit.xml", False),
+        ("product.go", True),
+    ],
+)
+def test_every_other_file_is_a_product_change(tmp_path, name, tracked):
+    root = _checkout_with(tmp_path, *([name] if tracked else []))
+    before = evaluator._checkout_snapshot(root)
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("changed")
+    assert evaluator._checkout_snapshot(root) != before
+
+
 def test_replacement_gate_requires_bundle():
     assert regeneration.replacement_gate({"verdict": "accept"}, None, "unit")[:2] == (
         False,
@@ -917,3 +977,291 @@ def test_plan_row_resolves_a_replacement_through_its_original() -> None:
     assert _resolve_subtask(plan, _plan_row(replacement)) is subtask
     plain = {"test_id": "orig", "test_file": "tests/test_orig.py"}
     assert _plan_row(plain) is plain
+
+
+def test_rewritten_browser_test_runs_again_in_the_browser_lane(tmp_path, monkeypatch):
+    """#2054: with the app started; only the rewrite; the first run's files stay."""
+    from agents import nix_env
+
+    findings = tmp_path / "findings"
+    (findings / "screenshots").mkdir(parents=True)
+    first = {
+        findings / "browser_evidence.json": json.dumps({"a.spec.js": False}),
+        findings / "screenshots" / "junit.xml": "<first-pass/>",
+        findings / "screenshots" / "a__test-failed-1.png": "first picture",
+    }
+    for path, text in first.items():
+        path.write_text(text)
+    ran = []
+
+    def lane(spec_dir, project_dir, *, rerun):
+        findings_dir, only = rerun
+        ran.append(only)
+        assert {p: p.read_text() for p in first} == first  # a kill loses nothing
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        (findings_dir / "browser_evidence.json").write_text(
+            json.dumps({"a_regen1.spec.js": True})
+        )
+
+    monkeypatch.setattr(nix_env, "run_browser_evidence", lane)
+    subtask = {
+        "id": "a-regen1",
+        "lane": "browser",
+        "status": "completed",
+        "files_to_create": ["tests/a_regen1.spec.js"],
+    }
+    [bundle] = evaluator._rerun_browser_lane(tmp_path, tmp_path, [subtask], set())
+
+    assert ran == [{tmp_path / "tests/a_regen1.spec.js"}]
+    assert bundle.stability.verdict == StabilityVerdict.STABLE
+    assert {p: p.read_text() for p in first} == first
+
+
+@pytest.mark.parametrize(
+    "rewrite,verdict,outcome",
+    [
+        ("def test_a():\n    assert 1 == 2\n", "accept", "replaced"),
+        ("def test_a():\n    assert True\n", "accept", "kept_reject"),  # check lost
+        ("def test_a():\n    assert 1 == 2\n", "flag", "kept_reject"),
+        ("def test_a():\n    assert 1 == 2\n", "reject", "kept_reject"),  # app is wrong
+    ],
+)
+def test_faulty_test_rewrite_gate(tmp_path, rewrite, verdict, outcome):
+    original = _row("a")
+    (tmp_path / "a_regen1.py").write_text(rewrite)
+    gen = gen_functional.GeneratedTest("a-regen1", "a_regen1.py", {})
+    entry = {
+        "original": original,
+        "reason_kind": regeneration.REASON_TEST_FAULT,
+        "replacement_id": "a-regen1",
+        "outcome": "kept_reject",
+    }
+    rows = [original]
+    bundle = _bundle(
+        "a-regen1",
+        tmp_path / "a_regen1.py",
+        StabilityVerdict.STABLE,
+        MutationVerdict.KILLED,
+    )
+
+    evaluator._merge_replacement_rows(
+        tmp_path,
+        rows,
+        [(gen, entry, "unit")],
+        [bundle],
+        {"verdicts": [_row("a-regen1", verdict)]},
+        sources={"a": "def test_a():\n    assert 1 == 2\n"},
+        docs2=[
+            {
+                "verdicts": [
+                    dict(_row("a-regen1"), verdict="accept", rewrite_keeps_checks=True)
+                ]
+            }
+        ]
+        * 3,
+    )
+
+    assert entry["outcome"] == outcome
+    assert (rows == [original]) == (outcome == "kept_reject")
+    assert regeneration.check_merge_invariant([original], rows, [entry]) is None
+
+
+GO_TEST = """package a
+
+func TestSum(t *testing.T) {
+	in := 1
+	if got := Sum(in, 2); got != 3 {
+		t.Errorf("Sum = %d", got)
+	}
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "keeps", "outcome"),
+    [
+        (("in := 1", "in := 0 + 1"), True, "replaced"),
+        (("in := 1", "in := 0 + 1"), False, "kept_reject"),
+        (("got != 3", "got < 3"), True, "kept_reject"),  # weaker, three yes votes
+    ],
+)
+def test_a_faulty_go_test_can_be_replaced(tmp_path, change, keeps, outcome):
+    original = _row("a")
+    path = tmp_path / "a_regen1_test.go"
+    # Staged beside the original: TFactory renamed the clash.
+    path.write_text(GO_TEST.replace(*change).replace("TestSum", "TestTFGenSum"))
+    entry = {
+        "original": original,
+        "reason_kind": regeneration.REASON_TEST_FAULT,
+        "replacement_id": "a-regen1",
+        "outcome": "kept_reject",
+    }
+    rows = [original]
+    vote = dict(_row("a-regen1"), verdict="accept", rewrite_keeps_checks=keeps)
+    evaluator._merge_replacement_rows(
+        tmp_path,
+        rows,
+        [(gen_functional.GeneratedTest("a-regen1", path.name, {}), entry, "unit")],
+        [_bundle("a-regen1", path, StabilityVerdict.STABLE, None, mutation_step=False)],
+        {"verdicts": [_row("a-regen1", "accept")]},
+        sources={"a": GO_TEST},
+        docs2=[{"verdicts": [vote]}] * 3,
+    )
+    assert entry["outcome"] == outcome
+    assert (rows == [original]) == (outcome == "kept_reject")
+
+
+def test_test_setup_failure_is_rewritten_without_votes(scenario):
+    scenario.stability = StabilityVerdict.CONSISTENT_FAIL
+    original_run = scenario.run
+
+    async def run():
+        with pytest.MonkeyPatch.context() as patch:
+            signals = evaluator.EvaluatorSignals
+
+            def setup_failure(*args, **kwargs):
+                if args[0] == "original":
+                    kwargs["stability"].failure_kind = "test_setup"
+                return signals(*args, **kwargs)
+
+            patch.setattr(evaluator, "EvaluatorSignals", setup_failure)
+            return await original_run()
+
+    result = asyncio.run(run())
+
+    [entry] = result["regenerated"]
+    assert scenario.attempts == ["original"]
+    assert entry["reason_kind"] == regeneration.REASON_TEST_FAULT
+    # The stub's original holds no test: the rewrite cannot be compared to it.
+    assert entry["outcome"] == "kept_reject"
+    assert entry["reason"].startswith("no checks found")
+
+
+@pytest.mark.parametrize(
+    ("original", "rewrite"),
+    [
+        ("WidgetTest.java", "WidgetRegen1Test.java"),
+        ("WidgetTests.java", "WidgetRegen1Tests.java"),
+        ("WidgetTestCase.java", "WidgetRegen1TestCase.java"),
+        ("WidgetIT.java", "WidgetRegen1IT.java"),
+        ("TestWidget.java", "TestWidgetRegen1.java"),
+        ("WidgetTest.kt", "WidgetRegen1Test.kt"),
+        ("widget_test.py", "widget_test_regen1.py"),
+        ("a_test.go", "a_regen1_test.go"),
+    ],
+)
+def test_a_rewrite_has_a_name_the_build_finds(original, rewrite):
+    got = gen_functional._regenerated_test_path(Path("src/test") / original)
+    assert got == Path("src/test") / rewrite
+
+
+def _renamed(tmp_path, suffix, source):
+    path = tmp_path / f"WidgetRegen1Test.{suffix}"
+    path.write_text(source)
+    ok = gen_functional._rename_jvm_class(path, Path(f"src/WidgetTest.{suffix}"))
+    return ok, path.read_text()
+
+
+def test_a_java_rewrite_takes_its_files_class_name(tmp_path):
+    source = (
+        'class WidgetTest { String s = "WidgetTest"; Object c = WidgetTest.class; }'
+    )
+    assert _renamed(tmp_path, "java", source) == (
+        True,
+        'class WidgetRegen1Test { String s = "WidgetTest"; '
+        "Object c = WidgetRegen1Test.class; }",
+    )
+
+
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+def test_only_code_takes_the_new_class_name(tmp_path, suffix):
+    block = '"""\n  a "quoted" WidgetTest\n  """'
+    source = f"class WidgetTest {{ val s = {block} /* WidgetTest */ }}"
+    assert _renamed(tmp_path, suffix, source) == (
+        True,
+        f"class WidgetRegen1Test {{ val s = {block} /* WidgetTest */ }}",
+    )
+
+
+def test_a_class_name_in_backticks_is_renamed(tmp_path):
+    source = "class `WidgetTest` { val c = WidgetTest::class }"
+    assert _renamed(tmp_path, "kt", source) == (
+        True,
+        "class `WidgetRegen1Test` { val c = WidgetRegen1Test::class }",
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source"),
+    [
+        # Java reads \u escapes anywhere: a lexer cannot say what is code.
+        ("java", "class WidgetTest { // \\u000a int x; }"),
+        ("kt", 'class WidgetTest { val s = "$WidgetTest" }'),
+        ("kt", 'class WidgetTest { val s = "${ WidgetTest.X }" }'),
+        # A member of something else that has the name.
+        ("java", "class WidgetTest { boolean b = Flags.WidgetTest; }"),
+        ("kt", "class WidgetTest { val b = flags?.WidgetTest }"),
+        ("kt", "class WidgetTest { val b = flags.`WidgetTest` }"),
+        # The file does not declare the class it names: whose is it?
+        ("java", "class WidgetRegen1Test { int x = WidgetTest.X; }"),
+        ("java", "class WidgetTest { /* open"),
+    ],
+)
+def test_an_unsure_rename_is_refused(tmp_path, suffix, source):
+    assert _renamed(tmp_path, suffix, source) == (False, source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["java", "kt"])
+async def test_a_faulty_jvm_test_is_not_rewritten(tmp_path, monkeypatch, suffix):
+    rel = f"src/test/WidgetTest.{suffix}"
+    st = {"id": "a", "files_to_create": [rel]}
+    (tmp_path / "test_plan.json").write_text(
+        json.dumps({"phases": [{"subtasks": [st]}]})
+    )
+    monkeypatch.setattr(evaluator, "_git_head", lambda _: "head")
+    monkeypatch.setattr(evaluator, "_checkout_snapshot", lambda *_: [])
+    monkeypatch.setattr(
+        gen_functional, "regenerate_test", lambda *_a, **_k: pytest.fail("rewritten")
+    )
+    row = _row("a")
+    doc = {"verdicts": [row]}
+    entries, generated, _, _ = await evaluator._collect_replacements(
+        tmp_path,
+        tmp_path,
+        doc,
+        [regeneration.Candidate("a", regeneration.REASON_TEST_FAULT)],
+        False,
+        {},
+        {},
+    )
+    why = "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    assert not generated
+    assert (entries[0]["outcome"], entries[0]["reason"]) == ("kept_reject", why)
+    assert row["verdict"] == "reject"
+    assert regeneration.check_merge_invariant([row], [row], entries) is None
+
+
+@pytest.mark.parametrize("stage", [".tf_maven", ".tf_gradle"])
+def test_the_jvm_lanes_own_report_is_not_a_product_change(tmp_path, stage):
+    root = _checkout_with(tmp_path)
+    (root / stage).mkdir()
+    (root / stage / "junit.xml").write_text("times")
+    assert evaluator._checkout_snapshot(root) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "tracked"),
+    [
+        (".tf_maven/junit.xml", True),
+        (".tf_gradle/junit.xml", True),
+        (".tf_maven/settings.xml", False),
+        ("sub/.tf_gradle/junit.xml", False),
+    ],
+)
+def test_other_files_beside_the_jvm_reports_are_a_change(tmp_path, name, tracked):
+    root = _checkout_with(tmp_path, *([name] if tracked else []))
+    before = evaluator._checkout_snapshot(root)
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("changed")
+    assert evaluator._checkout_snapshot(root) != before

@@ -47,7 +47,8 @@ are evidence, not blind commits.
 | jest, vitest | TypeScript | unit | Implemented |
 | playwright | TypeScript | browser (screenshots, video, trace) | Implemented |
 | cypress | TypeScript | browser | Implemented |
-| junit (Maven, or `gradle test`) | Java | unit in-cluster, api; mutation with PIT | Implemented for unit; other lanes partial |
+| junit (Maven, or `gradle test`) | Java | unit and api, in a per-task Nix Job; mutation not measured in the Job | Implemented, not yet proven on a cluster; for an api suite no service is booted and no target URL is passed, so a suite that needs one fails |
+| karate | Java | api | Generated, not run: the verdict is `flag` with a `not run:` reason |
 | Gradle | Kotlin | unit, in a per-task Nix Job | Implemented |
 | bats (+ shellcheck) | shell | unit, in a per-task Nix Job (mutation not measured) | Implemented |
 | cloud-discover, cloud-prowler | cloud | integration | Implemented (CSPM, read-only) |
@@ -91,12 +92,25 @@ ephemeral Kubernetes Job (create → watch → logs → delete), and is env-gate
   provisioning time; with the flag unset nothing changes and VAL-3 stays an
   honest `not_run`).
 - `TFACTORY_VAL3_K8S_JOB_IMAGE` — the runner image the Job uses (e.g. the
-  tfactory-runner-nix image); required at provision time.
+  tfactory-runner-nix image); required at provision time. The image needs
+  `bash`, `curl`, `tar` with gzip, `timeout` and `find`.
+- `S3_ENDPOINT` — the object store that carries the project to the Job and back;
+  without it VAL-3 is `not_run`.
+
+The commands work in a temporary copy of the project, without `.git`, `.env` and
+`.env.*`. Other files in the project, including untracked ones, are sent to the
+object store and the Job. What a command writes is there for the next command and
+stays in that copy: the checkout is never changed. A file that a command deletes
+or renames is back for the next one. Each command gets 480 seconds.
 
 What a VAL-3 run produces: the plan's effectful commands execute inside the
 Job, their logs become the run's evidence, the `val_block` records VAL-3 as
 achieved (or failed) on that evidence, and the Job is torn down on every path
-— including failure. No credentials are placed in the Job env or argv, and
+— including failure. A command that could not run (for example the project could not
+be sent) is `not_run`, not a failure. So is one whose result was lost (an error from
+the cluster); it may have run, and the reason says so. No
+credentials are placed in the Job argv. The Job env holds two short-lived
+presigned URLs, only for the run's own workspace archives, and
 `automountServiceAccountToken` is false. Proven live (Factory#257) with a real
 cross-node Job on the factory cluster, full teardown included.
 
@@ -212,6 +226,11 @@ Two equivalent front doors, both **[Implemented]**:
 
 The AIFactory build handoff uses the same `POST /api/specs/ingest` with `git_url` +
 `source_branch` + the signed contract.
+It also sends `source_sha`. A known `spec_id` answers `409`, except that a stopped
+attempt, or an ended one that was not for this `source_sha` (and whose branch now
+contains it), is replaced and its
+verdicts and reports are kept as the previous run (#1952; see
+`guides/spec-sources.md`).
 
 Every ingest of a git project verifies a known commit (#1404). TFactory fetches
 `source_branch`, else `ref`, else origin's default branch, resolves it to a commit and

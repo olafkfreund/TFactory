@@ -28,11 +28,14 @@ interface Props {
 
 export function TFactoryPortal({ projectId, fetchFn, wsFactory }: Props) {
   const [selected, setSelected] = useState<TFactoryTaskSelection | null>(null);
+  // The list stays mounted behind the detail: remount it after a delete.
+  const [deletions, setDeletions] = useState(0);
 
   return (
     <div data-testid="tfactory-portal" data-view={selected === null ? 'list' : 'detail'} className="h-full">
       <div className={selected === null ? 'h-full' : 'hidden'}>
         <TFactoryPipelineView
+          key={deletions}
           projectId={projectId}
           onSelectTask={setSelected}
           fetchFn={fetchFn}
@@ -53,6 +56,7 @@ export function TFactoryPortal({ projectId, fetchFn, wsFactory }: Props) {
           projectId={selected.projectId}
           fetchFn={fetchFn}
           wsFactory={wsFactory}
+          onDeleted={() => { setDeletions((n) => n + 1); setSelected(null); }}
         />
       </div>}
     </div>

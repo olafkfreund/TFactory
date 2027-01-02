@@ -85,6 +85,9 @@ class TriageReport:
     flagged: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     rejected: tuple[TriageCandidate, ...] = field(default_factory=tuple)
     skipped: tuple[TriageCandidate, ...] = field(default_factory=tuple)
+    not_run: tuple[TriageCandidate, ...] = field(default_factory=tuple)  # #2018
+    # #2050: test_file → why it stays in the report and is not committed.
+    not_committed: dict[str, str] = field(default_factory=dict)
     collisions: tuple[DedupCollision, ...] = field(default_factory=tuple)
     dedup_input_count: int = 0
     decisions: dict = field(default_factory=dict)  # test_id → CandidateDecision
@@ -103,6 +106,11 @@ class TriageReport:
     # accepted candidates are still listed — under a heading that says they did
     # not land — and ``committed_count`` reads 0, because nothing was committed.
     delivery_error: str | None = None
+    # The paths the git writer put on the branch; empty after a dry run or a
+    # skipped write. None: no writer result was given (#2053).
+    delivered_paths: frozenset[str] | None = None
+    # Why the write never ran (dry run, no branch): not a failure.
+    not_delivered_reason: str | None = None
     regenerated: tuple[dict[str, Any], ...] = ()
 
     source_suites: tuple[dict[str, Any], ...] = field(default_factory=tuple)
@@ -116,6 +124,21 @@ class TriageReport:
         return len(self.committed)
 
     @property
+    def delivered(self) -> tuple[TriageCandidate, ...]:
+        """The accepted tests that reached the branch (#2053)."""
+        if self.delivery_error:
+            return ()
+        paths = self.delivered_paths
+        if paths is not None:
+            paths = frozenset(Path(p).as_posix() for p in paths)
+        return tuple(
+            c
+            for c in self.committed
+            if c.test_file not in self.not_committed
+            and (paths is None or Path(c.test_file).as_posix() in paths)
+        )
+
+    @property
     def committed_count(self) -> int:
         """How many accepted tests were actually COMMITTED (#1260).
 
@@ -124,7 +147,7 @@ class TriageReport:
         run whose ``git_writer.ok`` was false report "5 committed" for work that
         reached no branch.
         """
-        return 0 if self.delivery_error else len(self.committed)
+        return len(self.delivered)
 
     @property
     def rejected_count(self) -> int:
@@ -182,10 +205,14 @@ def build_report(
     collisions: Sequence[DedupCollision],
     dedup_input_count: int,
     skipped: Sequence[TriageCandidate] = (),
+    not_run: Sequence[TriageCandidate] = (),
+    not_committed: dict[str, str] | None = None,
     decisions: dict | None = None,
     spec_dir: Path | None = None,
     component_ref: str | None = None,
     delivery_error: str | None = None,
+    delivered_paths: frozenset[str] | None = None,
+    not_delivered_reason: str | None = None,
     regenerated: Sequence[dict[str, Any]] = (),
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
@@ -224,6 +251,8 @@ def build_report(
         flagged=tuple(flagged),
         rejected=tuple(rejected),
         skipped=tuple(skipped),
+        not_run=tuple(not_run),
+        not_committed=dict(not_committed or {}),
         collisions=tuple(collisions),
         dedup_input_count=dedup_input_count,
         decisions=dict(decisions) if decisions else {},
@@ -231,6 +260,8 @@ def build_report(
         flaky_by_test_id=flaky_by_test_id,
         component_ref=component_ref,
         delivery_error=delivery_error,
+        delivered_paths=delivered_paths,
+        not_delivered_reason=not_delivered_reason,
         regenerated=tuple(regenerated),
         source_suites=tuple(source_suites),
         test_changes=tuple(test_changes),
@@ -347,19 +378,28 @@ def render_json(report: TriageReport) -> str:
             "accepted_count": report.accepted_count,
             "committed_count": report.committed_count,
             "delivery_error": report.delivery_error,
+            **(
+                {"not_delivered_reason": report.not_delivered_reason}
+                if report.not_delivered_reason and report.committed
+                else {}
+            ),
             "flagged_count": report.flagged_count,
             "rejected_count": report.rejected_count,
             "regenerated_count": len(report.regenerated),
             "skipped_count": report.skipped_count,
             "dedup_collision_count": len(report.collisions),
         },
-        "committed": [_candidate_to_json(c, decisions) for c in report.committed],
+        **({"not_committed": report.not_committed} if report.not_committed else {}),
+        "accepted": [_candidate_to_json(c, decisions) for c in report.committed],
+        "committed": [_candidate_to_json(c, decisions) for c in report.delivered],
         "flagged": [_candidate_to_json(c, decisions) for c in report.flagged],
         "rejected": [_candidate_to_json(c) for c in report.rejected],
         "regenerated": [_regenerated_to_json(entry) for entry in report.regenerated],
         "skipped": [_candidate_to_json(c, decisions) for c in report.skipped],
         "dedup_collisions": [_collision_to_json(c) for c in report.collisions],
     }
+    if report.not_run:
+        doc["not_run"] = [_candidate_to_json(c) for c in report.not_run]
     if report.source_suites:
         doc["source_suites"] = list(report.source_suites)
     if report.test_changes:
@@ -383,10 +423,12 @@ def _signal_summary_line(c: TriageCandidate) -> str:
         cov_str = f"{float(cov):+.2f}%"
     except (TypeError, ValueError):
         cov_str = "?"
+    reason = summary.get("mutation_reason")
+    why = f" ({_md_text(reason, 80)})" if reason else ""
     line = (
         f"coverage {cov_str}, "
         f"stability={summary.get('stability', '?')}, "
-        f"mutation={summary.get('mutation', '?')}, "
+        f"mutation={summary.get('mutation', '?')}{why}, "
         f"semantic={c.verdict.get('semantic_relevance', '?')}"
     )
     # CI parity (#302) — only when the Evaluator stamped it (Python lanes).
@@ -514,6 +556,16 @@ def _section(title: str, body: str | None) -> str:
     return f"## {title}\n\n{body}\n"
 
 
+def _not_committed_md(report: TriageReport) -> str:
+    kinds = {c.test_file: "accepted, " for c in report.committed}
+    kinds |= {c.test_file: "flagged, " for c in report.flagged}
+    return "\n".join(
+        f"- `{_md_text(path, 200)}` — {kinds.get(path, '')}not committed: "
+        f"{_md_text(why, 200)}"
+        for path, why in report.not_committed.items()
+    )
+
+
 def render_markdown(report: TriageReport) -> str:
     """Render the TriageReport as human-readable Markdown.
 
@@ -543,6 +595,8 @@ def render_markdown(report: TriageReport) -> str:
         f"| Rejected | {report.rejected_count} |\n"
         f"| Dedup collisions | {len(report.collisions)} |\n"
     )
+    if report.not_run:
+        summary_table += f"| Did not run | {len(report.not_run)} |\n"
 
     ev_urls_by_id = report.evidence_urls_by_test_id or {}
     flaky_by_id = report.flaky_by_test_id or {}
@@ -553,7 +607,9 @@ def render_markdown(report: TriageReport) -> str:
             evidence_urls=ev_urls_by_id.get(c.test_id),
             flaky=flaky_by_id.get(c.test_id),
         )
-        for c in report.committed
+        # Nothing delivered: still show the accepted tests, under another heading.
+        for c in report.delivered or report.committed
+        if c.test_file not in report.not_committed
     )
     flagged_body = "\n".join(
         _candidate_md_block(
@@ -563,6 +619,7 @@ def render_markdown(report: TriageReport) -> str:
             flaky=flaky_by_id.get(c.test_id),
         )
         for c in report.flagged
+        if c.test_file not in report.not_committed
     )
     skipped_body = "\n".join(
         _candidate_md_block(c, show_reasons=False, decisions=decisions)
@@ -617,16 +674,33 @@ def render_markdown(report: TriageReport) -> str:
         _section(
             "Accepted but NOT committed (delivery failed)"
             if report.delivery_error
+            else "Accepted, not delivered"
+            if report.committed and not report.delivered
             else "Committed",
             committed_body,
         ),
         _section("Flagged", flagged_body),
+        *(
+            [_section("Not committed", _not_committed_md(report))]
+            if report.not_committed
+            else []
+        ),
         _section("Skipped", skipped_body),
         _section("Rejected", rejected_body),
         *(
             [
                 _section(
-                    "Checked-in pytest suites",
+                    "Did not run",
+                    "\n".join(_candidate_md_block(c) for c in report.not_run),
+                )
+            ]
+            if report.not_run
+            else []
+        ),
+        *(
+            [
+                _section(
+                    "Checked-in test suites",
                     "\n".join(
                         f"- **{row['verdict']}** `{row['test_file']}` "
                         f"({row['source_suite']['ac_id']}, "

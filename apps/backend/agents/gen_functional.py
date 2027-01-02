@@ -39,6 +39,9 @@ import json
 import logging as _logging
 import os
 import re
+import shutil
+import stat
+import tempfile
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -60,6 +63,7 @@ from agents.workspace_status import (
     now_iso,
     patch_status_if,
     read_status,
+    stop_accepted,
     write_status_patch,
 )
 
@@ -95,7 +99,16 @@ def _read_status(spec_dir: Path) -> dict:
 
 
 def _write_status_patch(spec_dir: Path, **fields: object) -> None:
+    if stop_accepted():
+        _gen_log.info("[gen_functional] stopped, write dropped spec=%s", spec_dir.name)
+        return
     write_status_patch(spec_dir, "gen_functional", **fields)
+
+
+def _end_if_stopped() -> None:
+    """End a generator whose stop stands: a session can swallow the cancel (#1995)."""
+    if stop_accepted():
+        raise asyncio.CancelledError
 
 
 # ─── The agent itself ─────────────────────────────────────────────────────
@@ -312,11 +325,13 @@ def _write_replan_request(
     subtask_id: str,
     reason: str,
     failed_target: str,
+    replan_count: int,
 ) -> None:
     """Write context/replan_request.json for the Planner's replan mode.
 
     Schema matches what the planner_replan.md prompt + the planner's
     _load_replan_request helper expect: {subtask_id, reason, failed_target}.
+    ``replan_count`` is the subtask's count before this rejection (#1910).
     """
     rr = spec_dir / "context" / "replan_request.json"
     rr.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +341,7 @@ def _write_replan_request(
                 "subtask_id": subtask_id,
                 "reason": reason,
                 "failed_target": failed_target,
+                "replan_count": replan_count,
                 "rejected_at": _now_iso(),
             },
             indent=2,
@@ -735,9 +751,9 @@ def _committed_test_subtasks(
 
     A subtask counts as committed when it's COMPLETED *and* its first
     ``files_to_create`` path actually exists on disk. Used to decide whether a
-    re-run that finds no PENDING subtasks (all remaining ones went STUCK) should
+    re-run that finds no PENDING subtasks (all remaining ones were rejected) should
     still verify what exists rather than short-circuit to ``generated_empty``
-    (#707): a couple of stuck subtasks must not zero out the whole spec's verify.
+    (#707): a couple of rejected subtasks must not zero out the whole spec's verify.
     """
     # lazy import: test_plan pulls SDK deps, kept out of module import
     from test_plan import SubtaskStatus  # noqa: PLC0415
@@ -753,6 +769,42 @@ def _committed_test_subtasks(
             ):
                 committed.append(st)
     return committed
+
+
+def _lost_subtask_warnings(plan: "ImplementationPlan") -> list[str]:
+    """One line per FAILED subtask of any pass: a planned test nobody wrote (#1911)."""
+    # lazy import: test_plan pulls SDK deps, kept out of module import
+    from test_plan import SubtaskStatus  # noqa: PLC0415
+
+    subtasks = [st for phase in plan.phases for st in phase.subtasks]
+    bases = [re.sub(r"(-r\d+)+$", "", st.id) for st in subtasks]
+    return [
+        f"subtask {st.id} produced no test: {st.actual_output or 'no reason recorded'}"
+        for i, st in enumerate(subtasks)
+        if st.status == SubtaskStatus.FAILED
+        # Retired by a replan: its replacement answers for it, unless stuck (#1910).
+        and not (
+            (st.actual_output or "").startswith("FAILED: rejected, not generated again")
+            and any(
+                base == bases[i] and later.status != SubtaskStatus.STUCK
+                for base, later in zip(bases[i + 1 :], subtasks[i + 1 :], strict=True)
+            )
+        )
+    ]
+
+
+def _lost_patch(
+    spec_dir: Path, plan: "ImplementationPlan", *own: str
+) -> dict[str, object]:
+    """Status fields naming the lost subtasks; empty when nothing is lost (#1911).
+
+    Earlier warning lines are kept, then the caller's ``own``, then the lost ones.
+    """
+    lost = _lost_subtask_warnings(plan)
+    if not lost:
+        return {}
+    earlier = _read_status(spec_dir).get("gen_functional_warnings") or []
+    return {"gen_functional_warnings": list(dict.fromkeys([*earlier, *own, *lost]))}
 
 
 def _reject_subtask_for_replan(
@@ -781,6 +833,7 @@ def _reject_subtask_for_replan(
         subtask_id=subtask.id,
         reason=reason,
         failed_target=getattr(subtask, "target", "") or "",
+        replan_count=subtask.replan_count,
     )
     # (A) #707: persist WHY on the subtask so it travels with the plan into
     # test_plan.json (the planner marks it stuck later; the reason rides along).
@@ -807,6 +860,8 @@ def _reject_subtask_for_replan(
         last_rejected_reason=reason,
         replan_reasons=replan_reasons,
         tests_generated=tests_generated,
+        # #1911: the replan budget may end here, with no later pass.
+        **_lost_patch(spec_dir, plan),
     )
     _advance_to_planner_replan(spec_dir, project_dir)
     return False
@@ -855,22 +910,78 @@ def _waive_repeated_literal_rejection(
     return True
 
 
-def _criterion_text(subtask: object) -> str:
+_CITED_AC = re.compile(r"\bAC\s*[#-]?\s*(\d+)", re.IGNORECASE)
+_LIST_ITEM = re.compile(r"(\d+)[.)]\s+(.*)")
+_DIGITS = re.compile(r"\d+(?:\.\d+)?|\.\d+")
+
+
+def _numbers_of_the_spec(subtask: object, spec_dir: Path) -> set[Decimal] | None:
+    """Every number the approved spec holds for this subtask; ``None`` when unknown.
+
+    Left out are headings, list numbers and the numbered criteria the subtask does
+    not cite. In doubt a line counts: a number too many only demands more.
+    """
+    from agents.source_suite import approved_criteria  # noqa: PLC0415 - lazy
+    from spec_sources import verbatim_body  # noqa: PLC0415 - lazy
+
+    cited = {
+        f"AC#{int(n)}"
+        for n in _CITED_AC.findall(
+            f"{getattr(subtask, 'description', '')} {getattr(subtask, 'rationale', '')}"
+        )
+    }
+    try:
+        criteria = dict(approved_criteria(spec_dir))
+        spec = (spec_dir / "context" / "aifactory_spec.md").read_text()
+        body = verbatim_body(spec) or spec
+    except Exception as exc:  # noqa: BLE001 - then the check works on the words alone
+        _gen_log.debug("criterion numbers: spec not readable (%s)", exc)
+        return None
+    if not cited or not cited <= criteria.keys():
+        return None
+    kept = [criteria[ac] for ac in cited]
+    for line in body.splitlines():
+        item = _LIST_ITEM.match(line)
+        if item is None:
+            kept.append("" if line.startswith("#") else line)
+        elif (
+            f"AC#{item[1]}" in cited or criteria.get(f"AC#{item[1]}") != item[2].strip()
+        ):
+            kept.append(item[2])
+    text = "\n".join(kept)
+    # 1_300 and 1,000 as one number, and [3,7] as two.
+    joined = re.sub(r"(?<=\d)[_,](?=\d)", "", text)
+    return {Decimal(n) for n in _DIGITS.findall(text) + _DIGITS.findall(joined)}
+
+
+def _criterion_text(subtask: object, spec_dir: Path | None = None) -> str:
     """The criterion this subtask claims, as the Planner carried it.
 
     ``description`` is the planner's restatement of the acceptance criterion and
     is where the worked-example values live. ``rationale`` (the raw "AC#N: ..."
     line) is the fallback for plans that put the values only there — union'ing
     both would widen the literal set for no gain on the common shape.
+
+    With ``spec_dir`` only the numbers are returned, without those that only the
+    Planner wrote (#1994): "JUnit 5" is no value to assert.
     """
-    description = (getattr(subtask, "description", None) or "").strip()
-    if not description:
-        return (getattr(subtask, "rationale", None) or "").strip()
-    return description
+    from agents.criterion_literals import criterion_literals  # noqa: PLC0415 - lazy
+
+    text = (getattr(subtask, "description", None) or "").strip()
+    if not text:
+        text = (getattr(subtask, "rationale", None) or "").strip()
+    stated = _numbers_of_the_spec(subtask, spec_dir) if spec_dir else None
+    if stated is None:
+        return text
+    return " ".join(
+        spelled
+        for value, spelled in criterion_literals(text).items()
+        if value in stated
+    )
 
 
 def _criterion_literal_check(
-    subtask: object, source: str
+    subtask: object, source: str, spec_dir: Path | None = None
 ) -> "LiteralDriftResult | None":
     """Run the #888 criterion-literal check, or ``None`` when it is off.
 
@@ -885,7 +996,7 @@ def _criterion_literal_check(
 
     if not enabled():
         return None
-    text = _criterion_text(subtask)
+    text = _criterion_text(subtask, spec_dir)
     if not text:
         return None
     try:
@@ -947,6 +1058,13 @@ def _unresolvable_imports(
       which is what node does, and only when ``test_path`` is given. This is the
       ``../../.worktree/...`` habit the mapper's second rule redirects.
     """
+    if test_path is not None and Path(test_path).suffix in (
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+    ):
+        return []  # Go's `import "net/http/httptest"` is not a node module
     pd = Path(project_dir)
     bad: list[str] = []
     for spec in dict.fromkeys(_IMPORT_RE.findall(source)):
@@ -1141,14 +1259,20 @@ def _record_unresolvable_imports(
 
 
 def _source_guardrail_rejection(
-    subtask: object, source: str, project_dir: Path, *, waive_literal: bool = False
+    subtask: object,
+    source: str,
+    project_dir: Path,
+    *,
+    waive_literal: bool = False,
+    spec_dir: Path | None = None,
 ) -> tuple[str, str] | None:
     """First guardrail to reject the generated source: ``(reason, phase)``.
 
     ``None`` means every guardrail passed and the file may be committed. Three
     guards run in cost order:
 
-      1. Pre-flight static check — Python only (AST + subprocess introspection).
+      1. Pre-flight static check — Python only (declared HTTP client #2017, then
+         AST + subprocess introspection).
       2. Flake-risk lint — Python only (AST).
       3. Criterion-literal drift (#888) — every language; a test that never
          asserts a value its criterion states verified nothing about it.
@@ -1159,9 +1283,16 @@ def _source_guardrail_rejection(
     so it counts as Python.
     """
     from agents.flake_risk_lint import flake_risk_lint
-    from agents.preflight_static import preflight_check
+    from agents.preflight_static import preflight_check, undeclared_client
 
     is_python = (getattr(subtask, "language", None) or "python") == "python"
+
+    undeclared = undeclared_client(source, project_dir) if is_python else None
+    if undeclared:
+        return (
+            f"pre-flight rejected: {undeclared}",
+            "gen_functional_preflight_rejected",
+        )
 
     pre = preflight_check(source, project_dir=project_dir) if is_python else None
     if pre is not None and not pre.ok:
@@ -1185,7 +1316,9 @@ def _source_guardrail_rejection(
     # its own value instead. If a number the criterion states is absent from the
     # test's CODE (comments and docstrings excluded) the criterion was
     # reinterpreted, not tested — route it to a human.
-    drift = None if waive_literal else _criterion_literal_check(subtask, source)
+    drift = (
+        None if waive_literal else _criterion_literal_check(subtask, source, spec_dir)
+    )
     if drift is not None and not drift.ok:
         return (
             "criterion-literal drift: the criterion states "
@@ -1236,7 +1369,120 @@ def _regenerated_test_path(original: Path) -> Path:
             original.name.removesuffix("_test.go") + suffix + "_test.go"
         )
     stem, dot, extension = original.name.partition(".")
+    if original.suffix in (".java", ".kt"):
+        # Surefire finds a class by its name's end, and file and class agree.
+        named = re.sub(r"(TestCase|Tests|Test|IT)$", r"Regen1\1", stem)
+        return original.with_name(
+            (named if named != stem else stem + "Regen1") + dot + extension
+        )
     return original.with_name(stem + suffix + dot + extension)
+
+
+# Only what a rename has to tell apart: comments and strings from code, and what
+# a name is a member of. A Java text block and a Kotlin raw string are `block`.
+_JVM_LEX_RE = re.compile(
+    r"(?P<skip>\s+|//[^\n]*)|(?P<open>/\*)|(?P<block>\"\"\")|(?P<quote>\")"
+    r"|'(?:\\.[^'\n]*|[^'\\\n])'|`[^`\n]+`|[\w$]+|\?\.|::|\.\.|."
+)
+_JVM_BLOCK_RE = re.compile(r"/\*|\*/")
+
+
+def _jvm_comment_end(source: str, at: int, nested: bool) -> int:
+    depth = 0
+    for mark in _JVM_BLOCK_RE.finditer(source, at):
+        depth += 1 if mark[0] == "/*" and (nested or not depth) else 0
+        depth -= 1 if mark[0] == "*/" else 0
+        if not depth:
+            return mark.end()
+    raise ValueError("open comment")
+
+
+def _jvm_string_end(source: str, at: int, quote: str, kotlin: bool) -> int:
+    """The index after the string whose ``quote`` opens at ``at``. A Kotlin
+    ``${...}`` is code: it may hold strings of its own."""
+    raw = kotlin and quote == '"""'
+    i = at + len(quote)
+    while i < len(source):
+        if source.startswith(quote, i):
+            i += len(quote)
+            while raw and source[i : i + 1] == '"':  # quotes before the closing three
+                i += 1
+            return i
+        if source[i] == "\\" and not raw:
+            i += 2
+        elif kotlin and source.startswith("${", i):
+            depth, i = 1, i + 2
+            while depth:
+                found = _JVM_LEX_RE.match(source, i)
+                if found is None:
+                    raise ValueError("open template")
+                if found["open"]:
+                    i = _jvm_comment_end(source, i, True)
+                elif found["block"] or found["quote"]:
+                    i = _jvm_string_end(source, i, found[0], True)
+                else:
+                    depth += (found[0] == "{") - (found[0] == "}")
+                    i = found.end()
+        else:
+            i += 1
+    raise ValueError("open string")
+
+
+def _jvm_tokens(source: str, kotlin: bool) -> list[tuple[str, int]]:
+    """``(text, start)`` of the code: no comments, a string is one token."""
+    out: list[tuple[str, int]] = []
+    at = 0
+    while found := _JVM_LEX_RE.match(source, at):
+        end = found.end()
+        if found["open"]:
+            end = _jvm_comment_end(source, at, kotlin)
+        elif found["block"] or found["quote"]:
+            end = _jvm_string_end(source, at, found[0], kotlin)
+        if not (found["skip"] or found["open"]):
+            out.append((source[at:end], at))
+        at = end
+    return out
+
+
+def _jvm_name_spots(source: str, old: str, kotlin: bool) -> list[tuple[str, int]]:
+    """The tokens that are the class name ``old``; ValueError when that is unsure."""
+    if not kotlin and "\\u" in source:  # Java reads it anywhere, as any character
+        raise ValueError("\\u escape")
+    tokens = _jvm_tokens(source, kotlin)
+    if kotlin and any(
+        text[0] == '"' and "$" in text and re.search(rf"\b{re.escape(old)}\b", text)
+        for text, _ in tokens
+    ):
+        raise ValueError("a string template may name the class")
+    words = [text for text, _ in tokens]
+    found = [i for i, text in enumerate(words) if text.strip("`") == old]
+    before = {words[i - 1] for i in found if i}
+    if before & {".", "?.", "::"}:
+        raise ValueError("the name is a member of something else")
+    if found and not before & {"class", "object", "interface"}:
+        raise ValueError("the file has no class of that name: it is someone else's")
+    return [tokens[i] for i in found]
+
+
+def _rename_jvm_class(path: Path, original: Path) -> bool:
+    """Give the rewrite its file's class name: the original stays in the build.
+
+    False, and nothing written, when it is not certain which text is that name.
+    """
+    if path.suffix not in (".java", ".kt"):
+        return True
+    source = path.read_text()
+    try:
+        spots = _jvm_name_spots(source, original.stem, path.suffix == ".kt")
+    except ValueError as exc:
+        _gen_log.warning("gen_functional: %s not renamed: %s", path.name, exc)
+        return False
+    for text, start in reversed(spots):
+        renamed = text.replace(original.stem, path.stem)
+        source = source[:start] + renamed + source[start + len(text) :]
+    if spots:
+        path.write_text(source)
+    return True
 
 
 async def regenerate_test(
@@ -1295,6 +1541,7 @@ async def regenerate_test(
             or test_path.is_symlink()
             or test_path.resolve() != cleanup_path
             or not test_path.is_file()
+            or not _rename_jvm_class(test_path, Path(files[0]))
         ):
             return None
 
@@ -1308,6 +1555,182 @@ async def regenerate_test(
         if cleanup_path is not None:
             with suppress(OSError):
                 cleanup_path.unlink(missing_ok=True)
+
+
+def _stamp(path: Path) -> int | None:
+    return path.stat().st_mtime_ns if path.is_file() else None
+
+
+def _take_from_checkout(
+    spec_dir: Path,
+    project_dir: Path,
+    before: dict[str, tuple[int | None, int | None]],
+) -> None:
+    """Move a test the agent wrote below its working folder to the spec dir (#1993).
+
+    Only a file that is new in the checkout, and only when this session left the
+    one in the spec dir alone.
+    """
+    for name, (in_spec, in_checkout) in before.items():
+        stray, wanted = project_dir / name, spec_dir / name
+        if (
+            in_checkout is None
+            and _stamp(wanted) == in_spec
+            and stray.is_file()
+            and not stray.is_symlink()
+            and stray.resolve().is_relative_to(project_dir.resolve())
+            and not wanted.is_symlink()
+            and wanted.parent.resolve().is_relative_to(spec_dir.resolve())
+        ):
+            wanted.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(stray, wanted)
+            _gen_log.info("gen_functional: took %s from the code checkout", name)
+
+
+async def _run_session(
+    spec_dir: Path, project_dir: Path, files: list[str], prompt: str, verbose: bool
+) -> str:
+    """One generation session for ``files``; returns its status."""
+    client = await _resolve_client(spec_dir, project_dir)
+    _end_if_stopped()  # before the paid session
+    before = {f: (_stamp(spec_dir / f), _stamp(Path(project_dir) / f)) for f in files}
+    status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+    _end_if_stopped()  # before a rejection can schedule a replan
+    if status != "error":  # a session that broke off may leave half a file
+        _take_from_checkout(spec_dir, Path(project_dir), before)
+    return status
+
+
+def _repair_brief(rel: str, criterion: str, compiler_output: str) -> str:
+    return (
+        f"\n\n## REPAIR {rel}\n"
+        "This file exists and does not compile or load. Read it and write it again "
+        "with only what the compiler message below needs. Keep every test function, "
+        "every assertion and every expected value as they are; do not skip a test.\n\n"
+        f"Criterion: {criterion}\n\nCompiler output:\n```\n{compiler_output}\n```\n"
+    )
+
+
+# Build output; and git, whose link file in a worktree leads back to the real one.
+_NOT_COPIED = frozenset({"target", "node_modules", ".git"})
+
+
+def _plain(path: str) -> bool:
+    """A file, folder or link that is still there: not a pipe or a socket."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)
+
+
+def _copy_for_repair(source: Path, copy: Path) -> Path:
+    """``source`` as a repair session may see and change it; where that is."""
+
+    def skip(folder: str, names: list[str]) -> set[str]:
+        return {
+            n
+            for n in names
+            if n in _NOT_COPIED or not _plain(os.path.join(folder, n))  # noqa: PTH118
+        }
+
+    shutil.copytree(source, copy, symlinks=True, ignore=skip)
+    copy = copy.resolve()  # before the session: it may replace the folder by a link
+    for link in copy.rglob("*"):
+        if link.is_symlink() and not link.resolve().is_relative_to(copy):
+            link.unlink()  # it leads out of the copy
+    return copy
+
+
+def _own_file(path: Path, spec_dir: Path) -> bool:
+    return not path.is_symlink() and path.resolve().is_relative_to(spec_dir.resolve())
+
+
+def _read_back(spec_copy: Path, rel: str) -> str | None:
+    """The repaired test, if it is still a plain file inside the copy."""
+    mine = spec_copy / rel
+    # Against the copy's own path: the session may have replaced it by a link.
+    if mine.is_symlink() or not mine.is_file():
+        return None
+    if not mine.resolve().is_relative_to(spec_copy):
+        return None
+    return mine.read_text(errors="replace")
+
+
+async def repair_test(
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: Mapping[str, Any],
+    compiler_output: str,
+    *,
+    verbose: bool = False,
+) -> bool:
+    """Have the generation session repair a test that does not build (#2052).
+
+    The session works on throwaway copies of the checkout and the spec dir; only
+    the test file is read back from them. True when it was repaired and lost
+    nothing. A session that failed, timed out or dropped a test or an assertion
+    leaves the old file.
+    """
+    from agents.evaluator import _repair_diff  # noqa: PLC0415
+    from agents.handback.assertion_manifest import lost_in_repair  # noqa: PLC0415
+    from prompts_pkg.prompts import (  # noqa: PLC0415 - lazy for SDK dependencies
+        MAX_REPAIR_DIFF,
+        get_tfactory_gen_functional_prompt,
+    )
+    from test_plan import Subtask  # noqa: PLC0415 - lazy like the main generator
+
+    rel = str(subtask["files_to_create"][0])
+    path = spec_dir / rel
+    if not _own_file(path, spec_dir):
+        return False
+    try:
+        before = path.read_text(errors="replace")
+        task = Subtask.from_dict(dict(subtask))
+        with tempfile.TemporaryDirectory(
+            prefix="tf_repair_", ignore_cleanup_errors=True
+        ) as folder:
+            work = Path(folder)
+            project_copy = _copy_for_repair(
+                Path(project_dir), work / "project" / Path(project_dir).name
+            )
+            spec_copy = _copy_for_repair(spec_dir, work / "spec" / spec_dir.name)
+            prompt = get_tfactory_gen_functional_prompt(
+                spec_copy,
+                project_copy,
+                task,
+                framework_descriptor=_resolve_framework_descriptor(task),
+            ) + _repair_brief(rel, _criterion_text(task), compiler_output)
+            # One session a round: the next round is the retry.
+            client = await _resolve_client(spec_copy, project_copy)
+            _end_if_stopped()  # before the paid session
+            # The real spec dir takes the task log, the tokens and the ceiling.
+            status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+            _end_if_stopped()
+            after = _read_back(spec_copy, rel)
+        if status == "error" or after is None:
+            return False
+        lost = lost_in_repair(path.suffix, before, after, compiler_output, path.name)
+        if lost is None:
+            gone = _code_values(before, task) - _code_values(after, task)
+            lost = f"expected values {sorted(map(str, gone))}" if gone else None
+        if lost is None and len(_repair_diff(rel, before, after)) > MAX_REPAIR_DIFF:
+            lost = "too much was rewritten to show the judges"
+        rejection = _source_guardrail_rejection(
+            task, after, project_dir, spec_dir=spec_dir
+        )
+        if after == before or lost or rejection or not _own_file(path, spec_dir):
+            _gen_log.warning(
+                "gen_functional: repair of %s thrown away: %s",
+                rel,
+                lost or (rejection[0] if rejection else "nothing changed"),
+            )
+            return False
+        path.write_text(after)
+    except Exception as exc:  # noqa: BLE001 - the old file stays, and stays not run
+        _gen_log.warning("gen_functional: repair of %s failed: %s", rel, exc)
+        return False
+    return True
 
 
 async def _generate_and_guard(
@@ -1330,8 +1753,7 @@ async def _generate_and_guard(
     async def _run(prompt: str) -> str:
         if brief:
             prompt += "\n\n" + brief
-        client = await _resolve_client(spec_dir, project_dir)
-        status, _, _ = await _invoke_session(client, prompt, spec_dir, verbose)
+        status = await _run_session(spec_dir, project_dir, files, prompt, verbose)
         if replacement_path is not None and (
             test_path.is_symlink() or test_path.resolve() != replacement_path
         ):
@@ -1372,7 +1794,7 @@ async def _generate_and_guard(
             )
 
             locked = _code_values(test_path.read_text(), subtask) & set(
-                criterion_literals(_criterion_text(subtask))
+                criterion_literals(_criterion_text(subtask, spec_dir))
             )
 
     # Did the agent actually write the file?
@@ -1406,7 +1828,9 @@ async def _generate_and_guard(
     _record_unresolvable_imports(
         spec_dir, subtask, source, project_dir, Path(project_dir) / files[0]
     )
-    rejection = _source_guardrail_rejection(subtask, source, project_dir)
+    rejection = _source_guardrail_rejection(
+        subtask, source, project_dir, spec_dir=spec_dir
+    )
     return (*rejection, source) if rejection is not None else None
 
 
@@ -1494,7 +1918,76 @@ def _maybe_scaffold_auth(spec_dir: Path, pending: list) -> None:
         pass
 
 
-async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
+async def _finish_without_pending(
+    spec_dir: Path,
+    project_dir: Path,
+    plan: "ImplementationPlan",
+    suites: dict[str, dict[str, str]],
+) -> bool:
+    """Nothing left to generate: verify what earlier passes committed, or say why not."""
+    from test_plan import SubtaskStatus  # noqa: PLC0415
+
+    lost = _lost_subtask_warnings(plan)
+    # (B) #707: no pending subtasks left, but earlier runs may have
+    # committed real test files for subtasks that are now COMPLETED
+    # (the rest went STUCK via the replan budget). Verify what we CAN
+    # instead of emitting nothing — don't let a couple of stuck
+    # subtasks zero out a spec whose other tests are ready to run.
+    committed = _committed_test_subtasks(spec_dir, plan)
+    if committed:
+        stuck = any(
+            not st.source_suite and st.status == SubtaskStatus.STUCK
+            for phase in plan.phases
+            for st in phase.subtasks
+        )
+        partial = bool(lost) or stuck or len(committed) > len(suites)
+        # only lost subtasks: nothing is stuck, so do not say so
+        own = (
+            [
+                f"partial plan: verifying {len(committed)} committed "
+                "test(s); remaining subtasks are stuck (see replan_reasons)"
+            ]
+            if stuck or (partial and not lost)
+            else []
+        )
+        _write_status_patch(
+            spec_dir,
+            status="generated",
+            phase=(
+                "gen_functional_partial_verify"
+                if partial
+                else "gen_functional_complete"
+            ),
+            tests_generated=len(committed) - len(suites),
+            **{
+                "gen_functional_warnings": own,
+                **_lost_patch(spec_dir, plan, *own),
+            },
+        )
+        await _advance_to_evaluator(spec_dir, project_dir)
+        _advance_to_review(spec_dir, project_dir)
+        return True
+    # #1253: this is the LEGITIMATE zero — the plan asked for nothing,
+    # so nothing was generated. State it as a machine-readable reason,
+    # not only as prose in a warning, so the completion envelope can
+    # tell it apart from "generation silently produced nothing". A
+    # warning nobody parses is the same green as no warning at all.
+    own = ["no pending subtasks to generate"]
+    _write_status_patch(
+        spec_dir,
+        status="generated_empty",
+        phase="gen_functional_no_pending",
+        tests_generated=0,
+        verify_skip_reason="no pending subtasks to generate",
+        **{
+            "gen_functional_warnings": own,
+            **_lost_patch(spec_dir, plan, *own),
+        },
+    )
+    return True
+
+
+async def run_gen_functional(  # noqa: PLR0911 - early-exit gates
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -1542,7 +2035,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
             phase=f"gen_functional_{mode}_started",
         )
 
-        from test_plan import ImplementationPlan, SubtaskStatus
+        from test_plan import ImplementationPlan
 
         plan_file = spec_dir / "test_plan.json"
         if not plan_file.exists():
@@ -1558,53 +2051,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
         suites = validate_suite_plan(spec_dir, project_dir, plan.to_dict())
         pending = _collect_pending_subtasks(plan)
         if not pending:
-            # (B) #707: no pending subtasks left, but earlier runs may have
-            # committed real test files for subtasks that are now COMPLETED
-            # (the rest went STUCK via the replan budget). Verify what we CAN
-            # instead of emitting nothing — don't let a couple of stuck
-            # subtasks zero out a spec whose other tests are ready to run.
-            committed = _committed_test_subtasks(spec_dir, plan)
-            if committed:
-                partial = len(committed) > len(suites) or any(
-                    not st.source_suite and st.status == SubtaskStatus.STUCK
-                    for phase in plan.phases
-                    for st in phase.subtasks
-                )
-                _write_status_patch(
-                    spec_dir,
-                    status="generated",
-                    phase=(
-                        "gen_functional_partial_verify"
-                        if partial
-                        else "gen_functional_complete"
-                    ),
-                    tests_generated=len(committed) - len(suites),
-                    gen_functional_warnings=(
-                        [
-                            f"partial plan: verifying {len(committed)} committed "
-                            "test(s); remaining subtasks are stuck (see replan_reasons)"
-                        ]
-                        if partial
-                        else []
-                    ),
-                )
-                await _advance_to_evaluator(spec_dir, project_dir)
-                _advance_to_review(spec_dir, project_dir)
-                return True
-            # #1253: this is the LEGITIMATE zero — the plan asked for nothing,
-            # so nothing was generated. State it as a machine-readable reason,
-            # not only as prose in a warning, so the completion envelope can
-            # tell it apart from "generation silently produced nothing". A
-            # warning nobody parses is the same green as no warning at all.
-            _write_status_patch(
-                spec_dir,
-                status="generated_empty",
-                phase="gen_functional_no_pending",
-                tests_generated=0,
-                verify_skip_reason="no pending subtasks to generate",
-                gen_functional_warnings=["no pending subtasks to generate"],
-            )
-            return True
+            return await _finish_without_pending(spec_dir, project_dir, plan, suites)
 
         tests_generated = 0
         total = len(pending)
@@ -1636,7 +2083,12 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
 
         plan.save(plan_file)
 
-        if tests_generated == 0:
+        # #1911: `tests_generated` so far counts this pass only. Earlier passes'
+        # test files are still on disk and still to be verified.
+        committed = _committed_test_subtasks(spec_dir, plan)
+        lost_patch = _lost_patch(spec_dir, plan)
+
+        if tests_generated == 0 and all(st.source_suite for st in committed):
             _write_status_patch(
                 spec_dir,
                 status="gen_functional_failed",
@@ -1646,8 +2098,11 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
                     "every pending subtask failed (session errors); no "
                     "tests generated and no replan request written"
                 ),
+                **lost_patch,
             )
             return False
+
+        tests_generated = sum(not st.source_suite for st in committed)
 
         # Assertion pinning (#283): on a handback re-run the suite is
         # regenerated from scratch. If a manifest was pinned on the first
@@ -1684,6 +2139,7 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
                     f"{len(drift.violations)} file(s); rejected to preserve the "
                     "verification bar (#283)"
                 ),
+                **lost_patch,
             )
             return False
 
@@ -1692,8 +2148,13 @@ async def run_gen_functional(  # noqa: PLR0911, PLR0912 - early-exit gates
         _write_status_patch(
             spec_dir,
             status="generated",
-            phase="gen_functional_complete",
+            phase=(
+                "gen_functional_partial_verify"
+                if lost_patch
+                else "gen_functional_complete"
+            ),
             tests_generated=tests_generated,
+            **lost_patch,
         )
         # Forward-chain to the Evaluator (Task 7, #8 — commit 1 lands the
         # scheduler + stub). Gated by ``TFACTORY_AUTO_EVALUATE`` env;
@@ -1742,7 +2203,10 @@ def schedule_gen_functional(
     """
     if os.environ.get("TFACTORY_AUTO_GENERATE", "1") == "0":
         return None
-    task = asyncio.create_task(run_gen_functional(spec_dir, project_dir, mode=mode))
+    task = asyncio.create_task(
+        run_gen_functional(spec_dir, project_dir, mode=mode),
+        name=f"generator:{spec_dir}",
+    )
     _BG_GEN_FUNCTIONAL_TASKS.add(task)
     task.add_done_callback(_BG_GEN_FUNCTIONAL_TASKS.discard)
     return task

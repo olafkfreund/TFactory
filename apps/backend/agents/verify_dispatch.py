@@ -65,6 +65,7 @@ import asyncio
 import json
 import logging
 import os
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from agents import completion_outbox, source_identity
 from agents.workspace_status import (
     TERMINAL_STATUSES,
+    truthy,
     worker_ref_lock,
     write_status_patch,
 )
@@ -257,6 +259,9 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     # listens inside the Job pod.
     "OLLAMA_CLOUD_BASE_URL",
     "GITHUB_TOKEN",
+    # #1953: the merge request comment; only a GitLab task, with posting on.
+    "GITLAB_TOKEN",
+    "GITLAB_INSTANCE_URL",
     "GITHUB_MODELS_DEFAULT",
     "QA_LLM_PROVIDER",
     # #1649 — CI-native lane opt-in and poll timeout; not secrets.
@@ -264,6 +269,30 @@ _SDK_PASSTHROUGH_ENV: tuple[str, ...] = (
     "TFACTORY_CI_NATIVE_TIMEOUT_S",
     # #1896: sessions in the Job build the org context pack themselves.
     "TFACTORY_ORG_CONTEXT",
+    # #1909: evaluator and triager settings read in the Job. A new documented one
+    # belongs here or in tests/test_verify_job_settings.py with the reason.
+    "TFACTORY_BACKSTAGE_COMPONENT",
+    "TFACTORY_BACKSTAGE_TECHINSIGHTS_URL",
+    "TFACTORY_BACKSTAGE_TOKEN",
+    "TFACTORY_CI_PARITY",
+    "TFACTORY_COMPLETION_SENTINEL",
+    "TFACTORY_CONTAINER_BIN",
+    "TFACTORY_DEP_AGE_CHECK",
+    "TFACTORY_EGRESS_ENABLED",
+    "TFACTORY_EQUIVALENCE_BACKEND",
+    "TFACTORY_EQUIVALENCE_IMAGE",
+    "TFACTORY_EQUIVALENCE_LANE",
+    "TFACTORY_EVENT_SOURCE",
+    "TFACTORY_GEN_SESSION_TIMEOUT_S",
+    "TFACTORY_NIX_JOB_CONCURRENCY",
+    "TFACTORY_RED_PROOF",
+    "TFACTORY_RUNNER_MODE",
+    "TFACTORY_STAGE_EVENT_SENTINEL",
+    "TFACTORY_STAGE_EVENT_WEBHOOK",
+    "TFACTORY_STAGE_EVENT_WEBHOOK_TIMEOUT",
+    "TFACTORY_TRIAGER_HARVEST",
+    "TFACTORY_VERDICT_VOTES",
+    "TFACTORY_VERIFY_BACKEND",
 )
 # Of the forwarded set, these are SECRETS (API keys / tokens). When an env-Secret
 # is configured (_ENV_PROVIDER_SECRET_NAME) they are sourced via secretKeyRef so
@@ -283,7 +312,15 @@ _PROVIDER_SECRET_ENV: frozenset[str] = frozenset(
         "GOOGLE_API_KEY",
         "OLLAMA_API_KEY",
         "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        # #1909: a webhook URL may carry its own secret.
+        "TFACTORY_BACKSTAGE_TOKEN",
+        "TFACTORY_STAGE_EVENT_WEBHOOK",
     }
+)
+# Never a plain value in the manifest: without a provider Secret they are left out.
+_SECRET_REF_ONLY_ENV = frozenset(
+    {"TFACTORY_BACKSTAGE_TOKEN", "TFACTORY_STAGE_EVENT_WEBHOOK"}
 )
 # Optional env-source Secret for the provider secrets above. When set, each secret
 # env is sourced ``valueFrom.secretKeyRef`` (name = this value, key = the lower-
@@ -472,7 +509,15 @@ def _gateway_env_entries(gateway_url: str, secret_name: str) -> list[dict[str, A
     return out
 
 
-def _provider_env_entries() -> list[dict[str, Any]]:
+def _posts_to_gitlab(identity_env: str) -> bool:
+    """Whether this task's Job may post a merge request note (#1953)."""
+    if not truthy(os.environ.get("TFACTORY_TRIAGER_PR_COMMENT")):
+        return False
+    record = (json.loads(identity_env) or {}).get("record") or {}
+    return (record.get("values") or {}).get("provider") == "gitlab"
+
+
+def _provider_env_entries(*, gitlab: bool = False) -> list[dict[str, Any]]:
     """Provider/runtime env entries to forward to the verify Job, when set.
 
     Forwards the full provider/runtime set (Claude SDK custom endpoint + model
@@ -491,6 +536,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
     gateway_url = os.environ.get(_ENV_GATEWAY_URL, "").strip().rstrip("/")
     out: list[dict[str, Any]] = []
     for var in _SDK_PASSTHROUGH_ENV:
+        if var.startswith("GITLAB_") and not gitlab:
+            continue
         if gateway_url and var in _GATEWAY_REPLACED:
             continue
         is_secret = var in _PROVIDER_SECRET_ENV
@@ -509,6 +556,8 @@ def _provider_env_entries() -> list[dict[str, Any]]:
                     },
                 }
             )
+            continue
+        if var in _SECRET_REF_ONLY_ENV:
             continue
         val = os.environ.get(var)
         if val:
@@ -865,6 +914,8 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
         "TFACTORY_TRIAGER_GIT_WRITE",
         "TFACTORY_TRIAGER_PR_COMMENT",
         "TFACTORY_PR_STATUS",
+        # #1906. Not TFACTORY_HANDBACK_SEND: the control plane sends, after restore.
+        "TFACTORY_HANDBACK_PREPARE",
     ):
         _sfx_val = os.environ.get(_sfx_var)
         if _sfx_val:
@@ -901,7 +952,7 @@ def build_verify_job_manifest(cfg: VerifyJobConfig) -> dict[str, Any]:
     oauth_env = _oauth_env_entry()
     if oauth_env is not None:
         env.append(oauth_env)
-    env.extend(_provider_env_entries())
+    env.extend(_provider_env_entries(gitlab=_posts_to_gitlab(cfg.source_identity)))
     # Trace context + OTLP config, so the verify Job's spans are children of the
     # span that dispatched it instead of a trace ending here (Factory#638). This
     # builder does not go through the hub's ``build_job_manifest`` — it wraps
@@ -1532,6 +1583,9 @@ async def _fail_unpacked_dispatch(  # noqa: PLR0913 - dispatch coordinates and o
 # of it for callers that hold a spec dir and nothing else.
 SPEC_WORKER_REF_FILE = "worker_ref.json"
 _PACKED_COMPLETIONS = ".packed-verify-completions"
+_HANDBACK_CLAIMS = ".handback-claims"
+# A claim only guards one send, seconds after the run ended; a week is past any use.
+_CLAIM_KEEP_SECONDS = 7 * 24 * 3600
 
 
 def _mark_spec_verifying(spec_dir: Path, ref: dict[str, Any]) -> None:
@@ -1997,6 +2051,8 @@ async def restore_packed_workspaces_once(
         if webhook
         else 0
     )
+    # Not tied to the webhook: the restore pass below makes claims without one (#1942).
+    await asyncio.to_thread(_prune_handback_claims, Path(data_root))
     # The walk is filesystem I/O; keep it off the event loop, like the restore.
     for spec_dir, ref in await asyncio.to_thread(_undecided_packed_specs, data_root):
         job_id = ref["job_id"]
@@ -2032,6 +2088,8 @@ async def restore_packed_workspaces_once(
                 job_succeeded=record["lifecycle_state"] == "done" or reaped,
             )
             restored += bool(ok)
+            if ok:
+                await asyncio.to_thread(_hand_back, spec_dir, ref, data_root)
         except Exception:  # noqa: BLE001 - a bad spec must not stop the sweep
             _log.warning(
                 "[verify-dispatch] workspace restore skipped for %s",
@@ -2089,6 +2147,7 @@ def _restore_current_packed_spec(  # noqa: PLR0913 - keyword-only restore option
         if publish
         else None,
         keep_unfinished=keep_unfinished,
+        job_succeeded=job_succeeded,
     )
 
 
@@ -2172,15 +2231,51 @@ def _deliver_packed_completion(
     return restored
 
 
+def _hand_back(spec_dir: Path, ref: dict[str, Any], data_root: str) -> None:
+    """Hand a just-restored result back to AIFactory, if sending is on (#1906).
+
+    shortcut: one POST at a time inside the tick (30 s timeout each); run it
+    apart if reaping lags.
+    """
+    try:
+        from agents.handback.trigger import (  # noqa: PLC0415 - heavy imports
+            handback_restored,
+        )
+
+        name = f"{ref['job_id']}/{ref.get('dispatch_id')}"
+        claim = Path(data_root) / _HANDBACK_CLAIMS / str(uuid5(NAMESPACE_URL, name))
+        handback_restored(spec_dir, claim)
+    except Exception:  # noqa: BLE001 - a hand-back must not stop the sweep
+        _log.warning(
+            "[verify-dispatch] hand-back skipped for %s", spec_dir, exc_info=True
+        )
+
+
+def _prune_handback_claims(data_root: Path) -> None:
+    """Remove hand-back claims older than the keep time (#1942). No link is followed."""
+    root = data_root / _HANDBACK_CLAIMS
+    if root.is_symlink():
+        return
+    cutoff = _wall_time() - _CLAIM_KEEP_SECONDS
+    for path in root.glob("*"):
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+        except OSError:  # gone, or its age cannot be read: it stays
+            continue
+
+
 def _retry_packed_completions(data_root: Path) -> int:
     retry_root = data_root / _PACKED_COMPLETIONS
     restored = 0
     for path in retry_root.glob("workspaces/*/specs/*/*.json"):
         spec_dir = data_root / path.relative_to(retry_root).parent
         try:
-            restored += _deliver_packed_completion(
-                path, spec_dir, json.loads(path.read_text())
-            )
+            pending = json.loads(path.read_text())
+            if _deliver_packed_completion(path, spec_dir, pending):
+                restored += 1
+                _hand_back(spec_dir, pending["worker_ref"], str(data_root))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError):

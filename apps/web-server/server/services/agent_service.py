@@ -6,17 +6,21 @@ enabling task execution with real-time streaming of logs and progress.
 """
 
 import asyncio
+import functools
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
+from typing import Any, ParamSpec, TypeVar
 
 from factory_common.logsafe import sanitize_log
 
@@ -32,6 +36,8 @@ from ..websockets.events import (
     emit_task_status,
     emit_task_update,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TaskPhase(str, Enum):
@@ -491,12 +497,53 @@ def _dedup_signature(payload: dict) -> tuple:
     )
 
 
+class TaskBusyError(ValueError):
+    """A second start of a task that is already starting or running (#1958)."""
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_start_per_task(
+    start: Callable[_P, Coroutine[Any, Any, _R]],
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    """Claim the task before the start's first await (#1958)."""
+    signature = inspect.signature(start)
+
+    @functools.wraps(start)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        arguments = signature.bind(*args, **kwargs).arguments
+        self: AgentService = arguments["self"]
+        task_id: str = arguments["task_id"]
+        if task_id in self.running_tasks or task_id in self._starting:
+            raise TaskBusyError(f"Task {task_id} is already running or starting")
+        self._starting.add(task_id)
+        # The start drops its claim early (spawn failed or registered), so a
+        # newer start may hold it when this one ends: drop only our own.
+        self._claims[task_id] = claim = object()
+        try:
+            return await start(*args, **kwargs)
+        finally:
+            if self._claims.get(task_id) is claim:
+                del self._claims[task_id]
+                self._starting.discard(task_id)
+
+    return wrapper
+
+
 class AgentService:
     """Service for executing AI agents on tasks."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
         self.running_tasks: dict[str, asyncio.subprocess.Process] = {}
+        self._awaiting_admission: set[str] = set()
+        # Waiting for a place or spawning: not yet in running_tasks (#1956).
+        self._starting: set[str] = set()
+        self._claims: dict[str, object] = {}  # who holds each _starting entry
+        # Every id this process has asked a place for (#1956).
+        self._admitted_ids: set[str] = set()
         self._log_callbacks: dict[str, list[Callable]] = {}
         self._progress_callbacks: dict[str, list[Callable]] = {}
         self._task_log_writers: dict[str, tuple[TaskLogWriter, TaskLogWriter]] = {}
@@ -1714,6 +1761,7 @@ class AgentService:
         spec_id: str | None = None,
         cmd: list[str] | None = None,
         env: dict | None = None,
+        planner_only: bool = False,
     ) -> None:
         """Monitor subprocess and clean up when it finishes.
 
@@ -1916,6 +1964,7 @@ class AgentService:
                                 spec_id,
                                 cmd=None,
                                 env=None,
+                                planner_only="--stop-after-planning" in cmd,
                             )
                         )
                         logger.info(
@@ -1931,102 +1980,115 @@ class AgentService:
                     "[AgentService] Spec creation completed, detecting created spec..."
                 )
                 try:
-                    specs_dir = project_path / ".tfactory" / "specs"
-                    if specs_dir.exists():
-                        # Find the newest spec directory (just created)
-                        spec_dirs = sorted(
-                            [d for d in specs_dir.iterdir() if d.is_dir()],
-                            key=lambda d: d.stat().st_mtime,
-                            reverse=True,
+                    # The task's own folder, never the newest one: another
+                    # task's files must not be written (#1981).
+                    detected_spec_id = safe_component(task_id.split(":", 1)[-1])
+                    detected_spec_dir = (
+                        project_path / ".tfactory" / "specs" / detected_spec_id
+                    )
+                    if detected_spec_dir.is_dir():
+                        logger.info(
+                            f"[AgentService] Created spec: {sanitize_log(detected_spec_id)}"
                         )
-                        if spec_dirs:
-                            detected_spec_dir = spec_dirs[0]
-                            detected_spec_id = detected_spec_dir.name
-                            logger.info(
-                                f"[AgentService] Detected created spec: {detected_spec_id}"
-                            )
 
-                            # Check if this spec requires review
-                            review_state_file = detected_spec_dir / "review_state.json"
-                            if review_state_file.exists():
-                                review_data = json.loads(review_state_file.read_text())
-                                if not review_data.get("approved", False):
-                                    # Spec creation completed, now waiting for review
-                                    logger.info(
-                                        f"[AgentService] Spec {detected_spec_id} requires human review"
-                                    )
-
-                                    # Update plan status to human_review
-                                    await self._update_plan_status(
-                                        project_path,
-                                        detected_spec_id,
-                                        "human_review",
-                                        task_id,
-                                    )
-
-                                    # Clean up tracking data
-                                    if task_id in self.running_tasks:
-                                        del self.running_tasks[task_id]
-                                    self._task_sequence_numbers.pop(task_id, None)
-                                    self._last_emitted_task_update.pop(task_id, None)
-                                    self._task_start_times.pop(task_id, None)
-                                    self._task_current_phases.pop(task_id, None)
-                                    self._task_profiles.pop(task_id, None)
-                                    self._task_subtask_states.pop(task_id, None)
-
-                                    # Emit PLAN_REVIEW phase (maps to "human_review" status) — plan_review always scales to 20%
-                                    await self._emit_progress(
-                                        TaskProgress(
-                                            task_id=task_id,
-                                            phase=TaskPhase.PLAN_REVIEW,
-                                            message="Spec created - waiting for human approval",
-                                            percentage=100,
-                                        ),
-                                        previous_phase=TaskPhase.SPEC_CREATION,  # Enable status event emission
-                                    )
-
-                                    logger.info(
-                                        f"[AgentService] Spec {detected_spec_id} transitioned to PLAN_REVIEW phase"
-                                    )
-                                    return  # Exit early - not a failure
-
-                            # If we reach here, spec was created but doesn't need review
-                            # Auto-start task execution immediately
-                            logger.info(
-                                f"[AgentService] Spec {detected_spec_id} created successfully (no review required) — auto-starting execution"
-                            )
-
-                            # Clean up tracking data from spec creation
-                            if task_id in self.running_tasks:
-                                del self.running_tasks[task_id]
-                            self._task_sequence_numbers.pop(task_id, None)
-                            self._last_emitted_task_update.pop(task_id, None)
-                            self._task_start_times.pop(task_id, None)
-                            self._task_current_phases.pop(task_id, None)
-                            self._task_profiles.pop(task_id, None)
-                            self._task_rate_limits.pop(task_id, None)
-                            self._task_subtask_states.pop(task_id, None)
-
-                            # Auto-start task execution
-                            try:
-                                await self.start_task_execution(
-                                    task_id=task_id,
-                                    project_path=project_path,
-                                    spec_id=detected_spec_id,
-                                    auto_continue=True,
-                                )
+                        # Check if this spec requires review
+                        review_state_file = detected_spec_dir / "review_state.json"
+                        if review_state_file.exists():
+                            review_data = json.loads(review_state_file.read_text())
+                            if not review_data.get("approved", False):
+                                # Spec creation completed, now waiting for review
                                 logger.info(
-                                    f"[AgentService] Task execution auto-started for {detected_spec_id}"
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} requires human review"
                                 )
-                            except Exception as exec_err:
-                                logger.error(
-                                    f"[AgentService] Failed to auto-start execution for {detected_spec_id}: {exec_err}"
-                                )
-                                # Fall back to human_review status so user can start manually
+
+                                # Update plan status to human_review
                                 await self._update_plan_status(
-                                    project_path, detected_spec_id, "completed", task_id
+                                    project_path,
+                                    detected_spec_id,
+                                    "human_review",
+                                    task_id,
                                 )
-                            return  # Exit early
+
+                                # Clean up tracking data
+                                if task_id in self.running_tasks:
+                                    del self.running_tasks[task_id]
+                                self._task_sequence_numbers.pop(task_id, None)
+                                self._last_emitted_task_update.pop(task_id, None)
+                                self._task_start_times.pop(task_id, None)
+                                self._task_current_phases.pop(task_id, None)
+                                self._task_profiles.pop(task_id, None)
+                                self._task_subtask_states.pop(task_id, None)
+
+                                # Emit PLAN_REVIEW phase (maps to "human_review" status) — plan_review always scales to 20%
+                                await self._emit_progress(
+                                    TaskProgress(
+                                        task_id=task_id,
+                                        phase=TaskPhase.PLAN_REVIEW,
+                                        message="Spec created - waiting for human approval",
+                                        percentage=100,
+                                    ),
+                                    previous_phase=TaskPhase.SPEC_CREATION,  # Enable status event emission
+                                )
+
+                                logger.info(
+                                    f"[AgentService] Spec {sanitize_log(detected_spec_id)} transitioned to PLAN_REVIEW phase"
+                                )
+                                return  # Exit early - not a failure
+
+                        # If we reach here, spec was created but doesn't need review
+                        # Auto-start task execution immediately
+                        logger.info(
+                            f"[AgentService] Spec {sanitize_log(detected_spec_id)} created successfully (no review required) — auto-starting execution"
+                        )
+
+                        # Clean up tracking data from spec creation
+                        if task_id in self.running_tasks:
+                            del self.running_tasks[task_id]
+                        self._task_sequence_numbers.pop(task_id, None)
+                        self._last_emitted_task_update.pop(task_id, None)
+                        self._task_start_times.pop(task_id, None)
+                        self._task_current_phases.pop(task_id, None)
+                        self._task_profiles.pop(task_id, None)
+                        self._task_rate_limits.pop(task_id, None)
+                        self._task_subtask_states.pop(task_id, None)
+
+                        # A task to delegate gets no second run here (#1981).
+                        from server.services.auto_fix_service import (  # noqa: PLC0415
+                            _read_task_metadata,
+                        )
+
+                        if _read_task_metadata(detected_spec_dir).get(
+                            "enableDelegation"
+                        ):
+                            # run.py has run: say how it ended, never park it.
+                            await self._update_plan_status(
+                                project_path,
+                                detected_spec_id,
+                                "completed" if return_code == 0 else "failed",
+                                task_id,
+                            )
+                            return
+
+                        # Auto-start task execution
+                        try:
+                            await self.start_task_execution(
+                                task_id=task_id,
+                                project_path=project_path,
+                                spec_id=detected_spec_id,
+                                auto_continue=True,
+                            )
+                            logger.info(
+                                f"[AgentService] Task execution auto-started for {sanitize_log(detected_spec_id)}"
+                            )
+                        except Exception as exec_err:
+                            logger.error(
+                                f"[AgentService] Failed to auto-start execution for {sanitize_log(detected_spec_id)}: {sanitize_log(exec_err)}"
+                            )
+                            # Fall back to human_review status so user can start manually
+                            await self._update_plan_status(
+                                project_path, detected_spec_id, "completed", task_id
+                            )
+                        return  # Exit early
                 except Exception as e:
                     logger.warning(f"[AgentService] Failed to detect created spec: {e}")
                     # Fall through to normal completion handling
@@ -2220,6 +2282,7 @@ class AgentService:
                                 spec_id,
                                 cmd=None,  # Prevent second retry
                                 env=None,  # Prevent second retry
+                                planner_only="--stop-after-planning" in cmd,
                             )
                         )
 
@@ -2268,7 +2331,15 @@ class AgentService:
 
             # Auto-continuation: if process exited successfully but subtasks remain,
             # restart execution instead of marking as completed (max 10 continuation rounds)
-            if return_code == 0 and spec_id and project_path and cmd and env:
+            # A planner-only run is not continued: run.py cannot build (#1114).
+            if (
+                return_code == 0
+                and spec_id
+                and project_path
+                and cmd
+                and env
+                and "--stop-after-planning" not in cmd
+            ):
                 plan_file = (
                     project_path / ".tfactory" / "specs" / spec_id / "test_plan.json"
                 )
@@ -2375,6 +2446,12 @@ class AgentService:
             # emission. Letting _update_plan_status also emit produced the
             # 5-event flurry + phase:N/A blip — kept the file write here,
             # moved the WebSocket events to the explicit _emit_progress.
+            # A planner-only run built nothing: run_delegation says how it ended,
+            # so no "completed" here (#1973).
+            # A retry is monitored without cmd, so it says so itself.
+            planned_only = return_code == 0 and (
+                planner_only or "--stop-after-planning" in (cmd or ())
+            )
             if spec_id and project_path:
                 status = "completed" if return_code == 0 else "failed"
                 logger.info(
@@ -2385,9 +2462,10 @@ class AgentService:
                     sanitize_log(task_id),
                     sanitize_log(project_path),
                 )
-                await self._update_plan_status(
-                    project_path, spec_id, status, task_id, emit_events=False
-                )
+                if not planned_only:
+                    await self._update_plan_status(
+                        project_path, spec_id, status, task_id, emit_events=False
+                    )
                 logger.info(
                     "[AgentService._monitor_process] _update_plan_status call completed"
                 )
@@ -2448,15 +2526,15 @@ class AgentService:
                         logger.debug(
                             "[AgentService] artifact emission failed", exc_info=True
                         )
-                    asyncio.create_task(
-                        _jss.record_terminal(
-                            task_id,
-                            service_status=_native_status,
-                            phase=_phase,
-                            has_verdict=_has_verdict,
-                            error=_err,
-                            artifacts=_artifacts,
-                        )
+                    # Awaited: a late write would take the place back after
+                    # the release below (#1956).
+                    await _jss.record_terminal(
+                        task_id,
+                        service_status=_native_status,
+                        phase=_phase,
+                        has_verdict=_has_verdict,
+                        error=_err,
+                        artifacts=_artifacts,
                     )
                 except Exception:
                     logger.debug(
@@ -2469,7 +2547,7 @@ class AgentService:
             # Emit completion/failure progress with previous_phase to trigger status event
             # NOTE: Cleanup is deferred until AFTER these emissions so _emit_progress
             # can still read _spec_dirs (for plan file), _task_sequence_numbers, and _task_start_times
-            if return_code == 0:
+            if return_code == 0 and not planned_only:
                 await self._emit_progress(
                     TaskProgress(
                         task_id=task_id,
@@ -2497,7 +2575,7 @@ class AgentService:
                         logger.debug(
                             "Failed to send task completion notification", exc_info=True
                         )
-            else:
+            elif return_code != 0:
                 logger.error(
                     "[AgentService] Task %s failed with exit code %s",
                     sanitize_log(task_id),
@@ -2578,6 +2656,16 @@ class AgentService:
                     message=f"Task monitoring error: {e}",
                 )
             )
+        finally:
+            # However the run ended (#1956). A live process, a newer run of the
+            # task or one waiting for a place keeps it.
+            if proc.returncode is not None:
+                # Lazy, as the other job-state hooks here.
+                from . import job_state_store as _jss  # noqa: PLC0415
+
+                await _jss.release_run(
+                    task_id, keep=partial(self._place_kept, ended=proc)
+                )
 
     async def _update_plan_status(
         self,
@@ -2936,6 +3024,7 @@ class AgentService:
                 )
             )
 
+    @_one_start_per_task
     async def start_spec_creation(
         self,
         task_id: str,
@@ -2950,9 +3039,6 @@ class AgentService:
         import logging
 
         logger = logging.getLogger(__name__)
-        if task_id in self.running_tasks:
-            raise ValueError(f"Task {task_id} is already running")
-
         # Parse spec_id from task_id (format: "project_id:spec_id")
         if ":" in task_id:
             _, spec_id = task_id.split(":", 1)
@@ -3144,6 +3230,7 @@ class AgentService:
 
         return proc
 
+    @_one_start_per_task
     async def start_task_execution(
         self,
         task_id: str,
@@ -3169,9 +3256,6 @@ class AgentService:
         import logging
 
         logger = logging.getLogger(__name__)
-
-        if task_id in self.running_tasks:
-            raise ValueError(f"Task {task_id} is already running")
 
         # Sanitize request-derived spec_id before it is used to build any
         # filesystem path below (CodeQL py/path-injection).
@@ -3311,6 +3395,10 @@ class AgentService:
         # terminal row under the SAME id the reconcile loop polls — never a
         # spec-id row the control plane doesn't track.
         env["JOB_ID"] = task_id
+        if stop_after_planning:
+            # The task is being handed to Copilot: no Gen-Functional after the
+            # plan. It would also overwrite status.json's "planned" (#1951).
+            env["TFACTORY_AUTO_GENERATE"] = "0"
 
         # Quick Mode: Use simplified prompts (~70% fewer tokens)
         if mode == "quick":
@@ -3456,35 +3544,47 @@ class AgentService:
         # in `queued` rather than starting and oversubscribing. A freed slot
         # (a finishing verify) auto-promotes the FIFO-next queued job; this poll
         # observes that promotion. Fail-open if the store is unreachable.
-        await self._await_verify_admission(task_id)
-
-        # Start subprocess with a pseudo-TTY to prevent "Stream closed" errors
-        # Claude Code CLI expects a TTY for permission handling
-        import pty
-
-        master_fd, slave_fd = pty.openpty()
-
-        # Tee stderr to a per-spec file so failures that happen before
-        # the agent writes task_logs.json are still debuggable (#146).
-        # _process_output still drains the PIPE; this is an additional
-        # post-mortem capture, not a replacement.
-        spec_stderr_log = (
-            project_path / ".tfactory" / "specs" / spec_id / "spawn_stderr.log"
-        )
+        pty_fds: tuple[int, ...] = ()
         try:
-            spec_stderr_log.parent.mkdir(parents=True, exist_ok=True)
-            spec_stderr_log.write_text("")  # truncate any previous capture
-        except OSError as _e:
-            logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
+            await self._await_verify_admission(task_id)
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=slave_fd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(project_path),
-            env=env,
-        )
+            # Start subprocess with a pseudo-TTY to prevent "Stream closed" errors
+            # Claude Code CLI expects a TTY for permission handling
+            import pty
+
+            # Tee stderr to a per-spec file so failures that happen before
+            # the agent writes task_logs.json are still debuggable (#146).
+            # _process_output still drains the PIPE; this is an additional
+            # post-mortem capture, not a replacement.
+            spec_stderr_log = (
+                project_path / ".tfactory" / "specs" / spec_id / "spawn_stderr.log"
+            )
+            try:
+                spec_stderr_log.parent.mkdir(parents=True, exist_ok=True)
+                spec_stderr_log.write_text("")  # truncate any previous capture
+            except OSError as _e:
+                logger.debug(f"[AgentService] could not prep spawn_stderr.log: {_e}")
+
+            pty_fds = master_fd, slave_fd = pty.openpty()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=slave_fd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(project_path),
+                env=env,
+            )
+        except BaseException:
+            for fd in pty_fds:
+                os.close(fd)
+            # Nothing was spawned, so no monitor will free the place (#1956),
+            # also when the start was cancelled (#1958).
+            self._starting.discard(task_id)
+            # Lazy, as the other job-state hooks here.
+            from . import job_state_store as _jss  # noqa: PLC0415
+
+            await _jss.release_run(task_id, keep=self._place_kept)
+            raise
 
         # Close slave fd in parent process
         os.close(slave_fd)
@@ -3494,17 +3594,18 @@ class AgentService:
         self._spec_stderr_logs[task_id] = spec_stderr_log
 
         self.running_tasks[task_id] = proc
+        self._starting.discard(task_id)
 
         # RFC-0016 (#465): re-assert the running row in the durable Postgres
         # job-state store. Admission (_await_verify_admission, above) has already
         # granted the slot (queued → running); this is an idempotent
         # belt-and-suspenders that also covers the fail-open path where the
-        # admission store was briefly unreachable. Best-effort + fire-and-forget
-        # so it never delays or breaks the live verify.
+        # admission store was briefly unreachable. Best-effort, and awaited: a
+        # write that lands after the run ended would take its place back (#1956).
         try:
             from . import job_state_store as _jss
 
-            asyncio.create_task(_jss.record_started(task_id, service_status="running"))
+            await _jss.record_started(task_id, service_status="running")
         except Exception:
             logger.debug("[AgentService] job-state start hook failed", exc_info=True)
 
@@ -3719,6 +3820,14 @@ class AgentService:
         """Check if a task is currently running."""
         return task_id in self.running_tasks
 
+    def is_starting(self, task_id: str) -> bool:
+        """Whether a start of the task has not spawned or ended yet (#1958)."""
+        return task_id in self._starting
+
+    def is_queued(self, task_id: str) -> bool:
+        """Whether this process still waits to start the task (no slot yet)."""
+        return task_id in self._awaiting_admission
+
     def get_running_tasks(self) -> list[str]:
         """Get list of running task IDs."""
         return list(self.running_tasks.keys())
@@ -3751,7 +3860,29 @@ class AgentService:
     # class attribute so tests can shrink it.
     _ADMISSION_POLL_SECONDS: float = 2.0
 
+    def ran_here(self, task_id: str) -> bool:
+        """True when this process has run, or is about to run, the task (#1956)."""
+        return task_id in self._admitted_ids or task_id in self.running_tasks
+
+    def _place_kept(
+        self, task_id: str, ended: asyncio.subprocess.Process | None = None
+    ) -> bool:
+        """Is a run of the task other than the ``ended`` one starting or live?"""
+        return task_id in self._starting or self.running_tasks.get(task_id) not in (
+            None,
+            ended,
+        )
+
     async def _await_verify_admission(self, task_id: str) -> None:
+        """Wait for a slot; ``is_queued`` is true meanwhile (#1942)."""
+        self._admitted_ids.add(task_id)
+        self._awaiting_admission.add(task_id)
+        try:
+            await self._poll_verify_admission(task_id)
+        finally:
+            self._awaiting_admission.discard(task_id)
+
+    async def _poll_verify_admission(self, task_id: str) -> None:
         """Block until the durable store grants this verify an admission slot.
 
         Polls :func:`job_state_store.try_admit_verify` (atomic count→grant under

@@ -63,7 +63,9 @@ context_block: |
     - Prefer table-driven tests: a slice of cases iterated with `t.Run(name, ...)`
       so each case is a named subtest.
     - Keep tests in the same package (`package foo`) for white-box, or
-      `package foo_test` for black-box API tests.
+      `package foo_test` for black-box API tests of an importable package.
+    - In `package main` write `package main`, never `package main_test`: a main
+      package cannot be imported, so an external test reaches nothing.
   Assertions:
     - Use the standard library: `if got != want { t.Errorf("got %v, want %v", got, want) }`.
     - Use `t.Fatalf` to stop a test that cannot continue; `t.Errorf` to continue.

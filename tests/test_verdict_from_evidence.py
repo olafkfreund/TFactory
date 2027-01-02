@@ -345,11 +345,13 @@ def test_no_prompt_asks_for_a_field_that_is_dropped(tmp_path):
         "reasons": ["x"],
         "semantic_relevance": "high",
         "spec_contradiction": {"criterion": "x"},
+        "test_fault": {"cause": "x", "quote": "x"},
     }
     kept = evaluator._keep_judge_opinion({**answer, "verdicts": [answer]})
 
     survived = set(kept) | set(kept["verdicts"][0])
     survived |= set(kept["verdicts"][0]["spec_contradiction"])
+    survived |= set(kept["verdicts"][0]["test_fault"])
     assert asked - survived == set()
 
 
@@ -398,7 +400,7 @@ def test_the_stamped_test_file_is_delivered(tmp_path, monkeypatch, seal_identity
     status = json.loads((spec_dir / "status.json").read_text())
     assert status["git_writer"]["ok"] is True, status["git_writer"]
     report = json.loads((spec_dir / "findings" / "triage_report.json").read_text())
-    [committed] = report["committed"]
+    [committed] = report["accepted"]  # a dry run delivers nothing
     assert committed["test_file"] == "tests/test_t1.py"
     markdown = (spec_dir / "findings" / "triage_report.md").read_text()
     assert "tests/test_t1.py" in markdown

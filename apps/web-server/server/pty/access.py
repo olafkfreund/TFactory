@@ -11,8 +11,13 @@ from pathlib import Path, PurePath
 from typing import Any, cast
 
 from server.database import engine
+from server.routes import project_authz
 from server.routes._specpath import contained_path
-from server.routes.project_authz import is_service_principal, require_project_role
+from server.routes.project_authz import (
+    is_service_principal,
+    project_guard,
+    require_project_role,
+)
 
 
 def _projects() -> dict[str, Any]:
@@ -37,6 +42,15 @@ async def project_ok(
     return True
 
 
+async def _deployment_admin(user: dict[str, Any]) -> bool:
+    try:
+        async with engine.async_session_factory() as db:
+            return await project_authz.is_deployment_admin(user, db)
+    except Exception:  # noqa: BLE001 - lookup failure fails closed
+        return False
+
+
+@project_guard
 async def may_use(
     user: dict[str, Any] | None, session: Any, role: str = "viewer"
 ) -> bool:
@@ -46,6 +60,9 @@ async def may_use(
         )
     if is_service_principal(user):
         return await project_ok(user, session.project_id, role)
+    # A shell reads the deployment's secrets; asked again on every recheck.
+    if not await _deployment_admin(user):
+        return False
     if session.owner_id is None:
         return await project_ok(user, session.project_id, "admin")
     if user.get("id") != session.owner_id:

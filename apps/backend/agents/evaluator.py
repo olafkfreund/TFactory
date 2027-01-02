@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import hashlib
 import json
 import logging as _logging
@@ -49,15 +50,20 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from agents import regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
+from agents.format_tests import format_staged
+from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
 from agents.verdict_vote import majority_vote
@@ -89,8 +95,15 @@ from agents.mutate_probe import (
 from agents.mutation_dispatch import is_mutation_supported, mutant_extension
 from agents.nix_env import (
     _API_SELF_SERVE_PORT,
+    _GOTEST_STAGE,
+    _GRADLE_STAGE,
+    _MAVEN_STAGE,
+    BROWSER_NOT_RUN,
     _api_targets,
+    _require_vitest_ran,
+    _vitest_dir,
     api_services_fallback_env,
+    browser_failure_messages,
     detect_api_serve_command,
     detect_serve_command,
     environment_from_contract,
@@ -101,6 +114,7 @@ from agents.nix_env import (
     run_pytest_lane_via_nix,
 )
 from agents.source_suite import (
+    CARGO_SUITE,
     approved_criteria,
     generated_path_conflicts,
     pinned_revision,
@@ -110,7 +124,9 @@ from agents.source_suite import (
     validate_suite_plan,
 )
 from agents.stability_runner import (
+    _CLIP_CUT,
     _SHELL_NOT_RUN_CODES,
+    _SHOWN_CHARS,
     DEFAULT_SEED,
     RERUN_COUNT,
     StabilityResult,
@@ -128,7 +144,10 @@ from agents.workspace_status import (
     write_status_patch,
 )
 from core.child_env import child_env
+from core.file_utils import atomic_write
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
+from tools.runners.nix_provisioner import ProvisionError
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
 _eval_log = _logging.getLogger(__name__)
@@ -299,7 +318,11 @@ def _host_runner_mode() -> bool:
 
 
 def _nix_verify_mode(
-    spec_dir: Path, project_dir: Path | None = None, lane: str | None = None
+    spec_dir: Path,
+    project_dir: Path | None = None,
+    lane: str | None = None,
+    test_file: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> bool:
     """Whether the pytest lane should run via the Nix k8s Job (RFC-0016 #469).
 
@@ -321,7 +344,8 @@ def _nix_verify_mode(
     try:
         # One predicate with run_pytest_lane_via_nix so they cannot drift (#1187, #1397).
         return has_nix_env(spec_dir, project_dir) or (
-            api_services_fallback_env(spec_dir, project_dir, lane) is not None
+            api_services_fallback_env(spec_dir, project_dir, lane, test_file, extra_env)
+            is not None
         )
     except Exception:  # noqa: BLE001 - any contract-read issue → legacy runner
         return False
@@ -344,7 +368,7 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
     isn't selected / is unavailable / errors — so the caller falls through to the
     legacy host/docker runner. Never raises (a config gap must not fail the lane).
     """
-    if not _nix_verify_mode(spec_dir, project_dir, lane):
+    if not _nix_verify_mode(spec_dir, project_dir, lane, test_file, extra_env):
         return None
     try:
         nix_res = run_pytest_lane_via_nix(
@@ -362,6 +386,8 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
             lane=lane,
             source_revision=source_revision,
         )
+    except ProvisionError:
+        raise  # not a config gap: the host or docker runner has another Python (#2077)
     except Exception as exc:  # noqa: BLE001 - never fail the lane on a config gap
         _eval_log.warning(
             "[evaluator] nixjob verify errored (%s); falling back to host/docker",
@@ -664,19 +690,24 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                     )
                 except Exception:  # noqa: BLE001 - detection is best-effort
                     serve_command = None
-            nix_res = (
-                None
-                if source_path is not None
-                else _maybe_nix_verify(
-                    spec_dir,
-                    project_dir_arg,
-                    test_file,
-                    extra_env,
-                    serve_command=serve_command,
-                    serve_port=_API_SELF_SERVE_PORT,
-                    lane=str((subtask or {}).get("lane") or "unit"),
+            try:
+                nix_res = (
+                    None
+                    if source_path is not None
+                    else _maybe_nix_verify(
+                        spec_dir,
+                        project_dir_arg,
+                        test_file,
+                        extra_env,
+                        serve_command=serve_command,
+                        serve_port=_API_SELF_SERVE_PORT,
+                        lane=str((subtask or {}).get("lane") or "unit"),
+                    )
                 )
-            )
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
             if nix_res is not None:
                 sandbox_creds.wipe()
                 test_creds.wipe()
@@ -787,8 +818,14 @@ class EvaluatorSignals:
     flaky_history: Any = None  # FlakyHistory | None  (cross-run flip-rate, #37)
     ci_parity: Any = None  # CIParityResult | None  (env-parity + real-imports, #302)
     coverage_covered_lines: int | None = None  # measured, no baseline (#1258)
+    lane_note: str = ""  # #2057: a lane finding that is not this test's fault
+    rewrite_original: str = ""  # #2054: the faulty test this one rewrites
+    rewrite_diff: str = ""  # what the rewrite changed, for the judges
     coverage_na_reason: str | None = None  # why coverage does not apply (#1258)
+    mutation_step: bool = False  # #2058: this language has a mutation step
     source_verdict: dict[str, Any] | None = None
+    repairs: int = 0  # #2052: times its author repaired it because it did not build
+    repair_diff: str = ""  # what those repairs changed, for the judges
 
 
 # ─── Signal-bundle assembly ─────────────────────────────────────────────
@@ -1336,7 +1373,7 @@ def _nix_batched_stability(
         # jest subtask fell through to the per-sample route -- three `nix develop`
         # entries at ~44s each (TFactory#1187).
         jres = run_jest_lane_via_nix(
-            test_file, project_dir, spec_dir, reruns=RERUN_COUNT
+            test_file, project_dir, spec_dir, reruns=RERUN_COUNT, framework="jest"
         )
         if jres is None:
             return None
@@ -1350,7 +1387,10 @@ def _nix_batched_stability(
         ]
         if not jruns:
             return None
-        return classify_stability_runs(jruns, seed=DEFAULT_SEED, rerun_count=len(jruns))
+        return replace(
+            classify_stability_runs(jruns, seed=DEFAULT_SEED, rerun_count=len(jruns)),
+            compiler_output=jres.type_errors,
+        )
     res = run_pytest_lane_via_nix(
         spec_dir,
         project_dir,
@@ -1520,7 +1560,10 @@ def _stability_for_subtask(
     # else. A Go or Kotlin subtask must use its own runner_fn (gotest / gradle
     # lane); batching it would grade a non-Python test file with pytest
     # (Factory#1712 review).
-    batchable = framework == "jest" or language in ("", "python")
+    # A junit subtask with no language is Java too (#1929, _is_java_api).
+    batchable = framework == "jest" or (
+        language in ("", "python") and framework != "junit"
+    )
     try:
         if batchable and _nix_verify_mode(
             spec_dir, project_dir, str(subtask.get("lane") or "unit")
@@ -1537,12 +1580,33 @@ def _stability_for_subtask(
             # Nix lane unavailable at run time → fall through to per-sample runs.
         return check_stability(test_file, project_dir, runner_fn)
     except Exception as exc:  # noqa: BLE001
+        if str(exc).startswith(NOT_RUN):
+            # #1943: the batched Jest path found a vitest suite it could not run.
+            return StabilityResult(
+                verdict=StabilityVerdict.ERROR,
+                runs=(),
+                seed=DEFAULT_SEED,
+                rerun_count=0,
+                error_message=str(exc),
+                compiler_output=getattr(exc, "compiler_output", ""),
+            )
         _eval_log.warning(
             "stability check failed for %s: %s",
             subtask["id"],
             exc,
         )
-        return None
+        # #2057: not None, which reads as a lane that records no stability.
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR,
+            runs=(),
+            seed=DEFAULT_SEED,
+            rerun_count=0,
+            error_message=str(exc)[:500],
+        )
+
+
+def _flaky_store(spec_dir: Path) -> Path:
+    return spec_dir.parent.parent / "test_history.json"
 
 
 def _flaky_history_for_subtask(spec_dir: Path, subtask: dict, stability):
@@ -1576,11 +1640,11 @@ def _flaky_history_for_subtask(spec_dir: Path, subtask: dict, stability):
         return None
     if verdict == StabilityVerdict.CONSISTENT_FAIL and getattr(
         stability, "failure_kind", None
-    ) in ("import", "app_not_healthy", "environment"):
+    ) in ("import", "app_not_healthy", "environment", "test_setup"):
         return None
 
     try:
-        store = spec_dir.parent.parent / "test_history.json"
+        store = _flaky_store(spec_dir)
         passed = verdict == StabilityVerdict.STABLE
         return record_outcome(store, subtask["id"], passed)
     except Exception as exc:  # noqa: BLE001
@@ -1700,6 +1764,7 @@ def _assemble_signals(
         coverage_na_reason=na_reason,
         stability=stability,
         mutation=mutation,
+        mutation_step=True,
         lint_promotion=_lint_promotion_for_subtask(spec_dir, subtask),
         flaky_history=_flaky_history_for_subtask(spec_dir, subtask, stability),
         ci_parity=_ci_parity_for_subtask(spec_dir, subtask),
@@ -1804,7 +1869,10 @@ def _build_signal_bundle(
     # stability and mutation paths go through.
     runner_fn = _capturing_coverage(spec_dir, subtask, runner_fn)
     if _nix_verify_mode(spec_dir, project_dir):
-        stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        try:
+            stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        except ProvisionError:
+            stability = None  # each primitive below reports it for its own lane
         if stability is not None:
             if mutation is None:
                 mutation = _mutation_for_subtask(
@@ -1868,6 +1936,52 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
         _eval_log.warning("build step execution skipped: %s", exc)
 
 
+# The files this run created in the checkout; the formatter may only touch these
+# (#2072). ``_RUN_FOUND`` holds what was there first: a later rewrite is not ours.
+_RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
+_RUN_FOUND: ContextVar[set[Path]] = ContextVar("tfactory_run_found")
+# The spec-dir file each was copied from. Every later write (rename, format, repair)
+# goes to both, so a copy that differs was changed by someone else (#2076).
+_RUN_SOURCE: ContextVar[dict[Path, Path]] = ContextVar("tfactory_run_source")
+
+
+def _record_if_new(path: Path, source: Path | None = None) -> None:
+    """Call before writing or removing ``path``: the first sight of it decides."""
+    created = _RUN_CREATED.get(None)
+    if created is not None and source is not None:
+        _RUN_SOURCE.get()[path] = source
+    if created is None or path in created or path in _RUN_FOUND.get():
+        return
+    there = path.exists() or path.is_symlink()
+    (_RUN_FOUND.get() if there else created).add(path)
+
+
+def _track_created() -> None:
+    """Start this run's record."""
+    _RUN_CREATED.set(set())
+    _RUN_FOUND.set(set())
+    _RUN_SOURCE.set({})
+
+
+def _remove_created() -> None:
+    """Remove the files this run made in the checkout (#2076). No await: the
+    in-pod Triager is already scheduled and must start after this."""
+    sources = _RUN_SOURCE.get()
+    for path in _RUN_CREATED.get():
+        try:
+            # A link, on the path or above it, is not what was written there.
+            source = sources.get(path)
+            if (
+                source
+                and path.resolve() == path
+                and path.is_file()
+                and path.read_bytes() == source.read_bytes()
+            ):
+                path.unlink()
+        except (OSError, RuntimeError) as exc:
+            _eval_log.warning("staged file not removed: %s: %s", path, exc)
+
+
 def _stage_browser_test(
     spec_dir: Path,
     project_dir: Path,
@@ -1883,6 +1997,7 @@ def _stage_browser_test(
     dst = Path(project_dir) / rel
     if src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
+        _record_if_new(Path(project_dir).resolve() / rel, src)
         _sh.copy2(src, dst)
         if staged_tests is not None:
             staged_tests.add(Path(project_dir).resolve() / rel)
@@ -2004,7 +2119,9 @@ def _resolve_browser_runner_fn(
     return _run
 
 
-def _browser_evidence_stability(spec_dir: Path, subtask: dict):
+def _browser_evidence_stability(
+    spec_dir: Path, subtask: dict, findings: Path | None = None
+):
     """Stability for a browser subtask from the Nix-Job junit (findings/
     browser_evidence.json), or None when there's no evidence.
 
@@ -2021,7 +2138,18 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         StabilityVerdict,
     )
 
-    ev_path = Path(spec_dir) / "findings" / "browser_evidence.json"
+    findings = findings or Path(spec_dir) / "findings"
+    not_run = findings / BROWSER_NOT_RUN
+    if not_run.is_file():
+        lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
+        return StabilityResult(
+            verdict=StabilityVerdict.ERROR,
+            runs=(lost,),
+            seed=0,
+            rerun_count=1,
+            error_message=lost.stdout_tail[:500],
+        )
+    ev_path = findings / "browser_evidence.json"
     if not ev_path.is_file():
         return None
     try:
@@ -2029,17 +2157,17 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
     except Exception:  # noqa: BLE001
         return None
     files = subtask.get("files_to_create") or []
-    spec_name = Path(files[0]).name if files else ""
-    # Match on BASENAME. The junit names a suite by the spec's path relative to
-    # testDir, so staging specs at a nested path (`e2e/x.spec.ts`) renamed every
-    # key while `files_to_create` still holds `tests/e2e/x.spec.ts`. A bare-name
-    # lookup then missed every entry, no stability was produced, and a lane that
-    # had run 20 tests green fell through to `error` (TFactory#1176). Comparing
-    # basenames survives either staging layout.
-    by_base = {Path(k).name: v for k, v in results.items()}
-    if spec_name not in by_base:
-        return None
-    passed = bool(by_base[spec_name])
+    # Match by path (#2057). The junit names a suite by the spec's path below
+    # testDir, so `tests/e2e/x.spec.ts` is `e2e/x.spec.ts` there, or a shorter
+    # tail of it (TFactory#1176). Two specs of one name never share a result.
+    spec = files[0] if files else ""
+    key = spec.removeprefix("tests/")
+    if key not in results:
+        same = [k for k in results if Path(k).name == Path(spec).name]
+        if len(same) != 1 or not f"/{spec}".endswith(f"/{same[0]}"):
+            return None
+        key = same[0]
+    passed = bool(results[key])
     verdict = StabilityVerdict.STABLE if passed else StabilityVerdict.CONSISTENT_FAIL
     # Represent the junit outcome as a real graded run (rc 0 pass / 1 fail) so
     # downstream sees a graded result, not "0 runs collected". The Nix Job IS the
@@ -2048,16 +2176,30 @@ def _browser_evidence_stability(spec_dir: Path, subtask: dict):
         returncode=0 if passed else 1,
         stdout_tail="browser lane graded from the Nix-Job junit (RFC-0005)",
     )
-    return StabilityResult(verdict=verdict, runs=(run,), seed=0, rerun_count=1)
+    messages = ""
+    if not passed:
+        report = findings / "screenshots" / "junit.xml"
+        messages = browser_failure_messages(report, files[0])
+    return StabilityResult(
+        verdict=verdict,
+        runs=(run,),
+        seed=0,
+        rerun_count=1,
+        failure_messages=messages,
+    )
 
 
 def _build_browser_signal_bundle(
-    spec_dir: Path, project_dir: Path, subtask: dict, runner_fn
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: dict,
+    runner_fn,
+    findings: Path | None = None,
 ) -> EvaluatorSignals:
     """Signal bundle for a Browser-lane subtask: stability from the Nix-Job junit
     (the real signal in k3d) when available, else 3× Playwright via the runner;
     coverage skipped (Decision 11), mutation skipped (no TS mutation here)."""
-    stability = _browser_evidence_stability(spec_dir, subtask)
+    stability = _browser_evidence_stability(spec_dir, subtask, findings)
     if stability is None:
         stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
     return EvaluatorSignals(
@@ -2108,6 +2250,7 @@ def _build_api_signal_bundle(
 # ─── Jest-lane signal computation (TypeScript unit tests) ───────────────
 
 _JEST_IMAGE = "tfactory-runner-jest:latest"
+_VITEST_IMAGE = "tfactory-runner-vitest:latest"
 
 
 def _completed_jest_subtasks(plan: dict) -> list[dict]:
@@ -2125,9 +2268,56 @@ def _completed_jest_subtasks(plan: dict) -> list[dict]:
     )
 
 
-def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = None):
+def _place_jest_suite(
+    test_file: Path, project_dir: Path, spec_dir: Path | None, framework: str | None
+) -> tuple[Path, str | None]:
+    """Where the suite goes in the scratch copy, and its vitest dir if it has one."""
+    try:
+        rel = Path(test_file).resolve().relative_to(Path(project_dir).resolve())
+    except ValueError:
+        # Outside the project: no faithful placement exists. The bare
+        # name at least runs; a guessed prefix would resolve to the wrong
+        # module and produce a confident wrong verdict.
+        rel = Path(Path(test_file).name)
+    # #1943: a generated vitest suite sits under spec_dir; keep its
+    # authored path, as the Nix path does, so its package is found.
+    # A Jest suite stays where it was staged before.
+    authored = rel
+    resolved = Path(test_file).resolve()
+    if spec_dir is not None and resolved.is_relative_to(spec_dir.resolve()):
+        authored = resolved.relative_to(spec_dir.resolve())
+    vt_dir = _vitest_dir(
+        framework,
+        Path(project_dir),
+        authored.as_posix(),
+        test_file,
+        jest_first=True,
+    )
+    return (rel if vt_dir is None else authored), vt_dir
+
+
+def _vitest_docker_command(vt_dir: str, rel: Path) -> str:
+    sub_path = shlex.quote(rel.relative_to(vt_dir).as_posix())
+    # A real node_modules dir: vite writes its cache inside it.
+    return (
+        "mkdir -p /scratch/node_modules && "
+        "ln -sfn /usr/local/lib/node_modules/* /scratch/node_modules/ && "
+        f"cd {shlex.quote(f'/scratch/{vt_dir}')} && "
+        f"vitest run --no-color --reporter=default {sub_path} 2>&1; "
+        # The container user owns what vite wrote; let the host
+        # delete the scratch dir.
+        "code=$?; chmod -R a+rwX /scratch/node_modules; "
+        "echo __JEST_EXIT=$code"
+    )
+
+
+def _resolve_jest_runner_fn(
+    image: str = _JEST_IMAGE,
+    spec_dir: Path | None = None,
+    framework: str | None = None,
+):
     """Return a runner_fn(test_file, project_dir, seed) -> DockerRunResult that
-    runs ONE Jest/TypeScript spec in the runner image.
+    runs ONE Jest or Vitest TypeScript spec in the runner image.
 
     The SUT (.ts modules + jest.config + tsconfig) and the test are flattened
     into a writable scratch dir so the test's relative ``./module`` import
@@ -2137,7 +2327,11 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
     import shutil as _sh
     import tempfile as _tmp
 
-    from tools.runners.docker_runner import DockerRunner, DockerRunResult
+    from tools.runners.docker_runner import (
+        DockerRunner,
+        DockerRunnerError,
+        DockerRunResult,
+    )
 
     def _run(test_file: Path, project_dir_arg: Path, seed: int) -> DockerRunResult:
         # TFactory#1165: prefer the in-cluster Nix Job. TFactory pods have no
@@ -2145,7 +2339,9 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
         # all; it stays for hosts that do have docker. None means "sandbox not
         # configured", which is the only case that should reach the fallback.
         if spec_dir is not None:
-            nix_res = run_jest_lane_via_nix(test_file, project_dir_arg, spec_dir)
+            nix_res = run_jest_lane_via_nix(
+                test_file, project_dir_arg, spec_dir, framework=framework
+            )
             if nix_res is not None:
                 return nix_res
         scratch = Path(_tmp.mkdtemp(prefix="tf-jest-"))
@@ -2176,17 +2372,9 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
             # Same defect as the e2e staging flattening: a test moved away from
             # the layout it was authored against breaks its own fixtures, and
             # reports as a test failure rather than a staging failure.
-            try:
-                rel = (
-                    Path(test_file)
-                    .resolve()
-                    .relative_to(Path(project_dir_arg).resolve())
-                )
-            except ValueError:
-                # Outside the project: no faithful placement exists. The bare
-                # name at least runs; a guessed prefix would resolve to the wrong
-                # module and produce a confident wrong verdict.
-                rel = Path(Path(test_file).name)
+            rel, vt_dir = _place_jest_suite(
+                test_file, project_dir_arg, spec_dir, framework
+            )
             dst_test = scratch / rel
             dst_test.parent.mkdir(parents=True, exist_ok=True)
             _sh.copy2(test_file, dst_test)
@@ -2199,7 +2387,6 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
                     p.chmod(0o777)
             scratch.chmod(0o777)
 
-            runner = DockerRunner(image=image, network="none", read_only_rootfs=False)
             node_path = (
                 "/usr/local/lib/node_modules:"
                 "/usr/local/lib/node_modules/jest/node_modules"
@@ -2210,14 +2397,29 @@ def _resolve_jest_runner_fn(image: str = _JEST_IMAGE, spec_dir: Path | None = No
                 f"npx jest --ci --forceExit {rel.as_posix()} 2>&1; "
                 "echo __JEST_EXIT=$?"
             )
-            res = runner.run(
-                repo_path=Path(project_dir_arg).resolve(),
-                scratch_path=scratch.resolve(),
-                command=["sh", "-c", cmd],
-                extra_env={"NODE_PATH": node_path},
-                timeout_sec=300,
+            run_image = image
+            if vt_dir is not None:
+                run_image = _VITEST_IMAGE
+                cmd = _vitest_docker_command(vt_dir, rel)
+            runner = DockerRunner(
+                image=run_image, network="none", read_only_rootfs=False
             )
+            try:
+                res = runner.run(
+                    repo_path=Path(project_dir_arg).resolve(),
+                    scratch_path=scratch.resolve(),
+                    command=["sh", "-c", cmd],
+                    extra_env={"NODE_PATH": node_path},
+                    timeout_sec=300,
+                )
+            except DockerRunnerError as exc:
+                if vt_dir is None:
+                    raise
+                raise RuntimeError(f"{NOT_RUN}{exc}"[:500]) from exc
             code = _parse_marker_exit(res.stdout, "__JEST_EXIT=", res.returncode)
+            if vt_dir is not None:
+                # Also covers a missing image (docker exits 125, no output).
+                _require_vitest_ran(f"{res.stdout}\n{res.stderr}", code)
             return DockerRunResult(
                 returncode=code, stdout=res.stdout, stderr=res.stderr, argv=res.argv
             )
@@ -2232,7 +2434,17 @@ def _build_jest_signal_bundle(
 ) -> EvaluatorSignals:
     """Signal bundle for a Jest (TypeScript unit) subtask: 3× stability via
     Jest; coverage + mutation skipped in the demo path."""
-    stability = _stability_for_subtask(spec_dir, project_dir, subtask, runner_fn)
+    type_errors: list[str] = []
+
+    def _noting(test_file: Path, project: Path, seed: int) -> DockerRunResult:
+        res: DockerRunResult = runner_fn(test_file, project, seed)
+        if res.type_errors:
+            type_errors.append(res.type_errors)
+        return res
+
+    stability = _stability_for_subtask(spec_dir, project_dir, subtask, _noting)
+    if stability and type_errors:
+        stability = replace(stability, compiler_output=type_errors[-1])
     return EvaluatorSignals(
         test_id=subtask["id"],
         test_file=spec_dir / subtask["files_to_create"][0],
@@ -2297,12 +2509,31 @@ def _go_top_level_names(text: str, *, funcs_only: bool = False) -> set[str]:
     return names
 
 
+def _still_staged(
+    spec_dir: Path,
+    project_dir: Path,
+    subtask: dict[str, Any],
+    placed: Mapping[str, str],
+) -> bool:
+    """Whether every file of the subtask is where it was staged, unchanged."""
+    for rel in subtask.get("files_to_create") or []:
+        staged = placed.get(Path(rel).as_posix())
+        if not staged:
+            return False
+        copy, source = Path(project_dir) / staged, spec_dir / rel
+        if not (copy.is_file() and source.is_file()):
+            return False
+        if copy.read_bytes() != source.read_bytes():
+            return False
+    return True
+
+
 def _stage_go_test(
     spec_dir: Path,
     project_dir: Path,
     subtask: dict,
     staged_tests: set[Path] | None = None,
-) -> None:
+) -> dict[str, str]:
     """Copy a Go subtask's generated ``_test.go`` files from the workspace into
     the worktree at their repo-relative paths, so ``go test ./...`` (which runs
     over the co-mounted worktree) sees them next to the code they exercise.
@@ -2311,11 +2542,14 @@ def _stage_go_test(
     ``*_test.go`` under the project, and when a generated top-level name is
     already declared in the package, rename it (``TFGen`` prefix) in a
     ``*_tfgen_test.go`` copy so the package still compiles.
+
+    Returns ``{source path: path it is staged at}``, both repo-relative.
     """
     import shutil as _sh
 
     is_go = subtask.get("language") == "go"
     root = Path(project_dir).resolve()
+    placed: dict[str, str] = {}
     for rel in subtask.get("files_to_create") or []:
         src = spec_dir / rel
         # Java/Kotlin share this helper: the Go-only rules apply to Go subtasks.
@@ -2324,15 +2558,22 @@ def _stage_go_test(
         dst = (root / rel).resolve()
         if not dst.is_relative_to(root):
             continue
+        # LF only, so what is staged, tested and committed is one text (#2072).
+        if not src.is_symlink() and b"\r\n" in (data := src.read_bytes()):
+            src.write_bytes(data.replace(b"\r\n", b"\n"))
         dst.parent.mkdir(parents=True, exist_ok=True)
+        key = Path(rel).as_posix()
         if not is_go:
+            placed[key] = key
+            _record_if_new(dst, src)
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
             continue
         gen = src.read_text(errors="replace")
         if dst.exists() and dst.read_text(errors="replace") == gen:
-            continue  # already staged by an earlier call
+            placed[key] = key  # staged by an earlier call
+            continue
         existing: set[str] = set()
         for f in dst.parent.glob("*.go"):
             existing |= _go_top_level_names(f.read_text(errors="replace"))
@@ -2349,9 +2590,12 @@ def _stage_go_test(
             n += 1  # never overwrite a differing file: pick an unused name
             target = dst.with_name(f"{stem}_tfgen{n}_test.go")
         if not target.is_symlink() and target.resolve().is_relative_to(root):
+            _record_if_new(target, src)
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
+            placed[key] = Path(rel).with_name(target.name).as_posix()
+    return placed
 
 
 _GO_LITERAL_OR_NAME = r"\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])+'|//[^\n]*"
@@ -2374,7 +2618,9 @@ def _rename_go_names(text: str, clash: set[str], taken: set[str]) -> str:
     return pat.sub(lambda m: m.group(1) or mapping[m.group(2)], text)
 
 
-def _resolve_go_runner_fn(spec_dir: Path, project_dir: Path):
+def _resolve_go_runner_fn(
+    spec_dir: Path, project_dir: Path, generated: set[Path] | None = None
+):
     """Return a runner_fn(test_file, project_dir, seed) -> DockerRunResult that
     runs the Go module's tests in the per-task Nix dev shell (gotestsum ./...).
 
@@ -2394,7 +2640,9 @@ def _resolve_go_runner_fn(spec_dir: Path, project_dir: Path):
             hint = Path(test_file).relative_to(spec_dir)
         except ValueError:
             hint = Path(test_file)
-        res = run_gotest_lane_via_nix(spec_dir, Path(project_dir_arg), hint=hint)
+        res = run_gotest_lane_via_nix(
+            spec_dir, Path(project_dir_arg), hint=hint, generated=generated or ()
+        )
         if res is not None:
             return res
         return DockerRunResult(
@@ -2525,9 +2773,10 @@ def _per_file_stability(
     for run, (files, shellcheck_ok, outputs) in zip(
         shared.runs, lane_runs, strict=True
     ):
-        # A shellcheck failure or a bats tool error (exit above 1) fails the lane.
+        # A bats tool error (exit above 1) fails the lane. ShellCheck reads the
+        # project's scripts, not the .bats files: it is noted, not the test's (#2057).
         if (
-            not shellcheck_ok
+            (not shellcheck_ok and not files)  # no file ran: the lane's own failure
             or run.returncode in (126, 127)
             or any(c not in (0, 1, 125) for c in files.values())
         ):
@@ -2566,15 +2815,20 @@ def _shell_bundles(
     """Run one 3x stability pass, then grade each subtask's bats file."""
     group = list(subtasks)
     shared = _stability_for_subtask(spec_dir, project_dir, group[0], runner_fn)
+    lane_runs = getattr(runner_fn, "lane_runs", [])
+    note = ""
+    if any(files and not shellcheck_ok for files, shellcheck_ok, _ in lane_runs):
+        note = "shellcheck reported findings in the project's scripts"
     return [
-        _build_go_signal_bundle(
-            spec_dir,
-            project_dir,
-            st,
-            runner_fn,
-            stability=_per_file_stability(
-                shared, getattr(runner_fn, "lane_runs", []), st
+        replace(
+            _build_go_signal_bundle(
+                spec_dir,
+                project_dir,
+                st,
+                runner_fn,
+                stability=_per_file_stability(shared, lane_runs, st),
             ),
+            lane_note=note,
         )
         for st in group
     ]
@@ -2596,7 +2850,7 @@ def _completed_rust_subtasks(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _resolve_rust_runner_fn(
-    spec_dir: Path, _project_dir: Path
+    spec_dir: Path, _project_dir: Path, generated: set[Path] | None = None
 ) -> Callable[[Path, Path, int], DockerRunResult]:
     """runner_fn(test_file, project_dir, seed) -> DockerRunResult running the
     crate's tests in the per-task Nix dev shell (#1578).
@@ -2617,7 +2871,7 @@ def _resolve_rust_runner_fn(
         except ValueError:
             hint = Path(test_file)
         res = nix_rust_lane.run_cargo_lane_via_nix(
-            spec_dir, Path(project_dir_arg), hint=hint
+            spec_dir, Path(project_dir_arg), hint=hint, generated=generated or ()
         )
         if res is not None:
             return res
@@ -2631,30 +2885,201 @@ def _resolve_rust_runner_fn(
     return _run
 
 
-def _per_target_stability(
-    shared: StabilityResult | None, outputs: list[str], subtask: dict[str, Any]
+_DOES_NOT_COMPILE = "did not run: does not compile"
+
+
+def _per_test_stability(
+    shared: StabilityResult | None,
+    records: list[Any],
+    outcome: Callable[[Any], bool | str | None],
+    own_output: Callable[[Any], str] = lambda _record: "",
 ) -> StabilityResult | None:
-    """A Rust subtask counts only if cargo actually ran its ``tests/<name>.rs``.
+    """Grade one test from each shared run's own record (#2050).
 
-    ``cargo test`` is crate-wide, so other tests' passes must not vouch for a
-    generated file Cargo never compiled (the JVM per-class check, #1341).
+    ``outcome(record)`` is True (passed), False (failed), None (the build itself
+    failed: the run's exit code stands) or why the test did not run. A test
+    without a result has not run; it is never counted as passed.
+    ``own_output(record)`` is what this test printed when it failed, "" when the
+    record does not tell: it is only shown, the run decides the grade (#2066).
     """
-    if shared is None or shared.verdict == StabilityVerdict.ERROR:
+    # Set aside in any run stays set aside, whatever a later run did.
+    for record in records:
+        said = outcome(record)
+        if isinstance(said, str) and said.endswith(_DOES_NOT_COMPILE):
+            return _did_not_run(said, shared)
+    if shared is None or shared.verdict == StabilityVerdict.ERROR or shared.never_ran:
         return shared
-    if len(outputs) != len(shared.runs):
-        return shared
-    from agents.nix_rust_lane import cargo_ran_targets  # noqa: PLC0415
+    why = None
+    runs = []
+    said = ""
+    if len(records) == len(shared.runs):
+        for run, record in zip(shared.runs, records, strict=True):
+            passed = outcome(record)
+            if passed is None and run.returncode != 0:
+                runs.append(run)
+            elif passed is True:
+                runs.append(StabilityRun(returncode=0))
+            elif passed is False:
+                tail = "FAILED: this test failed\n" + run.stdout_tail
+                runs.append(StabilityRun(returncode=1, stdout_tail=tail))
+                said = said or own_output(record)
+            else:
+                why = passed or "the run has no result for this test: it did not run"
+                break
+    else:
+        why = "not every run left a record: this test did not run"
+    if why is None:
+        graded = classify_stability_runs(
+            runs, seed=shared.seed, rerun_count=shared.rerun_count
+        )
+        return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
+    return _did_not_run(why, shared)
 
-    target = "/".join(Path(subtask["files_to_create"][0]).parts[-2:])
-    if all(target in cargo_ran_targets(out) for out in outputs):
-        return shared
+
+def _did_not_run(why: str, shared: StabilityResult | None = None) -> StabilityResult:
     return StabilityResult(
         verdict=StabilityVerdict.ERROR,
-        runs=shared.runs,
-        seed=shared.seed,
-        rerun_count=shared.rerun_count,
-        error_message=f"{target} was not run by cargo: this test did not run",
+        runs=shared.runs if shared else (),
+        seed=shared.seed if shared else 0,
+        rerun_count=shared.rerun_count if shared else 0,
+        error_message=why,
     )
+
+
+def _not_collected(output: str) -> bool:
+    """The Job's results were lost: what the kept output says is no result."""
+    return lane_not_collected(output.partition("\n__TF_SET_ASIDE=")[0])
+
+
+_RESULTS_LOST = "the run's results were not collected: this test did not run"
+
+
+# By name only: the parameter may be unnamed or of an aliased import.
+_GO_TEST_FUNC_RE = re.compile(r"(?m)^[ \t]*func\s+(Test(?![a-z])\w*)\s*\(")
+_GO_PACKAGE_BROKEN_RE = re.compile(r"(?m)^FAIL\s+\S+\s+\[(?:build|setup) failed\]")
+
+
+def _with_compiler_output(
+    stability: StabilityResult | None, outputs: Iterable[str], staged: str
+) -> StabilityResult | None:
+    from agents.nix_env import compile_errors  # noqa: PLC0415
+
+    said = next((e[staged] for o in outputs if staged in (e := compile_errors(o))), "")
+    if not (stability and said):
+        return stability
+    return replace(stability, compiler_output=said)
+
+
+def _go_outcome(  # noqa: PLR0911 - one return per thing a run can say
+    record: tuple[str | None, str, int],
+    package: str,
+    funcs: list[str],
+    rel: str,
+    staged: str,
+) -> bool | str | None:
+    """What one ``gotestsum`` run says about the test file ``rel``."""
+    from agents.nix_env import set_aside_files  # noqa: PLC0415
+
+    report, output, code = record
+    if staged in set_aside_files(output):
+        return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    if _not_collected(output):
+        return _RESULTS_LOST
+    try:
+        cases = safe_xml.fromstring(report or "").iter("testcase")
+        results = {
+            case.get("name"): {child.tag for child in case}
+            for case in cases
+            if case.get("classname") == package
+        }
+    except (SyntaxError, ValueError):
+        results = {}
+    if not report or "<testcase" not in report:
+        return None
+    # A subtest's failure is its test function's.
+    failed = {
+        (name or "").partition("/")[0]
+        for name, t in results.items()
+        if t & {"failure", "error"}
+    }
+    # TestMain or a teardown: the package failed and none of its tests did.
+    if (
+        code
+        and not failed
+        and re.search(rf"(?m)^FAIL\s+{re.escape(package)}\s", output)
+    ):
+        return False
+    tags = [results.get(name) for name in funcs]
+    # The files that did not compile are out by now: what still does not build is
+    # the app. A test without its own case then proves nothing.
+    if _GO_PACKAGE_BROKEN_RE.search(output) and (not funcs or None in tags):
+        return None
+    if failed & set(funcs):
+        return False
+    ran = [t for t in tags if t is not None]
+    if not funcs or len(ran) < len(tags) or all("skipped" in t for t in ran):
+        return f"{rel} has no results in the JUnit report: this test did not run"
+    return True
+
+
+def _go_own_output(
+    record: tuple[str | None, str, int], package: str, funcs: list[str]
+) -> str:
+    """What these test functions and their subtests printed when they failed."""
+    try:
+        cases = list(safe_xml.fromstring(record[0] or "").iter("testcase"))
+    except (SyntaxError, ValueError):
+        return ""
+    said = [
+        (child.text or "").strip()
+        for case in cases
+        if case.get("classname") == package
+        and (case.get("name") or "").partition("/")[0] in funcs
+        for child in case
+        if child.tag in ("failure", "error")
+    ]
+    return "\n".join(text for text in said if text)
+
+
+def _rust_own_output(output: str, rel: str) -> str:
+    """What the test file's own target printed; "" when two share its name."""
+    from agents.nix_rust_lane import cargo_target_outputs  # noqa: PLC0415
+
+    mine = cargo_target_outputs(output).get("/".join(Path(rel).parts[-2:]), [])
+    return mine[0] if len(mine) == 1 else ""
+
+
+def _rust_outcome(
+    output: str, rel: str, project_dir: Path, cargo_root: Path
+) -> bool | str | None:
+    """What one ``cargo test`` run says about the test file ``rel``."""
+    from agents.nix_env import set_aside_files  # noqa: PLC0415
+    from agents.nix_rust_lane import cargo_target_counts  # noqa: PLC0415
+
+    aside = set_aside_files(output)
+    if rel in aside:
+        return f"{NOT_RUN}{rel}: {_DOES_NOT_COMPILE}"
+    if _not_collected(output):
+        return _RESULTS_LOST
+    target = "/".join(Path(rel).parts[-2:])
+    counts = cargo_target_counts(output)
+    if not counts and "error: could not compile" in output:
+        return None
+    mine = counts.get(target, [])
+    if any(c.failed for c in mine):
+        return False
+    # Cargo names no package: members with the same file name are graded together,
+    # and each file must have its own launch that ran something.
+    root = Path(project_dir).resolve()
+    twins = [
+        path
+        for path in cargo_root.rglob(target)
+        if "target" not in (below := path.relative_to(root)).parts
+        and below.as_posix() not in aside
+    ]
+    if len(mine) < max(1, len(twins)) or not all(c.passed for c in mine):
+        return f"{target} was not run by cargo: this test did not run"
+    return True
 
 
 def _rust_bundles(
@@ -2665,13 +3090,12 @@ def _rust_bundles(
 ) -> list[EvaluatorSignals]:
     from agents.nix_rust_lane import _cargo_crate_dir  # noqa: PLC0415
 
-    groups: dict[Path, list[dict[str, Any]]] = {}
-    for st in subtasks:
-        root = _cargo_crate_dir(project_dir, Path(st["files_to_create"][0]))
-        groups.setdefault(root, []).append(st)
-
+    groups = _by_root(
+        subtasks,
+        lambda st: _cargo_crate_dir(project_dir, Path(st["files_to_create"][0])),
+    )
     bundles = []
-    for group in groups.values():
+    for cargo_root, group in groups.items():
         outputs: list[str] = []
 
         def recording_runner(
@@ -2684,11 +3108,124 @@ def _rust_bundles(
             outputs.append(getattr(res, "stdout", "") or "")
             return res
 
-        shared = _stability_for_subtask(
-            spec_dir, project_dir, group[0], recording_runner
+        first = next(
+            (st for st in group if (spec_dir / st["files_to_create"][0]).exists()),
+            group[0],
         )
+        shared = _stability_for_subtask(spec_dir, project_dir, first, recording_runner)
         for st in group:
-            stability = _per_target_stability(shared, outputs, st)
+            rel = Path(st["files_to_create"][0]).as_posix()
+            stability = _per_test_stability(
+                shared,
+                outputs,
+                partial(
+                    _rust_outcome,
+                    rel=rel,
+                    project_dir=project_dir,
+                    cargo_root=cargo_root,
+                ),
+                partial(_rust_own_output, rel=rel),
+            )
+            stability = _with_compiler_output(stability, outputs, rel)
+            bundles.append(
+                _build_go_signal_bundle(
+                    spec_dir, project_dir, st, runner_fn, stability=stability
+                )
+            )
+    return bundles
+
+
+def _go_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    runner_fn: Callable[[Path, Path, int], DockerRunResult],
+    placed: Mapping[str, str],
+) -> list[EvaluatorSignals]:
+    """One 3x ``go test ./...`` per module, each test graded from the report."""
+    from agents.nix_env import _go_module_dir  # noqa: PLC0415
+
+    root = Path(project_dir).resolve()
+    groups = _by_root(
+        subtasks,
+        lambda st: _go_module_dir(project_dir, Path(st["files_to_create"][0])),
+    )
+    bundles = []
+    for module_dir, members in groups.items():
+        group = []
+        for st in members:
+            rel = Path(st["files_to_create"][0]).as_posix()
+            # Outside only when the module found is elsewhere; with no go.mod at
+            # all the root is used and `go test` itself says what is wrong.
+            if not (root / rel).is_relative_to(module_dir):
+                why = "it is in no Go module"
+            elif rel not in placed:
+                why = "it was not staged as a test file"
+            else:
+                group.append(st)
+                continue
+            outside = _did_not_run(f"{NOT_RUN}{rel}: did not run: {why}")
+            bundles.append(
+                _build_go_signal_bundle(
+                    spec_dir, project_dir, st, runner_fn, stability=outside
+                )
+            )
+        if not group:
+            continue
+        records: list[tuple[str | None, str, int]] = []
+
+        def recording_runner(
+            test_file: Path,
+            project: Path,
+            seed: int,
+            records: list[tuple[str | None, str, int]] = records,
+        ) -> DockerRunResult:
+            res = runner_fn(test_file, project, seed)
+            path = getattr(res, "junit_xml_path", None)
+            try:
+                report = Path(path).read_text() if path else None
+            except (OSError, UnicodeError):
+                report = None
+            output = getattr(res, "stdout", "") or ""
+            records.append((report, output, res.returncode))
+            return res
+
+        first = next(
+            (st for st in group if (spec_dir / st["files_to_create"][0]).exists()),
+            group[0],
+        )
+        shared = _stability_for_subtask(spec_dir, project_dir, first, recording_runner)
+        try:
+            found = re.search(
+                r"(?m)^[ \t]*module\s+(\S+)", (module_dir / "go.mod").read_text()
+            )
+        except (OSError, UnicodeError):
+            found = None
+        module = found.group(1).strip('"') if found else ""
+        for st in group:
+            rel = Path(st["files_to_create"][0]).as_posix()
+            below = (root / rel).parent.relative_to(module_dir)
+            package = "/".join(p for p in (module, *below.parts) if p)
+            try:
+                funcs = _GO_TEST_FUNC_RE.findall((spec_dir / rel).read_text())
+            except (OSError, UnicodeError):
+                funcs = []
+            funcs = [n for n in funcs if n != "TestMain"]
+            stability = _per_test_stability(
+                shared,
+                records,
+                partial(
+                    _go_outcome,
+                    package=package,
+                    funcs=funcs,
+                    rel=rel,
+                    staged=placed[rel],
+                ),
+                partial(_go_own_output, package=package, funcs=funcs),
+            )
+            stability = _with_compiler_output(
+                stability, [r[1] for r in records], placed.get(rel, rel)
+            )
             bundles.append(
                 _build_go_signal_bundle(
                     spec_dir, project_dir, st, runner_fn, stability=stability
@@ -2818,7 +3355,8 @@ def _class_outcome(report: str, stem: str) -> bool | None:
         re.DOTALL,
     ):
         attr = re.search(r"\bclassname\s*=\s*(['\"])(.*?)\1", match[1])
-        if not attr:
+        # #1929: a skipped test case did not run, so it can never count as a pass.
+        if not attr or re.search(r"<skipped\b", match[2] or ""):
             continue
         classname = attr[2]
         if not (
@@ -2833,6 +3371,27 @@ def _class_outcome(report: str, stem: str) -> bool | None:
     return passed if found else None
 
 
+def _class_own_output(report: str, stem: str) -> str:
+    """What this class and its nested classes printed when they failed; "" when
+    two packages have a class of that name."""
+    try:
+        cases = list(safe_xml.fromstring(report).iter("testcase"))
+    except (SyntaxError, ValueError):
+        return ""
+    owners, said = set(), []
+    for case in cases:
+        owner = (case.get("classname") or "").partition("$")[0]
+        if owner != stem and not owner.endswith("." + stem):
+            continue
+        owners.add(owner)
+        said += [
+            (child.text or child.get("message") or "").strip()
+            for child in case
+            if child.tag in ("failure", "error")
+        ]
+    return "\n".join(text for text in said if text) if len(owners) == 1 else ""
+
+
 def _per_class_stability(
     shared: StabilityResult | None, reports: list[str | None], subtask: dict[str, Any]
 ) -> StabilityResult | None:
@@ -2842,6 +3401,7 @@ def _per_class_stability(
         return shared
     stem = Path(subtask["files_to_create"][0]).stem
     runs = []
+    said = ""
     for run, report in zip(shared.runs, reports, strict=True):
         if report is None:
             runs.append(run)
@@ -2855,6 +3415,8 @@ def _per_class_stability(
                 rerun_count=shared.rerun_count,
                 error_message=f"{stem} has no results in the JUnit report: this test did not run",
             )
+        if not passed:
+            said = said or _class_own_output(report, stem)
         runs.append(
             StabilityRun(
                 returncode=0 if passed else 1,
@@ -2863,22 +3425,29 @@ def _per_class_stability(
                 else "",
             )
         )
-    return classify_stability_runs(
+    graded = classify_stability_runs(
         runs, seed=shared.seed, rerun_count=shared.rerun_count
     )
+    return replace(graded, failure_messages=_clip(said, _SHOWN_CHARS))
+
+
+def _by_root(
+    subtasks: Iterable[dict[str, Any]],
+    root_of: Callable[[dict[str, Any]], Path],
+) -> dict[Path, list[dict[str, Any]]]:
+    groups: dict[Path, list[dict[str, Any]]] = {}
+    for subtask in subtasks:
+        groups.setdefault(root_of(subtask), []).append(subtask)
+    return groups
 
 
 def _jvm_bundles(
     spec_dir: Path,
     project_dir: Path,
-    subtasks: Iterable[dict[str, Any]],
+    groups: dict[Path, list[dict[str, Any]]],
     runner_fn: Callable[[Path, Path, int], DockerRunResult],
-    root_of: Callable[[dict[str, Any]], Path],
+    require_report: bool = False,
 ) -> list[EvaluatorSignals]:
-    groups: dict[Path, list[dict[str, Any]]] = {}
-    for subtask in subtasks:
-        groups.setdefault(root_of(subtask), []).append(subtask)
-
     bundles = []
     for group in groups.values():
         reports: list[str | None] = []
@@ -2903,6 +3472,37 @@ def _jvm_bundles(
         shared = _stability_for_subtask(
             spec_dir, project_dir, group[0], recording_runner
         )
+        if require_report and (
+            shared is None
+            or (
+                not shared.never_ran  # already environment, not_run (#1936)
+                and shared.verdict != StabilityVerdict.ERROR
+                and not (reports and all(reports))
+            )
+        ):
+            # #1929: a run that reported no test case did not run the suite, so
+            # its exit code is neither a test failure nor a flake.
+            last = (
+                next(
+                    (
+                        r
+                        for r, t in zip(shared.runs, reports, strict=False)
+                        if t is None
+                    ),
+                    None,
+                )
+                if shared
+                else None
+            )
+            tail = (last.stderr_tail or last.stdout_tail) if last else ""
+            shared = StabilityResult(
+                verdict=StabilityVerdict.ERROR,
+                runs=(),
+                seed=DEFAULT_SEED,
+                rerun_count=0,
+                error_message="the build produced no test results (compile, "
+                f"sandbox or Job failure) {tail[-500:]}".rstrip(),
+            )
         for subtask in group:
             stability = _per_class_stability(shared, reports, subtask)
             bundles.append(
@@ -3067,7 +3667,9 @@ def _maybe_self_serve_api_bundle(
 
         env = environment_from_contract(spec_dir)
         port = find_free_port()
-        serve_cmd = detect_serve_command(Path(project_dir), env, port=port)
+        serve_cmd = detect_serve_command(
+            Path(project_dir), env, port=port, packages=False
+        )
         if not serve_cmd:
             _eval_log.info(
                 "api lane self-serve: no serve command detected for %s", st.get("id")
@@ -3178,8 +3780,6 @@ _EXCERPT_CHARS = 400
 _FAILURE_MARKER = re.compile(
     r"--- FAIL|\bFAIL|\w*Error\b|\bassert|\bpanic\b|_test\.go:\d+:"
 )
-# The line cut at its end, _clip's marker, and the line cut at its start.
-_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
 
 
 def _failing_output_excerpt(stability: Any) -> str | None:
@@ -3198,9 +3798,10 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     # scrubbing first could eat the marker as the value of a cut "KEY=".
     # Each stream, and each side of a cut, on its own: a "KEY=" ending one
     # must not take the next one's first line as its value.
+    own = getattr(stability, "failure_messages", "")  # this test's alone (#2066)
     text = "\n".join(
         scrub_log_text(part)
-        for tail in (run.stdout_tail, run.stderr_tail)
+        for tail in ((own,) if own else (run.stdout_tail, run.stderr_tail))
         for part in _CLIP_CUT.split(tail)
     )
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -3213,6 +3814,43 @@ def _failing_output_excerpt(stability: Any) -> str | None:
     return "`" + " | ".join(picked)[:_EXCERPT_CHARS].replace("`", "'") + "`"
 
 
+def _run_cargo_suite(
+    spec_dir: Path, project_dir: Path, sha: str
+) -> DockerRunResult | None:
+    """``cargo test`` on a copy of the pinned revision, without generated tests."""
+    from agents.nix_rust_lane import run_cargo_lane_via_nix  # noqa: PLC0415
+
+    # A sibling, so the Job can co-mount it from the workspaces volume.
+    scratch = Path(tempfile.mkdtemp(prefix="_nixrun-", dir=Path(project_dir).parent))
+    try:
+        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _suite_passed(
+    spec_dir: Path, rel: str, result: RunResultLike, evidence: dict[str, Any]
+) -> bool:
+    """Whether the run shows executed tests and none failed; adds the counts."""
+    junit = getattr(result, "junit_xml_path", None)
+    if junit is not None:
+        report = safe_xml.parse(junit)
+        executed = sum(case.find("skipped") is None for case in report.iter("testcase"))
+        failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
+        evidence.update(executed=executed, failed=failed)
+        evidence["junit"] = junit.relative_to(spec_dir).as_posix()
+        return result.returncode == 0 and executed > 0 and failed == 0
+    if rel == CARGO_SUITE:
+        from agents.nix_rust_lane import parse_cargo_test_output  # noqa: PLC0415
+
+        counts = parse_cargo_test_output(result.stdout or "")
+        evidence.update(executed=counts.passed + counts.failed, failed=counts.failed)
+        # cargo_verdict already refuses a zero exit without a passed test.
+        return result.returncode == 0 and counts.passed > 0
+    return False
+
+
 def _build_source_suite_bundle(
     spec_dir: Path,
     project_dir: Path,
@@ -3222,8 +3860,9 @@ def _build_source_suite_bundle(
     rel = ref["path"]
     file = project_dir / rel
     evidence: dict[str, Any] = dict(ref)
-    reason = "required pytest suite did not produce passing test evidence"
-    passed = False
+    suite = "cargo" if rel == CARGO_SUITE else "pytest"
+    reason = f"required {suite} suite did not produce passing test evidence"
+    passed = never_ran = False
     try:
         sha = pinned_revision(spec_dir)
         if ref["source_sha"] != sha:
@@ -3233,34 +3872,38 @@ def _build_source_suite_bundle(
         evidence["blob_sha256"] = hashlib.sha256(
             validate_source_file(project_dir, rel, sha)
         ).hexdigest()
-        runner = _resolve_runner_fn(
-            spec_dir, project_dir, subtask=st, source_revision=sha
-        )
-        result = runner(file, project_dir, DEFAULT_SEED)
-        evidence["returncode"] = result.returncode
-        junit = getattr(result, "junit_xml_path", None)
-        if junit is not None:
-            report = safe_xml.parse(junit)
-            executed = sum(
-                case.find("skipped") is None for case in report.iter("testcase")
+        result: RunResultLike | None
+        if rel == CARGO_SUITE:
+            result = _run_cargo_suite(spec_dir, project_dir, sha)
+        else:
+            runner = _resolve_runner_fn(
+                spec_dir, project_dir, subtask=st, source_revision=sha
             )
-            failed = sum(1 for tag in ("failure", "error") for _ in report.iter(tag))
-            evidence.update(executed=executed, failed=failed)
-            evidence["junit"] = junit.relative_to(spec_dir).as_posix()
-            passed = result.returncode == 0 and executed > 0 and failed == 0
+            result = runner(file, project_dir, DEFAULT_SEED)
+        if result is None:
+            never_ran = True
+            raise RuntimeError("no Nix runner is configured for the cargo suite")
+        evidence["returncode"] = result.returncode
+        passed = _suite_passed(spec_dir, rel, result, evidence)
         validate_source_file(project_dir, rel, sha)
+        never_ran = lane_never_ran(result.stdout or "")
         if passed:
-            reason = "required pytest suite passed at the ingested revision"
+            reason = f"required {suite} suite passed at the ingested revision"
+        elif never_ran:
+            reason = f"required {suite} suite did not run: the lane never ran"
         elif result.returncode:
-            reason = f"required pytest suite exited {result.returncode}"
+            reason = f"required {suite} suite exited {result.returncode}"
+        if not passed:
+            output = f"{result.stdout or ''}\n{getattr(result, 'stderr', '') or ''}"
+            evidence["diagnostic"] = scrub_log_text(output).strip()[-600:]
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
-        reason = f"required pytest suite unavailable: {scrub_log_text(str(exc))[:400]}"
+        reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
         "test_file": rel,
         "lane": "unit",
-        "verdict": "accept" if passed else "reject",
+        "verdict": "accept" if passed else "not_run" if never_ran else "reject",
         "source_suite": evidence,
     }
     add_system_reason(verdict, reason)
@@ -3271,6 +3914,103 @@ def _build_source_suite_bundle(
         rationale=ref["criterion"],
         source_verdict=verdict,
     )
+
+
+def _java_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path] | None,
+    require_report: bool = False,
+) -> list[EvaluatorSignals]:
+    # Same as Kotlin: one pass per Maven module / Gradle build (#1356).
+    from agents import nix_env  # noqa: PLC0415 - loaded only for Java suites
+
+    for st in subtasks:
+        _stage_go_test(spec_dir, project_dir, st, staged_tests)
+    java_runner = _resolve_java_runner_fn(spec_dir, project_dir)
+    resolver = (
+        nix_env._maven_module_dir
+        if _java_build_tool(project_dir) == "maven"
+        else nix_env._gradle_module_dir
+    )
+    return _jvm_bundles(
+        spec_dir,
+        project_dir,
+        _by_root(
+            subtasks,
+            lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
+        ),
+        java_runner,
+        require_report,
+    )
+
+
+def _java_api_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path] | None,
+) -> list[EvaluatorSignals]:
+    """api-lane JUnit suites run like unit ones; what cannot run says why (#1929)."""
+    from agents import nix_env  # noqa: PLC0415 - loaded only for Java suites
+
+    sandbox = nix_env.nix_runner_from_env()
+    runnable: list[dict[str, Any]] = []
+    bundles: list[EvaluatorSignals] = []
+    for st in subtasks:
+        if str(st.get("framework") or "").strip().lower() == "karate":
+            reason = (
+                "TFactory does not run Karate features yet (it generates no runner "
+                "class and cannot grade one per file)"
+            )
+        elif not (spec_dir / st["files_to_create"][0]).exists():
+            reason = "the generated test file is missing"
+        elif sandbox is None:
+            reason = "no Java sandbox (TFACTORY_NIX_RUNNER_IMAGE unset)"
+        else:
+            runnable.append(st)
+            continue
+        bundles.append(
+            EvaluatorSignals(
+                test_id=st["id"],
+                test_file=spec_dir / st["files_to_create"][0],
+                target=st.get("target") or "?",
+                rationale=st.get("rationale") or "?",
+                coverage_delta=None,
+                stability=StabilityResult(
+                    verdict=StabilityVerdict.ERROR,
+                    runs=(),
+                    seed=DEFAULT_SEED,
+                    rerun_count=0,
+                    error_message=NOT_RUN + reason,
+                ),
+                mutation=None,
+                lint_promotion=_lint_promotion_for_subtask(spec_dir, st),
+                # no history: a suite that never ran is not a failure of the test
+                flaky_history=None,
+            )
+        )
+    if runnable:
+        for bundle in _java_bundles(
+            spec_dir, project_dir, runnable, staged_tests, require_report=True
+        ):
+            st_result = bundle.stability
+            if st_result is not None and st_result.verdict == StabilityVerdict.ERROR:
+                bundle.stability = replace(
+                    st_result, error_message=f"{NOT_RUN}{st_result.error_message}"
+                )
+            bundles.append(bundle)
+    return [
+        replace(b, coverage_na_reason="api lane — no line coverage") for b in bundles
+    ]
+
+
+def _is_java_api(subtask: dict[str, Any]) -> bool:
+    """A Java api subtask; the framework decides when the plan names no language."""
+    language = str(subtask.get("language") or "").strip().lower()
+    framework = str(subtask.get("framework") or "").strip().lower()
+    return language == "java" or (not language and framework in ("junit", "karate"))
 
 
 def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
@@ -3287,6 +4027,8 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     rust=(),
     *,
     staged_tests: set[Path] | None = None,
+    placed: dict[str, str] | None = None,
+    browser_findings: Path | None = None,
 ) -> list:
     """Compute the per-test signal bundle for every completed subtask.
 
@@ -3295,6 +4037,9 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     Go runs the whole module in the per-task Nix dev shell (gotestsum ./...).
     """
     bundles = []
+    # #1929: a Java suite is not a pytest file, whatever its lane.
+    java_api = [st for st in api if _is_java_api(st)]
+    api = [st for st in api if not _is_java_api(st)]
     generated_unit = [st for st in unit if "source_suite" not in st]
     if generated_unit:
         unit_runner = _resolve_runner_fn(spec_dir, project_dir)
@@ -3320,7 +4065,7 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
                     url, spec_dir=spec_dir, subtask=st
                 ),
                 make_bundle=lambda runner, st=st: _build_browser_signal_bundle(
-                    spec_dir, project_dir, st, runner
+                    spec_dir, project_dir, st, runner, browser_findings
                 ),
             )
         )
@@ -3341,35 +4086,35 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
             )
         )
     if jest:
-        jest_runner = _resolve_jest_runner_fn(spec_dir=spec_dir)
         bundles += [
-            _build_jest_signal_bundle(spec_dir, project_dir, st, jest_runner)
+            _build_jest_signal_bundle(
+                spec_dir,
+                project_dir,
+                st,
+                _resolve_jest_runner_fn(
+                    spec_dir=spec_dir, framework=st.get("framework")
+                ),
+            )
             for st in jest
         ]
     if go:
         # Stage every generated _test.go into the worktree first, then run the
         # module: `go test ./...` must see all of them on every stability pass.
+        generated_go: set[Path] = set()
+        placed = {} if placed is None else placed
         for st in go:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        go_runner = _resolve_go_runner_fn(spec_dir, project_dir)
-        # `go test ./...` is MODULE-WIDE, so its 3× stability result is identical
-        # for every Go unit subtask in the module. Compute it ONCE and share it,
-        # rather than 3 Nix Jobs PER subtask (12 for 4 subtasks) — fewer dispatches
-        # are faster and far less likely to hit a transient Job-dispatch error that
-        # flips the whole module to stability=ERROR (accept→flag). Use the first
-        # subtask's test_file as the representative; a None result (test missing /
-        # sandbox unconfigured) falls back to a per-subtask compute below.
-        shared_go_stability = (
-            _stability_for_subtask(spec_dir, project_dir, go[0], go_runner)
-            if go
-            else None
-        )
-        bundles += [
-            _build_go_signal_bundle(
-                spec_dir, project_dir, st, go_runner, stability=shared_go_stability
-            )
-            for st in go
-        ]
+            # A second pass (#2052) must not stage a sibling under a second name.
+            if not _still_staged(spec_dir, project_dir, st, placed):
+                placed |= _stage_go_test(spec_dir, project_dir, st, generated_go)
+        if staged_tests is not None:
+            staged_tests |= generated_go
+        # Also a file an earlier call staged: the lane moves only untracked ones.
+        # The workspace is a fresh clone, so an untracked *_test.go there is ours.
+        generated_go |= {Path(project_dir).resolve() / p for p in placed.values()}
+        made = _RUN_CREATED.get(set())
+        format_staged(spec_dir, project_dir, "go", go, placed, made)  # #2072
+        go_runner = _resolve_go_runner_fn(spec_dir, project_dir, generated_go)
+        bundles += _go_bundles(spec_dir, project_dir, go, go_runner, placed)
     if kotlin:
         # `gradle test` covers a whole build: one 3x pass per build root, and each
         # subtask graded from its own class in the JUnit report (#1341, #1356).
@@ -3381,31 +4126,20 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
         bundles += _jvm_bundles(
             spec_dir,
             project_dir,
-            kotlin,
-            kotlin_runner,
-            lambda st: nix_env._gradle_module_dir(
-                project_dir, Path(st["files_to_create"][0])
+            _by_root(
+                kotlin,
+                lambda st: nix_env._gradle_module_dir(
+                    project_dir, Path(st["files_to_create"][0])
+                ),
             ),
+            kotlin_runner,
         )
     if java:
-        # Same as Kotlin: one pass per Maven module / Gradle build (#1356).
-        from agents import nix_env  # noqa: PLC0415
-
-        for st in java:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        java_runner = _resolve_java_runner_fn(spec_dir, project_dir)
-        resolver = (
-            nix_env._maven_module_dir
-            if _java_build_tool(project_dir) == "maven"
-            else nix_env._gradle_module_dir
-        )
-        bundles += _jvm_bundles(
-            spec_dir,
-            project_dir,
-            java,
-            java_runner,
-            lambda st: resolver(project_dir, Path(st["files_to_create"][0])),
-        )
+        bundles += _java_bundles(spec_dir, project_dir, java, staged_tests)
+    if java_api:
+        # After the unit pass: on a first run in a clean checkout, an api suite
+        # that does not compile cannot break the unit results.
+        bundles += _java_api_bundles(spec_dir, project_dir, java_api, staged_tests)
     if shell:
         # bats and shellcheck cover a whole project: stage every generated
         # .bats first, then one shared 3x pass per project root (#1581).
@@ -3420,11 +4154,16 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     if rust:
         # `cargo test --workspace` covers a whole crate: one 3x pass per crate
         # root, each subtask graded on its own tests/<name>.rs target (#1578).
+        generated_rs: set[Path] = set()
+        placed_rs: dict[str, str] = {}
         for st in rust:
-            _stage_go_test(spec_dir, project_dir, st, staged_tests)
-        bundles += _rust_bundles(
-            spec_dir, project_dir, rust, _resolve_rust_runner_fn(spec_dir, project_dir)
-        )
+            placed_rs |= _stage_go_test(spec_dir, project_dir, st, generated_rs)
+        made = _RUN_CREATED.get(set())
+        format_staged(spec_dir, project_dir, "rust", rust, placed_rs, made)  # #2072
+        if staged_tests is not None:
+            staged_tests |= generated_rs
+        rust_runner = _resolve_rust_runner_fn(spec_dir, project_dir, generated_rs)
+        bundles += _rust_bundles(spec_dir, project_dir, rust, rust_runner)
     return bundles
 
 
@@ -3461,6 +4200,13 @@ def _keep_judge_opinion(doc: dict[str, Any]) -> dict[str, Any]:
         quote = v.get("spec_contradiction")
         if isinstance(quote, dict):
             row["spec_contradiction"] = {"criterion": quote.get("criterion")}
+        fault = v.get("test_fault")
+        if isinstance(fault, dict):
+            row["test_fault"] = {k: fault.get(k) for k in ("cause", "quote")}
+        if isinstance(v.get("rewrite_keeps_checks"), bool):
+            row["rewrite_keeps_checks"] = v["rewrite_keeps_checks"]
+        if isinstance(v.get("rewrite_reason"), str):
+            row["rewrite_reason"] = " ".join(v["rewrite_reason"].split())
         # A split-evidence replacement is asked for this on accept (#3985).
         criterion = v.get("acceptance_criterion")
         if v.get("verdict") == "accept" and isinstance(criterion, str):
@@ -3508,6 +4254,155 @@ async def _judge_once(
     # The one-vote path reads the file again, so the file is cleaned too.
     verdicts_path.write_text(json.dumps(doc, indent=2))
     return doc, "", ""
+
+
+_REPAIR_ROUNDS = 2  # per run, not per test
+
+
+def _unstage(project_dir: Path, staged: str, source: str) -> None:
+    """Remove the staged copy of a test that was just repaired.
+
+    Left in place, the repaired file would be staged beside it under a new name.
+    Only our own: untracked and still exactly what we staged.
+    """
+    from agents.nix_env import _git_tracks  # noqa: PLC0415
+
+    path = Path(project_dir) / staged
+    # The workspace is a fresh clone, so an untracked generated file there is ours.
+    if (
+        _git_tracks(Path(project_dir), staged) is not True
+        and path.is_file()
+        and path.read_text(errors="replace") == source
+    ):
+        # If this run did not stage it, restaging must not make it the run's.
+        _record_if_new(Path(project_dir).resolve() / staged)
+        path.unlink()
+
+
+def _root_of(lane: str, project_dir: Path, subtask: Mapping[str, Any]) -> object:
+    """What has to run again with a repaired file: its module, workspace or itself."""
+    from agents.nix_env import _go_module_dir  # noqa: PLC0415
+    from agents.nix_rust_lane import _cargo_crate_dir  # noqa: PLC0415
+
+    rel = Path(subtask["files_to_create"][0])
+    if lane == "jest":
+        return rel
+    find = _go_module_dir if lane == "go" else _cargo_crate_dir
+    return find(project_dir, rel)
+
+
+def _rerun_lane(  # noqa: PLR0913 - what a second lane run needs
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    lane: str,
+    subs: list[dict[str, Any]],
+    placed: dict[str, str],
+) -> list[EvaluatorSignals]:
+    """``bundles`` with those of ``subs`` measured again."""
+    from agents.flaky_history import drop_last  # noqa: PLC0415
+
+    # Only the last run of a test is its outcome in the history.
+    ids = {st["id"] for st in subs}
+    for b in bundles:
+        if b.test_id in ids and b.flaky_history is not None:
+            try:
+                drop_last(_flaky_store(spec_dir), b.test_id)
+            except Exception as exc:  # noqa: BLE001 - history is best-effort
+                _eval_log.warning("flaky-history not corrected: %s", exc)
+    again = _build_all_bundles(
+        spec_dir,
+        project_dir,
+        [],
+        [],
+        [],
+        subs if lane == "jest" else [],
+        subs if lane == "go" else [],
+        rust=subs if lane == "rust" else [],
+        placed=placed,
+    )
+    fresh = {b.test_id: b for b in again}
+    return [fresh.get(b.test_id, b) for b in bundles]
+
+
+async def _repair_uncompilable(  # noqa: PLR0913 - what a second lane run needs
+    spec_dir: Path,
+    project_dir: Path,
+    bundles: list[EvaluatorSignals],
+    lanes: Mapping[str, list[dict[str, Any]]],
+    placed: dict[str, str],
+    *,
+    verbose: bool,
+) -> list[EvaluatorSignals]:
+    """Send a generated test that does not build back to its author (#2052).
+
+    ``lanes`` is ``{"go" | "rust" | "jest": subtasks}``. A module, workspace or
+    JavaScript file with a repair runs again; nothing of its earlier run is kept.
+    """
+    from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
+
+    repairs: Counter[str] = Counter()
+    originals: dict[str, tuple[str, str]] = {}  # test_id -> (file, before)
+    for round_no in range(1, _REPAIR_ROUNDS + 1):
+        broken = {
+            b.test_id: b.stability.compiler_output
+            for b in bundles
+            if getattr(b.stability, "compiler_output", "")
+        }
+        todo = [
+            (lane, st)
+            for lane, subs in lanes.items()
+            for st in subs
+            if st["id"] in broken
+        ]
+        roots: dict[str, set[object]] = {}
+        for i, (lane, st) in enumerate(todo, start=1):
+            _write_status_patch(
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_repairing_{i}_of_{len(todo)}_round_{round_no}",
+            )
+            rel = Path(st["files_to_create"][0]).as_posix()
+            source = (spec_dir / rel).read_text(errors="replace")
+            if await gen_functional.repair_test(
+                spec_dir, project_dir, st, broken[st["id"]], verbose=verbose
+            ):
+                repairs[st["id"]] += 1
+                originals.setdefault(st["id"], (rel, source))
+                roots.setdefault(lane, set()).add(_root_of(lane, project_dir, st))
+                if lane != "jest":  # the Jest lane stages and removes its own
+                    _unstage(project_dir, placed.get(rel, rel), source)
+        for lane, changed in sorted(roots.items()):
+            _write_status_patch(  # also moves updated_at, so it is not taken for stuck
+                spec_dir,
+                status="evaluating",
+                phase=f"evaluator_rerunning_repaired_{lane}_round_{round_no}",
+            )
+            subs = [
+                st for st in lanes[lane] if _root_of(lane, project_dir, st) in changed
+            ]
+            bundles = _rerun_lane(spec_dir, project_dir, bundles, lane, subs, placed)
+    return [
+        replace(
+            b,
+            repairs=repairs[b.test_id],
+            repair_diff=_repair_diff(
+                originals[b.test_id][0],
+                originals[b.test_id][1],
+                (spec_dir / originals[b.test_id][0]).read_text(errors="replace"),
+            ),
+        )
+        if repairs[b.test_id]
+        else b
+        for b in bundles
+    ]
+
+
+def _repair_diff(rel: str, before: str, after: str) -> str:
+    lines = difflib.unified_diff(
+        before.splitlines(), after.splitlines(), rel, rel, lineterm=""
+    )
+    return "\n".join(lines)
 
 
 async def _collect_judge_docs(
@@ -3648,6 +4543,14 @@ async def _merge_voted_verdicts(
                 "missing votes count as reject (fail-closed)",
             )
             entry["verdict"] = result.majority
+        said = [(_entry_for(d, tid) or {}).get("verdict") for d in docs]
+        missing = not all(said)
+        if (
+            missing
+            and result.majority == "reject"
+            and said.count("reject") * 2 <= len(said)
+        ):
+            entry["crash_driven"] = True
         entry["vote"] = {
             "votes": list(result.votes),
             "split": result.split,
@@ -3677,12 +4580,17 @@ async def _merge_voted_verdicts(
     return doc, summary
 
 
+_NO_MUTATION_STEP = "no such step for this language"
+
+
 def _recorded_signals(spec_dir: Path, bundle: EvaluatorSignals) -> dict[str, Any]:
     """The run signals recorded for one test; "not_run" or None with no record."""
     signals: dict[str, Any] = {}
     for name in ("stability", "mutation"):
         result = getattr(bundle, name, None)
         signals[name] = result.verdict.value if result else "not_run"
+    if not (getattr(bundle, "mutation_step", True) or bundle.mutation):
+        signals["mutation_reason"] = _NO_MUTATION_STEP
     covered, delta_pct = _measured_coverage(
         spec_dir, bundle.test_id, Path(bundle.test_file).stem
     )
@@ -3739,6 +4647,7 @@ def _stamp_measured_signals(
         if path.is_relative_to(spec_dir):
             path = path.relative_to(spec_dir)
         v["test_file"] = path.as_posix()
+        v.pop("not_committed", None)  # only a measured reason holds a file back
         for key in ("rationale", "framework", "language"):
             if subtask.get(key):
                 v[key] = subtask[key]
@@ -3750,6 +4659,84 @@ def _stamp_measured_signals(
                 f"no stable run recorded (stability={signals['stability']}): "
                 "accept lowered to flag",
             )
+        error = str(getattr(bundle.stability, "error_message", None) or "")
+        _, held, why = error.partition(": did not run: ")
+        if error.startswith(NOT_RUN) and held:
+            # #2050: a file that does not compile or has no place is never committed.
+            v["verdict"] = "not_run"
+            v["not_committed"] = f"did not run: {why}"
+            add_system_reason(v, error)
+        elif error.startswith(NOT_RUN):
+            # #1929: neither a pass nor a product fault; say why it did not run.
+            v["verdict"] = "flag"
+            add_system_reason(v, error)
+        else:
+            _hold_back_bad_test(v, bundle)
+            _name_runner_error(v, bundle)
+        if note := getattr(bundle, "lane_note", ""):
+            add_system_reason(v, note)
+        if done := getattr(bundle, "repairs", 0):
+            add_system_reason(v, f"repaired {done} time(s) because it did not compile")
+        if subtask.get("lane") == "api" and _passed_then_failed(bundle.stability):
+            add_system_reason(
+                v,
+                "passed run 1 and failed a later run against the same service. "
+                "Possible causes: data the earlier run left in shared state (test "
+                "not isolated), a product fault on a repeated call, a degraded "
+                "service, or timing",
+            )
+
+
+def _hold_back_bad_test(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
+    """A test that would break the project's own run or build (#2057)."""
+    if row.get("verdict") not in ("accept", "flag"):
+        return
+    if getattr(bundle.stability, "never_passed", False):
+        row["verdict"] = "reject"
+        add_system_reason(row, "failed in every run")
+    elif said := getattr(bundle.stability, "compiler_output", ""):
+        row["not_committed"] = f"type error: {said.splitlines()[0][:300]}"
+        add_system_reason(row, row["not_committed"])
+
+
+def _name_runner_error(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
+    """A runner that refused to run records no run output, so the row says why."""
+    said = getattr(bundle.stability, "error_message", None)
+    if said and bundle.stability.verdict == StabilityVerdict.ERROR:
+        add_system_reason(row, scrub_log_text(str(said))[:500])
+
+
+def _passed_then_failed(stability: Any) -> bool:
+    """Passed, then kept failing with no lost connection seen (#1632).
+
+    Left-over data does not go away, so a recovery is not this signature. A cut-off
+    run also has code 1, so each failing run must show a pytest result.
+    """
+    if getattr(stability, "verdict", None) != StabilityVerdict.FLAKY:
+        return False  # a runner error after two runs is not a measured pattern
+    runs = stability.runs
+    codes = [r.returncode for r in runs]
+    if codes != sorted(codes) or set(codes) != {0, 1}:
+        return False
+    failed = [f"{r.stdout_tail}\n{r.stderr_tail}" for r in runs if r.returncode]
+    return all(
+        _PYTEST_FAILED_RE.search(out)
+        and not any(marker in out for marker in _CONNECTION_LOST_MARKERS)
+        for out in failed
+    )
+
+
+_PYTEST_FAILED_RE = re.compile(r"\b[1-9]\d* (failed|errors?)\b")
+# httpx and requests exception names; a bare "Timeout" would also hide real failures.
+_CONNECTION_LOST_MARKERS = (
+    "ConnectError",
+    "ConnectionError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "Connection refused",
+    "Connection reset",
+)
 
 
 def _enrich_evaluator_verdicts(
@@ -3786,6 +4773,7 @@ def _enrich_evaluator_verdicts(
         if failure_kind is not None:
             failure_kind_by_test_id[b.test_id] = {
                 "failure_kind": failure_kind,
+                "ran_and_failed": getattr(stability, "ran_and_failed", False),
                 "rerun_count": getattr(stability, "rerun_count", 3),
                 # The underlying exception line (#892) — so the reason names
                 # the missing module instead of just its bucket.
@@ -3882,8 +4870,15 @@ def _checkout_snapshot(
         snapshot: _CheckoutSnapshot = []
         # TFactory's own state (spec workspace, status.json, findings) is not product.
         state_dir = root / ".tfactory"
+        # Nor are the reports the lanes write there, unless the product tracks them.
+        reports = {
+            root / _GOTEST_STAGE / name
+            for name in ("junit.xml", "cover.out", "coverage.xml")
+        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
+            if entry[:2] == b"??" and path in reports:
+                continue
             if path not in excluded and not path.is_relative_to(state_dir):
                 snapshot.append((path, entry[:2], _checkout_path_hash(path)))
         return snapshot
@@ -3914,6 +4909,7 @@ def _prepare_replacement(
     subtask: dict[str, Any],
     candidate: regeneration.Candidate,
     row: dict[str, Any],
+    sources: dict[str, str] | None = None,
 ) -> tuple[Path, str] | None:
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
@@ -3944,6 +4940,8 @@ def _prepare_replacement(
     if original.is_relative_to(root) and original == (spec_dir / files[0]).resolve():
         with contextlib.suppress(FileNotFoundError):
             source = original.read_text()
+            if sources is not None:  # what a rewrite has to keep (#2054)
+                sources[candidate.test_id] = source
     criterion = candidate.ac_text or (
         subtask.get("criterion")
         or subtask.get("rationale")
@@ -3951,6 +4949,7 @@ def _prepare_replacement(
     )
     quote = f"Quoted AC: {candidate.quoted_ac}\n" if candidate.quoted_ac else ""
     contradiction = candidate.reason_kind == regeneration.REASON_SPEC_CONTRADICTION
+    fault = candidate.reason_kind == regeneration.REASON_TEST_FAULT
     note = row.get("semantic_notes")
     judge_note = (
         f"Judge's note: {' '.join(note.split())[:500]}\n"
@@ -3961,9 +4960,23 @@ def _prepare_replacement(
         "The original asserted an expectation that contradicts the quoted criterion; "
         "correct or drop that expectation and keep the rest. "
         if contradiction
+        else "The test itself is at fault. Change only how it sets up, waits, "
+        "selects or runs; keep every test name and every assertion as written.\n"
+        f"{candidate.fault}\n"
+        if fault
         else "Assert the acceptance criterion's behaviour fully, including ordering "
         "and edge cases targeted by the original. "
     )
+    if replacement.suffix == ".go":
+        instruction += (
+            "The original stays in the package. Keep its names all the same: "
+            "TFactory renames what clashes when it runs the new file. "
+        )
+    elif replacement.suffix in (".java", ".kt"):
+        instruction += (
+            f"The original stays in the build: name the class {replacement.stem}, "
+            "and nest any other type or give it a name the original does not use. "
+        )
     brief = (
         f"Regenerate {candidate.test_id}. Reason kind: {candidate.reason_kind}\n"
         f"Rejection reasons: {json.dumps(row.get('reasons'))}\n"
@@ -4070,6 +5083,20 @@ async def _judge_replacements(  # noqa: PLR0913 - vote and enrichment share the 
     return doc, docs
 
 
+def _jvm_fault_refusal(
+    candidate: regeneration.Candidate, subtask: dict[str, Any]
+) -> str | None:
+    """Why a faulty Java or Kotlin test is not rewritten, or None (#2067): text
+    comparisons of the rewrite let weaker ones through."""
+    if candidate.reason_kind != regeneration.REASON_TEST_FAULT or not any(
+        str(f).endswith((".java", ".kt")) for f in subtask.get("files_to_create") or []
+    ):
+        return None
+    return (
+        "TFactory cannot prove that a Java/Kotlin rewrite still checks the same thing"
+    )
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -4077,6 +5104,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     eligible: list[regeneration.Candidate],
     verbose: bool,
     attempted: dict[Path, dict[str, Any]],
+    sources: dict[str, str],
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[GeneratedTest, dict[str, Any], str | None]],
@@ -4117,15 +5145,15 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
             entry["reason"] = f"over the per-run regeneration cap ({cap})"
             continue
         subtask = _resolve_subtask(plan, row)
-        if subtask is None:
-            entry["reason"] = "original subtask missing"
+        if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
+            entry["reason"] = "original subtask missing" if subtask is None else why
             continue
         _write_status_patch(
             spec_dir,
             status="evaluating",
             phase=f"evaluator_regenerating_{i}_of_{min(cap, len(eligible))}",
         )
-        prepared = _prepare_replacement(spec_dir, subtask, candidate, row)
+        prepared = _prepare_replacement(spec_dir, subtask, candidate, row, sources)
         if prepared is None:
             entry["reason"] = "original test path unavailable"
             continue
@@ -4160,6 +5188,7 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
     *,
     docs2: Sequence[dict[str, Any] | None] = (),
     approved_ac: Sequence[str] = (),
+    sources: Mapping[str, str] | None = None,
 ) -> None:
     by_id = {bundle.test_id: bundle for bundle in bundles}
     for gen, entry, lane in generated:
@@ -4181,6 +5210,16 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
         entry["reason"] = reason
         if not counts:
             continue
+        if entry["reason_kind"] == regeneration.REASON_TEST_FAULT:
+            refusal = regeneration.fault_rewrite_refusal(
+                row,
+                (sources or {}).get(entry["original"]["test_id"]),
+                spec_dir / gen.test_file,
+                docs2,
+            )
+            if refusal is not None:
+                entry["reason"] = refusal
+                continue
         if entry.get("split_evidence"):
             quote = regeneration.split_replacement_quote(
                 gen.test_id, docs2, approved_ac, entry["criterion"]
@@ -4288,6 +5327,98 @@ def _discard_confirmed_contradictions(  # noqa: PLR0913 - evidence from both pas
         entry["replacement_quote"] = ac_text
 
 
+def _replacement_bundles(
+    spec_dir: Path,
+    project_dir: Path,
+    generated: list[tuple[GeneratedTest, dict[str, Any], str | None]],
+    staged_tests: set[Path],
+) -> tuple[list[EvaluatorSignals], list[dict[str, Any]]]:
+    """Run the rewrites of every lane but the browser's, whose subtasks come back."""
+    mini_plan = {"phases": [{"subtasks": [gen.subtask for gen, _, _ in generated]}]}
+    browser = _completed_browser_subtasks(mini_plan)
+    if len(browser) == len(generated):
+        return [], browser
+    bundles = _build_all_bundles(
+        spec_dir,
+        project_dir,
+        _completed_functional_subtasks(mini_plan),
+        [],  # after the checkout check: that lane writes into it
+        _completed_api_subtasks(mini_plan),
+        _completed_jest_subtasks(mini_plan),
+        _completed_go_subtasks(mini_plan),
+        _completed_kotlin_subtasks(mini_plan),
+        _completed_java_subtasks(mini_plan),
+        _completed_shell_subtasks(mini_plan),
+        _completed_rust_subtasks(mini_plan),
+        staged_tests=staged_tests,
+    )
+    return bundles, browser
+
+
+def _rerun_browser_lane(
+    spec_dir: Path,
+    project_dir: Path,
+    subtasks: list[dict[str, Any]],
+    staged_tests: set[Path],
+) -> list[EvaluatorSignals]:
+    """Run rewritten browser tests in their own lane, with the app started (#2054).
+
+    Only the rewrites run, and their evidence has its own folder: what the first
+    run left stays where it is.
+    """
+    if not subtasks:
+        return []
+    from agents.nix_env import run_browser_evidence  # noqa: PLC0415
+
+    findings = spec_dir / "findings" / "browser_rerun"
+    shutil.rmtree(findings, ignore_errors=True)
+    only = {spec_dir / st["files_to_create"][0] for st in subtasks}
+    try:
+        run_browser_evidence(spec_dir, project_dir, rerun=(findings, only))
+    except Exception as exc:  # noqa: BLE001 - no result keeps the rejection
+        _eval_log.warning("browser rerun failed: %s", exc)
+    return _build_all_bundles(
+        spec_dir,
+        project_dir,
+        [],
+        subtasks,
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        staged_tests=staged_tests,
+        browser_findings=findings,
+    )
+
+
+def _with_rewrite_diffs(
+    spec_dir: Path,
+    bundles: list[EvaluatorSignals],
+    generated: list[tuple[GeneratedTest, dict[str, Any], str | None]],
+    sources: Mapping[str, str],
+) -> list[EvaluatorSignals]:
+    """Hand the judges what each rewrite of a faulty test changed (#2054)."""
+    changed: dict[str, tuple[str, str]] = {}
+    for gen, entry, _ in generated:
+        before = sources.get(entry["original"]["test_id"])
+        if entry["reason_kind"] == regeneration.REASON_TEST_FAULT and before:
+            after = (spec_dir / gen.test_file).read_text(errors="replace")
+            changed[gen.test_id] = before, _repair_diff(gen.test_file, before, after)
+    return [
+        replace(
+            b,
+            rewrite_original=changed[b.test_id][0],
+            rewrite_diff=changed[b.test_id][1],
+        )
+        if b.test_id in changed
+        else b
+        for b in bundles
+    ]
+
+
 async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback snapshot
     spec_dir: Path,
     project_dir: Path,
@@ -4317,33 +5448,18 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
         return
 
     attempted: dict[Path, dict[str, Any]] = {}
+    sources: dict[str, str] = {}
     workspace = await asyncio.to_thread(spec_dir.resolve)
     verdicts_written = False
     try:
         entries, generated, head, checkout = await _collect_replacements(
-            spec_dir, project_dir, doc, eligible, verbose, attempted
+            spec_dir, project_dir, doc, eligible, verbose, attempted, sources
         )
         final_rows = list(rows)
         staged_tests: set[Path] = set()
-        replacements: list[EvaluatorSignals] = []
-        if generated:
-            mini_plan = {
-                "phases": [{"subtasks": [gen.subtask for gen, _, _ in generated]}]
-            }
-            replacements = _build_all_bundles(
-                spec_dir,
-                project_dir,
-                _completed_functional_subtasks(mini_plan),
-                _completed_browser_subtasks(mini_plan),
-                _completed_api_subtasks(mini_plan),
-                _completed_jest_subtasks(mini_plan),
-                _completed_go_subtasks(mini_plan),
-                _completed_kotlin_subtasks(mini_plan),
-                _completed_java_subtasks(mini_plan),
-                _completed_shell_subtasks(mini_plan),
-                _completed_rust_subtasks(mini_plan),
-                staged_tests=staged_tests,
-            )
+        replacements, browser = _replacement_bundles(
+            spec_dir, project_dir, generated, staged_tests
+        )
         excluded = staged_tests | {
             workspace / path.relative_to(spec_dir) for path in attempted
         }
@@ -4355,6 +5471,12 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 raise RuntimeError(
                     "git HEAD changed while generating replacement evidence"
                 )
+            replacements += await asyncio.to_thread(
+                _rerun_browser_lane, spec_dir, project_dir, browser, staged_tests
+            )
+            replacements = _with_rewrite_diffs(
+                spec_dir, replacements, generated, sources
+            )
             expected = Counter(gen.test_id for gen, _, _ in generated)
             actual = Counter(bundle.test_id for bundle in replacements)
             if actual - expected:
@@ -4378,6 +5500,7 @@ async def _run_regeneration_pass(  # noqa: PLR0913 - use the caller's rollback s
                 second,
                 docs2=docs2,
                 approved_ac=approved_ac,
+                sources=sources,
             )
             _discard_confirmed_contradictions(
                 spec_dir,
@@ -4628,9 +5751,9 @@ def _maybe_stamp_red_proof(
         if stamped is None:
             return
         doc["red_proof"] = stamped
-        tmp = verdicts_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(doc, indent=2))
-        tmp.replace(verdicts_path)  # a failed write must not truncate the live file
+        # a failed write must not truncate the live file
+        with atomic_write(verdicts_path, perms=0o666) as f:
+            f.write(json.dumps(doc, indent=2))
     except Exception as exc:  # noqa: BLE001 - red proof never fails the verify
         _eval_log.warning("red proof skipped: %s", exc)
 
@@ -4785,6 +5908,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    _track_created()
     try:
         _write_status_patch(
             spec_dir,
@@ -4878,6 +6002,7 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
         # 3. Per-test signal computation (real primitives; runner_fn seam
         #    mocked in tests so docker isn't required).
+        placed: dict[str, str] = {}
         bundles = _build_all_bundles(
             spec_dir,
             project_dir,
@@ -4890,6 +6015,15 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             java_completed,
             shell_completed,
             rust_completed,
+            placed=placed,
+        )
+        bundles = await _repair_uncompilable(
+            spec_dir,
+            project_dir,
+            bundles,
+            {"go": go_completed, "rust": rust_completed, "jest": jest_completed},
+            placed,
+            verbose=verbose,
         )
 
         # 3b. Persist failing-run output for post-mortem (#1195). The judge
@@ -4934,6 +6068,9 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
+
+    finally:
+        _remove_created()
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────

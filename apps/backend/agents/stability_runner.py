@@ -35,7 +35,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from agents.handback.loop import NOT_RUN
 from agents.run_result import RunResultLike
+from tfactory_secrets.redaction import scrub_log_text
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 
 # How many times to re-run. Three is the smallest N that can yield
 # all four verdict outcomes (stable, flaky, consistent_fail, error)
@@ -105,11 +108,14 @@ _IMPORT_MARKERS = (
 # quoting styles, never a regex over prose: inferring cause from prose is the
 # defect this issue exists to fix.
 _ENVIRONMENT_MARKERS = (
-    "__TF_LANE_NOT_COLLECTED__",
     "KeyError: 'TFACTORY_TARGET_URL'",
     'KeyError: "TFACTORY_TARGET_URL"',
     # #1343: the lane's Nix env failed to build -- no test code ran.
     "Cannot build '/nix/store/",
+    # #2057: no sandbox for the Go, Kotlin, Java, shell or Rust lane.
+    " nix lane unavailable",
+    # #2057: the vitest or Jest runner did not install, so no test ran.
+    "__JEST_SETUP_FAILED",
 )
 
 _ASSERTION_MARKERS = (
@@ -127,6 +133,76 @@ _PYTEST_TEST_FAILURE_CODE = 1
 # `docker run` failing before the container starts (e.g. runner image missing).
 # Either way the test never ran.
 _SHELL_NOT_RUN_CODES = (125, 126, 127)
+
+
+# A runner's own count of failed tests: pytest, Gradle and cargo say "N failed";
+# Maven counts a throwing test under "Errors".
+_FAILED_COUNT_RE = re.compile(
+    r"\b[1-9]\d* failed\b"
+    r"|\bTests run: \d+, (?:Failures: [1-9]|Failures: \d+, Errors: [1-9])"
+)
+
+
+# pytest's own words for a test it could not start (#2054). A missing module of
+# the app is not one of them.
+_TEST_SETUP_RE = re.compile(
+    r"^(?:(?:Failed: )?async def functions are not natively supported\."
+    r"|E\s+fixture '[^'\n]+' not found)$",
+    re.M,
+)
+# Any other traceback line or failed case: something in the file really ran.
+_OTHER_FAILURE_RE = re.compile(
+    r"^E\s+(?!fixture '[^'\n]+' not found$)\S"
+    r"|^(?:FAILED|ERROR) \S+::\S+ - (?!Failed: async def )",
+    re.M,
+)
+# pytest's closing line, e.g. "== 1 failed, 2 passed in 0.1s ==".
+_COUNT_LINE_RE = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b", re.M)
+
+
+def _test_setup_failure(text: str) -> bool:
+    """Is every failed or errored case one pytest could not start?"""
+    if "chars truncated]" in text or _OTHER_FAILURE_RE.search(text):
+        return False  # cut-off output proves nothing
+    failed = sum(
+        int(n)
+        for line in _COUNT_LINE_RE.findall(text)
+        for n in re.findall(r"(\d+) (?:failed|errors?)\b", line)
+    )
+    return 0 < failed <= len(_TEST_SETUP_RE.findall(text))
+
+
+# The line cut at its end, _clip's marker, and the line cut at its start.
+_CLIP_CUT = re.compile(r"[^\n]*\n\.\.\.\[\d+ chars truncated\]\.\.\.\n[^\n]*")
+# Lines TFactory adds itself: no proof of anything.
+_OWN_LINE_RE = re.compile(
+    r"^(?:FAILED(?: [^:\n]+)?: this test(?: file)? failed"
+    r"|browser lane graded from the Nix-Job junit \(RFC-0005\)"
+    r"|Page at the failure:)$",
+    re.M,
+)
+_SHOWN_CHARS = 3000
+
+
+def shown_failure_output(stability: object) -> str:
+    """The failure output the judges read and have to quote from (#2054)."""
+    text = getattr(stability, "failure_messages", "")
+    limit = None  # the browser report is shortened where it is read
+    if not text:
+        limit = _SHOWN_CHARS
+        failed = [r for r in getattr(stability, "runs", ()) if r.returncode]
+        text = f"{failed[0].stdout_tail}\n{failed[0].stderr_tail}" if failed else ""
+    text = "\n".join(scrub_log_text(part) for part in _CLIP_CUT.split(text))
+    text = _OWN_LINE_RE.sub("", text).strip()
+    if limit and len(text) > limit:
+        half = limit // 2
+        text = f"{text[:half]}\n...\n{text[-half:]}"
+    return text
+
+
+def fenced(text: str) -> str:
+    """Untrusted text with a margin on every line, so it cannot pose as a prompt."""
+    return "\n".join(f"    | {line}" for line in text.splitlines())
 
 
 def all_skipped(text: str) -> bool:
@@ -164,17 +240,30 @@ def classify_pytest_failure(stdout: str, returncode: int) -> str:
         - ``"unknown"`` — neither pattern matched (includes a clean pass,
           and any failure shape this heuristic doesn't recognise).
     """
-    text = stdout or ""
+    # The lane marker counts on stdout only: a test can print it on stderr.
+    return _classify(stdout or "", returncode, lane_not_collected(stdout or ""))
+
+
+def _classify(
+    text: str, returncode: int, lost: bool, runs: tuple[str, ...] = ()
+) -> str:
     if _APP_NOT_HEALTHY_MARKER in text:
         return "app_not_healthy"
-    if any(marker in text for marker in _ENVIRONMENT_MARKERS):
-        return "environment"
-    if returncode in _SHELL_NOT_RUN_CODES:
+    if (
+        lost
+        or any(m in text for m in _ENVIRONMENT_MARKERS)
+        or returncode in _SHELL_NOT_RUN_CODES
+    ):
         return "environment"
     if returncode == _PYTEST_COLLECTION_ERROR_CODE or any(
         marker in text for marker in _IMPORT_MARKERS
     ):
         return "import"
+    # Every run on its own: one complete summary proves nothing for another.
+    if returncode == _PYTEST_TEST_FAILURE_CODE and all(
+        map(_test_setup_failure, runs or (text,))
+    ):
+        return "test_setup"
     if returncode == _PYTEST_TEST_FAILURE_CODE and any(
         marker in text for marker in _ASSERTION_MARKERS
     ):
@@ -222,11 +311,48 @@ class StabilityResult:
     seed: int = DEFAULT_SEED
     rerun_count: int = RERUN_COUNT
     error_message: str | None = None
+    # #2052: what the compiler said when the generated test itself did not build.
+    compiler_output: str = ""
+    # A browser report's failure text. Kept apart from the runs: the app writes
+    # it, and it must never decide failure_kind (#2054).
+    failure_messages: str = ""
 
     @property
     def is_acceptable(self) -> bool:
         """Convenience: did the test prove itself stable?"""
         return self.verdict == StabilityVerdict.STABLE
+
+    @property
+    def never_ran(self) -> bool:
+        """No run got its workspace: nothing here says anything about the test."""
+        return bool(self.runs) and all(lane_never_ran(r.stdout_tail) for r in self.runs)
+
+    @property
+    def never_passed(self) -> bool:
+        """No run that reported passed, and each failed on the test or the app
+        (#2057). Exit codes 1, 2, 1 read as flaky, but nothing passed."""
+        failing = (StabilityVerdict.FLAKY, StabilityVerdict.CONSISTENT_FAIL)
+        ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
+        if self.verdict not in failing or self.never_ran or not ran:
+            return False
+        return all(
+            r.returncode
+            and _classify(f"{r.stdout_tail}\n{r.stderr_tail}", r.returncode, lost=False)
+            not in ("environment", "app_not_healthy")
+            for r in ran
+        )
+
+    @property
+    def ran_and_failed(self) -> bool:
+        """Every run executed the test and its assertions failed (#2004).
+
+        ``assertion`` alone is not proof: a Gradle compile error prints
+        "BUILD FAILED". So each run must also count a failed test.
+        """
+        return self.failure_kind == "assertion" and all(
+            _FAILED_COUNT_RE.search(f"{r.stdout_tail}\n{r.stderr_tail}")
+            for r in self.runs
+        )
 
     @property
     def failure_kind(self) -> str | None:
@@ -242,9 +368,20 @@ class StabilityResult:
         marker search across whatever each run's truncated tail happened to
         retain).
         """
+        # Any verdict: the per-test "did it run" checks make this an ERROR.
+        if self.never_ran:
+            return "environment"
         if self.verdict != StabilityVerdict.CONSISTENT_FAIL or not self.runs:
             return None
-        return classify_pytest_failure(self._combined_output, self.runs[0].returncode)
+        # A lost lane is read from its own stdout (bats and cargo add stderr
+        # after it) and is no evidence about the runs that did report.
+        ran = [r for r in self.runs if not lane_not_collected(r.stdout_tail)]
+        if not ran:
+            return "environment"
+        texts = tuple(f"{r.stdout_tail}\n{r.stderr_tail}" for r in ran)
+        return _classify(
+            "\n".join(texts), self.runs[0].returncode, lost=False, runs=texts
+        )
 
     @property
     def failure_detail(self) -> str | None:
@@ -338,7 +475,14 @@ def check_stability(
                 runs=tuple(runs),
                 seed=seed,
                 rerun_count=rerun_count,
-                error_message=f"{type(exc).__name__}: {exc}"[:500],
+                # #1943: a "not run: <reason>" keeps its prefix, which the
+                # verdict step reads.
+                error_message=(
+                    str(exc)
+                    if str(exc).startswith(NOT_RUN)
+                    else f"{type(exc).__name__}: {exc}"
+                )[:500],
+                compiler_output=getattr(exc, "compiler_output", ""),
             )
         runs.append(
             StabilityRun(

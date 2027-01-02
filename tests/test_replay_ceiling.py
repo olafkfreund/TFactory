@@ -128,14 +128,14 @@ def _restore_status(tmp_path, doc, marker_reason, stage_completion=None):
 
 
 @pytest.mark.parametrize("owed", ["r1", None])
-def test_a_published_restore_drops_the_id_and_the_reason(tmp_path, owed):
+def test_a_published_restore_keeps_only_a_display_reason(tmp_path, owed):
     doc = {
         "status": "triaged",
         "completion_id": owed,
         "completion_ceiling": {"id": owed, "reason": _SENTENCE},
     }
     restored = _restore_status(tmp_path, doc, _SENTENCE, stage_completion=print)
-    assert restored == {"status": "triaged"}
+    assert restored == {"status": "triaged", "restored_ceiling": _SENTENCE}  # #1927
 
 
 def test_a_restore_keeps_the_stored_reason_over_the_marker(tmp_path):
@@ -148,6 +148,8 @@ def test_a_restore_keeps_the_stored_reason_over_the_marker(tmp_path):
 def test_a_restore_without_a_marker_reason_adds_nothing(tmp_path):
     doc = {"status": "triaged", "completion_id": "r1"}
     assert _restore_status(tmp_path, doc, None) == doc
+    earlier = {**doc, "restored_ceiling": _SENTENCE}  # #1927: from an earlier run
+    assert _restore_status(tmp_path, earlier, None) == doc
 
 
 def test_a_later_status_write_does_not_add_a_reason(tmp_path, sent):

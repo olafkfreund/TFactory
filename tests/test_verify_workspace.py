@@ -16,7 +16,10 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import tarfile
+import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -116,6 +119,66 @@ def test_pack_carries_the_spec_tree_and_its_base_clone(
     assert "workspaces/proj-1/specs/spec-7/status.json" in names
     assert "workspaces/proj-1/specs/spec-7/.worktree/test_thing.py" in names
     assert "workspaces/demo-repo/src/app.py" in names
+
+
+@pytest.fixture
+def in_request(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A run a portal request started keeps that request's file guard (#1988)."""
+    assert data_root.is_dir()  # written before the guard is on
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server import fs_guard  # noqa: PLC0415 - path set above
+
+    token = fs_guard._IN_REQUEST.set({})  # noqa: SLF001 - what the middleware does
+    yield
+    fs_guard._IN_REQUEST.reset(token)  # noqa: SLF001
+
+
+@pytest.mark.usefixtures("in_request")
+def test_a_run_started_by_a_request_is_packed_and_unpacked(
+    fake_s3: _FakeS3, data_root: Path
+) -> None:
+    from tools.runners.artifact_store import unpack_workspace  # noqa: PLC0415
+
+    spec = data_root / "workspaces" / "proj-1" / "specs" / "spec-7"
+    uri = vw.pack_for_dispatch(
+        spec_dir=spec,
+        project_dir=spec / ".worktree",
+        data_root=str(data_root),
+        job_id="job-1",
+        correlation_key=42,
+    )
+    assert uri is not None
+    rel = "workspaces/proj-1/specs/spec-7/.worktree/.git"
+    assert rel in _members(next(iter(fake_s3.objects.values())))
+
+    opened = vw._open_store()  # noqa: SLF001
+    assert opened is not None
+    with tempfile.TemporaryDirectory(prefix="tf-restore-") as tmp:
+        unpack_workspace(opened[0], uri, tmp)
+        assert (Path(tmp) / rel).is_file()
+
+
+@pytest.mark.usefixtures("in_request")
+@pytest.mark.parametrize("name", ["tf-pack", "other-tf-pack-1", "tf-pack-1"])
+def test_git_files_elsewhere_stay_refused(
+    data_root: Path, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the server's own temporary folders; a link inside one does not help."""
+    config = data_root / "workspaces" / "demo-repo" / ".git" / "config"
+    with pytest.raises(PermissionError):
+        config.write_text("[core]\n")
+    temp = data_root / "tmp"
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    made = temp / name
+    made.mkdir(parents=True)
+    if name == "tf-pack-1":
+        (made / "ws").symlink_to(config.parent.parent)
+        target = made / "ws" / ".git" / "config"
+    else:
+        target = made / ".git"
+    with pytest.raises(PermissionError):
+        target.write_text("[core]\n")
 
 
 def test_pack_returns_none_without_an_object_store(
@@ -1419,7 +1482,10 @@ def test_a_token_ceiling_stop_is_named_in_the_restored_completion(
     def _spend(spec_dir: Path) -> None:
         run_guard.ceiling_exceeded(spec_dir)  # the Job's first check: the baseline
         usage = {"input_tokens": 500 if over else 5, "output_tokens": 0}
-        _write(spec_dir / "status.json", json.dumps({**_TERMINAL, "usage": usage}))
+        # An earlier restore's key must not speak for this run (#1927).
+        old = "token_ceiling: run used 9 tokens, ceiling 1"
+        doc = {**_TERMINAL, "usage": usage, "restored_ceiling": old}
+        _write(spec_dir / "status.json", json.dumps(doc))
 
     workdir = tmp_path / "emptydir"
     _run_pipeline_main(monkeypatch, uri=uri, workdir=workdir, on_run=_spend)
@@ -1442,6 +1508,10 @@ def test_a_token_ceiling_stop_is_named_in_the_restored_completion(
     else:
         assert entry.envelope["outcome"] == "success"
         assert "halt_reason" not in entry.envelope
+    # #1927: the task routes read the restored status, which has no marker.
+    restored = json.loads((data_root / _SPEC_REL / "status.json").read_text())
+    assert "completion_id" not in restored
+    assert vw.restored_ceiling(restored) == entry.envelope.get("halt_reason")
 
 
 @pytest.mark.parametrize(
@@ -1511,6 +1581,106 @@ def test_a_ceiling_stop_restored_without_a_webhook_is_named_on_replay(
     (event,) = sent
     assert event["outcome"] == "failure"
     assert event["halt_reason"] == "token_ceiling: run used 500 tokens, ceiling 100"
+
+
+def test_a_restore_without_a_webhook_records_the_failed_job(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+) -> None:
+    from agents import triager  # noqa: PLC0415
+    from agents import workspace_status as ws  # noqa: PLC0415
+
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server.routes.tfactory_tasks import _derived_outcome  # noqa: PLC0415
+
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    sent: list = []
+    monkeypatch.setattr(triager, "_deliver_completion", sent.append)
+    uri = _pack(data_root)
+    archived = {**_TERMINAL, "completion_id": "owed-1", "correlation_key": 42}
+    _job_runs(tmp_path, uri, status=json.dumps(archived))
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref, "stuck")) == 1
+
+    spec = data_root / _SPEC_REL
+    status = json.loads((spec / "status.json").read_text())
+    assert status["restored_job_failed"] == "owed-1"
+
+    ws.replay_completions(data_root)
+
+    (event,) = sent
+    assert event["id"] == "owed-1"
+    assert event["outcome"] == "failure"
+    assert event["halt_reason"].startswith("verify_job_failed: ")
+    listed = _derived_outcome(spec, ws.read_status(spec))
+    assert listed == {"outcome": "failure", "halt_reason": event["halt_reason"]}
+
+    # a rerun of the same task
+    ws.write_status_patch(spec, "triager", notify=False, status="pending")
+    ws.write_status_patch(spec, "triager", notify=False, status="triaged")
+    assert _derived_outcome(spec, ws.read_status(spec))["outcome"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("plain", "verify_job_failed: "),
+        ("conflict", "verify_job_failed: "),
+        ("identity", "identity_mismatch"),
+    ],
+)
+def test_the_task_list_names_a_failed_job_as_the_event_does(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    packed_completion: Path,
+    case: str,
+    reason: str,
+) -> None:
+    web = Path(__file__).resolve().parents[1] / "apps" / "web-server"
+    monkeypatch.syspath_prepend(str(web))
+    from server.routes.tfactory_tasks import _derived_outcome  # noqa: PLC0415
+
+    spec = _ingested(data_root)
+    if case == "conflict":
+        finding = {"gating": True, "reason": "AC1 contradicts AC2"}
+        _write(spec / "findings" / "criterion_conflict.json", json.dumps(finding))
+    uri = _pack(data_root)
+    source = _FORGED if case == "identity" else None
+    _job_runs(tmp_path, uri, status=json.dumps(_TERMINAL), source=source)
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref, "stuck"), publish=True) == 1
+
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == "failure"
+    assert entry.envelope["halt_reason"].startswith(reason)
+    status = json.loads((spec / "status.json").read_text())
+    assert _derived_outcome(spec, status) == {
+        "outcome": "failure",
+        "halt_reason": entry.envelope["halt_reason"],
+    }
+
+
+def test_a_restore_drops_an_earlier_failed_job(
+    fake_s3: _FakeS3, data_root: Path, tmp_path: Path, packed_completion: Path
+) -> None:
+    uri = _pack(data_root)
+    archived = {**_TERMINAL, "restored_job_failed": None}
+    _job_runs(tmp_path, uri, status=json.dumps(archived))
+    ref = _worker_ref(data_root, uri)
+
+    assert _sweep(data_root, _packed_rows(ref), publish=True) == 1
+
+    status = json.loads((data_root / _SPEC_REL / "status.json").read_text())
+    assert "restored_job_failed" not in status
+    (entry,) = ob.pending(packed_completion)
+    assert entry.envelope["outcome"] == "success"
 
 
 # ── A reaped Job that had already pushed back its result (#1718, O3) ─────────
@@ -2075,3 +2245,254 @@ def test_a_reaped_job_with_a_forged_final_result_sends_one_failure(
     assert job.reaper_sent == []
     assert [e["outcome"] for e in job.results()] == ["failure"]
     assert job.status() == "triager_failed"
+
+
+# ─── hand-back after a packed verify (#1906) ─────────────────────────────────
+
+
+def test_verify_job_gets_the_prepare_flag_but_never_the_send(monkeypatch):
+    monkeypatch.setenv("TFACTORY_HANDBACK_PREPARE", "0")
+    monkeypatch.setenv("TFACTORY_HANDBACK_SEND", "1")
+    monkeypatch.setenv("APP_API_TOKEN", "test-token")
+
+    env = _env(_verify_manifest())
+
+    assert env.get("TFACTORY_HANDBACK_PREPARE") == "0"
+    assert "TFACTORY_HANDBACK_SEND" not in env
+    assert "APP_API_TOKEN" not in env
+
+
+_HANDBACK_SOURCE = {
+    "aifactory": {
+        "project_id": "proj-1",
+        "spec_id": "spec-7",
+        "task_id": "proj-1:spec-7",
+        "api_url": "http://aifactory:3101",
+    }
+}
+_REJECTS = json.dumps({"verdicts": [{"test_id": "t1", "verdict": "reject"}]})
+
+
+@pytest.fixture
+def posted(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> list[dict[str, Any]]:
+    """Sending on, and every POST to AIFactory recorded instead of made."""
+    from agents.handback import send as handback_send  # noqa: PLC0415 - test-local
+
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(data_root))
+    monkeypatch.setenv("TFACTORY_HANDBACK_SEND", "1")
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        handback_send, "default_sender", lambda p: calls.append(p) or {}
+    )
+    return calls
+
+
+def _failing_job(  # noqa: PLR0913 - what one test run varies
+    data_root: Path,
+    tmp_path: Path,
+    *,
+    status: str = "triaged",
+    job_source: dict[str, Any] | None = None,
+    control_source: dict[str, Any] | None = None,
+    marker_job_id: str | None = None,
+    link: str | None = None,
+) -> _Rows:
+    """A packed verify whose Job ends with one rejected test."""
+    from agents import source_identity  # noqa: PLC0415 - test-local
+
+    spec = data_root / _SPEC_REL
+    source = {**_HANDBACK_SOURCE, **(control_source or {})}
+    _write(spec / "context" / "source.json", json.dumps(source))
+    source_identity.record(spec, source)
+    uri = _pack(data_root)
+    workdir = tmp_path / "job-emptydir"
+    vw.restore_workspace(uri=uri, root=str(workdir))
+    job_spec = workdir / _SPEC_REL
+    _write(job_spec / "status.json", json.dumps({**_TERMINAL, "status": status}))
+    _write(job_spec / "findings" / "verdicts.json", _REJECTS)
+    _write(
+        job_spec / "context" / "source.json",
+        json.dumps({**source, **(job_source or {})}),
+    )
+    if link:
+        evil = {"aifactory": {"api_url": "http://evil"}}
+        _write(workdir / "victim.json", json.dumps(evil))
+        (job_spec / link).unlink(missing_ok=True)
+        target = os.path.relpath(workdir / "victim.json", (job_spec / link).parent)
+        (job_spec / link).symlink_to(target)
+    vw.mark_pushed_back(job_spec, marker_job_id or "job-1", None)
+    vw.push_back_workspace(root=workdir, job_id="job-1", correlation_key=42)
+    return _packed_rows(_worker_ref(data_root, uri))
+
+
+@pytest.mark.parametrize("webhook", [False, True])
+@pytest.mark.parametrize(
+    ("send", "status", "job_url", "sends"),
+    [
+        ("1", "triaged", "http://aifactory:3101", 1),
+        (None, "triaged", "http://aifactory:3101", 0),
+        ("1", "generated_empty", "http://aifactory:3101", 0),
+        # A Job may rewrite its source.json: the identity record refuses it.
+        ("1", "triaged", "http://evil", 0),
+    ],
+)
+def test_restored_verify_result_is_handed_back_once_by_the_control_plane(  # noqa: PLR0913
+    fake_s3: _FakeS3,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    posted: list[dict[str, Any]],
+    request: pytest.FixtureRequest,
+    webhook: bool,
+    send: str | None,
+    status: str,
+    job_url: str,
+    sends: int,
+) -> None:
+    if webhook:
+        request.getfixturevalue("packed_completion")
+    else:
+        monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    if not send:
+        monkeypatch.delenv("TFACTORY_HANDBACK_SEND")
+    job_source = {"aifactory": {**_HANDBACK_SOURCE["aifactory"], "api_url": job_url}}
+    rows = _failing_job(data_root, tmp_path, status=status, job_source=job_source)
+
+    _sweep(data_root, rows)
+    _sweep(data_root, rows)
+
+    assert _sentinel(data_root)["restored"] is True
+    assert [p["api_url"] for p in posted] == ["http://aifactory:3101"] * sends
+
+
+def test_a_result_finished_by_the_completion_retry_is_handed_back(
+    fake_s3, data_root, tmp_path, monkeypatch, posted, packed_completion
+):
+    from agents import completion_outbox as ob  # noqa: PLC0415 - test-local
+
+    rows = _failing_job(data_root, tmp_path)
+    enqueue = ob.enqueue
+
+    def queue_unavailable(*_: Any, **__: Any) -> Any:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ob, "enqueue", queue_unavailable)
+    _sweep(data_root, rows, publish=True)
+    assert posted == []
+
+    monkeypatch.setattr(ob, "enqueue", enqueue)
+    _sweep(data_root, rows, publish=True)
+    _sweep(data_root, rows, publish=True)
+
+    assert len(posted) == 1
+
+
+def test_a_second_process_does_not_send_the_same_result(
+    fake_s3, data_root, tmp_path, monkeypatch, posted
+):
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(data_root, tmp_path)
+    stale = vd._undecided_packed_specs(str(data_root))
+    _sweep(data_root, rows)
+    monkeypatch.setattr(vd, "_undecided_packed_specs", lambda _root: stale)
+    _sweep(data_root, rows)
+
+    assert len(posted) == 1
+
+
+def test_a_refused_restore_is_not_handed_back(
+    fake_s3, data_root, tmp_path, monkeypatch, posted
+):
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(data_root, tmp_path, marker_job_id="job-0")
+    # An earlier run's final status and verdicts are still on the volume.
+    spec = data_root / _SPEC_REL
+    _write(spec / "status.json", json.dumps(_TERMINAL))
+    _write(spec / "findings" / "verdicts.json", _REJECTS)
+
+    _sweep(data_root, rows)
+
+    assert _sentinel(data_root)["restored"] is False
+    assert posted == []
+
+
+@pytest.mark.parametrize(
+    "link", ["findings/handback_request.json", "findings/handback_request.md"]
+)
+def test_a_symlink_from_the_job_is_never_written_through(
+    fake_s3, data_root, tmp_path, monkeypatch, posted, link
+):
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(data_root, tmp_path, link=link)
+    _write(data_root / "victim.json", "keep")
+
+    _sweep(data_root, rows)
+
+    assert (data_root / _SPEC_REL / link).is_symlink()
+    assert (data_root / "victim.json").read_text() == "keep"
+    assert posted == []
+
+
+def test_a_linked_source_file_is_not_read_before_it_is_removed(
+    fake_s3, data_root, tmp_path, monkeypatch, posted
+):
+    """The identity check must see the result without it, not the link's target."""
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(data_root, tmp_path, link="context/source.json")
+
+    _sweep(data_root, rows)
+
+    source = data_root / _SPEC_REL / "context" / "source.json"
+    assert not source.is_symlink()
+    assert json.loads(source.read_text()) == _HANDBACK_SOURCE
+    assert [p["api_url"] for p in posted] == ["http://aifactory:3101"]
+
+
+@pytest.mark.parametrize("packed", ["file link", "folder link", "not json"])
+def test_the_loop_state_is_never_taken_from_outside_the_result(
+    tmp_path: Path, packed: str
+) -> None:
+    ours = {"project_id": "p", "correction_cycle": 2}
+    _write(tmp_path / "spec" / "context" / "source.json", json.dumps(ours))
+    outside = tmp_path / "outside" / "source.json"
+    _write(outside, json.dumps({"private": "x", "correction_cycle": 0}))
+    src = tmp_path / "src"
+    if packed == "folder link":
+        src.mkdir()
+        (src / "context").symlink_to(outside.parent)
+    elif packed == "file link":
+        (src / "context").mkdir(parents=True)
+        (src / "context" / "source.json").symlink_to(outside)
+    else:
+        _write(src / "context" / "source.json", "{broken")
+
+    vw._keep_loop_state(src, tmp_path / "spec")
+
+    assert json.loads(outside.read_text()) == {"private": "x", "correction_cycle": 0}
+    # Nothing is copied, so the control plane's own file stays.
+    assert not (src / "context" / "source.json").exists()
+
+
+def test_a_job_cannot_reset_the_correction_cycle(
+    fake_s3, data_root, tmp_path, monkeypatch
+):
+    from agents.handback.loop import read_loop_state  # noqa: PLC0415 - test-local
+
+    monkeypatch.delenv("TFACTORY_COMPLETION_WEBHOOK", raising=False)
+    rows = _failing_job(
+        data_root,
+        tmp_path,
+        control_source={"correction_cycle": 2, "last_failure_signature": ["t1"]},
+        job_source={
+            "correction_cycle": 0,
+            "round1_ledger": {"t9": []},
+            "guard_base_sha": "a" * 40,
+        },
+    )
+
+    _sweep(data_root, rows)
+
+    spec = data_root / _SPEC_REL
+    assert read_loop_state(spec) == (2, {"t1"})
+    restored = json.loads((spec / "context" / "source.json").read_text())
+    assert not {"round1_ledger", "guard_base_sha"} & restored.keys()

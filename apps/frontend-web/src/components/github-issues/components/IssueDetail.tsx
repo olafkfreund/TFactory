@@ -127,6 +127,8 @@ export function IssueDetail({
               </Button>
               {projectId && autoFixConfig?.enabled && (
                 <AutoFixButton
+                  // Its state belongs to one issue; do not reuse it for the next.
+                  key={`${projectId}:${String(issue.number)}`}
                   issue={issue}
                   projectId={projectId}
                   config={autoFixConfig}

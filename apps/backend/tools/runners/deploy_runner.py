@@ -29,10 +29,12 @@ run without Docker.
 from __future__ import annotations
 
 import fnmatch
+import re
 import shutil
 import subprocess
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 
 from agents.verification_gate import normalize_verification
 
@@ -204,7 +206,15 @@ SCAN_DESCRIPTORS: dict[str, dict] = {
             "--exit-code",
             "1",
         ),
-        "detect": ("*.tf", "**/*.tf", "**/Chart.yaml", "k8s/**/*.yaml", "**/*.yaml"),
+        "detect": (
+            "*.tf",
+            "**/*.tf",
+            "**/Chart.yaml",
+            "*/k8s/*.yml",
+            "**/*.yaml",
+            "**/kustomization.yml",
+            "**/Kustomization",
+        ),
         "description": "Multi-framework IaC misconfig scan (Terraform, Helm, k8s, CFN).",
     },
     "cloud-prowler": {
@@ -228,7 +238,14 @@ SCAN_DESCRIPTORS: dict[str, dict] = {
 # that are dry-run by construction (checked again by assert_dry_run before run).
 _TERRAFORM_GLOBS = ("*.tf", "*.tf.json", "**/*.tf")
 _HELM_GLOBS = ("**/Chart.yaml", "**/values.yaml")
-_K8S_GLOBS = ("k8s/**/*.yaml", "**/kustomization.yaml", "**/*.k8s.yaml")
+# fnmatch: ``*`` crosses "/" and ``**`` is not special. Same rule as
+# ``deploy_lane._discover_deploy_files`` (#2011).
+_K8S_GLOBS = (
+    "*/k8s/*.yaml",
+    "*/k8s/*.yml",
+    "**/*.k8s.yaml",
+)
+KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
 
 
 def _matches(files: Iterable[str], globs: Iterable[str]) -> bool:
@@ -297,31 +314,43 @@ def plan_deploy_steps(
             )
         )
 
-    if _matches(files, _K8S_GLOBS) or _matches(files, _HELM_GLOBS):
-        # `create --dry-run=server`, NOT `apply --dry-run=server` (Factory#569).
-        # Measured on the live k3d API server: `apply` GETs every object first to
-        # compute the merge patch, so it needs `get` on every kind in the
-        # descriptor -- INCLUDING `secrets`, which is how the deploy SA ended up
-        # able to read `factory-secrets`. `create --dry-run=server` POSTs straight
-        # to the API with dryRun=All and needs `create` ALONE: the SA now reads
-        # nothing at all. Both spellings already failed on a name that exists
-        # (apply 403s for want of `patch`, create returns AlreadyExists), so this
-        # loses no verdict -- see the issue for the impersonated measurements.
-        # Point kubectl at the DETECTED manifest files, not `-f .`: the worktree
-        # root holds no manifests when they live under k8s/ (kubectl -f . reads
-        # only root-level files → "error reading [.]"), and `-f . -R` would sweep
-        # in unrelated yaml (mkdocs.yml, CI workflows) that fail server-dry-run.
-        k8s_files = [f for f in files if _matches([f], _K8S_GLOBS)]
-        fargs: tuple[str, ...] = ()
-        for f in k8s_files:
-            fargs += ("-f", f)
-        if not fargs:  # helm-only match → fall back to the root (template output)
-            fargs = ("-f", ".")
+    # `create --dry-run=server`, NOT `apply --dry-run=server` (Factory#569).
+    # Measured on the live k3d API server: `apply` GETs every object first to
+    # compute the merge patch, so it needs `get` on every kind in the
+    # descriptor -- INCLUDING `secrets`, which is how the deploy SA ended up
+    # able to read `factory-secrets`. `create --dry-run=server` POSTs straight
+    # to the API with dryRun=All and needs `create` ALONE: the SA now reads
+    # nothing at all. Both spellings already failed on a name that exists
+    # (apply 403s for want of `patch`, create returns AlreadyExists), so this
+    # loses no verdict -- see the issue for the impersonated measurements.
+    # Point kubectl at the DETECTED manifest files, not `-f .`: the worktree
+    # root holds no manifests when they live under k8s/ (kubectl -f . reads
+    # only root-level files → "error reading [.]"), and `-f . -R` would sweep
+    # in unrelated yaml (mkdocs.yml, CI workflows) that fail server-dry-run.
+    # Kustomizations and chart files are no manifests: a folder is built (`-k`),
+    # a chart has its own step (#2015).
+    targets: list[tuple[str, ...]] = []
+    not_manifests = (*KUSTOMIZATIONS, "Chart.yaml", "values.yaml")
+    manifests = [
+        f
+        for f in files
+        if _matches([f], _K8S_GLOBS) and PurePosixPath(f).name not in not_manifests
+    ]
+    if manifests:
+        targets.append(tuple(arg for f in manifests for arg in ("-f", f)))
+    folders = [
+        PurePosixPath(f).parent
+        for f in files
+        if PurePosixPath(f).name in KUSTOMIZATIONS
+    ]
+    # "./": a folder called like a verb (`patch`) must not reach assert_dry_run bare.
+    targets += [("-k", f"./{folder}") for folder in dict.fromkeys(folders)]
+    for target in targets:
         steps.append(
             DeployStep(
                 name="kubectl-create-dry-run",
                 level="VAL-2",
-                argv=("kubectl", "create", "--dry-run=server", *fargs),
+                argv=("kubectl", "create", "--dry-run=server", *target),
                 tool="kubectl",
                 kind="dry-run",
             )
@@ -383,6 +412,96 @@ def _default_run_fn(
     )
 
 
+# Answers of ``kubectl create --dry-run=server`` about the test cluster, not about the
+# manifest (#2015). Whole lines only: a rejection quotes values of the manifest.
+_FROM = r'(error when creating "[^"]*": )?'
+_ESCALATION = re.compile(
+    rf"Error from server \(Forbidden\): {_FROM}"
+    r"(cluster)?(role|rolebinding)s\.rbac\.authorization\.k8s\.io "
+    r'"[^"]*" is forbidden: user "[^"]*" \(groups=\[[^\]]*\]\) is attempting to grant '
+    r"RBAC permissions not currently held:"
+)
+_ESCALATION_RULE = re.compile(
+    r"\{(APIGroups|NonResourceURLs):.*\}(; resolution errors: .*)?"
+)
+_UNKNOWN_KIND = re.compile(
+    r'(error: )?resource mapping not found for name: "[^"]*" namespace: "[^"]*" from '
+    r'"[^"]*": no matches for kind "[^"]*" in version "(?P<group>[^"/]+)/[^"]*"'
+)
+_CLUSTER_ANSWERS = (
+    _ESCALATION,
+    re.compile(r"Error from server \(AlreadyExists\): .*"),
+    re.compile(
+        rf'Error from server \(Forbidden\): {_FROM}[\w.-]+( "[^"]*")? is forbidden: '
+        r'User "[^"]*" cannot create resource "[^"]*" in API group "[^"]*"'
+        r'( in the namespace "[^"]*"| at the cluster scope)'
+    ),
+    re.compile(rf'Error from server \(NotFound\): {_FROM}namespaces "[^"]*" not found'),
+    re.compile(
+        r'(error: )?the namespace from the provided object "[^"]*" does not match the '
+        r'namespace "[^"]*"\..*'
+    ),
+    re.compile(
+        r'(error: )?error validating "[^"]*": error validating data: failed to download '
+        r'openapi: Get "[^"]*": (dial tcp|net/http: ).*'
+    ),
+    re.compile(
+        r"(error: )?(Unable to connect to the server: |The connection to the server ).*"
+    ),
+)
+_NOT_AN_ERROR = re.compile(
+    r"\s*|ensure CRDs are installed first|Warning: .*"
+    r"|\S+ created \(server dry run\)"
+)
+# Groups with a dot that every API server has: an unknown kind there is a typing error.
+_BUILT_IN_GROUPS = frozenset(
+    {
+        "admissionregistration.k8s.io",
+        "apiextensions.k8s.io",
+        "apiregistration.k8s.io",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "certificates.k8s.io",
+        "coordination.k8s.io",
+        "discovery.k8s.io",
+        "events.k8s.io",
+        "flowcontrol.apiserver.k8s.io",
+        "internal.apiserver.k8s.io",
+        "networking.k8s.io",
+        "node.k8s.io",
+        "rbac.authorization.k8s.io",
+        "resource.k8s.io",
+        "scheduling.k8s.io",
+        "storage.k8s.io",
+        "storagemigration.k8s.io",
+    }
+)
+
+
+def _is_cluster_answer(line: str) -> bool:
+    if unknown := _UNKNOWN_KIND.fullmatch(line):
+        group = unknown["group"]
+        return "." in group and group not in _BUILT_IN_GROUPS
+    return any(pattern.fullmatch(line) for pattern in _CLUSTER_ANSWERS)
+
+
+def cluster_answer(output: str) -> str | None:
+    """The answers of the test cluster in ``output``, or ``None`` when any other error
+    line is there or no answer is: then the manifest may be the cause."""
+    answers: list[str] = []
+    in_rules = False  # the lines after an escalation refusal list the missing rules
+    for line in output.splitlines():
+        if in_rules and _ESCALATION_RULE.fullmatch(line):
+            continue
+        in_rules = _ESCALATION.fullmatch(line) is not None
+        if _NOT_AN_ERROR.fullmatch(line):
+            continue
+        if not _is_cluster_answer(line):
+            return None
+        answers.append(line)
+    return "; ".join(answers)[:500] or None
+
+
 def run_deploy_lane(
     files: list[str],
     *,
@@ -424,6 +543,13 @@ def run_deploy_lane(
                 notes.append(f"{step.name}: skipped ({reason})")
             continue
         res = runner(step.argv)
+        if (
+            step.tool == "kubectl"
+            and res.status == "failed"
+            and res.returncode == 1  # not a signal or a timeout: its output may be cut
+            and (answer := cluster_answer(res.output))
+        ):
+            res = replace(res, status="not_run", reason=answer)
         # Normalize the result to carry the step's identity/level (run_fn may not know it).
         results.append(
             StepResult(
@@ -435,6 +561,17 @@ def run_deploy_lane(
                 output=res.output,
             )
         )
+
+    # One kubectl step without an answer: the others prove only a part of the manifests.
+    dry_run = "kubectl-create-dry-run"
+    if any(r.name == dry_run and r.status == "not_run" for r in results):
+        reason = "another kubectl dry run got no answer"
+        results = [
+            replace(r, status="not_run", reason=reason)
+            if r.name == dry_run and r.status == "passed"
+            else r
+            for r in results
+        ]
 
     verification = build_deploy_verification(results, target_level=target_level)
     return DeployLaneResult(steps=results, verification=verification, notes=notes)

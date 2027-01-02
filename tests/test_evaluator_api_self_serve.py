@@ -109,7 +109,9 @@ def test_happy_path_boots_serves_and_tears_down(tmp_path, monkeypatch):
     monkeypatch.setattr("agents.evaluator._nix_verify_mode", lambda *a, **k: False)
     monkeypatch.setattr(
         "agents.evaluator.detect_serve_command",
-        lambda project_dir, env, port=8099: f"python -m uvicorn app:app --port {port}",
+        lambda project_dir, env, port=8099, **k: (
+            f"python -m uvicorn app:app --port {port}"
+        ),
     )
     monkeypatch.setattr(
         "agents.evaluator._host_serve_command", lambda cmd, project_dir: cmd
@@ -142,7 +144,7 @@ def test_returns_none_and_tears_down_when_health_check_fails(tmp_path, monkeypat
     monkeypatch.setattr("agents.evaluator._nix_verify_mode", lambda *a, **k: False)
     monkeypatch.setattr(
         "agents.evaluator.detect_serve_command",
-        lambda project_dir, env, port=8099: "python -m uvicorn app:app",
+        lambda project_dir, env, port=8099, **k: "python -m uvicorn app:app",
     )
     monkeypatch.setattr(
         "agents.evaluator._host_serve_command", lambda cmd, project_dir: cmd
@@ -256,7 +258,9 @@ def test_build_kube_or_static_bundle_falls_through_to_self_serve(tmp_path, monke
     monkeypatch.setattr("agents.evaluator._nix_verify_mode", lambda *a, **k: False)
     monkeypatch.setattr(
         "agents.evaluator.detect_serve_command",
-        lambda project_dir, env, port=8099: f"python -m uvicorn app:app --port {port}",
+        lambda project_dir, env, port=8099, **k: (
+            f"python -m uvicorn app:app --port {port}"
+        ),
     )
     monkeypatch.setattr(
         "agents.evaluator._host_serve_command", lambda cmd, project_dir: cmd

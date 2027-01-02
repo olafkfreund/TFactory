@@ -9,9 +9,10 @@ This builds a per-AC ledger from the plan (which groups subtasks under a phase
 named ``AC#N: <text>``) and the evaluator verdicts (keyed by ``test_id`` == the
 subtask id). Each AC is graded:
 
-  - verified      — at least one test for it was ACCEPTED (a real, kept verifier);
+  - verified      — at least one test for it was ACCEPTED (a real, kept verifier)
+                    and none ran and failed in every run (#2004);
   - flagged_only  — tests exist but only flagged (need human review) — NOT verified;
-  - unverified    — every test rejected, or no test at all;
+  - unverified    — a test ran and failed, every test rejected, or no test at all;
   - unverifiable  — the criterion contradicts another, so NO test could satisfy
                     it (#896). This is a property of the SPEC, not of the run.
 
@@ -57,6 +58,8 @@ def _ac_status(tests: list[dict], *, unverifiable: bool = False) -> str:
     # TEST wrong, not the criterion right — so this must never report verified.
     if unverifiable:
         return "unverifiable"
+    if any(t.get("ran_and_failed") for t in tests):
+        return "unverified"  # one accept does not outweigh a failing test (#2004)
     verdicts = {t.get("verdict") for t in tests}
     if "accept" in verdicts:
         return "verified"
@@ -65,13 +68,18 @@ def _ac_status(tests: list[dict], *, unverifiable: bool = False) -> str:
     return "unverified"  # only rejects, or no test
 
 
+def _base_id(subtask_id: str) -> str:
+    """The subtask id without its replan suffixes (-r1)."""
+    return re.sub(r"(-r\d+)+$", "", subtask_id)
+
+
 def _find_verdict(vby: dict, subtask_id: str) -> dict | None:
     """Match a subtask to its verdict by id, tolerating replan suffixes (-r1)."""
     if subtask_id in vby:
         return vby[subtask_id]
-    base = re.sub(r"(-r\d+)+$", "", subtask_id)
+    base = _base_id(subtask_id)
     for tid, v in vby.items():
-        if tid == base or re.sub(r"(-r\d+)+$", "", tid) == base:
+        if tid == base or _base_id(tid) == base:
             return v
     return None
 
@@ -117,6 +125,27 @@ def _unrepresented_sections(spec_markdown: str | None) -> list[str]:
         return []
 
 
+def _lost_tests(
+    test_plan: dict[str, Any],
+    vby: dict[Any, dict[str, Any]],
+    regen: dict[str, Any],
+) -> dict[str, list[dict[str, str]]]:
+    """Planned tests that were never generated, by base id."""
+    # #1911: a failed subtask with no verdict under its base id is a planned
+    # test that never existed. Replan phases count: they retry an AC's subtask.
+    lost: dict[str, list[dict[str, str]]] = {}
+    for ph in test_plan.get("phases", []) or []:
+        for s in ph.get("subtasks", []) or []:
+            sid = s.get("id", "")
+            if s.get("status") == "failed" and not (
+                _find_verdict(vby, sid) or _find_regen(regen, sid)
+            ):
+                lost.setdefault(_base_id(sid), []).append(
+                    {"test_id": sid, "reason": s.get("actual_output") or ""}
+                )
+    return lost
+
+
 def build_ac_ledger(
     test_plan: dict[str, Any],
     verdicts: list[dict[str, Any]],
@@ -150,6 +179,7 @@ def build_ac_ledger(
 
     vby = {v.get("test_id"): v for v in (verdicts or []) if v.get("test_id")}
     regen = _regen_lookup(verdicts or [])
+    lost = _lost_tests(test_plan, vby, regen)
     acs: list[dict] = []
     # Counted from the grades actually produced, so adding a grade can never
     # KeyError the ledger the way a fixed-key dict would.
@@ -171,10 +201,32 @@ def build_ac_ledger(
                 }
                 if isinstance(v.get("red_proof"), dict):
                     test["red_proof"] = v["red_proof"]
+                signals = v.get("signals_summary")
+                if isinstance(signals, dict) and signals.get("ran_and_failed"):
+                    test["ran_and_failed"] = True
                 tests.append(test)
         status = _ac_status(tests, unverifiable=ac_id in unverifiable_ids)
+        ac_lost = [
+            entry
+            # once per base id, even if the retry sits in the same phase
+            for base in dict.fromkeys(
+                _base_id(s.get("id", "")) for s in ph.get("subtasks", []) or []
+            )
+            for entry in lost.get(base, [])
+        ]
+        not_run = any(t.get("verdict") == "not_run" for t in tests)
+        if (ac_lost or not_run) and status in ("verified", "flagged_only"):
+            status = "unverified"  # part of the planned coverage never ran
         counts[status] = counts.get(status, 0) + 1
         entry = {"ac_id": ac_id, "text": text, "status": status, "tests": tests}
+        if ac_lost:
+            entry["lost_tests"] = ac_lost
+        # once per test, even if its retry sits in the same phase
+        failing = list(
+            dict.fromkeys(t["test_id"] for t in tests if t.get("ran_and_failed"))
+        )
+        if failing:
+            entry["failing_tests"] = failing
         if status == "unverifiable":
             entry["conflicts"] = [
                 c
@@ -184,10 +236,17 @@ def build_ac_ledger(
             ]
         acs.append(entry)
     total = len(acs)
+    # planned tests, not attempts: an original and its -r1 retry are one
+    lost_count = len(
+        {_base_id(t["test_id"]) for ac in acs for t in ac.get("lost_tests", [])}
+    )
+    failing_count = sum(len(ac.get("failing_tests", [])) for ac in acs)
     return {
         "acceptance": acs,
         "summary": {
             **counts,
+            **({"lost_tests": lost_count} if lost_count else {}),
+            **({"failing_tests": failing_count} if failing_count else {}),
             "total": total,
             "verified_fraction": f"{counts['verified']}/{total}",
             # Named for what it measures. The old name, ``all_verified``, read
@@ -287,7 +346,11 @@ def render_markdown(ledger: dict) -> str:
                     else ""
                 )
                 lines.append(f"  - {t['verdict']}: `{t['test_id']}`{shots}")
-        else:
+        elif not ac.get("lost_tests"):
             lines.append("  - (no test covers this criterion)")
+        for test_id in ac.get("failing_tests") or []:
+            lines.append(f"  - ran and failed in every run: `{test_id}`")
+        for t in ac.get("lost_tests") or []:
+            lines.append(f"  - never generated: `{t['test_id']}` - {t['reason']}")
         lines.append("")
     return "\n".join(lines)

@@ -58,8 +58,12 @@ context_block: |
       to `Cargo.toml`). Cargo compiles every such file as its own test crate.
     - Do NOT create nested files under `tests/` (e.g. `tests/helpers/x.rs`):
       Cargo never runs them.
-    - Do NOT edit files under `src/`; test the crate through its public API
-      (`use <crate_name>::...`).
+    - Do NOT edit files under `src/`. With a `src/lib.rs`, test the crate through
+      its public API (`use <crate_name>::...`).
+    - Without `src/lib.rs` there is no library to import: never write
+      `use <crate_name>::`. Start the program with `std::process::Command` and
+      `env!("CARGO_BIN_EXE_<name>")` (the binary's name), then assert on its exit
+      status, stdout and stderr.
 
   Test structure:
     - One `#[test] fn` per behaviour, named descriptively in snake_case

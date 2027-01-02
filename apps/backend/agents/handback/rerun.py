@@ -414,6 +414,7 @@ def rerun_pipeline(
             status.pop("stop_state", None)
             status.pop("verify_pending", None)  # it belongs to one hand-off (#1857)
             status.pop("handback_delivery", None)  # so does this (#1903)
+            status.pop("gen_functional_warnings", None)  # and the new plan's (#1911)
             status["updated_at"] = _now_iso()
             write_json_atomic(status_file, status)
 

@@ -21,6 +21,18 @@ if str(_WEB_SERVER_DIR) not in sys.path:
 PROJECTS = {"p1": {"org_id": "A"}, "pB": {"org_id": "B"}}
 
 
+@pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about project tenancy; who is a deployment administrator is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """mcp_stdio router on SQLite: org A has viewer-a and member-a."""
@@ -264,6 +276,30 @@ def test_legacy_token_bypass_can_be_disabled(env):
     )
     assert response.status_code == 404
     assert env.calls == []
+
+
+def test_shared_token_use_is_logged_once_an_hour_per_project(env, monkeypatch, caplog):
+    from server.routes import project_authz
+
+    env.settings.LEGACY_SHARED_TOKEN_FULL_ACCESS = True
+    monkeypatch.setattr(project_authz, "get_settings", lambda: env.settings)
+    project_authz._shared_token_hour.clear()
+    now = [7200.0]
+    monkeypatch.setattr(project_authz.time, "time", lambda: now[0])
+
+    def use(project_id: str) -> str:
+        project = {"id": project_id, "org_id": "A"}
+        user = {"is_legacy_token": True}
+        return project_authz.check_project_access(user, project, None).role
+
+    def logged() -> list[str]:
+        return [m for m in caplog.messages if "authz.legacy_token_bypass" in m]
+
+    assert {use(p) for p in ("p1", "p2") * 5} == {"owner"}
+    assert len(logged()) == 2
+    now[0] += 3600
+    use("p1")
+    assert logged()[2:] == ["authz.legacy_token_bypass project=p1"]
 
 
 def test_project_role_intersects_team_grant_and_token_scope(env):
@@ -779,7 +815,7 @@ def test_pr_attachment_checks_stored_repository_without_slug(
     assert source.read_text() == '{"repo_slug":"b/hidden"}'
 
 
-def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
+def test_accepted_test_merge_refuses_a_client_folder(env, tmp_path, monkeypatch):
     monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
     spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
     (spec_dir / "findings").mkdir(parents=True)
@@ -799,10 +835,8 @@ def test_accepted_test_merge_rejects_other_checkout(env, tmp_path, monkeypatch):
             "target_branch": "feature",
         },
     )
-    assert (response.status_code, response.json()) == (
-        404,
-        {"detail": "Project not found"},
-    )
+    assert response.status_code == 400
+    assert "repo_dir is not accepted" in response.json()["detail"]
 
 
 def test_visible_member_gets_403_for_admin_merge(env, tmp_path, monkeypatch):
@@ -1137,67 +1171,6 @@ def test_multi_org_member_can_register_under_the_selected_parent(
     assert env.registered[created.json()["id"]]["org_id"] == "B"
 
 
-def test_accepted_test_merge_uses_verified_worktree(env, tmp_path, monkeypatch):
-    from tools import git_writer
-
-    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
-    root = tmp_path / "p1"
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / "README").write_text("x")
-    subprocess.run(["git", "-C", str(root), "add", "README"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        check=True,
-    )
-    worktree = root / ".tfactory" / "worktrees" / "tasks" / "s1"
-    worktree.parent.mkdir(parents=True)
-    subprocess.run(
-        ["git", "-C", str(root), "worktree", "add", "-qb", "feature", str(worktree)],
-        check=True,
-    )
-    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
-    (spec_dir / "findings").mkdir(parents=True)
-    (spec_dir / "tests").mkdir()
-    (spec_dir / "tests" / "test_x.py").write_text("assert True")
-    (spec_dir / "status.json").write_text('{"status":"triaged"}')
-    (spec_dir / "findings" / "verdicts.json").write_text(
-        '{"verdicts":[{"verdict":"accept","test_file":"tests/test_x.py"}]}'
-    )
-    captured = {}
-
-    def writer(request, **_kw):
-        captured["repo_dir"] = request.repo_dir
-        return SimpleNamespace(
-            ok=True,
-            dry_run=False,
-            committed_paths=(),
-            commit_sha="abc",
-            argv_log=(),
-            error=None,
-        )
-
-    monkeypatch.setattr(git_writer, "write_tests_to_branch", writer)
-    env.current_principal["value"] = {"id": "owner", "org_id": "A"}
-    response = env.client.post(
-        "/api/tfactory/tasks/s1/merge",
-        params={"project_id": "p1"},
-        json={"dry_run": False, "repo_dir": str(worktree), "target_branch": "feature"},
-    )
-    assert response.status_code == 200, response.text
-    assert captured["repo_dir"] == worktree.resolve()
-
-
 def test_worktree_terminal_requires_admin(env, tmp_path):
     env.current_principal["value"] = {"id": "member-a", "org_id": "A"}
     response = env.client.post(
@@ -1407,3 +1380,34 @@ def test_recover_resolves_a_bare_id_of_an_ingested_task(env, tmp_path, monkeypat
     assert response.status_code == 200, response.text
     assert response.json()["data"]["task_id"] == "p1:ing1"
     assert '"pending"' in (spec_dir / "status.json").read_text()
+
+
+@pytest.mark.parametrize(
+    ("user_id", "org_id", "scopes", "expected"),
+    [
+        ("member-a", "A", {"task:write"}, 200),
+        ("member-a", "A", {"mcp:read"}, 403),
+        ("viewer-a", "A", {"task:write"}, 403),
+        ("member-a", "B", {"task:write"}, 404),
+    ],
+)
+def test_rerun_needs_the_rights_of_the_portal_route(
+    env, tmp_path, monkeypatch, user_id, org_id, scopes, expected
+):
+    from server.routes import tfactory_tasks
+
+    spec_dir = tmp_path / "workspaces" / "p1" / "specs" / "s1"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "status.json").write_text('{"status": "failed"}')
+    monkeypatch.setenv("TFACTORY_WORKSPACE_ROOT", str(tmp_path))
+    rerun = AsyncMock(return_value={"task_id": "p1:s1"})
+    monkeypatch.setattr(tfactory_tasks, "rerun_spec", rerun)
+    env.set_key(user_id=user_id, org_id=org_id, scopes=scopes)
+
+    response = env.client.post(
+        "/api/mcp-stdio/spec-tasks/p1/s1/rerun",
+        headers={"Authorization": "Bearer acw_test"},
+    )
+
+    assert response.status_code == expected, response.json()
+    assert rerun.await_count == (expected == 200)

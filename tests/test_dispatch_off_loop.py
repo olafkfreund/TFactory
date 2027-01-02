@@ -65,6 +65,7 @@ class Task:
         self.in_pod: list[Any] = []
         self.events: list[Any] = []
         self.seconds = 0.0
+        self.locked = threading.Event()  # the dispatch runs, inside the lock
         self.write("generated")
 
     def write(self, status: str, rerun_count: int = 0, **fields: Any) -> None:
@@ -76,6 +77,7 @@ class Task:
         return parsed
 
     def dispatch(self, spec_dir: Path, _project_dir: Path) -> bool:
+        self.locked.set()
         time.sleep(self.seconds)
         self.jobs.append(spec_dir.name)
         return True
@@ -284,7 +286,7 @@ async def test_reruns_are_busy_during_the_dispatch(
     handback._RATE_LIMITER.reset()
     task.seconds = 2.0
     running = asyncio.ensure_future(task.advance())
-    await _started(task)
+    assert await asyncio.to_thread(task.locked.wait, 5)
     with pytest.raises(task_lock.TaskBusyError) as busy:
         rerun.rerun_pipeline("proj", "spec1", root=task.root)
     route = await client.post(
@@ -426,8 +428,7 @@ async def test_a_task_deleted_during_the_wait_is_left_alone(
 async def test_the_thread_keeps_the_lock_when_the_loop_goes_down(task: Task) -> None:
     task.seconds = 1.0
     running = asyncio.ensure_future(task.advance())
-    await _started(task)
-    await asyncio.sleep(0.2)
+    assert await asyncio.to_thread(task.locked.wait, 5)
     gf.DISPATCHING[task.dir][1].cancel()
     with pytest.raises(asyncio.CancelledError):
         await running

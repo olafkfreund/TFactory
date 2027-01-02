@@ -118,8 +118,8 @@ function buildTools(): ModelContextTool[] {
     {
       name: 'tfactory_merge_tests',
       description:
-        'Commit a task\'s accepted tests to its branch. Dry-run by default; pass ' +
-        'dry_run:false to actually commit (the human review gate).',
+        'Commit a task\'s accepted tests to its branch and push it. Dry-run by default; pass ' +
+        'dry_run:false to actually commit and push (the human review gate).',
       inputSchema: {
         type: 'object',
         properties: {

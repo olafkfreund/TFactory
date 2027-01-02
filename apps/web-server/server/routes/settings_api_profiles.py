@@ -24,8 +24,9 @@ from pydantic import BaseModel, Field, SecretStr
 
 from ..config import get_settings
 from ..paths import write_secret_file
+from .project_authz import ADMIN_ONLY
 
-router = APIRouter()
+router = APIRouter(dependencies=ADMIN_ONLY)
 logger = logging.getLogger(__name__)
 
 

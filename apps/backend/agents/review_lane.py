@@ -59,6 +59,15 @@ def _write_status_patch(spec_dir: Path, **fields: object) -> None:
         _log.debug("review stage event emit failed (best-effort)", exc_info=True)
 
 
+def _requirements(spec_dir: Path) -> str:
+    """The requirements files this task has; a task handed over has no ``spec.md``."""
+    names = ("context/aifactory_spec.md", "context/task_contract.json", "spec.md")
+    found = [f"`{spec_dir / n}`" for n in names if (spec_dir / n).is_file()]
+    return ", ".join(found) or (
+        "this task has no requirements file; say so under `not_checked`"
+    )
+
+
 def _build_prompt(spec_dir: Path, project_dir: Path) -> str:
     """Reviewer contract + context header + the review persona body."""
     # Byte-exact copy of Factory standards/reviewer-contract.md at Factory
@@ -69,7 +78,7 @@ def _build_prompt(spec_dir: Path, project_dir: Path) -> str:
     header = (
         "## REVIEW CONTEXT\n\n"
         f"- Spec/workspace dir (write `findings/review.json` here): `{spec_dir}`\n"
-        f"- The review's plan: the acceptance criteria in `{spec_dir}/spec.md`\n"
+        f"- The requirements (the review's plan): {_requirements(spec_dir)}\n"
         f"- Project under test (read-only, review the source here): `{project_dir}`\n"
         "- Review only what the change touches. Write the JSON contract below.\n\n"
         "---\n\n"

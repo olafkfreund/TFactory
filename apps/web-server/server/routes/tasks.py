@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 import shutil
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Optional, cast
@@ -23,6 +24,7 @@ from server.database.engine import get_db
 from ._specpath import safe_component, safe_spec_dir
 from .project_authz import (
     authorized_task_ref,
+    guarded_by,
     require_project_role,
     require_task_access,
     resolve_task_project,
@@ -118,6 +120,8 @@ class TaskMetadata(BaseModel):
     impact: str | None = None
     # GitHub integration
     githubIssueNumber: int | None = None
+    # Start hands such a task to the project's coding agent (#1981).
+    enableDelegation: bool | None = None  # noqa: N815 - the API name
     affectedFiles: list[str] | None = None
     acceptanceCriteria: list[str] | None = None
     model: str | None = None
@@ -182,6 +186,7 @@ class TaskMetadataUpdate(BaseModel):
     model: str | None = None
     thinkingLevel: str | None = None
     requireReviewBeforeCoding: bool | None = None
+    enableDelegation: bool | None = None  # noqa: N815 - the API name
     category: str | None = None
     priority: str | None = None
     complexity: str | None = None
@@ -482,6 +487,14 @@ def _resolve_correlation_issue(spec_dir: Path) -> int | None:
     return None
 
 
+def _read_or_empty(path: Path) -> str:
+    """One unreadable file (a link out of the project) must not break the list."""
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
+
+
 def load_spec_metadata(spec_dir: Path) -> dict:
     """Load metadata for a spec from its files."""
     metadata = {
@@ -506,14 +519,14 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                 metadata["title"] = requirements["title"]
             if "description" in requirements:
                 metadata["description"] = requirements["description"]
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Fall back to spec.md if requirements.json not available
     if not metadata["description"]:
         spec_file = spec_dir / "spec.md"
         if spec_file.exists():
-            content = spec_file.read_text()
+            content = _read_or_empty(spec_file)
             # Extract title from first # heading if not already set
             if not metadata["title"] or metadata["title"] == spec_dir.name:
                 title_match = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
@@ -570,7 +583,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                             metadata["phase"] = "coding"
                             metadata["status"] = "human_review"
                             metadata["reviewReason"] = "completed"
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Try to load test_plan.json for status/subtasks
@@ -717,13 +730,13 @@ def load_spec_metadata(spec_dir: Path) -> dict:
                             completed_at=st.get("completed_at"),
                         )
                     )
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
 
     # Check for worktree
     worktree_marker = spec_dir / ".worktree_path"
     if worktree_marker.exists():
-        metadata["worktree_path"] = worktree_marker.read_text().strip()
+        metadata["worktree_path"] = _read_or_empty(worktree_marker).strip()
         metadata["branch_name"] = f"tfactory/{spec_dir.name}"
 
     # Load task metadata from requirements.json
@@ -732,7 +745,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
         try:
             requirements = json.loads(requirements_file.read_text())
             metadata["task_metadata"] = requirements.get("metadata", {})
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             metadata["task_metadata"] = {}
     else:
         metadata["task_metadata"] = {}
@@ -783,7 +796,7 @@ def load_spec_metadata(spec_dir: Path) -> dict:
             metadata["status"] = "human_review"
             metadata["reviewReason"] = "qa_rejected"
         elif (spec_dir / "qa_report.md").exists():
-            report = (spec_dir / "qa_report.md").read_text()
+            report = _read_or_empty(spec_dir / "qa_report.md")
             if "PASSED" in report.upper():
                 metadata["status"] = "human_review"
                 metadata["reviewReason"] = "completed"
@@ -1185,6 +1198,7 @@ def task_to_dict(task: Task) -> dict:
 
 
 @router.get("", response_model=TaskList)
+@guarded_by(require_project_role, visible_project_ids)
 async def list_tasks(
     project_id: str | None = Query(None, description="Filter by project ID"),
     status: TaskStatus | None = Query(None, description="Filter by status"),
@@ -1270,6 +1284,7 @@ async def get_task(task_id: str):
 
 
 @router.post("", response_model=Task, status_code=status.HTTP_201_CREATED)
+@guarded_by(require_project_role)
 async def create_task(
     task: TaskCreate,
     request: Request = None,  # type: ignore[assignment]
@@ -1340,6 +1355,9 @@ Created via Magestic AI Web UI
                 "phaseThinking",
                 "mode",
                 "selectedSkills",
+                "enableDelegation",
+                # Spec creation reads it from task_metadata.json only (#1981).
+                "requireReviewBeforeCoding",
             ]
             task_metadata = {
                 field: metadata_dict[field]
@@ -1580,6 +1598,7 @@ async def update_task(task_id: str, update: TaskUpdate):
                 "mode",
                 "requireReviewBeforeCoding",
                 "selectedSkills",
+                "enableDelegation",
             ]
             for field in model_fields:
                 if field in metadata_dict:
@@ -1600,20 +1619,148 @@ async def update_task(task_id: str, update: TaskUpdate):
     return spec_to_task(project_id, spec_dir)
 
 
-def _delete_task_dir(spec_dir: Path) -> None:
-    """Remove a workspace task while no one is writing it (#1843).
+# A run, or the queue for one, will still write a task in these states (#1942).
+_BUSY_STATUSES = frozenset(
+    [
+        "queued",
+        "planning",
+        "generating",
+        "executing",
+        "evaluating",
+        "triaging",
+        "reviewing",
+        "running",
+        "in_progress",
+    ]
+)
+# Between stages. The next one starts within seconds, or never (auto-fire off, a
+# restart, a failed schedule), so these count as busy only while still recent.
+_HANDOFF_STATUSES = frozenset(
+    ["pending", "planned", "planned_empty", "replan_needed", "evaluated"]
+)
+_RESULT_WAIT_SECONDS = 7 * 24 * 3600
+
+
+def _recently_written(doc: dict[str, Any], status_path: Path) -> bool:
+    """Within the watchdog's stall deadline."""
+    from agents.liveness import _deadline_seconds, _parse_iso  # noqa: PLC0415 - heavy
+
+    updated = _parse_iso(doc.get("updated_at"))
+    if updated is None:  # the pfactory pickup stamps none: the file's age, then
+        updated = datetime.fromtimestamp(status_path.stat().st_mtime, UTC)
+    return (datetime.now(UTC) - updated).total_seconds() <= _deadline_seconds()
+
+
+def _refuse_linked_task_dir(spec_dir: Path, root: Path) -> None:
+    """409 when ``spec_dir`` is, or is under, a link; only ``root`` may be one."""
+    if spec_dir.resolve() != root.resolve() / spec_dir.relative_to(root):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Cannot delete: the task folder is, or is under, a link",
+        )
+
+
+async def _refuse_delete_of_live_task(spec_dir: Path, task_id: str) -> None:
+    """409 while the task runs, is queued or waits for its result (#1942)."""
+    import agents.verify_dispatch as vd  # noqa: PLC0415 - heavy
+    import agents.verify_workspace as vw  # noqa: PLC0415 - heavy
+    from agents.handback.rerun import (  # noqa: PLC0415 - heavy
+        RerunRefusedError,
+        planner_running,
+        refuse_while_verify_job_runs,
+    )
+
+    def refused(reason: str) -> HTTPException:
+        return HTTPException(status.HTTP_409_CONFLICT, detail=reason)
+
+    # The only await comes first: nothing can start between the checks and rmtree.
+    try:
+        await refuse_while_verify_job_runs(spec_dir)
+    except RerunRefusedError as exc:
+        raise refused(
+            "Cannot delete: the task's verify Job has not ended, or cannot be "
+            "checked. Try again when it has ended. If this server can no longer "
+            "ask the cluster, an operator has to restore that access, or remove "
+            "worker_ref.json from the task folder once no Job runs."
+        ) from exc
+
+    from server.services.agent_service import get_agent_service  # noqa: PLC0415 - heavy
+
+    # shortcut: this process only; ask the job-state store once replicas > 1.
+    service = get_agent_service()
+    if service.is_running(task_id) or service.is_queued(task_id):
+        raise refused("Cannot delete: the task is running or queued on this server")
+
+    unreadable = (
+        "Cannot delete: status.json cannot be read. "
+        "Repair or remove it in the task folder on the server."
+    )
+    status_path = spec_dir / "status.json"
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        doc = {}
+    except (OSError, ValueError) as exc:
+        raise refused(unreadable) from exc
+    if not isinstance(doc, dict):
+        raise refused(unreadable)
+    state = str(doc.get("status"))
+    if state in _BUSY_STATUSES or (state == "generated" and doc.get("verify_pending")):
+        raise refused(
+            f"Cannot delete: the task is running or queued (status: {state}). "
+            "Delete it when the run has ended. If a server restart left it here "
+            "and nothing runs, set status to failed in status.json in the task "
+            "folder on the server."
+        )
+    if state in _HANDOFF_STATUSES and _recently_written(doc, status_path):
+        raise refused(
+            f"Cannot delete: the task's next stage may still start (status: {state}). "
+            "Try again later."
+        )
+    # The review lane runs beside the others and has its own field.
+    if doc.get("review_status") == "reviewing" and _recently_written(doc, status_path):
+        raise refused("Cannot delete: the task's review is still running")
+    if planner_running(spec_dir):
+        raise refused("Cannot delete: the task's planner is still running")
+    ref_path = spec_dir / vd.SPEC_WORKER_REF_FILE
+    ref = vd._read_spec_worker_ref(ref_path)  # unreadable: refused above
+    if (
+        ref
+        and ref.get("workspace_uri")
+        and ref.get("job_id")
+        and vw.restore_outcome(spec_dir, ref["job_id"]) is None
+        # A week on, the result is not coming (restore off, or its row gone).
+        and time.time() - ref_path.stat().st_mtime <= _RESULT_WAIT_SECONDS
+    ):
+        raise refused("Cannot delete: the task still waits for its verify result")
+
+
+def _restore_absent(spec_dir: Path) -> bool:
+    """Whether there is a folder to delete, after putting back what is recoverable.
 
     With the folder absent an ingest was killed (#1861): what it set aside is put
     back first, so the marker goes only when nothing is left to recover.
     """
     from agents.tools_pkg.tools.task_control import restore_interrupted  # noqa: PLC0415
 
+    if not spec_dir.exists():
+        restore_interrupted(spec_dir)
+    task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
+    return spec_dir.exists()
+
+
+async def _delete_task_dir(spec_dir: Path) -> None:
+    """Remove a workspace task while no one is writing it (#1843)."""
+    # <root>/workspaces/<project>/specs/<id>: only the root itself may be a link.
+    root = spec_dir.parents[3]
+    _refuse_linked_task_dir(spec_dir, root)
     try:
         with task_lock.task_lock(spec_dir):
-            if not spec_dir.exists():
-                restore_interrupted(spec_dir)
-            task_lock.release_worktree(spec_dir / ".worktree")  # a killed move's
-            if spec_dir.exists():
+            if _restore_absent(spec_dir):
+                project_id = spec_dir.parents[1].name
+                await _refuse_delete_of_live_task(
+                    spec_dir, f"{project_id}:{spec_dir.name}"
+                )
                 shutil.rmtree(spec_dir)
             task_lock.finish(spec_dir)
     except task_lock.TaskBusyError as exc:
@@ -1644,6 +1791,9 @@ async def delete_task(
 
     If an ingest was killed and left no folder, only ``project_id:spec_id`` ends
     it and frees the id (#1861); 409 while an ingest is running.
+
+    409 with the reason while the task runs, is queued or waits for its verify
+    Job (#1942).
     """
     import os as _os
 
@@ -1685,7 +1835,7 @@ async def delete_task(
         if not matches and not projects:
             for sd in (_ws_root / "workspaces").glob(f"*/specs/{spec_id}"):
                 if sd.is_dir():
-                    _delete_task_dir(sd)
+                    await _delete_task_dir(sd)
                     return
         if len(matches) > 1:
             raise HTTPException(
@@ -1697,13 +1847,6 @@ async def delete_task(
                 detail="Task not found",
             )
         project_id = matches[0]
-    entry = projects.get(project_id)
-    if entry and entry.get("path"):
-        spec_dir = safe_spec_dir(Path(entry["path"]), spec_id)
-        if spec_dir.exists():
-            shutil.rmtree(spec_dir)
-            return
-
     _ws_root = Path(
         _os.environ.get("TFACTORY_WORKSPACE_ROOT") or (Path.home() / ".tfactory")
     ).expanduser()
@@ -1716,8 +1859,17 @@ async def delete_task(
     )
     # Only an id that names the project may end an interrupted ingest (#1861).
     if ws_spec_dir.exists() or (":" in task_id and task_lock.holds(ws_spec_dir)):
-        _delete_task_dir(ws_spec_dir)
+        await _delete_task_dir(ws_spec_dir)
         return
+
+    entry = projects.get(project_id)
+    if entry and entry.get("path"):
+        spec_dir = safe_spec_dir(Path(entry["path"]), spec_id)
+        if spec_dir.exists():
+            _refuse_linked_task_dir(spec_dir, Path(entry["path"]))
+            await _refuse_delete_of_live_task(spec_dir, f"{project_id}:{spec_id}")
+            shutil.rmtree(spec_dir)
+            return
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,

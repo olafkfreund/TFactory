@@ -57,6 +57,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse
 
+from server.routes.project_authz import guarded_by, require_project_role
+
 from ._specpath import is_safe_slug
 
 logger = logging.getLogger(__name__)
@@ -443,6 +445,7 @@ _TOOL_DISPATCH: dict[str, Any] = {
 
 
 @router.post("/mcp")
+@guarded_by(require_project_role)
 async def mcp_endpoint(request: Request) -> JSONResponse:
     """Minimal MCP POST endpoint for the Copilot cloud agent.
 

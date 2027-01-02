@@ -109,13 +109,13 @@ def normalize_verification(block: VerificationBlock | None) -> VerificationBlock
         violations.append(f"overclaim:{declared}>actual:{true_achieved}")
     achieved = true_achieved  # always the truth, never the (possibly inflated) claim
 
-    # Honest computed claim: what passed, and every level above it that did not.
+    # Honest computed claim: the level reached, and every level that did not pass.
     gaps = [
         f"{lvl['level']} {lvl.get('status')} ({lvl.get('reason')})"
         for lvl in levels
-        if _idx(lvl["level"]) > _idx(achieved) and lvl.get("status") in _NON_PASSED
+        if lvl.get("status") in _NON_PASSED
     ]
-    if achieved == "VAL-0" and not passed:
+    if not eligible:
         claim = "NOT VERIFIED beyond static at best — " + (
             "; ".join(gaps) if gaps else "no level passed"
         )

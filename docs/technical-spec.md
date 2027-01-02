@@ -166,7 +166,7 @@ Companion skill on AIFactory side: `AIFactory/.claude/skills/handover-to-tfactor
 - Prompt: `apps/backend/prompts/planner.md` (net new, not adapted from AIFactory's planner.md which is code-generation oriented).
 - Inputs: `context/aifactory_spec.md` (acceptance criteria), `context/diff.patch`, `context/project_analysis.json`.
 - Output: `test_plan.json` with phases / subtasks. Each subtask has `lane: functional`, a `target` (file path + symbol), and a `rationale` referencing the acceptance criterion it covers.
-- Replan path: when Gen-Functional rejects a subtask (e.g. hallucinated method), Planner is re-invoked with the rejection reason to emit a corrected subtask. Limit: 2 replans per subtask, then `status: stuck` and the test is omitted from the commit.
+- Replan path: when Gen-Functional rejects a subtask (e.g. hallucinated method), Planner is re-invoked with the rejection reason to emit a corrected subtask. The rejected subtask is marked `failed` and only its replacement is generated. Limit: 12 counted rejections per task.
 
 ### Gen-Functional agent
 

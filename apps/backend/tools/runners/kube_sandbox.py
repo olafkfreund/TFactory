@@ -30,7 +30,7 @@ import os
 import re
 import shlex
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -110,6 +110,60 @@ class JobRunResult:
         return ""
 
 
+# Seconds to wait before each new try of an API server call (#2086).
+_API_WAITS = (1, 2, 4, 8, 15)
+_HTTP_CONFLICT = 409
+_HTTP_TOO_MANY = 429
+_HTTP_SERVER_ERROR = 500
+
+
+def _api_outage(exc: Exception) -> bool:
+    """True when the API server failed or was not reached, not when it refused."""
+    import aiohttp  # noqa: PLC0415 - comes with the client below
+
+    status: int | None = getattr(exc, "status", None)
+    if status:
+        return status == _HTTP_TOO_MANY or status >= _HTTP_SERVER_ERROR
+    lost = (
+        ConnectionError,
+        TimeoutError,
+        aiohttp.ClientConnectionError,
+        aiohttp.ClientPayloadError,
+    )
+    return isinstance(exc, lost) and not isinstance(exc, aiohttp.ClientSSLError)
+
+
+async def _through_outage(call: Callable[[], Awaitable[Any]]) -> Any:
+    """``call`` the API server, again after a short outage (#2086)."""
+    for wait in _API_WAITS:
+        try:
+            return await call()
+        except Exception as exc:
+            if not _api_outage(exc):
+                raise
+            logger.warning(
+                "[kube-sandbox] API server call failed, trying again: %s", exc
+            )
+        await asyncio.sleep(wait)
+    return await call()
+
+
+async def _create_job(batch: Any, namespace: str, manifest: dict[str, Any]) -> None:
+    tries = 0
+
+    async def create() -> None:
+        nonlocal tries
+        tries += 1
+        try:
+            await batch.create_namespaced_job(namespace, manifest)
+        except Exception as exc:
+            # The name is random: an earlier try got through after all.
+            if tries == 1 or getattr(exc, "status", None) != _HTTP_CONFLICT:
+                raise
+
+    await _through_outage(create)
+
+
 def _container_state(cs: Any) -> str:
     """One-word state for a (init)container status: waiting/running/terminated."""
     s = getattr(cs, "state", None)
@@ -128,11 +182,69 @@ def _describe_pod(pod: Any) -> str:
     if st is None:
         return "no pod status"
     parts = [f"phase={getattr(st, 'phase', '?')}"]
+    if getattr(st, "reason", None):
+        parts.append(f"reason={st.reason}")
     for cs in st.init_container_statuses or []:
         parts.append(f"init/{cs.name}={_container_state(cs)}")
     for cs in st.container_statuses or []:
         parts.append(f"{cs.name}={_container_state(cs)}")
+    for cond in getattr(st, "conditions", None) or []:
+        if cond.type == "PodScheduled" and cond.status == "False":
+            parts.append(f"unscheduled({cond.reason})")
+        if cond.type == "DisruptionTarget" and cond.status == "True":
+            parts.append(f"disrupted({cond.reason})")
     return " ".join(parts)
+
+
+def _lane_started(pod: Any) -> bool:
+    """Whether the pod's work container is running or has run."""
+    statuses = getattr(getattr(pod, "status", None), "container_statuses", None)
+    return any(
+        cs.name == "lane" and _container_state(cs).startswith(("running", "terminated"))
+        for cs in statuses or []
+    )
+
+
+# Waiting reasons that block a container; PodInitializing/ContainerCreating are normal.
+_BLOCKED = frozenset(
+    {
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+        "ErrImageNeverPull",
+        "ImageInspectError",
+        "RegistryUnavailable",
+        "CreateContainerConfigError",
+        "CreateContainerError",
+    }
+)
+
+
+def _never_started(pod: Any) -> bool:
+    """Positive evidence only: Pending, not evicted, unscheduled or blocked."""
+    st = pod.status
+    if st is None or st.phase != "Pending" or st.reason == "Evicted":
+        return False
+    conditions = {c.type: c.status for c in st.conditions or []}
+    if conditions.get("DisruptionTarget") == "True":
+        return False
+    statuses = (st.init_container_statuses or []) + (st.container_statuses or [])
+    return conditions.get("PodScheduled") == "False" or any(
+        getattr(getattr(cs.state, "waiting", None), "reason", None) in _BLOCKED
+        for cs in statuses
+    )
+
+
+def _never_ran_result(pod: Any, last: Any) -> JobRunResult | None:
+    """The "lane never started" result, or None without evidence for it.
+
+    ``pod`` is the pod now, ``last`` the last one seen.
+    """
+    if last is None or _lane_started(pod) or not _never_started(last):
+        return None
+    return JobRunResult(
+        False, 1, f"{_NEVER_STARTED}{_describe_pod(last)}\n{_NOT_COLLECTED}"
+    )
 
 
 _TTL_ENV = "TFACTORY_SANDBOX_JOB_TTL"
@@ -246,6 +358,7 @@ def build_job_manifest(
         # always-correct (a new build gets a new tag, so no staleness).
         "imagePullPolicy": "IfNotPresent",
         "command": ["bash", "-c", command],
+        "env": [],
         "resources": {
             "requests": {
                 "cpu": cpus,
@@ -281,22 +394,18 @@ def build_job_manifest(
     }
     if service_account:
         pod_spec["serviceAccountName"] = service_account
+    env = container["env"]
+    # Build as the container's root: with build users, any Nix build on the node
+    # kills ours, because both use uid 30001 (#2039).
+    nix_config = "build-users-group ="
     if nix_github_secret:
         # secretKeyRef keeps the token out of the manifest; $(VAR) is expanded by
         # the kubelet from the entry above it, so the order matters.
         name_, key_ = nix_github_secret
-        container.setdefault("env", []).extend(
-            [
-                {
-                    "name": "TF_NIX_GITHUB_TOKEN",
-                    "valueFrom": {"secretKeyRef": {"name": name_, "key": key_}},
-                },
-                {
-                    "name": "NIX_CONFIG",
-                    "value": "access-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)",
-                },
-            ]
-        )
+        ref = {"secretKeyRef": {"name": name_, "key": key_}}
+        env.append({"name": "TF_NIX_GITHUB_TOKEN", "valueFrom": ref})
+        nix_config += "\naccess-tokens = github.com=$(TF_NIX_GITHUB_TOKEN)"
+    env.append({"name": "NIX_CONFIG", "value": nix_config})
     volumes: list[dict[str, Any]] = []
     mounts: list[dict[str, Any]] = []
     if workspace_uri:
@@ -435,6 +544,45 @@ def pvc_subpath(workdir: str | None, data_root: str = _DEFAULT_DATA_ROOT) -> str
     return norm[len(root) :]
 
 
+_NOT_COLLECTED = "__TF_LANE_NOT_COLLECTED__"
+_NEVER_STARTED = "[kube-sandbox] lane never started: "
+# First lines only the host writes; see lane_never_ran.
+_HOST_PREFIXES = ("[kube-sandbox] lane pack failed: ", _NEVER_STARTED)
+
+
+def _lane_log(output: str | None) -> str:
+    """The test's own log, which must not pass for a host message."""
+    output = (output or "").strip()
+    return f"[lane log]\n{output}" if output.startswith(_HOST_PREFIXES) else output
+
+
+def lane_never_started(out: str) -> bool:
+    """Whether the lane's container never started."""
+    return out.startswith(_NEVER_STARTED) and lane_not_collected(out)
+
+
+def lane_not_collected(out: str) -> bool:
+    """Whether the sandbox's marker is the last line, as a whole line.
+
+    Only there: a test can print the same text, and must not hide a failure.
+    """
+    return out.rstrip().splitlines()[-1:] == [_NOT_COLLECTED]
+
+
+def lane_never_ran(out: str) -> bool:
+    """Whether nothing ran: pack or input fetch failed, or the pod never started."""
+    if not lane_not_collected(out):
+        return False
+    if out.startswith(_HOST_PREFIXES):
+        return True
+    # The fetch failure ends the Job, so only the collection notice follows it.
+    job = out.rpartition("\n[kube-sandbox] lane results not collected: ")[0] or out
+    return job.rstrip().splitlines()[-2:] == [
+        "[kube-sandbox] lane input fetch failed",
+        _NOT_COLLECTED,
+    ]
+
+
 def _collected(
     cleanup: Callable[[], None] | None, succeeded: bool, output: str
 ) -> JobRunResult:
@@ -566,9 +714,10 @@ class KubeJobSandbox:
             if "x-amz-tagging=" not in out_url.lower()
             else ""
         )
+        # 2>&1: the pod log does not order two pipes, and the marker must be last.
         wrapped = (
-            'set -e; set -o pipefail; curl -fsS "$TF_LANE_IN_URL" | tar -xz -C /work '
-            "|| { echo '[kube-sandbox] lane input fetch failed'; "
+            'set -e; set -o pipefail; { curl -fsS "$TF_LANE_IN_URL" | tar -xz -C /work; } '
+            "2>&1 || { echo '[kube-sandbox] lane input fetch failed'; "
             "echo __TF_LANE_NOT_COLLECTED__; exit 1; }; set +o pipefail; "
             f"set +e; timeout -k 10 {budget} bash -c {lane_command}; rc=$?; "
             "find /work -type l -lname '/*' -delete; "
@@ -655,35 +804,56 @@ class KubeJobSandbox:
             ).extend(extra_env)
         api = client.ApiClient()
         batch, core = client.BatchV1Api(api), client.CoreV1Api(api)
+
+        async def lane_pod() -> Any:
+            pods = await _through_outage(
+                lambda: core.list_namespaced_pod(
+                    self.namespace, label_selector=f"job-name={name}"
+                )
+            )
+            return pods.items[0] if pods.items else None
+
         try:
-            await batch.create_namespaced_job(self.namespace, manifest)
+            await _create_job(batch, self.namespace, manifest)
             succeeded = False
             terminal = False
+            # The Job deadline deletes a pending pod, so remember what we saw.
+            seen: Any = None
+            started = False
             for _ in range(max(1, deadline_s // 3)):
-                st = (await batch.read_namespaced_job(name, self.namespace)).status
+                st = (
+                    await _through_outage(
+                        lambda: batch.read_namespaced_job(name, self.namespace)
+                    )
+                ).status
                 if st and st.succeeded:
                     succeeded = terminal = True
                     break
                 if st and st.failed:
                     terminal = True
                     break
+                if not started:
+                    seen = await lane_pod() or seen
+                    started = _lane_started(seen)
                 await asyncio.sleep(3)
-            pods = await core.list_namespaced_pod(
-                self.namespace, label_selector=f"job-name={name}"
-            )
-            pod = pods.items[0] if pods.items else None
+            pod = await lane_pod()
+            last = pod or seen
+            if not (succeeded or started) and (never := _never_ran_result(pod, last)):
+                return never
             output = ""
             if pod is not None:
                 try:
                     # Read the work container explicitly — the pod also has a
                     # seed-nix-store initContainer, and the default target can be
                     # the wrong / not-yet-started container on a slow Nix build.
-                    output = await core.read_namespaced_pod_log(
-                        pod.metadata.name, self.namespace, container="lane"
+                    output = await _through_outage(
+                        lambda: core.read_namespaced_pod_log(
+                            pod.metadata.name, self.namespace, container="lane"
+                        )
                     )
                 except Exception as exc:  # noqa: BLE001
                     output = f"(log unavailable: {exc})"
-            output = (output or "").strip()
+            output = _lane_log(output)
             # Never return a silent empty log (#621): a build that outran the wait
             # budget, or a lane container still starting, must surface as an env
             # diagnostic so the caller marks the lane errored rather than grading a
@@ -694,7 +864,7 @@ class KubeJobSandbox:
                     if not terminal
                     else "empty lane log"
                 )
-                diag = _describe_pod(pod) if pod is not None else "no pod created"
+                diag = _describe_pod(last) if last else "no pod created"
                 output = f"{output}\n[kube-sandbox] {note}; {diag}".strip()
             return _collected(collect, succeeded, output)
         finally:

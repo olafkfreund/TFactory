@@ -133,7 +133,7 @@ async with sse_client(
 | `tfactory.start_task` | ✓ shipped | `mcp:write` | Start a task's agent |
 | `tfactory.stop_task` | ✓ shipped | `mcp:write` | Stop a running task |
 | `tfactory.approve_plan` | ✓ shipped | `mcp:write` | Approve plan at the review checkpoint |
-| `tfactory.merge_pr` | ✓ shipped | `mcp:write` | Merge the worktree PR |
+| `tfactory.merge_pr` | ✓ shipped | `mcp:write` | Merge the worktree branch (merge commit only; `squash` and `rebase` are refused) |
 | `tfactory.get_qa_report` | ✓ shipped | `mcp:read` | Reads `qa_report.md` from the spec dir |
 | `tfactory.tail_agent_console` | ✓ shipped | `mcp:read` | Returns SSE URL the client connects to (cleaner than wrapping SSE-in-MCP) |
 | `tfactory.reject_plan` | ✓ shipped | `mcp:write` | Optional `feedback` lands on the spec's review-state feedback log |

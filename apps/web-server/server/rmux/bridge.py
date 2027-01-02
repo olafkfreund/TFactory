@@ -38,6 +38,7 @@ import asyncio
 import logging
 import uuid
 from pathlib import Path
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -52,7 +53,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.auth import WebSocketAuthError, authenticate_websocket
 from server.database.engine import async_session_factory, get_db
-from server.routes.project_authz import ProjectAccessChecker
+from server.routes import project_authz
+from server.routes.project_authz import ADMIN_ONLY, ProjectAccessChecker, guarded_by
 
 from ..services.audit_service import log_audit_event
 from .session import SessionState, get_registry
@@ -147,7 +149,8 @@ class AttachRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-@router.post("/{spec_id}/agent-console/attach")
+@router.post("/{spec_id}/agent-console/attach", dependencies=ADMIN_ONLY)
+@guarded_by(ProjectAccessChecker)
 async def attach(
     spec_id: str,
     body: AttachRequest,
@@ -213,6 +216,7 @@ async def attach(
 
 
 @router.post("/{spec_id}/agent-console/detach")
+@guarded_by(ProjectAccessChecker)
 async def detach(
     spec_id: str,
     body: AttachRequest,
@@ -265,12 +269,24 @@ async def detach(
 # ---------------------------------------------------------------------------
 
 
-async def _authorize_ws(websocket: WebSocket, spec_id: str) -> bool:
-    """Authenticate the socket and run the viewer check; close it on failure."""
+async def _may_type(user: dict[str, Any]) -> bool:
+    """Whether this socket's principal is still a deployment administrator."""
+    try:
+        async with async_session_factory() as db:
+            return await project_authz.is_deployment_admin(user, db)
+    except Exception:  # noqa: BLE001 - lookup failure fails closed
+        return False
+
+
+async def _authorize_ws(websocket: WebSocket, spec_id: str) -> dict[str, Any] | None:
+    """Authenticate the socket and run the viewer check.
+
+    Returns the principal, or None after closing the socket.
+    """
     try:
         user = await authenticate_websocket(websocket)
     except WebSocketAuthError:
-        return False  # already closed with 4001
+        return None  # already closed with 4001
     if user is None:  # legacy token or auth disabled
         user = {"id": "default", "is_service": True}
     try:
@@ -281,12 +297,13 @@ async def _authorize_ws(websocket: WebSocket, spec_id: str) -> bool:
     except HTTPException:
         await websocket.accept()
         await websocket.close(code=4003, reason="forbidden")
-        return False
-    return True
+        return None
+    return user
 
 
 @router.websocket("/{spec_id}/agent-console/ws")
-async def agent_console_ws(websocket: WebSocket, spec_id: str):
+@guarded_by(ProjectAccessChecker)
+async def agent_console_ws(websocket: WebSocket, spec_id: str):  # noqa: PLR0915 - auth checks pushed it over; splitting the relay is out of scope
     """Stream pane bytes FIFO→browser; accept browser keys when attached.
 
     Protocol:
@@ -302,7 +319,8 @@ async def agent_console_ws(websocket: WebSocket, spec_id: str):
     Auth: ``authenticate_websocket`` resolves the caller identity, and
     ``ProjectAccessChecker("viewer")`` checks project org membership.
     """
-    if not await _authorize_ws(websocket, spec_id):
+    user = await _authorize_ws(websocket, spec_id)
+    if user is None:
         return
 
     try:
@@ -356,6 +374,9 @@ async def agent_console_ws(websocket: WebSocket, spec_id: str):
                         state.attached_connection_id,
                         cid,
                     )
+                    continue
+                # Asked per frame, so a demoted administrator loses the keyboard.
+                if not await _may_type(user):
                     continue
                 # Forward.  Convert bytes→str if necessary; rmux
                 # send-keys accepts ESC sequences as raw text on stdin.

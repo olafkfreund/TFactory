@@ -188,3 +188,20 @@ async def test_schedule_review_runs_when_enabled(dirs, monkeypatch):
     assert task is not None
     await task
     assert called.get("yes") is True
+
+
+def test_prompt_names_the_requirements_a_handed_over_task_has(dirs):
+    spec, proj = dirs
+    (spec / "context").mkdir()
+    for name in ("aifactory_spec.md", "task_contract.json"):
+        (spec / "context" / name).write_text("x")
+    prompt = review_lane._build_prompt(spec, proj)
+    assert f"`{spec}/context/aifactory_spec.md`" in prompt
+    assert f"`{spec}/context/task_contract.json`" in prompt
+    assert "spec.md`" not in prompt.replace("aifactory_spec.md`", "")
+
+
+def test_prompt_says_when_there_are_no_requirements(dirs):
+    prompt = review_lane._build_prompt(*dirs)
+    assert "no requirements file" in prompt
+    assert "spec.md" not in prompt

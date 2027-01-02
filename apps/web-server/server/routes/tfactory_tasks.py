@@ -27,6 +27,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,8 @@ from server.error_ref import InputRejectedError, client_error
 from ._specpath import safe_component, safe_slug
 from .project_authz import (
     _load_projects,
+    guarded_by,
+    project_guard,
     require_project_role,
     resolve_project_id,
     resolve_task_project,
@@ -124,6 +129,7 @@ def _find_spec_dir(
     return None
 
 
+@project_guard
 async def _authorize_spec_request(
     request: Request | None,
     spec_id: str,
@@ -184,8 +190,8 @@ _OUTCOME_COUNT_KEYS = (
 )
 
 
-def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
-    """``{"outcome": ...}`` for a finished task, or ``{}`` when unknown."""
+def _derived_outcome(spec_dir: Path, status_doc: dict[str, Any]) -> dict[str, str]:
+    """``outcome`` (and ``halt_reason``) of a finished task; ``{}`` when unknown."""
     # The portal must colour by the envelope's rule, not by raw status (#1706).
     # Non-terminal statuses are skipped: `_status_verdict` maps them to failure.
     if "verdicts_count" not in status_doc:
@@ -201,6 +207,14 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
             _TERMINAL_STATUSES,
             _completion_evidence,
             _status_verdict,
+            failed_job_outcome,
+            gated_outcome,
+            read_gates,
+        )
+        from agents.verify_workspace import (  # noqa: PLC0415 - backend path
+            recorded_ceiling,
+            restored_ceiling,
+            restored_job_failed,
         )
     except ImportError:
         return {}
@@ -208,12 +222,27 @@ def _derived_outcome(status_doc: dict[str, Any]) -> dict[str, str]:
     if not (isinstance(status_value, str) and status_value in _TERMINAL_STATUSES):
         return {}
     try:
-        outcome, _ = _status_verdict(
+        outcome, halt_reason = _status_verdict(
             status_value, _completion_evidence(status_doc), status_doc
         )
     except (TypeError, ValueError, OverflowError):
         return {}
-    return {"outcome": outcome}
+    # A run stopped at the token ceiling (#1510) says so, whatever it judged.
+    if ceiling := recorded_ceiling(status_doc) or restored_ceiling(status_doc):
+        outcome, halt_reason = "failure", ceiling
+    if restored_job_failed(status_doc):
+        outcome, halt_reason = failed_job_outcome(outcome, halt_reason)
+    # A refused identity (#1825) is named last, as in the event.
+    if status_value == "triager_failed" and status_doc.get("phase") == (
+        "identity_mismatch"
+    ):
+        outcome, halt_reason = "failure", "identity_mismatch"
+    if outcome == "success":  # no other outcome is changed; the list has many rows
+        outcome, halt_reason = gated_outcome(read_gates(spec_dir), outcome, halt_reason)
+    derived = {"outcome": outcome}
+    if halt_reason is not None:
+        derived["halt_reason"] = halt_reason
+    return derived
 
 
 def _summary_row(status_path: Path) -> dict[str, Any]:
@@ -276,7 +305,7 @@ def _summary_row(status_path: Path) -> dict[str, Any]:
         if isinstance(aifactory_src, dict)
         else {},
         **extra,
-        **_derived_outcome(status_doc),
+        **_derived_outcome(spec_dir, status_doc),
     }
 
 
@@ -358,6 +387,9 @@ def list_tasks(
     ``repo`` is the completion event's ``repo`` (from the ingest record), or
     null when unknown.
 
+    A finished task also has ``outcome`` and, when the run has one,
+    ``halt_reason``, as in the detail response.
+
     Sorted by ``updated_at`` descending (most recent first). Empty list
     if the workspace root doesn't exist yet.
 
@@ -392,6 +424,7 @@ def list_tasks(
 
 
 @router.get("")
+@guarded_by(visible_project_ids)
 async def _list_tasks_route(
     request: Request,
     project_id: str | None = None,
@@ -439,7 +472,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
         "project_id": project_id,
         "spec_id": spec_id,
         "status_json": status_doc,
-        **_derived_outcome(status_doc),
+        **_derived_outcome(spec_dir, status_doc),
         # The commit the spec's worktree was pinned to, i.e. what was tested.
         # AIFactory's merge gate compares it to the PR head (AIFactory#1766).
         "source_sha": source_doc.get("source_sha") or None,
@@ -448,6 +481,7 @@ def get_task(spec_id: str, visible: set[str] | None = None) -> dict:
 
 
 @router.get("/{spec_id}")
+@guarded_by(_authorize_spec_request)
 async def _get_task_route(
     spec_id: str,
     request: Request,
@@ -507,6 +541,7 @@ def get_verdicts(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/verdicts.json")
+@guarded_by(_authorize_spec_request)
 async def _get_verdicts_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -525,6 +560,7 @@ def get_ac_fidelity_json(spec_id: str, visible: set[str] | None = None) -> Respo
 
 
 @router.get("/{spec_id}/ac-fidelity.json")
+@guarded_by(_authorize_spec_request)
 async def _get_ac_fidelity_json_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -543,6 +579,7 @@ def get_ac_fidelity_md(spec_id: str, visible: set[str] | None = None) -> Respons
 
 
 @router.get("/{spec_id}/ac-fidelity.md")
+@guarded_by(_authorize_spec_request)
 async def _get_ac_fidelity_md_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -561,6 +598,7 @@ def get_triage_report_json(spec_id: str, visible: set[str] | None = None) -> Res
 
 
 @router.get("/{spec_id}/triage-report.json")
+@guarded_by(_authorize_spec_request)
 async def _get_triage_report_json_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -579,6 +617,7 @@ def get_triage_report_md(spec_id: str, visible: set[str] | None = None) -> Respo
 
 
 @router.get("/{spec_id}/triage-report.md")
+@guarded_by(_authorize_spec_request)
 async def _get_triage_report_md_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -587,6 +626,7 @@ async def _get_triage_report_md_route(
 
 
 @router.get("/{spec_id}/previous-run/verdicts.json")
+@guarded_by(_authorize_spec_request)
 async def _get_previous_verdicts_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -598,6 +638,7 @@ async def _get_previous_verdicts_route(
 
 
 @router.get("/{spec_id}/previous-run/triage-report.md")
+@guarded_by(_authorize_spec_request)
 async def _get_previous_triage_report_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -619,6 +660,7 @@ def get_test_plan(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/test-plan.json")
+@guarded_by(_authorize_spec_request)
 async def _get_test_plan_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -638,6 +680,7 @@ def get_pr_comment_body(spec_id: str, visible: set[str] | None = None) -> Respon
 
 
 @router.get("/{spec_id}/pr-comment-body.md")
+@guarded_by(_authorize_spec_request)
 async def _get_pr_comment_body_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -743,6 +786,7 @@ def tail_log_payload(
 
 
 @router.websocket("/{spec_id}/logs/stream")
+@guarded_by(require_project_role)
 async def websocket_logs(
     websocket: WebSocket, spec_id: str, project_id: str | None = None
 ) -> None:
@@ -840,6 +884,7 @@ def get_catalog(spec_id: str, visible: set[str] | None = None) -> Response:
 
 
 @router.get("/{spec_id}/catalog")
+@guarded_by(_authorize_spec_request)
 async def _get_catalog_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> Response:
@@ -991,6 +1036,7 @@ def get_evidence_artifact(
 
 
 @router.get("/{spec_id}/evidence/{test_id}/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_evidence_artifact_route(
     spec_id: str,
     test_id: str,
@@ -1077,6 +1123,7 @@ def get_screenshot(
 
 
 @router.get("/{spec_id}/screenshots/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_screenshot_route(
     spec_id: str,
     artifact: str,
@@ -1095,6 +1142,7 @@ def get_video(spec_id: str, artifact: str, visible: set[str] | None = None) -> R
 
 
 @router.get("/{spec_id}/videos/{artifact:path}")
+@guarded_by(_authorize_spec_request)
 async def _get_video_route(
     spec_id: str,
     artifact: str,
@@ -1125,66 +1173,75 @@ class MergeRequest(BaseModel):
     include_flagged: bool = False
 
 
-def _same_git_checkout(root: Path, candidate: Path) -> bool:
-    git = shutil.which("git")
-    if not git:
-        return False
+@contextmanager
+def _merge_checkout(spec_dir: Path, branch: str, *, push: bool) -> Iterator[Path]:
+    """A throwaway worktree of the task's registered project, removed afterwards.
 
-    def common_dir(path: Path) -> Path | None:
-        top = subprocess.run(  # noqa: S603 - fixed git argv
-            [git, "-C", str(path), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != path:
-            return None
-        result = subprocess.run(  # noqa: S603 - git argv is fixed; path is validated below
-            [
-                git,
-                "-C",
-                str(path),
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
-
-    origin = common_dir(root)
-    return origin is not None and common_dir(candidate) == origin
-
-
-def _verify_merge_destination(repo_dir: Path, project_id: str) -> None:
-    from server.pty.access import project_id_for_path  # noqa: PLC0415
+    The server picks the folder, never the client, and no existing checkout is
+    switched or written (#1913).
+    """
+    from core.child_env import git_env  # noqa: PLC0415 - backend path
 
     from .projects import load_projects  # noqa: PLC0415
 
-    root = Path(load_projects()[project_id]["path"]).resolve()
-    owner = project_id_for_path(str(repo_dir))
-    if (owner is not None and owner != project_id) or (
-        repo_dir != root and not _same_git_checkout(root, repo_dir)
-    ):
-        raise HTTPException(404, "Project not found")
+    project = load_projects().get(spec_dir.parent.parent.name) or {}
+    git = shutil.which("git")
+    if not (git and project.get("path")):
+        raise HTTPException(409, "the task's project is not registered here")
+    base = [git, "-C", str(project["path"]), "-c", "core.hooksPath=/dev/null"]
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - fixed git argv, branch is validated
+            [*base, *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=git_env(),
+        )
+
+    local = f"refs/heads/{branch}"
+    if not push and run("show-ref", "--verify", "--quiet", local).returncode == 1:
+        raise HTTPException(400, f"no local branch {branch!r} in the task's project")
+    # A killed merge leaves its worktree entry, which keeps the branch held. Drop
+    # only our own: `worktree prune` would also drop ones mounted elsewhere.
+    for line in run("worktree", "list", "--porcelain").stdout.splitlines():
+        old = line.removeprefix("worktree ")
+        if old != line and "/tfactory-merge-" in old and not Path(old).exists():
+            run("worktree", "remove", "--force", old)
+    with tempfile.TemporaryDirectory(prefix="tfactory-merge-") as tmp:
+        tree = Path(tmp) / "tree"
+        added = run("worktree", "add", "--no-checkout", "--detach", str(tree))
+        if added.returncode != 0:
+            raise HTTPException(
+                409, f"cannot open the project: {added.stderr.strip()[:200]}"
+            )
+        try:
+            yield tree
+        finally:
+            run("worktree", "remove", "--force", str(tree))
 
 
 def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
     spec_id: str, body: MergeRequest, visible: set[str] | None = None
 ) -> dict[str, Any]:
     """Commit the accepted (and optionally flagged) tests to the feature
-    branch via the Triager's git_writer. Dry-run by default — returns the
-    exact git argv + the files that would be committed, nothing written."""
+    branch via the Triager's git_writer, and push it when the task records an
+    origin. Dry-run by default — returns the exact git argv + the files that
+    would be committed, nothing written."""
     _validate_spec_id(spec_id)
+    if body.repo_dir is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="repo_dir is not accepted: the server takes the folder from the task",
+        )
     spec_dir = _find_spec_dir(_resolve_workspace_root(), spec_id, visible)
     if spec_dir is None:
         raise HTTPException(status_code=404, detail=f"spec not found: {spec_id}")
 
     from agents import source_identity  # noqa: PLC0415 - backend path
+
+    from .projects import load_projects  # noqa: PLC0415
 
     try:
         source_identity.check(spec_dir)
@@ -1204,14 +1261,38 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
         raise HTTPException(status_code=400, detail="no accepted tests to merge")
 
     source = source_identity.load(spec_dir)
-    branch = (body.target_branch or source.get("branch") or "").strip()
+    # Spec ingest records `source_branch`, the branch handoff `branch` (#964).
+    recorded = source.get("branch") or source.get("source_branch") or ""
+    push = bool(source.get("origin"))
+    if push and not recorded:
+        raise HTTPException(
+            status_code=400,
+            detail="this task records no branch, so it cannot be merged from here",
+        )
+    branch = (body.target_branch or recorded).strip()
     if not branch:
         raise HTTPException(
             status_code=400,
             detail="no target branch (set target_branch or context/source.json)",
         )
+    if push and branch != recorded:
+        raise HTTPException(
+            status_code=400,
+            detail="the merge pushes to origin, so it only takes the task's "
+            f"recorded branch ({recorded})",
+        )
+    git = shutil.which("git")
+    if (
+        not git
+        or branch.startswith("-")
+        or subprocess.run(  # noqa: S603 - fixed git argv
+            [git, "check-ref-format", f"refs/heads/{branch}"], check=False
+        ).returncode
+    ):
+        raise HTTPException(status_code=400, detail=f"invalid branch: {branch!r}")
 
     files: list[tuple[str, str]] = []
+    spec_root = spec_dir.resolve()
     for v in selected:
         tf = v.get("test_file")
         if not tf:
@@ -1219,45 +1300,56 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
         p = Path(tf)
         if not p.is_absolute():
             p = spec_dir / tf
-        if not p.is_file():
+        # verdicts.json is workspace-written: only the task's own tests/ is
+        # committed, else it could push any path of the branch.
+        if not (
+            p.is_file() and (real := p.resolve()).is_relative_to(spec_root / "tests")
+        ):
             continue
         try:
             content = p.read_text(encoding="utf-8")
         except OSError:
             continue
-        try:
-            rel = str(p.relative_to(spec_dir))  # e.g. tests/unit/test_x.py
-        except ValueError:
-            rel = p.name
-        files.append((rel, content))
+        # e.g. tests/unit/test_x.py
+        files.append((str(real.relative_to(spec_root)), content))
 
     if not files:
         raise HTTPException(
             status_code=400, detail="no readable test files for the selected verdicts"
         )
 
-    if not body.dry_run and not body.repo_dir:
-        raise HTTPException(
-            status_code=400,
-            detail="repo_dir is required for a real (non-dry-run) merge",
-        )
-    repo_dir = Path(body.repo_dir).resolve() if body.repo_dir else spec_dir
-    if not body.dry_run and visible:
-        _verify_merge_destination(repo_dir, next(iter(visible)))
-
     from tools.git_writer import GitWriteRequest, write_tests_to_branch
 
     n_accept = sum(1 for v in selected if v.get("verdict") == "accept")
     n_flag = len(selected) - n_accept
-    request = GitWriteRequest(
-        repo_dir=repo_dir,
-        branch=branch,
-        files=tuple(files),
-        commit_msg=f"tfactory: add {n_accept} accepted"
+    message = (
+        f"tfactory: add {n_accept} accepted"
         + (f" + {n_flag} flagged" if n_flag else "")
-        + " test(s)",
+        + " test(s)"
     )
-    result = write_tests_to_branch(request, dry_run=body.dry_run)
+    checkout = (
+        nullcontext(spec_dir)  # dry run: argv only, nothing is read or written
+        if body.dry_run
+        else _merge_checkout(spec_dir, branch, push=push)
+    )
+    with checkout as repo_dir:
+        request = GitWriteRequest(
+            repo_dir=repo_dir,
+            branch=branch,
+            files=tuple(files),
+            commit_msg=message,
+            expected_origin=source.get("origin"),
+        )
+        try:
+            result = write_tests_to_branch(request, dry_run=body.dry_run, push=push)
+        except source_identity.IdentityMismatchError as exc:
+            raise HTTPException(status_code=409, detail=exc.detail) from exc
+        tree = str(repo_dir.resolve())
+    error = result.error
+    if not body.dry_run and tree in error:
+        # A git-metadata recovery command must not name the removed worktree.
+        project = load_projects()[spec_dir.parent.parent.name]
+        error = error.replace(tree, str(project["path"]))
     return {
         "ok": result.ok,
         "dry_run": result.dry_run,
@@ -1266,11 +1358,14 @@ def merge_accepted_tests(  # noqa: PLR0912, PLR0915 - guards before the writes
         "committed_paths": list(result.committed_paths),
         "commit_sha": result.commit_sha,
         "argv": [list(a) for a in result.argv_log],
-        "error": result.error,
+        "error": error,
+        "pushed": push and result.ok and not (body.dry_run or result.unchanged),
+        "unchanged": result.unchanged,
     }
 
 
 @router.post("/{spec_id}/merge")
+@guarded_by(_authorize_spec_request)
 async def _merge_accepted_tests_route(
     spec_id: str,
     body: MergeRequest,
@@ -1314,6 +1409,7 @@ def dismiss_run(spec_id: str, visible: set[str] | None = None) -> dict[str, Any]
 
 
 @router.post("/{spec_id}/dismiss")
+@guarded_by(_authorize_spec_request)
 async def _dismiss_run_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> dict[str, Any]:
@@ -1322,6 +1418,7 @@ async def _dismiss_run_route(
 
 
 @router.post("/{spec_id}/rerun")
+@guarded_by(_authorize_spec_request)
 async def _rerun_route(
     spec_id: str, request: Request, project_id: str | None = None
 ) -> dict[str, Any]:
@@ -1382,13 +1479,23 @@ async def rerun_spec(spec_dir: Path) -> dict[str, Any]:
                         "dismissed",
                     }
                 )
+                busy = (
+                    isinstance(run_status, str) and run_status in active
+                ) or planner_running(spec_dir)
+                dismissed = current.get("dismissed")
+                # Finished, but a result is only replaced once dismissed (#1706).
                 if (
-                    (isinstance(run_status, str) and run_status in active)
-                    or not (
-                        terminal
-                        or (current.get("dismissed") and isinstance(run_status, str))
+                    not busy
+                    and not dismissed
+                    and run_status in ("triaged", "triaged_empty")
+                ):
+                    raise HTTPException(
+                        409,
+                        "The result is finished and not dismissed: dismiss it in "
+                        "the portal, then rerun the task",
                     )
-                    or planner_running(spec_dir)
+                if busy or not (
+                    terminal or (dismissed and isinstance(run_status, str))
                 ):
                     raise HTTPException(409, "Task is already active")
                 try:
@@ -1461,6 +1568,7 @@ def list_visual_baselines(
 
 
 @router.get("/{spec_id}/visual-baselines")
+@guarded_by(_authorize_spec_request)
 async def _list_visual_baselines_route(
     spec_id: str,
     target: str,
@@ -1502,6 +1610,7 @@ def get_visual_baseline(
 
 
 @router.get("/{spec_id}/visual-baselines/{target}/{snapshot}")
+@guarded_by(_authorize_spec_request)
 async def _get_visual_baseline_route(
     spec_id: str,
     target: str,
@@ -1561,6 +1670,7 @@ def accept_visual_baseline(
 
 
 @router.post("/{spec_id}/visual-baselines/{target}/{snapshot}/accept")
+@guarded_by(_authorize_spec_request)
 async def _accept_visual_baseline_route(  # noqa: PLR0913 - FastAPI route parameters
     spec_id: str,
     target: str,

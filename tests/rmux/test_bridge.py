@@ -37,6 +37,18 @@ from server.rmux.wrapper import RmuxWrapper
 
 
 @pytest.fixture(autouse=True)
+def _callers_are_deployment_admins(monkeypatch):
+    """This file is about project roles; the administrator gate on attach is tested in
+    test_deployment_admin_routes.py."""
+    from server.routes import project_authz
+
+    async def yes(_principal, _db):
+        return True
+
+    monkeypatch.setattr(project_authz, "is_deployment_admin", yes)
+
+
+@pytest.fixture(autouse=True)
 def _reset_registry_between_tests():
     """Make sure the module-level singleton doesn't leak state across tests."""
     reset_for_tests()

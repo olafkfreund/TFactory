@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from agents import disposable_target as dt
 from agents.disposable_target import (
@@ -119,6 +121,71 @@ def test_attempt_val3_records_failure_and_tears_down() -> None:
 def test_attempt_val3_not_run_when_gate_closed() -> None:
     out = attempt_val3(_PROFILE, None, env={})  # no backend
     assert out.ran is False and "backend" in out.reason
+
+
+def _not_run_target(run) -> _FakeTarget:
+    tgt = _FakeTarget()
+    tgt.run = run
+    dt.register_provisioner("local-vm", lambda spec: tgt)
+    return tgt
+
+
+def test_command_that_never_ran_is_not_run() -> None:
+    """A command where nothing ran is not_run, not a failed deploy (#1920)."""
+    log = "[kube-sandbox] lane pack failed: x\n__TF_LANE_NOT_COLLECTED__"
+    tgt = _not_run_target(lambda command, *, timeout=600.0: (False, log))
+
+    out = attempt_val3(_PROFILE, {"val3": "ok"}, env=_LOCAL_VM)
+
+    assert out.ran is False and out.passed is False
+    assert out.reason == "VAL-3 command did not run on fake-vm: deploy --check"
+    assert out.output == log
+    assert tgt.torn_down
+
+
+def test_command_that_raises_is_not_run_and_recorded(tmp_path) -> None:
+    """No result replaces an older outcome; the error text is not stored.
+
+    The status poll can raise after the Job started, so the reason must not
+    claim that nothing ran.
+    """
+
+    def _raise(command, *, timeout=600.0):
+        raise RuntimeError("long api error")
+
+    tgt = _not_run_target(_raise)
+    record = tmp_path / "findings" / "val3_outcome.json"
+    record.parent.mkdir()
+    record.write_text('{"ran": true, "passed": true}')
+
+    out = dt.record_val3(tmp_path, _PROFILE, {"val3": "ok"}, env=_LOCAL_VM)
+
+    assert out.ran is False and tgt.torn_down
+    assert out.reason == (
+        "VAL-3 command gave no result on fake-vm, it may have run: "
+        "deploy --check (RuntimeError)"
+    )
+    assert json.loads(record.read_text()) == {
+        "ran": False,
+        "passed": False,
+        "reason": out.reason,
+    }
+
+
+def test_triager_hands_the_project_to_val3(tmp_path, monkeypatch) -> None:
+    """The project path travels from the triager to the provisioner (#1920)."""
+    from agents import triager
+
+    specs: list[dict] = []
+    dt.register_provisioner("local-vm", lambda spec: specs.append(spec))
+    monkeypatch.setenv("TFACTORY_VAL3_LOCAL_VM", "1")
+    monkeypatch.setattr(
+        triager, "_load_source_meta", lambda spec_dir: {"verification": _PROFILE}
+    )
+
+    triager._record_val3_side_effect(tmp_path / "spec", tmp_path / "project")
+
+    assert specs == [{"workspace": str(tmp_path / "project")}]
 
 
 # ── val_block integration ──────────────────────────────────────────────────

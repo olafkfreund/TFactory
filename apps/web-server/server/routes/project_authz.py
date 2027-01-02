@@ -7,9 +7,12 @@ import importlib
 import logging
 import os
 import re
+import time
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, TypeVar, cast
 
 from factory_common.logsafe import sanitize_log
 from fastapi import Depends, HTTPException, Request, status
@@ -18,16 +21,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.config import get_settings
 from server.database.engine import get_db
-from server.database.models import OrgMember, Project
+from server.database.models import Organization, OrgMember, Project, User
+from server.oidc.client import is_oidc_enabled
 from server.routes.organizations import ROLE_LEVELS
 from server.services.project_store import get_project_store
 
 from ._specpath import contained_path, safe_component, trusted_project_root
+from .auth_routes import _admin_only
+from .key_guard import ADMIN_SCOPE
 
 logger = logging.getLogger(__name__)
 _FORBIDDEN = status.HTTP_403_FORBIDDEN
 
 __all__ = [
+    "ADMIN_SCOPE",
     "SCOPE_CEILING",
     "EffectiveProjectAccess",
     "ProjectAccessChecker",
@@ -36,7 +43,10 @@ __all__ = [
     "canonical_project_path",
     "check_project_access",
     "creator_org",
+    "is_deployment_admin",
     "is_service_principal",
+    "require_admin_principal",
+    "require_deployment_admin",
     "require_project_role",
     "require_task_access",
     "resolve_project_id",
@@ -53,6 +63,61 @@ SCOPE_CEILING = {
     "task:merge": "admin",
     "api:full": "admin",
 }
+
+
+_T = TypeVar("_T")
+
+# Registry read by the route-table authz test (#1875); nothing here runs on a request.
+_PROJECT_GUARDS: weakref.WeakKeyDictionary[object, frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
+ENDPOINT_GUARDS: dict[object, tuple[object, ...]] = {}
+
+
+def project_guard(obj: _T, *, path_params: tuple[str, ...] = ()) -> _T:
+    """Register a project-access guard (function, class or dependency closure)."""
+    _PROJECT_GUARDS[obj] = frozenset(path_params)
+    return obj
+
+
+def project_guard_for(*path_params: str) -> Callable[[_T], _T]:
+    """Register a dependency for the route parameters it authorizes."""
+
+    def register(obj: _T) -> _T:
+        return project_guard(obj, path_params=path_params)
+
+    return register
+
+
+def dependency_guard_params(obj: object) -> frozenset[str]:
+    """A class dependency constructs a checker without running its check."""
+    if not isinstance(obj, type):
+        for guard, params in _PROJECT_GUARDS.items():
+            if obj is guard:
+                return params
+        # The exact class: a subclass may override the check.
+        return _PROJECT_GUARDS.get(type(obj), frozenset())
+    return frozenset()
+
+
+def is_project_guard(obj: object) -> bool:
+    return any(
+        obj is guard or (isinstance(guard, type) and isinstance(obj, guard))
+        for guard in _PROJECT_GUARDS
+    )
+
+
+def guarded_by(*guards: object) -> Callable[[_T], _T]:
+    """Declare the registered guard(s) a route handler calls in its body, or runs as
+    a dependency the route-table test cannot credit (it reads the raw Request)."""
+    if not guards or not all(is_project_guard(g) for g in guards):
+        raise ValueError("guarded_by needs registered project guards")
+
+    def mark(endpoint: _T) -> _T:
+        ENDPOINT_GUARDS[endpoint] = guards
+        return endpoint
+
+    return mark
 
 
 @dataclass(frozen=True)
@@ -75,6 +140,93 @@ def is_service_principal(user: dict[str, Any] | None) -> bool:
         and user.get("is_legacy_token") is True
         and get_settings().LEGACY_SHARED_TOKEN_FULL_ACCESS
     )
+
+
+async def is_deployment_admin(
+    principal: dict[str, Any] | None, db: AsyncSession
+) -> bool:
+    """Who may read deployment secrets, change settings and run host actions.
+
+    Local mode; the full-access shared token; an OIDC user who is admin or owner
+    of the OIDC default org (re-synced on every login); any other user whose own
+    ``role`` is ``admin``. Owning some other org never counts.
+    """
+    if is_service_principal(principal):
+        return True
+    user_id = (principal or {}).get("id")
+    # The shared token names user "default"; never resolve it to that account.
+    if not user_id or (principal or {}).get("is_legacy_token"):
+        return False
+    # An API key also needs the ``admin`` scope. ``api:full`` is not enough:
+    # every REST key holds it.
+    if (principal or {}).get("api_key_id") and ADMIN_SCOPE not in (
+        (principal or {}).get("scopes") or ()
+    ):
+        return False
+    user = await db.get(User, user_id)
+    if user is None or not user.is_active:
+        return False
+    # Without the oidc_sub test a local user could create the "default" org first.
+    if not (user.oidc_sub and is_oidc_enabled()):
+        return user.role == "admin"
+    slug = os.environ.get("APP_OIDC_DEFAULT_ORG_SLUG", "default")
+    row = (
+        await db.execute(
+            select(OrgMember.role, OrgMember.org_id)
+            .join(Organization, Organization.id == OrgMember.org_id)
+            .where(Organization.slug == slug, OrgMember.user_id == user_id)
+        )
+    ).first()
+    return (
+        row is not None
+        and row.role in ("admin", "owner")
+        # an API key limited to another org does not carry the role
+        and (principal or {}).get("org_id") in (None, row.org_id)
+    )
+
+
+@project_guard_for("*")
+async def require_deployment_admin(
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)]
+) -> None:
+    """403 unless the caller is a deployment administrator."""
+    await require_admin_principal(getattr(request.state, "user", None), db)
+
+
+# The register route's dependency: it only calls require_deployment_admin, in its body.
+project_guard(_admin_only, path_params=("*",))
+
+
+@project_guard
+async def require_admin_principal(
+    principal: dict[str, Any] | None, db: AsyncSession
+) -> None:
+    """``require_deployment_admin`` for a handler that already has the principal."""
+    if not await is_deployment_admin(principal, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required",
+        )
+
+
+ADMIN_ONLY = [Depends(require_deployment_admin)]
+
+
+_MAX_REMEMBERED_PROJECTS = 1024
+_shared_token_hour: dict[str, int] = {}
+
+
+def _first_shared_token_use_this_hour(project_id: str) -> bool:
+    """True once per project and clock hour, so the warning cannot fill the log."""
+    hour = int(time.time() // 3600)
+    if _shared_token_hour.get(project_id) == hour:
+        return False
+    if (
+        len(_shared_token_hour) >= _MAX_REMEMBERED_PROJECTS
+    ):  # the id can come from the request
+        _shared_token_hour.clear()
+    _shared_token_hour[project_id] = hour
+    return True
 
 
 def check_project_access(  # noqa: PLR0912
@@ -100,7 +252,10 @@ def check_project_access(  # noqa: PLR0912
         user.get("is_legacy_token") is True
         and get_settings().LEGACY_SHARED_TOKEN_FULL_ACCESS
     ):
-        logger.warning("authz.legacy_token_bypass project=%s", sanitize_log(project_id))
+        if _first_shared_token_use_this_hour(project_id):
+            logger.warning(
+                "authz.legacy_token_bypass project=%s", sanitize_log(project_id)
+            )
         return EffectiveProjectAccess(
             project_id, str(project.get("org_id") or "default"), "owner"
         )
@@ -189,6 +344,7 @@ def canonical_project_path(path: str, *, allow_unregistered: bool = False) -> Pa
         raise HTTPException(404, "Project not found") from None
 
 
+@project_guard
 async def require_project_role(
     principal: dict[str, Any] | None,
     project_id: str | None,
@@ -260,6 +416,7 @@ async def require_project_role(
         raise
 
 
+@project_guard
 async def visible_project_ids(
     principal: dict[str, Any] | None,
     db: AsyncSession | None = None,
@@ -428,6 +585,7 @@ async def _audit_authz_denial(
         logger.debug("authz audit write failed", exc_info=True)
 
 
+@project_guard_for("project_id", "projectId")
 class ProjectAccessChecker:
     """FastAPI dependency: authorize the caller against a project's owning org.
 
@@ -470,6 +628,7 @@ class ProjectAccessChecker:
         return await self._authorize(project_id, request, db)
 
 
+@project_guard_for("task_id")
 class TaskAccessChecker:
     """Like :class:`ProjectAccessChecker` but keyed on a ``task_id`` path param
     of the form ``project_id:spec_id`` (the form task/execution routes use)."""
@@ -500,6 +659,7 @@ def require_task_access(minimum_role: str = "viewer") -> TaskAccessChecker:
     return TaskAccessChecker(minimum_role)
 
 
+@project_guard
 async def creator_org(
     user: dict[str, Any] | None, db: AsyncSession, *, allow_task_write: bool = False
 ) -> str | None:

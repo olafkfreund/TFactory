@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.file_utils import atomic_write
+
 _TREND_FILE = "coverage_trend.json"
 # Keep the trend bounded; old points beyond this are dropped (oldest first).
 DEFAULT_WINDOW = 100
@@ -91,10 +93,8 @@ def _read(path: Path) -> list[dict[str, Any]]:
 
 
 def _write(path: Path, points: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps({"points": points}, indent=2))
-    tmp.replace(path)
+    with atomic_write(path, perms=0o666) as f:
+        f.write(json.dumps({"points": points}, indent=2))
 
 
 def load_trend(path: Path) -> list[CoveragePoint]:

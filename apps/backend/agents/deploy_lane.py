@@ -17,18 +17,22 @@ degrades to "no proof written" and never breaks the verify pipeline.
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from tools.runners.deploy_runner import StepResult
+import yaml  # type: ignore[import-untyped]
+from tools.runners.deploy_runner import KUSTOMIZATIONS, StepResult
 from tools.runners.lane_dispatch import dispatch_deploy_lane
 
 _log = logging.getLogger(__name__)
 
 # File names / suffixes the deploy lane keys on — mirrors deploy_runner's
 # _TERRAFORM_GLOBS / _HELM_GLOBS / _K8S_GLOBS so ``_matches`` detects the lane.
-_IAC_NAMES = ("Chart.yaml", "values.yaml", "kustomization.yaml")
+_CHART_NAMES = ("Chart.yaml", "values.yaml")  # what the helm step keys on
+_IAC_NAMES = (*_CHART_NAMES, *KUSTOMIZATIONS)
+_CHART_FOLDERS = ("templates", "crds", "charts", "ci")
 
 
 def _persist_deploy_verification(
@@ -55,14 +59,97 @@ def _persist_deploy_verification(
         _log.warning("deploy_verification.json write failed for %s: %s", spec_dir, exc)
 
 
+def _is_chart_file(path: Path, charts: set[Path]) -> bool:
+    """Whether ``path`` is input of a Helm chart and not a manifest."""
+    for chart in charts.intersection(path.parents):
+        inside = path.relative_to(chart).parts
+        if len(inside) == 1:
+            if path.name.startswith("values"):
+                return True
+        elif inside[0] in _CHART_FOLDERS:
+            return True
+    return False
+
+
+def _read_kustomization(project_dir: Path, path: Path) -> dict[str, object]:
+    """The kustomization, or nothing when it cannot be read: the build reports that."""
+    source = (project_dir / path).resolve()
+    if not source.is_relative_to(project_dir.resolve()):
+        return {}
+    try:
+        doc = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - PyYAML raises KeyError and others on a bad tag
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _folder_named(project_dir: Path, folder: Path, entry: str) -> Path | None:
+    """The folder of the checkout that ``entry`` leads to, links followed."""
+    root = project_dir.resolve()
+    try:
+        target = (root / os.path.normpath(folder / entry)).resolve()
+    except (ValueError, OSError, RuntimeError):  # a NUL in the name, a link loop
+        return None
+    return target.relative_to(root) if target.is_relative_to(root) else None
+
+
+def _kustomizations_to_build(project_dir: Path, paths: list[Path]) -> set[Path]:
+    """The kustomizations that the build of no other one covers."""
+    docs = {path: _read_kustomization(project_dir, path) for path in paths}
+    components = {p for p, doc in docs.items() if doc.get("kind") == "Component"}
+    uses: dict[Path, set[Path]] = {path.parent: set() for path in paths}
+    for path, doc in docs.items():
+        for field in ("resources", "bases", "components"):
+            entries = doc.get(field)
+            for entry in entries if isinstance(entries, list) else []:
+                if isinstance(entry, str):
+                    folder = _folder_named(project_dir, path.parent, entry)
+                    if folder in uses:
+                        uses[path.parent].add(folder)
+
+    # Start from what is built for sure: neither used by another one nor a component.
+    # A cycle that nothing else uses is never reached, so its build reports it.
+    used = set().union(*uses.values())
+    todo = [p.parent for p in paths if p.parent not in used and p not in components]
+    covered: set[Path] = set()
+    while todo:
+        new = uses[todo.pop()] - covered
+        covered |= new
+        todo.extend(new)
+    return {p for p in paths if p.parent not in covered and p not in components}
+
+
+def _only_inputs(project_dir: Path, files: list[Path]) -> list[Path]:
+    """Leave out chart files and what the build of a kustomization covers (#2015)."""
+    charts = {f.parent for f in files if f.name == "Chart.yaml"}
+    files = [
+        f
+        for f in files
+        if f.name in _CHART_NAMES or not _is_yaml(f) or not _is_chart_file(f, charts)
+    ]
+    kustomizations = [f for f in files if f.name in KUSTOMIZATIONS]
+    build = _kustomizations_to_build(project_dir, kustomizations)
+    folders = {f.parent for f in kustomizations}
+    return [
+        f
+        for f in files
+        if f in build
+        or f.name in _CHART_NAMES
+        or not (_is_yaml(f) and folders.intersection(f.parents))
+    ]
+
+
+def _is_yaml(path: Path) -> bool:
+    return path.suffix in (".yaml", ".yml") or path.name in KUSTOMIZATIONS
+
+
 def _discover_deploy_files(project_dir: Path) -> list[str]:
     """Repo-relative paths of the IaC files the deploy lane keys on.
 
-    The executor's commands target the working directory (``terraform plan``,
-    ``helm template .``, ``kubectl apply --dry-run -f .``); this list only needs
-    to let ``deploy_runner.plan_deploy_steps`` detect which step families apply.
+    ``deploy_runner.plan_deploy_steps`` detects from them which step families apply.
+    The kubectl steps check exactly the manifests and kustomizations in this list.
     """
-    files: list[str] = []
+    files: list[Path] = []
     for path in project_dir.rglob("*"):
         if not path.is_file():
             continue
@@ -75,8 +162,8 @@ def _discover_deploy_files(project_dir: Path) -> list[str]:
             or ("k8s" in path.parts and path.suffix in (".yaml", ".yml"))
         )
         if is_iac:
-            files.append(str(path.relative_to(project_dir)))
-    return files
+            files.append(path.relative_to(project_dir))
+    return [str(path) for path in _only_inputs(project_dir, files)]
 
 
 def _project_run_fn(project_dir: Path) -> Callable[[tuple[str, ...]], StepResult]:
@@ -87,6 +174,13 @@ def _project_run_fn(project_dir: Path) -> Callable[[tuple[str, ...]], StepResult
     """
 
     def run(argv: tuple[str, ...]) -> StepResult:
+        if "-k" in argv:  # the build reads files that the checkout names
+            return StepResult(
+                name=argv[0],
+                level="VAL-2",
+                status="not_run",
+                reason="the build of a Kustomize folder needs the isolated runner",
+            )
         proc = subprocess.run(  # noqa: S603 - argv from fixed deploy descriptors
             list(argv),
             capture_output=True,

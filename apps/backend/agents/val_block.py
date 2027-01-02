@@ -49,6 +49,7 @@ _LANE_LEVEL = {
     "equivalence": "VAL-2",
 }
 _PASS_VERDICTS = {"accept", "flag"}  # flag = accepted-with-note (still ran+passed)
+_PROVES_NOTHING = ("not_run", "weak")
 
 
 def _qualify_claim_with_flags(
@@ -133,6 +134,41 @@ def _never_executed(v: Any) -> bool:
     )
 
 
+def _only_lint(v: dict[str, Any], signals: dict[str, Any]) -> bool:
+    """A promoted lint finding is all that speaks against this test."""
+    lint = str(signals.get("lint_promotion") or "")
+    return (
+        v.get("judged") is not False
+        and not v.get("crash_driven")
+        and "promoted" in lint
+        and "rejected" not in lint  # a high finding
+        and v.get("semantic_relevance") != "low"
+        and signals.get("ci_parity") in (None, "yes")
+        and signals.get("coverage_new_lines") != 0
+        and not v.get("spec_contradiction")
+    )
+
+
+def _label(v: dict[str, Any]) -> str:
+    """The verdict as its level counts it; ``weak`` proves nothing either way.
+
+    A weak test passed against the app and was rejected only because a mutation
+    survived it (#2024) or the flake lint promoted a finding (#2050). That says
+    something about the test, not about the app.
+    """
+    verdict = str(v.get("verdict") or "").lower()
+    summary = v.get("signals_summary")
+    signals = summary if isinstance(summary, dict) else {}
+    stability = signals.get("stability")
+    if verdict == "reject" and stability == "stable":
+        if signals.get("mutation") == "survived" or _only_lint(v, signals):
+            return "weak"
+        return verdict
+    if verdict in _PASS_VERDICTS and stability == "consistent_fail":
+        return "failed"  # it ran and failed each time: a note does not make that a pass
+    return "unknown" if verdict == "weak" else verdict
+
+
 def _level_status(verdicts: list[str]) -> str:
     """passed only if a lane ran and every verdict is a pass; else failed/not_run.
 
@@ -143,10 +179,36 @@ def _level_status(verdicts: list[str]) -> str:
     verdicts are ``not_run`` is itself ``not_run``, so the gate downgrades it
     honestly rather than recording a false AC failure.
     """
-    ran = [v for v in verdicts if v != "not_run"]
+    ran = [v for v in verdicts if v not in _PROVES_NOTHING]
     if not ran:
         return "not_run"
     return "passed" if all(v in _PASS_VERDICTS for v in ran) else "failed"
+
+
+def _level_reason(status: str, lane: str, verdicts: list[str]) -> str | None:
+    """Why the level has this status; None for a plain pass.
+
+    A failed level MUST carry a reason (the gate flags a gap with no explanation
+    as its own violation, missing_reason:<level>).
+    """
+    weak = verdicts.count("weak")
+    if status == "not_run":
+        if weak:
+            return f"{lane} lane: no test proved the behaviour; {weak} weak test(s) were rejected"
+        if verdicts:
+            # The lane's tests could not execute against a running app (infra).
+            return (
+                f"{lane} lane did not execute against a running "
+                "app-under-test (infra not_run, not an acceptance failure)"
+            )
+        return f"no {lane} lane ran in this verify"
+    note = f"{weak} weak test(s) not counted" if weak else None
+    if status == "failed":
+        ran = [v for v in verdicts if v not in _PROVES_NOTHING]
+        n_fail = sum(1 for v in ran if v not in _PASS_VERDICTS)
+        failed = f"{lane} lane: {n_fail}/{len(ran)} test verdict(s) did not pass"
+        return f"{failed}; {note}" if note else failed
+    return note
 
 
 def build_verification_block(
@@ -179,7 +241,7 @@ def build_verification_block(
         level = _level_for_verdict(v)
         if level is None:
             continue
-        by_level.setdefault(level, []).append(str(v.get("verdict") or "").lower())
+        by_level.setdefault(level, []).append(_label(v))
 
     levels: list[dict[str, Any]] = []
 
@@ -211,27 +273,8 @@ def build_verification_block(
         status = _level_status(lane_verdicts)
         entry: dict[str, Any] = {"level": level, "status": status}
         lane_name = "unit" if level == "VAL-1" else "api/integration/browser"
-        if status == "not_run":
-            # Distinguish "no lane ran at all" from "the lane's tests couldn't
-            # execute against a running app" (all verdicts not_run — infra).
-            if lane_verdicts:
-                entry["reason"] = (
-                    f"{lane_name} lane did not execute against a running "
-                    "app-under-test (infra not_run, not an acceptance failure)"
-                )
-            else:
-                entry["reason"] = f"no {lane_name} lane ran in this verify"
-        elif status == "failed":
-            # A ran-but-failed level MUST carry a reason (the gate flags a gap
-            # with no explanation as its own violation, missing_reason:<level>).
-            # not_run ACs are infra, not failures — exclude them from the count.
-            n_fail = sum(
-                1 for v in lane_verdicts if v not in _PASS_VERDICTS and v != "not_run"
-            )
-            n_ran = sum(1 for v in lane_verdicts if v != "not_run")
-            entry["reason"] = (
-                f"{lane_name} lane: {n_fail}/{n_ran} test verdict(s) did not pass"
-            )
+        if reason := _level_reason(status, lane_name, lane_verdicts):
+            entry["reason"] = reason
         levels.append(entry)
 
     # VAL-3 (effectful against a real disposable host, #75): reflects a genuine

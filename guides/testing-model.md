@@ -75,6 +75,11 @@ The Evaluator computes **5 signals** per test → categorical verdict
 flake-lint · LLM semantic relevance. Cross-run **flaky-history** (flip-rate) is
 authoritative (#239): a FLAKY test is demoted `accept → flag`.
 
+A pytest api-lane test that passes the first stability run and keeps failing
+afterwards, with no lost connection seen, gets a system reason listing the
+possible causes, shared state first (#1632). The reason never changes the verdict,
+and nothing is truncated or reset in the target's database.
+
 **Measured, not claimed (Factory#3985).** From the judge model only its own
 decision is read: test id and file, verdict, semantic relevance and notes,
 reasons (printed as the model's), the quoted contradiction and, on an accepted

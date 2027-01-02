@@ -47,6 +47,8 @@ from server.routes import specs as specs_routes, tfactory_tasks as tfactory_task
 from server.routes._specpath import allowed_project_path, safe_component
 from server.routes.project_authz import (
     creator_org,
+    guarded_by,
+    project_guard,
     require_project_role,
     resolve_project_id,
     resolve_task_project,
@@ -62,6 +64,7 @@ from server.services.audit_service import (
     ACTION_MCP_TASK_CREATE_PR,
     ACTION_MCP_TASK_MERGE,
     ACTION_MCP_TASK_RECOVER,
+    ACTION_MCP_TASK_RERUN,
     ACTION_MCP_TASK_START,
     ACTION_MCP_TASK_STOP,
     log_audit_event_bg,
@@ -138,6 +141,7 @@ async def _audit_mcp_write(
 # =============================================================================
 
 
+@project_guard
 async def _authorize_key(
     key: AuthenticatedKey | _LegacyAdminKey,
     project_id: str,
@@ -154,6 +158,7 @@ def _authorized_key(
 
 
 @router.get("/projects")
+@guarded_by(visible_project_ids)
 async def proxy_list_projects(
     request: FastAPIRequest,
     key: AuthenticatedKey | _LegacyAdminKey = Depends(
@@ -171,6 +176,7 @@ async def proxy_list_projects(
 
 
 @router.get("/tasks")
+@guarded_by(visible_project_ids, require_project_role)
 async def proxy_list_tasks(
     project_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -188,6 +194,7 @@ async def proxy_list_tasks(
 
 
 @router.get("/tasks/running")
+@guarded_by(visible_project_ids)
 async def proxy_get_running_tasks(
     key: AuthenticatedKey | _LegacyAdminKey = Depends(
         require_acw_scope(MCP_READ_SCOPE)
@@ -253,13 +260,17 @@ async def proxy_get_worktree_diff(
 
 
 @router.post("/projects", status_code=201)
+@guarded_by(creator_org)
 async def proxy_add_project(
     request: FastAPIRequest,
     key=Depends(require_acw_scope(PROJECT_WRITE_SCOPE)),
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     from server.pty.access import project_id_for_path  # noqa: PLC0415
-    from server.routes.project_authz import is_service_principal  # noqa: PLC0415
+    from server.routes.project_authz import (  # noqa: PLC0415
+        is_deployment_admin,
+        is_service_principal,
+    )
     from server.services.project_workspace_service import (  # noqa: PLC0415
         slug_from_git_url,
         workspace_root,
@@ -274,6 +285,9 @@ async def proxy_add_project(
     org_id = await creator_org(principal, db)
     if not is_service_principal(principal):
         if not project.gitUrl:
+            # Same rule as POST /api/projects: a host path is for administrators.
+            if not await is_deployment_admin(principal, db):
+                raise HTTPException(403, detail="Administrator role required")
             project = project.model_copy(
                 update={"path": allowed_project_path(project.path or "")}
             )
@@ -306,6 +320,7 @@ async def proxy_add_project(
 
 
 @router.post("/tasks/create-and-run")
+@guarded_by(require_acw_access)
 async def proxy_create_and_run_task(
     request: FastAPIRequest,
     project_id: str = Query(...),
@@ -343,6 +358,7 @@ _Tenant = Annotated[str | None, Header(alias="X-Tenant-Id")]
 
 
 @router.post("/specs/ingest")
+@guarded_by(_authorize_key)
 async def proxy_ingest_spec(
     req: SpecIngestRequest,
     request: FastAPIRequest,
@@ -371,6 +387,7 @@ async def proxy_ingest_spec(
 
 
 @router.get("/spec-tasks")
+@guarded_by(_authorize_key, visible_project_ids)
 async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
     key: _ReadKey,
     db: _Db,
@@ -410,6 +427,7 @@ async def proxy_list_spec_tasks(  # noqa: PLR0913 - query parameters
 
 
 @router.get("/spec-tasks/{project_id}/{spec_id}")
+@guarded_by(_authorize_key)
 async def proxy_get_spec_task(
     project_id: str,
     spec_id: str,
@@ -464,7 +482,41 @@ async def proxy_get_spec_task(
     return result
 
 
+@router.post("/spec-tasks/{project_id}/{spec_id}/rerun")
+@guarded_by(_authorize_key)
+async def proxy_rerun_spec_task(
+    project_id: str,
+    spec_id: str,
+    request: FastAPIRequest,
+    key: _WriteKey,
+    db: _Db,
+) -> dict[str, Any]:
+    resolved_id = _resolve_project(project_id)
+    if resolved_id is None:
+        raise HTTPException(404, "Project not found")
+    await _authorize_key(key, resolved_id, db, "member")
+    spec_dir = (
+        tfactory_tasks_routes._resolve_workspace_root()
+        / "workspaces"
+        / safe_component(resolved_id)
+        / "specs"
+        / safe_component(spec_id)
+    )
+    if not (spec_dir / "status.json").is_file():
+        raise HTTPException(404, "Task not found")
+    result = await tfactory_tasks_routes.rerun_spec(spec_dir)
+    await _audit_mcp_write(
+        key,
+        ACTION_MCP_TASK_RERUN,
+        "task",
+        result.get("task_id"),
+        request,
+    )
+    return result
+
+
 @router.post("/projects/{project_id}/tasks/archive")
+@guarded_by(_authorize_key)
 async def proxy_archive_tasks(
     project_id: str,
     body: ArchiveTasksRequest,

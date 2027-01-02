@@ -36,6 +36,7 @@ from typing import Protocol
 
 from agents.source_identity import check_push_target
 from core.child_env import GITHUB_KEEP, git_env, merge_driver_pins
+from tools.git_retry import retry_network
 
 # Remote git needs the gh token and, for ssh origins, the agent socket.
 _REMOTE_KEEP = (*GITHUB_KEEP, "SSH_AUTH_SOCK")
@@ -131,6 +132,8 @@ class GitWriteResult:
     commit_sha: str = ""
     argv_log: tuple[tuple[str, ...], ...] = field(default_factory=tuple)
     error: str = ""
+    # True when the branch already held these files, so no commit was made.
+    unchanged: bool = False
 
 
 # ─── Path validation ────────────────────────────────────────────────────
@@ -144,6 +147,7 @@ def _validate_relative_path(rel_path: str) -> Path:
       - Must NOT be absolute.
       - Must NOT contain ``..`` segments (no parent escapes).
       - Must NOT start with a ``/``.
+      - Must NOT contain a ``.git`` segment.
 
     Returns the path as a PurePath. Raises GitWriterError on violation.
     """
@@ -154,6 +158,9 @@ def _validate_relative_path(rel_path: str) -> Path:
         raise GitWriterError(f"absolute path not allowed: {rel_path!r}")
     if any(part == ".." for part in p.parts):
         raise GitWriterError(f"path escape via '..' not allowed: {rel_path!r}")
+    # Here, not at the write, so a dry run refuses it too.
+    if any(part.lower() == ".git" for part in p.parts):
+        raise GitWriterError(f"path inside .git not allowed: {rel_path!r}")
     return p
 
 
@@ -193,6 +200,21 @@ def _run(
     if _sign_enabled():  # the allowlist drops these, which breaks gpg/ssh signing
         keep = (*keep, *_SIGN_KEEP)
     return runner(list(argv), cwd=cwd, env=git_env(keep=keep))
+
+
+def _run_remote(
+    argv: tuple[str, ...],
+    request: GitWriteRequest,
+    runner: Callable[..., _SubprocessResultLike],
+) -> _SubprocessResultLike:
+    # Before every try: what ran since the last check could have moved the remote.
+    check_push_target(request.repo_dir, request.expected_origin)
+    return _run(
+        runner,
+        _pinned(argv, list(_REMOTE_PINS)),
+        request.repo_dir,
+        keep=_REMOTE_KEEP,
+    )
 
 
 def _write_pins(runner: Callable[..., _SubprocessResultLike], cwd: Path) -> list[str]:
@@ -245,13 +267,7 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
         )
         argv_log.append(fetch_argv)
         if not dry_run:
-            check_push_target(request.repo_dir, request.expected_origin)
-            res = _run(
-                runner,
-                _pinned(fetch_argv, list(_REMOTE_PINS)),
-                request.repo_dir,
-                keep=_REMOTE_KEEP,
-            )
+            res = retry_network(lambda: _run_remote(fetch_argv, request, runner))
             if res.returncode != 0:
                 return GitWriteResult(
                     ok=False,
@@ -304,6 +320,48 @@ def _resolve_branch(  # noqa: PLR0913 - one more pin list than the call is worth
 
 
 # ─── Public entrypoint ──────────────────────────────────────────────────
+
+
+def _commit_argv(request: GitWriteRequest) -> list[str]:
+    """The ``git commit`` argv for this request."""
+    argv = [
+        "git",
+        "-C",
+        str(request.repo_dir),
+        "commit",
+        "-m",
+        request.commit_msg or "tfactory: add generated tests",
+    ]
+    # Optional GPG-signed commits (#242). Opt-in: the signing key must be
+    # configured in the repo/global git config (user.signingkey + gpg.program).
+    if _sign_enabled():
+        argv.append("-S")
+    if request.author_name and request.author_email:
+        argv += [
+            "--author",
+            f"{request.author_name} <{request.author_email}>",
+        ]
+    return argv
+
+
+def _write_files(
+    repo_dir: Path, validated: list[tuple[Path, str]], written: list[str]
+) -> str:
+    """Write each file below ``repo_dir``, naming it in ``written``.
+
+    Returns the refusal for the first unsafe path, or "" when all were written.
+    """
+    for rel, contents in validated:
+        abs_path = repo_dir / rel
+        # A symlink on the branch can lead the write out, or into .git.
+        # Not resolve(): from 3.13 it returns a symlink loop unchanged.
+        below_repo = (abs_path, *abs_path.parents)[: len(rel.parts)]
+        if any(part.is_symlink() for part in below_repo):
+            return f"path is a symlink or inside .git: {str(rel)!r}"
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_text(contents, encoding="utf-8")
+        written.append(str(rel))
+    return ""
 
 
 def write_tests_to_branch(
@@ -369,12 +427,13 @@ def write_tests_to_branch(
 
     # 4. Write files. (Dry-run: skip; record paths only.)
     committed_paths: list[str] = []
+    unchanged = False
     if not dry_run:
-        for rel, contents in validated:
-            abs_path = request.repo_dir / rel
-            abs_path.parent.mkdir(parents=True, exist_ok=True)
-            abs_path.write_text(contents, encoding="utf-8")
-            committed_paths.append(str(rel))
+        error = _write_files(request.repo_dir, validated, committed_paths)
+        if error:
+            return GitWriteResult(
+                ok=False, dry_run=False, argv_log=tuple(argv_log), error=error
+            )
     else:
         committed_paths = [str(rel) for rel, _ in validated]
 
@@ -408,23 +467,7 @@ def write_tests_to_branch(
             )
 
     # 6. git commit.
-    commit_argv = [
-        "git",
-        "-C",
-        str(request.repo_dir),
-        "commit",
-        "-m",
-        request.commit_msg or "tfactory: add generated tests",
-    ]
-    # Optional GPG-signed commits (#242). Opt-in: the signing key must be
-    # configured in the repo/global git config (user.signingkey + gpg.program).
-    if _sign_enabled():
-        commit_argv.append("-S")
-    if request.author_name and request.author_email:
-        commit_argv += [
-            "--author",
-            f"{request.author_name} <{request.author_email}>",
-        ]
+    commit_argv = _commit_argv(request)
     argv_log.append(tuple(commit_argv))
     if not dry_run:
         res = _run(
@@ -433,17 +476,26 @@ def write_tests_to_branch(
             request.repo_dir,
         )
         if res.returncode != 0:
-            return GitWriteResult(
-                ok=False,
-                dry_run=False,
-                argv_log=tuple(argv_log),
-                error=f"git commit failed: {(res.stderr or '').strip()[:200]}",
+            # Nothing staged means the branch already has these files.
+            staged = ["git", "-C", str(request.repo_dir), "diff", "--cached"]
+            staged += ["--quiet", "--no-ext-diff", "--no-textconv"]
+            unchanged = (
+                _run(runner, _pinned(staged, pins), request.repo_dir).returncode == 0
             )
+            if not unchanged:
+                why = (res.stderr or res.stdout or "").strip()[:200]
+                return GitWriteResult(
+                    ok=False,
+                    dry_run=False,
+                    argv_log=tuple(argv_log),
+                    error=f"git commit failed: {why}",
+                )
 
     # 7. Push to origin (#723, scoped override — only when asked). Without this
     # the commit is local to the ephemeral verify Job and vanishes with it; the
     # accepted tests never reach the PR. Gated by the Triager's opt-in flag.
-    if push:
+    # Unchanged means the fetched tip already has the files: nothing to push.
+    if push and not unchanged:
         # Authenticate the push via gh's credential helper (scoped to this one
         # command, no global git-config mutation). gh reads the token from its
         # own env (GH_TOKEN/GITHUB_TOKEN) — the same credential the pr_comment
@@ -462,14 +514,7 @@ def write_tests_to_branch(
         )
         argv_log.append(push_argv)
         if not dry_run:
-            # Again: everything since the fetch could have moved the remote.
-            check_push_target(request.repo_dir, request.expected_origin)
-            res = _run(
-                runner,
-                _pinned(push_argv, list(_REMOTE_PINS)),
-                request.repo_dir,
-                keep=_REMOTE_KEEP,
-            )
+            res = retry_network(lambda: _run_remote(push_argv, request, runner))
             if res.returncode != 0:
                 return GitWriteResult(
                     ok=False,
@@ -499,6 +544,7 @@ def write_tests_to_branch(
         committed_paths=tuple(committed_paths),
         commit_sha=sha,
         argv_log=tuple(argv_log),
+        unchanged=unchanged,
     )
 
 
