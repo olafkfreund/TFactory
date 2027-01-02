@@ -13,6 +13,7 @@ files:
   - apps/backend/agents/triager.py
   - tests/test_deploy_lane.py
   - tests/test_deploy_policy.py
+  - tests/test_handback_rerun.py
   - tests/test_triage_report.py
   - CHANGELOG.md
 dependencies: []
@@ -69,5 +70,14 @@ The tests above and the whole suite.
 Revert the commit. A record without `levels` is no proof for the old code either.
 
 ## Deviations
+- `tests/test_handback_rerun.py` was missing from the file list; it has the test for the rerun.
 
 ## Evidence
+
+- 1 red: the four test files below → 10 failed, 124 passed
+- 1: `pytest tests/test_deploy_policy.py tests/test_deploy_lane.py tests/test_handback_rerun.py tests/test_triage_report.py`
+  → 134 passed
+- 1 whole suite without `tests/docker`: 10428 passed, 93 skipped, 7 xfailed, 1 xpassed
+- O1: tests/test_deploy_lane.py, tests/test_handback_rerun.py
+- O2: tests/test_deploy_policy.py, tests/test_triage_report.py
+- O3: tests/test_triage_report.py
