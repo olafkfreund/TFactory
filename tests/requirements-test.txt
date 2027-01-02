@@ -40,9 +40,7 @@ PyYAML>=6.0
 # here rather than per-job because four jobs run off this file and only two of
 # them installed ruff at all — the other two went red.
 #
-# PINNED, and the two `uv pip install ruff` lines in ci.yml are removed with it:
-# those ran AFTER this file and, being unpinned, would have resolved to latest
-# and silently overridden the pin. ratchet.yml's RUFF_VERSION is the bar the
-# gate measures against; a test job measuring it with a different ruff is the
-# two-tools-disagreeing shape this whole line of work is about.
-ruff==0.15.17
+# PINNED to ratchet.yml's RUFF_VERSION, the bar the gate measures against, on the
+# Python the gate runs on. On the image's Python the ruff of requirements.lock is
+# used instead: the service formats generated tests with it (Factory#4091).
+ruff==0.15.17; python_version < "3.15"

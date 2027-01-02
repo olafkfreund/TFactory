@@ -109,9 +109,8 @@ jobs:
         # side would let a resolver difference show up as a coverage change.
         run: |
           uv venv
-          uv pip install -r requirements.txt
-          uv pip install -r ../web-server/requirements.txt
-          uv pip install -r ../../tests/requirements-test.txt
+          uv pip install --require-hashes -r ../../requirements.lock
+          uv pip install -r ../../tests/requirements-test.txt -c ../../requirements.lock
 
       - name: Measure coverage on head and base
         id: coverage
