@@ -11,7 +11,7 @@ a *real* proof (and a passing dry-run can clear the hold).
 
 DRY-RUN only: ``deploy_runner.assert_dry_run`` guards every step, so no real
 apply can run (RFC-0006 VAL-4 is never produced here). Best-effort: any failure
-degrades to "no proof written" and never breaks the verify pipeline.
+degrades to a record without a proof and never breaks the verify pipeline.
 """
 
 from __future__ import annotations
@@ -238,9 +238,12 @@ def maybe_run_deploy_lane(
         from agents.deploy_policy import (  # noqa: PLC0415 - lazy, avoids import cycle
             deploy_requirement_from_contract,
             deployment_block_from_contract,
+            record_no_deploy_result,
+            reset_deploy_verification,
         )
         from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
 
+        reset_deploy_verification(Path(spec_dir))
         contract = read_task_contract(Path(spec_dir))
         requirement = deploy_requirement_from_contract(contract)
         if not requirement.required:
@@ -292,5 +295,10 @@ def maybe_run_deploy_lane(
                 return None
             verification = result.deploy_result.verification
             return verification
-    except Exception:  # noqa: BLE001 - deploy gating must never break the verify pipeline
+    except Exception as exc:  # noqa: BLE001 - deploy gating must never break the verify pipeline
+        _log.warning("deploy lane failed for %s", spec_dir, exc_info=True)
+        # Only the kind: the message can hold a command line.
+        record_no_deploy_result(
+            Path(spec_dir), f"the deploy lane failed ({type(exc).__name__})"
+        )
         return None

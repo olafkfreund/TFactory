@@ -15,6 +15,8 @@
 
 - A test whose only check is an expected error (`pytest.raises`) is checked for its strength, too. It used to be accepted
   only with a note. A broad error, or one the test raises itself, still is. (#2091)
+- A deploy check uses only the result of the same evaluation. After a failed or skipped check, the result of an earlier
+  evaluation used to count for the new commit. The triage report now says why a required deploy is not proven. (#2094)
 
 ## 0.15.10 - 2027-01-02
 

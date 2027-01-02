@@ -118,6 +118,8 @@ class TriageReport:
     test_changes: tuple[dict[str, Any], ...] = ()
     # Factory#4091: the commit, locks and image of an app with a committed environment.
     environment: dict[str, Any] | None = None
+    # #2094: why a required deploy lane gave no result.
+    deploy_not_proven: str | None = None
 
     @property
     def accepted_count(self) -> int:
@@ -219,6 +221,7 @@ def build_report(
     source_suites: Sequence[dict[str, Any]] = (),
     test_changes: Sequence[dict[str, Any]] = (),
     environment: dict[str, Any] | None = None,
+    deploy_not_proven: str | None = None,
 ) -> TriageReport:
     """Construct a TriageReport from the Triager's commit-5 working set.
 
@@ -269,6 +272,7 @@ def build_report(
         source_suites=tuple(source_suites),
         test_changes=tuple(test_changes),
         environment=environment,
+        deploy_not_proven=deploy_not_proven,
     )
 
 
@@ -410,6 +414,8 @@ def render_json(report: TriageReport) -> str:
         doc["test_changes"] = list(report.test_changes)
     if report.environment:
         doc["environment"] = report.environment
+    if report.deploy_not_proven:
+        doc["deploy_not_proven"] = report.deploy_not_proven
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
@@ -696,6 +702,11 @@ def render_markdown(report: TriageReport) -> str:
         *(
             [_section("Environment", _environment_md(report.environment))]
             if report.environment
+            else []
+        ),
+        *(
+            [_section("Deploy not proven", _md_text(report.deploy_not_proven, 500))]
+            if report.deploy_not_proven
             else []
         ),
         _section(

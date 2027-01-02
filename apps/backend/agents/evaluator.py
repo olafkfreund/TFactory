@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents import committed_env, regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
+from agents.deploy_policy import reset_deploy_verification
 from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
@@ -5960,6 +5961,7 @@ async def run_evaluator(
         halt_if_services_declared,
     )
 
+    reset_deploy_verification(spec_dir)
     if source_identity.halt(spec_dir, "evaluator"):
         return False
 

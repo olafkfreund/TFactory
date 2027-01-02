@@ -483,3 +483,101 @@ def test_manifests_beside_a_root_chart_keep_their_steps(tmp_path: Path) -> None:
 def test_chart_below_a_kustomization_keeps_the_helm_step(tmp_path: Path) -> None:
     found = _found(tmp_path, {"kustomization.yaml": "", "app/Chart.yaml": ""})
     assert found == {"kustomization.yaml", "app/Chart.yaml"}
+
+
+# ── an evaluation uses only its own result (#2094) ───────────────────────
+
+
+def _old_proof(tmp_path: Path, deployment: dict | None) -> tuple[Path, Path]:
+    """A spec with a passing result of an earlier evaluation, and its project."""
+    spec_dir, project_dir = tmp_path / "spec", tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "main.tf").write_text('resource "null_resource" "x" {}')
+    _write_contract(spec_dir, deployment)
+    (spec_dir / "findings").mkdir()
+    (spec_dir / _PROOF).write_text(
+        json.dumps({"achieved_level": "VAL-2", "levels": [{"level": "VAL-2"}]})
+    )
+    return spec_dir, project_dir
+
+
+def _gate(spec_dir: Path) -> dict:
+    from agents.deploy_policy import deploy_gate_for_spec
+    from agents.task_contract import read_task_contract
+
+    return deploy_gate_for_spec(read_task_contract(spec_dir), spec_dir)
+
+
+def test_a_failed_lane_does_not_use_the_old_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    spec_dir, project_dir = _old_proof(tmp_path, {"risk_class": "high"})
+
+    def _broken(_argv: tuple[str, ...]) -> StepResult:
+        raise RuntimeError("--token=s3cret")
+
+    result = maybe_run_deploy_lane(
+        spec_dir, project_dir, run_fn=_broken, tool_available=lambda _t: True
+    )
+
+    assert result is None
+    gate = _gate(spec_dir)
+    assert gate["blocks_merge"] is True
+    assert gate["achieved_level"] == "VAL-0"
+    assert "RuntimeError" in gate["reason"]
+    assert "s3cret" not in (spec_dir / _PROOF).read_text()
+    assert "deploy lane failed" in caplog.text
+
+
+def test_a_result_that_cannot_be_written_leaves_no_old_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents import nix_env
+    from agents.deploy_lane import _persist_deploy_verification
+
+    spec_dir, project_dir = _old_proof(tmp_path, {"risk_class": "high"})
+
+    class _Result:
+        verification = {"levels": [{"level": "VAL-2"}], "achieved_level": "VAL-2"}
+
+    def _no_space(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    def _lane(*_a: object, **_k: object) -> _Result:
+        monkeypatch.setattr(Path, "write_text", _no_space)
+        return _Result()
+
+    monkeypatch.setattr(nix_env, "run_deploy_lane_via_nix", _lane)
+    maybe_run_deploy_lane(spec_dir, project_dir)
+    monkeypatch.undo()
+
+    assert _gate(spec_dir)["blocks_merge"] is True
+    _persist_deploy_verification(spec_dir, _Result.verification)
+    assert _gate(spec_dir)["blocks_merge"] is False
+
+
+def test_a_lane_that_is_not_required_any_more_leaves_no_file(tmp_path: Path) -> None:
+    spec_dir, project_dir = _old_proof(tmp_path, {"risk_class": "low"})
+    assert maybe_run_deploy_lane(spec_dir, project_dir, run_fn=_ok) is None
+    assert not (spec_dir / _PROOF).exists()
+
+
+@pytest.mark.parametrize("stop", ["identity", "services"])
+async def test_an_evaluator_that_stops_early_drops_the_old_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """No deploy lane follows: an early stop, or the run without a Job."""
+    from agents import services_gate, source_identity
+    from agents.evaluator import run_evaluator
+
+    spec_dir, project_dir = _old_proof(tmp_path, {"risk_class": "high"})
+    monkeypatch.setattr(source_identity, "halt", lambda *_: stop == "identity")
+    monkeypatch.setattr(services_gate, "halt_if_services_declared", lambda *_: True)
+
+    assert await run_evaluator(spec_dir, project_dir) is (stop == "services")
+
+    gate = _gate(spec_dir)
+    assert gate["blocks_merge"] is True
+    assert "no result from this evaluation" in gate["reason"]
+    # A record, not a missing file: a Job's files are copied over the old ones.
+    assert (spec_dir / _PROOF).is_file()

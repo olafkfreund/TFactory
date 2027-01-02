@@ -815,3 +815,46 @@ def test_without_the_switch_the_report_has_no_environment(tmp_path, empty) -> No
     doc, text = _written(_with_record(tmp_path, "x", committed=False), empty=empty)
     assert "environment" not in doc
     assert "## Environment" not in text
+
+
+# ── A required deploy without a result (#2094) ──────────────────────────
+
+
+def _deploy_spec(tmp_path: Path, risk: str, result: dict | None) -> Path:
+    for folder in ("context", "findings"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "context" / "task_contract.json").write_text(
+        json.dumps({"contract_version": "2", "deployment": {"risk_class": risk}})
+    )
+    if result is not None:
+        (tmp_path / "findings" / "deploy_verification.json").write_text(
+            json.dumps(result)
+        )
+    return tmp_path
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_the_report_says_why_a_required_deploy_has_no_result(tmp_path, empty) -> None:
+    spec = _deploy_spec(tmp_path, "high", {"reason": "the lane broke"})
+    doc, text = _written(spec, empty=empty)
+    assert doc["deploy_not_proven"].endswith("the lane broke")
+    assert "## Deploy not proven" in text
+    assert "the lane broke" in text
+
+
+def test_a_required_deploy_without_any_file_is_reported_too(tmp_path) -> None:
+    doc, _text = _written(_deploy_spec(tmp_path, "medium", None), empty=True)
+    assert "risk_class=medium" in doc["deploy_not_proven"]
+
+
+@pytest.mark.parametrize(
+    ("risk", "result"),
+    [
+        ("low", None),
+        ("high", {"achieved_level": "VAL-2", "levels": [{"level": "VAL-2"}]}),
+    ],
+)
+def test_the_report_has_no_deploy_section_otherwise(tmp_path, risk, result) -> None:
+    doc, text = _written(_deploy_spec(tmp_path, risk, result), empty=True)
+    assert "deploy_not_proven" not in doc
+    assert "## Deploy" not in text
