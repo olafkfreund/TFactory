@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2095
 tiers:
   1: "standard, one list of files cleared at three known points, with regression tests"
