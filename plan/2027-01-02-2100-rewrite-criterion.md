@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 2100
 tiers:
   1: "standard — one more accepted answer in the gate for rewritten tests, with regression tests"
@@ -30,15 +30,15 @@ so a good rewrite is thrown away and one rejected test blocks the card. Seen in 
 
 ## Design
 
-The plan puts each test in a phase named `AC#<n>: ...`. The number is looked up in the approved criteria of the intake;
-the model's wording in the plan is not used. The accepts may name the contradicted criterion or this one, and all
-accepts must name the same one. No number, an unknown number or a criterion that conflicts with another: only the
-contradicted criterion counts, as before. The other gates stay: three stable runs, a majority of accepts, no product change.
+The plan gives each test a `rationale` that starts with `AC#<n>:`. The number is looked up among the labels (`AC#12:`)
+that the intake itself carries; neither the model's wording nor a list position is used. The accepts may name the contradicted criterion or this one, and all
+accepts must name the same one. No number, a label that is missing or stands for two approved criteria, or a criterion
+that conflicts with another: only the contradicted criterion counts, as before. The other gates stay: three stable runs, a majority of accepts, no product change.
 
 Rejected: dropping the criterion check (a rewrite could then test something else); asking the reviewers for the
 contradicted criterion (the rewrite does not test it).
 
-Risk: a planner that numbers a phase wrongly. Then the reviewers must still name exactly that criterion, or it is refused.
+Risk: a planner that numbers a test wrongly. Then the reviewers must still name exactly that criterion, or it is refused.
 
 ## Done when
 
@@ -73,6 +73,10 @@ None yet.
 - 1: `python -m pytest tests/ -n 16 --ignore=tests/docker` → all passed
 - 1 red: `python -m pytest tests/test_source_suite.py -k top_zero` with the old code → the new case failed, 'original' instead of 'original-regen1'
 - O1: `split_replacement_quote` on the three stored votes of the Go run → old rule None, new rule AC12
+- O1: `planned_criterion` on the 15 stored runs → 294 of 296 tests resolved, the others keep the old rule
 - O2: `python -m pytest tests/test_regeneration_select.py` → other, missing and mixed criteria refused
 
 ## Review triage
+
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 [blocker] the planned criterion was found by list position, which can differ from the intake's own numbers => fixed (apps/backend/agents/regeneration.py)
