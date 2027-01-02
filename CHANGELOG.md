@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-
 ### Fixed
 
 - UI: the Settings header shows the project name, not the pod path; small badges use the caption size; toggles have names. (#1660)
