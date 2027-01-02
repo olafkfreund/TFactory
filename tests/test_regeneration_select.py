@@ -398,6 +398,7 @@ INTAKE = f"- **AC#1:** {AC}\n- **AC#2:** {OTHER_AC}\n"
         # one label for two approved criteria
         ("AC#2: x", INTAKE + f"- AC2: {AC}\n", None),
         ("AC#9: unknown", INTAKE, None),
+        ("AC#9: x", INTAKE + f"```\n- AC9: {AC}\n```\n", None),
         (OTHER_AC, INTAKE, None),
         (None, INTAKE, None),
     ],
@@ -409,3 +410,13 @@ def test_planned_criterion_comes_from_the_intakes_own_label(
 
     subtask = {"id": "test-a", "rationale": rationale}
     assert planned_criterion(subtask, intake, [AC, OTHER_AC]) == expected
+
+
+def test_a_label_used_again_under_verification_is_ambiguous():
+    from agents.regeneration import planned_criterion
+
+    again = f"AC2: {AC}"
+    intake = f"- AC2: {OTHER_AC}\n\n## Verification\n- {again}\n"
+    subtask = {"id": "test-a", "rationale": "AC#2: x"}
+    assert planned_criterion(subtask, intake, [OTHER_AC]) == OTHER_AC
+    assert planned_criterion(subtask, intake, [OTHER_AC, again]) is None

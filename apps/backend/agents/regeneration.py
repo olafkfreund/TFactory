@@ -14,6 +14,7 @@ from agents.ac_fidelity import _AC_PREFIX
 from agents.criterion_conflict import conflicted_ac_ids, detect_criterion_conflicts
 from agents.rewrite_checks import lost_checks
 from agents.stability_runner import fenced, shown_failure_output
+from spec_sources import _AC_LEAD, _outside_fences
 
 MAX_REGENERATIONS_PER_RUN = 3
 MIN_DISCARD_VOTES = 3
@@ -174,10 +175,11 @@ def planned_criterion(
         return None
     labelled = {
         normalize_quote(line[2])
-        for line in map(_AC_LABEL.match, spec.splitlines())
+        for line in map(_AC_LABEL.match, _outside_fences(spec.splitlines()))
         if line is not None and int(line[1]) == int(planned[1])
     }
-    texts = {text for text in ac_texts if normalize_quote(text) in labelled}
+    # A criterion from a Verification section still carries its label.
+    texts = {t for t in ac_texts if normalize_quote(_AC_LEAD.sub("", t)) in labelled}
     conflicts = detect_criterion_conflicts([(text, text) for text in ac_texts])
     if len(texts) != 1 or texts & conflicted_ac_ids(conflicts):
         return None

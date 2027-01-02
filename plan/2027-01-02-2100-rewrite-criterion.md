@@ -80,3 +80,6 @@ None yet.
 
 - codex-diff r1: 1 finding
 - codex-diff r1 F1 [blocker] the planned criterion was found by list position, which can differ from the intake's own numbers => fixed (apps/backend/agents/regeneration.py)
+- codex-diff r2: 2 findings
+- codex-diff r2 F1 [blocker] a label inside a fenced example counted => fixed (apps/backend/agents/regeneration.py)
+- codex-diff r2 F2 [blocker] a label used again under Verification was not seen as ambiguous => fixed (apps/backend/agents/regeneration.py)
