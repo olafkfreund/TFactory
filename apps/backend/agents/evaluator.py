@@ -62,7 +62,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents import committed_env, evaluation_files, regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
-from agents.format_tests import exempt_python, format_staged
+from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.run_result import RunResultLike
@@ -4089,7 +4089,6 @@ def _build_all_bundles(  # noqa: PLR0912, PLR0913 - one branch and list per lane
     java_api = [st for st in api if _is_java_api(st)]
     api = [st for st in api if not _is_java_api(st)]
     generated_unit = [st for st in unit if "source_suite" not in st]
-    exempt_python(spec_dir, project_dir, [*generated_unit, *api])  # #2104
     if generated_unit:
         unit_runner = _resolve_runner_fn(spec_dir, project_dir)
         bundles += [
