@@ -385,22 +385,32 @@ def test_nix_suite_verdict_uses_durably_copied_junit(tmp_path, project, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("broken", [False, True])
+@pytest.mark.parametrize(
+    ("broken", "planned"),
+    [
+        (False, None),
+        (True, None),
+        # #2100: planned for another criterion than the one it contradicts
+        (False, "Every refused option exits with 2 and prints no rows at all."),
+    ],
+)
 async def test_split_top_zero_repair_executes_the_negative_boundary(
     tmp_path,
     project,
     monkeypatch,
     broken,
+    planned,
 ):
     approved = "`--top 0` succeeds with no rows; a negative `--top` exits 2."
     project, _ = project
-    spec = tmp_path / "spec"
+    spec = tmp_path / "ws/specs/001"  # keeps the flaky history inside tmp_path
     (spec / "findings").mkdir(parents=True)
     (spec / "tests").mkdir()
     verdicts = spec / "findings/verdicts.json"
     (spec / "context").mkdir()
     (spec / "context/aifactory_spec.md").write_text(
         f"## Acceptance Criteria\n- {approved}\n"
+        + (f"- AC2: {planned}\n" if planned else "")
     )
     product = project / "product.py"
     product.write_text(
@@ -412,7 +422,7 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
         "lane": "unit",
         "status": "completed",
         "language": "python",
-        "rationale": approved,
+        "rationale": "AC#2: refused" if planned else approved,
         "files_to_create": ["tests/test_original.py"],
     }
     (spec / "test_plan.json").write_text(
@@ -441,7 +451,7 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
             row = {
                 "test_id": "original-regen1",
                 "verdict": "accept",
-                "acceptance_criterion": approved,
+                "acceptance_criterion": planned or approved,
             }
         else:
             row = {
@@ -498,7 +508,7 @@ async def test_split_top_zero_repair_executes_the_negative_boundary(
         assert row["test_id"] == "original-regen1"
         assert row["verdict"] == "accept"
         assert audit["outcome"] == "replaced"
-        assert audit["replacement_quote"] == approved
+        assert audit["replacement_quote"] == (planned or approved)
 
 
 @pytest.mark.asyncio

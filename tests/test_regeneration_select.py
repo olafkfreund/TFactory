@@ -362,10 +362,61 @@ def test_split_replacement_requires_current_accepts_on_the_same_criterion(replac
 
     matched = _vote(verdict="accept", acceptance_criterion=AC)
     docs = [matched, _vote(**replacement), _vote()]
-    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], AC) is None
+    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], {AC}) is None
     assert (
         split_replacement_quote(
-            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], AC
+            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], {AC}
         )
         == AC
     )
+
+
+def test_split_replacement_may_prove_the_criterion_its_test_was_planned_for():
+    """#2100: the test for one criterion often contradicts another one."""
+    from agents.regeneration import split_replacement_quote
+
+    contradicted = _vote(verdict="accept", acceptance_criterion=AC)
+    planned = _vote(verdict="accept", acceptance_criterion=OTHER_AC)
+    acs, both = [AC, OTHER_AC], {AC, OTHER_AC}
+    assert split_replacement_quote("test-a", [planned] * 3, acs, both) == OTHER_AC
+    assert split_replacement_quote("test-a", [planned] * 3, acs, {AC, None}) is None
+    mixed = [planned, planned, contradicted]
+    assert split_replacement_quote("test-a", mixed, acs, both) is None
+
+
+INTAKE = f"- **AC#1:** {AC}\n- **AC#2:** {OTHER_AC}\n"
+
+
+@pytest.mark.parametrize(
+    ("rationale", "intake", "expected"),
+    [
+        ("AC#2: the model's own words", INTAKE, OTHER_AC),
+        ("AC 2 - other words", f"- AC2: {OTHER_AC}\n", OTHER_AC),
+        # the position in the approved list says nothing
+        ("AC#7: x", f"- AC7: {AC}\n", AC),
+        ("AC#2: x", f"- {AC}\n- {OTHER_AC}\n", None),
+        # one label for two approved criteria
+        ("AC#2: x", INTAKE + f"- AC2: {AC}\n", None),
+        ("AC#9: unknown", INTAKE, None),
+        ("AC#9: x", INTAKE + f"```\n- AC9: {AC}\n```\n", None),
+        (OTHER_AC, INTAKE, None),
+        (None, INTAKE, None),
+    ],
+)
+def test_planned_criterion_comes_from_the_intakes_own_label(
+    rationale, intake, expected
+):
+    from agents.regeneration import planned_criterion
+
+    subtask = {"id": "test-a", "rationale": rationale}
+    assert planned_criterion(subtask, intake, [AC, OTHER_AC]) == expected
+
+
+def test_a_label_used_again_under_verification_is_ambiguous():
+    from agents.regeneration import planned_criterion
+
+    again = f"AC2: {AC}"
+    intake = f"- AC2: {OTHER_AC}\n\n## Verification\n- {again}\n"
+    subtask = {"id": "test-a", "rationale": "AC#2: x"}
+    assert planned_criterion(subtask, intake, [OTHER_AC]) == OTHER_AC
+    assert planned_criterion(subtask, intake, [OTHER_AC, again]) is None

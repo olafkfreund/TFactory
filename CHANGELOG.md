@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A wrong test that TFactory rewrote well is no longer rejected when the first version contradicted another criterion than
+  the one it tests. The reviewers may name either one; all must name the same. (#2100)
+
 ## 0.16.0 - 2027-01-02
 
 ### Added

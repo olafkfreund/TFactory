@@ -5157,6 +5157,15 @@ def _jvm_fault_refusal(
     )
 
 
+def _planned_criterion(spec_dir: Path, subtask: dict[str, Any]) -> str | None:
+    intake = spec_dir / "context" / "aifactory_spec.md"
+    return regeneration.planned_criterion(
+        subtask,
+        intake.read_text() if intake.is_file() else "",
+        [text for _, text in approved_criteria(spec_dir)],
+    )
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -5208,6 +5217,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
             entry["reason"] = "original subtask missing" if subtask is None else why
             continue
+        entry["planned_criterion"] = _planned_criterion(spec_dir, subtask)
         _write_status_patch(
             spec_dir,
             status="evaluating",
@@ -5282,11 +5292,15 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
                 continue
         if entry.get("split_evidence"):
             quote = regeneration.split_replacement_quote(
-                gen.test_id, docs2, approved_ac, entry["criterion"]
+                gen.test_id,
+                docs2,
+                approved_ac,
+                {entry["criterion"], entry.get("planned_criterion")},
             )
             if row.get("verdict") != "accept" or cap_at_flag or quote is None:
                 entry["reason"] = (
-                    "replacement lacked a fresh accept on the same approved criterion"
+                    "replacement lacked fresh accepts on one criterion: the "
+                    "contradicted one or the one the test was planned for"
                 )
                 continue
             entry["replacement_quote"] = quote
