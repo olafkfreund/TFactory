@@ -92,3 +92,14 @@ Revert the commit.
   folder name is mapped back to the old one there, and the value it compares with is unchanged.
 
 ## Evidence
+
+- 1 red: four test files (`test_evaluation_files.py`, `test_handback_rerun.py`, `test_verify_workspace.py`,
+  `test_lane_not_packed.py`) → 8 failed, 238 passed
+- 1: the same four files → 246 passed
+- 1 whole suite without `tests/docker`: 10430 passed, 1 failed, 93 skipped, 7 xfailed, 1 xpassed. The failure is
+  `test_docker_image_runs_echo`: a busybox container did not start within 180 s on the busy host. Alone it failed once
+  in the same way and then passed.
+- O1: tests/test_evaluation_files.py, tests/test_handback_rerun.py
+- O2: tests/test_verify_workspace.py
+- O3: tests/test_lane_not_packed.py
+- O4: tests/test_evaluation_files.py, tests/test_handback_rerun.py
