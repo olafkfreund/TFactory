@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- CI tests the service on Python 3.15, the version the image ships; one job stays on 3.12 (Factory#4000).
 - The evaluator removes the test files it staged in the checkout, so a rerun on the same checkout does not
   add a renamed copy beside them. Files that were there before stay. (#2076)
 - A rerun of an old release can no longer tag or push it over a newer one, and only one release runs at a time.
