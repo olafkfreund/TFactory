@@ -65,7 +65,7 @@ env:
   # to nothing (Factory#638).
   # Bumped for olafkfreund/Factory#3922 (#3933 squash-merge): job_dispatch.py
   # hashes the full job id into Job names and annotates the owner.
-  HUB_PIN_SHA: "20d5a6e9f91c47036f3a45dbca0892271c8be0dd"
+  HUB_PIN_SHA: "b15c97a83b970a80e745a7c83f45114fc84f0afe"
 
 jobs:
   drift:

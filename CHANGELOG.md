@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- The evaluator removes the test files it staged in the checkout, so a rerun on the same checkout does not
+  add a renamed copy beside them. Files that were there before stay. (#2076)
+- A rerun of an old release can no longer tag or push it over a newer one, and only one release runs at a time.
+  Only plain `x.y.z` versions are released. (#2078)
+  add a renamed copy beside them. Files that were there before, or were changed
+  by someone else meanwhile, stay. (#2076)
 - A terminal session that nobody watched no longer leaves a process behind when it ends. (#2073)
 - The signature checks after signing wait up to a minute for the registry, and the Release workflow can be
   rerun when the tag is on the same commit and has no release yet.
@@ -21,6 +27,9 @@
   (`WidgetRegen1Test`), the reports of those lanes no longer read as a change of the product, and a failed class shows its
   own failures. This covers a test rejected for its quality or for contradicting a criterion. A Java or Kotlin test
   judged faulty itself is not rewritten and stays rejected: TFactory cannot prove that the rewrite checks the same thing.
+- The shared Nix environment file is up to date with the hub: Rust environments have OpenSSL and pkg-config, and
+  Python 3.11 comes from the pinned nixpkgs. A Python version the pin does not have (3.9, 3.10) now ends the lane
+  with the versions that work, instead of failing the whole evaluation or running on another Python. (#2077)
 
 ## 0.15.8 - 2027-01-01
 
