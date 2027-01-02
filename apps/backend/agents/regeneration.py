@@ -165,8 +165,9 @@ def planned_criterion(
             st is subtask for st in phase.get("subtasks") or []
         ):
             number = _AC_PREFIX.match(str(phase.get("name") or ""))
-            ac_id = "AC#" + re.sub(r"\D", "", number[1]) if number else None
-            text = dict(approved).get(ac_id)
+            if number is None:
+                return None
+            text = dict(approved).get("AC#" + re.sub(r"\D", "", number[1]))
             texts = [(t, t) for _, t in approved]
             if text in conflicted_ac_ids(detect_criterion_conflicts(texts)):
                 return None

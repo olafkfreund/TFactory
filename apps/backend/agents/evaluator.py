@@ -5209,10 +5209,9 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
             entry["reason"] = "original subtask missing" if subtask is None else why
             continue
-        if candidate.split_evidence:
-            entry["planned_criterion"] = regeneration.planned_criterion(
-                plan, subtask, approved
-            )
+        entry["planned_criterion"] = regeneration.planned_criterion(
+            plan, subtask, approved
+        )
         _write_status_patch(
             spec_dir,
             status="evaluating",
