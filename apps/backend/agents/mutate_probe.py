@@ -242,7 +242,7 @@ def _raises_candidates(source: str) -> list[tuple[str, MutationApplied]]:
     """
     tree = ast.parse(source)
     nodes = list(ast.walk(tree))
-    renamed = {node.asname for node in nodes if isinstance(node, ast.alias)}
+    renamed = {n.asname for n in nodes if isinstance(n, ast.alias) and n.asname}
     renamed |= {
         node.id
         for node in nodes
