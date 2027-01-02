@@ -8,6 +8,8 @@
   A missing, untracked or outdated file stops the task, and the message names it. The report names the commit, the
   SHA-256 of each file and the runner image. This needs `environment.provisioning.committed: true` in the contract.
 
+## 0.15.10 - 2027-01-02
+
 ### Fixed
 
 - A test lane survives a short outage of the cluster's API server: failed calls are tried again for about half a
