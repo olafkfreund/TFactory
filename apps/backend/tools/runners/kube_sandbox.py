@@ -30,7 +30,7 @@ import os
 import re
 import shlex
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -108,6 +108,54 @@ class JobRunResult:
     @property
     def stderr(self) -> str:
         return ""
+
+
+# Seconds to wait before each new try of an API server call (#2086).
+_API_WAITS = (1, 2, 4, 8, 15)
+_HTTP_CONFLICT = 409
+_HTTP_TOO_MANY = 429
+_HTTP_SERVER_ERROR = 500
+
+
+def _api_outage(exc: Exception) -> bool:
+    """True when the API server failed or was not reached, not when it refused."""
+    from aiohttp import ClientError  # noqa: PLC0415 - comes with the client below
+
+    status: int | None = getattr(exc, "status", None)
+    if status:
+        return status == _HTTP_TOO_MANY or status >= _HTTP_SERVER_ERROR
+    return isinstance(exc, (OSError, ClientError))
+
+
+async def _through_outage(call: Callable[[], Awaitable[Any]]) -> Any:
+    """``call`` the API server, again after a short outage (#2086)."""
+    for wait in _API_WAITS:
+        try:
+            return await call()
+        except Exception as exc:
+            if not _api_outage(exc):
+                raise
+            logger.warning(
+                "[kube-sandbox] API server call failed, trying again: %s", exc
+            )
+        await asyncio.sleep(wait)
+    return await call()
+
+
+async def _create_job(batch: Any, namespace: str, manifest: dict[str, Any]) -> None:
+    tries = 0
+
+    async def create() -> None:
+        nonlocal tries
+        tries += 1
+        try:
+            await batch.create_namespaced_job(namespace, manifest)
+        except Exception as exc:
+            # The name is random: an earlier try got through after all.
+            if tries == 1 or getattr(exc, "status", None) != _HTTP_CONFLICT:
+                raise
+
+    await _through_outage(create)
 
 
 def _container_state(cs: Any) -> str:
@@ -752,20 +800,26 @@ class KubeJobSandbox:
         batch, core = client.BatchV1Api(api), client.CoreV1Api(api)
 
         async def lane_pod() -> Any:
-            pods = await core.list_namespaced_pod(
-                self.namespace, label_selector=f"job-name={name}"
+            pods = await _through_outage(
+                lambda: core.list_namespaced_pod(
+                    self.namespace, label_selector=f"job-name={name}"
+                )
             )
             return pods.items[0] if pods.items else None
 
         try:
-            await batch.create_namespaced_job(self.namespace, manifest)
+            await _create_job(batch, self.namespace, manifest)
             succeeded = False
             terminal = False
             # The Job deadline deletes a pending pod, so remember what we saw.
             seen: Any = None
             started = False
             for _ in range(max(1, deadline_s // 3)):
-                st = (await batch.read_namespaced_job(name, self.namespace)).status
+                st = (
+                    await _through_outage(
+                        lambda: batch.read_namespaced_job(name, self.namespace)
+                    )
+                ).status
                 if st and st.succeeded:
                     succeeded = terminal = True
                     break
@@ -786,8 +840,10 @@ class KubeJobSandbox:
                     # Read the work container explicitly — the pod also has a
                     # seed-nix-store initContainer, and the default target can be
                     # the wrong / not-yet-started container on a slow Nix build.
-                    output = await core.read_namespaced_pod_log(
-                        pod.metadata.name, self.namespace, container="lane"
+                    output = await _through_outage(
+                        lambda: core.read_namespaced_pod_log(
+                            pod.metadata.name, self.namespace, container="lane"
+                        )
                     )
                 except Exception as exc:  # noqa: BLE001
                     output = f"(log unavailable: {exc})"
