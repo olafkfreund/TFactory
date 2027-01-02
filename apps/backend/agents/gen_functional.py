@@ -51,7 +51,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from agents import source_identity
+from agents import committed_env, source_identity
 from agents.liveness_sweep import default_workspace_root
 from agents.source_suite import (
     generated_path_conflicts,
@@ -2022,7 +2022,9 @@ async def run_gen_functional(  # noqa: PLR0911 - early-exit gates
         halt_if_services_declared,
     )
 
-    if source_identity.halt(spec_dir, "gen_functional"):
+    if source_identity.halt(spec_dir, "gen_functional") or await asyncio.to_thread(
+        committed_env.halt_if_not_reproducible, spec_dir, project_dir
+    ):
         return False
 
     if halt_if_services_declared(spec_dir, project_dir):

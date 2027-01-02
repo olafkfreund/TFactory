@@ -40,7 +40,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from agents import safe_xml
+from agents import committed_env, safe_xml
 from agents.handback.loop import NOT_RUN
 from agents.preflight_static import package_root_rel_paths, requirements_files
 from agents.source_suite import required_suites, stage_pinned_checkout
@@ -3497,6 +3497,28 @@ def _drop_generated_flake(plan: NixPlan) -> None:
             (plan.flake_dir / name).unlink(missing_ok=True)
 
 
+def _committed_plan(
+    spec_dir: Path,
+    project_dir: Path,
+    env: dict[str, Any] | None,
+    owner_dir: Path | None,
+) -> NixPlan:
+    """The app's own flake, unchanged, whatever manifest the lane brings (Factory#4091)."""
+    wanted = str((env or {}).get("language") or "").lower()
+    if wanted != "shell" and committed_env.language_of(wanted) is None:
+        raise committed_env.CommittedEnvError(
+            f"the packages of {wanted} cannot be locked, so this lane cannot use flake.nix"
+        )
+    committed_env.verify_files(spec_dir, project_dir, owner_dir)
+    return NixPlan(
+        flake_dir=project_dir,
+        verify_commands=[],
+        proof_verify=[],
+        network="restricted",
+        generated=False,
+    )
+
+
 def materialize_flake(  # noqa: PLR0913 - keyword-only lane knobs, one per caller need
     spec_dir: Path,
     project_dir: Path,
@@ -3520,6 +3542,8 @@ def materialize_flake(  # noqa: PLR0913 - keyword-only lane knobs, one per calle
     overriding what the repo or the contract asked for.
     """
     env = env if env is not None else environment_from_contract(spec_dir)
+    if committed_env.is_committed(spec_dir):
+        return _committed_plan(spec_dir, Path(project_dir), env, owner_dir)
     if not is_nix_environment(env):
         # TFactory#1152: a repo that COMMITS its own flake.nix already declares a
         # nix environment — RFC-0005 says the flake IS the deliverable. Returning

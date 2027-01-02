@@ -60,7 +60,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from agents import regeneration, safe_xml
+from agents import committed_env, regeneration, safe_xml
 from agents.confidence import add_system_reason, set_system_reasons
 from agents.format_tests import format_staged
 from agents.handback.loop import NOT_RUN
@@ -5898,6 +5898,11 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     # An earlier run's verdicts must never be triaged as this run's (#1866).
     (spec_dir / "findings" / "verdicts.json").unlink(missing_ok=True)
+
+    if await asyncio.to_thread(
+        committed_env.halt_if_not_reproducible, spec_dir, project_dir
+    ):
+        return False
 
     if halt_if_services_declared(spec_dir, project_dir):
         return True
