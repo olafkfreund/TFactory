@@ -48,7 +48,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents import source_identity, task_lock
+from agents import evaluation_files, source_identity, task_lock
 from agents.workspace_status import (
     FINAL_STATUSES,
     TERMINAL_STATUSES,
@@ -497,6 +497,7 @@ def _copy_spec_tree(src: Path, dst: Path, skip_dir: Path | None) -> int:
                 continue
             _copy_file(src / rel, dst / rel)
             copied += 1
+    evaluation_files.drop_missing(src, dst)
     for rel in last:
         _copy_file(src / rel, dst / rel)
         copied += 1

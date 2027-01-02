@@ -17,6 +17,8 @@
   only with a note. A broad error, or one the test raises itself, still is. (#2091)
 - A deploy check uses only the result of the same evaluation. After a failed or skipped check, the result of an earlier
   evaluation used to count for the new commit. The triage report now says why a required deploy is not proven. (#2094)
+- An evaluation uses only the findings it made itself. A solved conflict between acceptance criteria no longer sends the
+  run to a person, and old reviews, browser results and coverage no longer count for a new commit. (#2095)
 
 ## 0.15.10 - 2027-01-02
 

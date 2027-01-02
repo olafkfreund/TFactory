@@ -26,8 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents import source_identity, task_lock
-from agents.deploy_policy import reset_deploy_verification
+from agents import evaluation_files, source_identity, task_lock
 from agents.workspace_status import worker_ref_lock
 from core.file_utils import write_json_atomic
 
@@ -233,8 +232,9 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     )
     if warning is not None:
         return warning
-    # Another commit now: a correction that is refused next still sends its event.
-    reset_deploy_verification(spec_dir)
+    # Another commit now. A correction that is refused next sends its event without
+    # a rerun: no deploy result for it, but the last verdicts keep their evidence.
+    (spec_dir / "findings" / "deploy_verification.json").unlink(missing_ok=True)
 
     from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
@@ -398,7 +398,7 @@ def rerun_pipeline(
         with worker_ref_lock(spec_dir):
             status = json.loads(status_file.read_text())
             _keep_previous_run(spec_dir, status)
-            reset_deploy_verification(spec_dir)
+            evaluation_files.clear(spec_dir)
             # A stopped attempt's plan is discarded (#1785): move it aside, so the new
             # planner's result is never that file.
             plan_file = spec_dir / "test_plan.json"

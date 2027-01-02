@@ -52,7 +52,6 @@ __all__ = [
     "missing_deploy_proof",
     "read_deploy_verification",
     "record_no_deploy_result",
-    "reset_deploy_verification",
 ]
 
 DEPLOY_LANE = "deploy"
@@ -243,20 +242,6 @@ def record_no_deploy_result(spec_dir: Path, reason: str) -> None:
         path.write_text(json.dumps({"reason": reason}))
     except OSError as exc:
         _log.warning("deploy_verification.json write failed for %s: %s", spec_dir, exc)
-
-
-def reset_deploy_verification(spec_dir: Path) -> None:
-    """Drop the deploy result of an earlier evaluation (#2094).
-
-    A required lane leaves a record instead: a verify Job's files are copied over
-    the old ones, so a file that is only deleted there would come back.
-    Raises ``OSError`` when the old file cannot be removed.
-    """
-    from agents.task_contract import read_task_contract  # noqa: PLC0415 - lazy
-
-    (spec_dir / "findings" / "deploy_verification.json").unlink(missing_ok=True)
-    if deploy_requirement_from_contract(read_task_contract(spec_dir)).required:
-        record_no_deploy_result(spec_dir, "no result from this evaluation")
 
 
 def missing_deploy_proof(spec_dir: Path) -> str | None:
