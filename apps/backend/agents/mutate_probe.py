@@ -22,6 +22,8 @@ Mutation operators (one per probe; we pick the cheapest applicable):
   ``True``  → ``False``
   ``False`` → ``True``
   numeric literal → ``literal + 1`` (1 → 2, 0 → 1, -3 → -2)
+  ``pytest.raises(SomeError)`` → an error nobody raises; only when every
+  test of the file has nothing else and expects one named error (#2091)
 
 The probe applies ONE mutation per candidate (the first applicable one
 found by AST walk) — same logic mutation testing tools like mutmut and
@@ -203,6 +205,76 @@ class _AssertMutator(ast.NodeTransformer):
         return node
 
 
+def _expected_error(fn: ast.AST, renamed: set[str]) -> ast.Call | None:
+    """The one ``pytest.raises`` call of a test, when it expects a named error.
+
+    ``None`` when the call proves little: a broad error, a name that may stand for
+    one, an error the test raises itself, or a second call that perhaps never runs.
+    """
+    nodes = list(ast.walk(fn))
+    calls = [
+        node
+        for node in nodes
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.raises"
+    ]
+    if len(calls) != 1 or any(isinstance(node, ast.Raise) for node in nodes):
+        return None
+    given = calls[0].args[:1] or [
+        k.value for k in calls[0].keywords if k.arg == "expected_exception"
+    ]
+    if not given:
+        return None
+    errors = given[0].elts if isinstance(given[0], ast.Tuple) else given
+    for error in errors:
+        if not isinstance(error, (ast.Name, ast.Attribute)):
+            return None
+        name = error.id if isinstance(error, ast.Name) else error.attr
+        if name in {"Exception", "BaseException"} | renamed:
+            return None
+    return calls[0]
+
+
+def _raises_candidates(source: str) -> list[tuple[str, MutationApplied]]:
+    """Replace each test's expected error by one that nobody raises (#2091).
+
+    Nothing unless every test of the file qualifies: one caught mutant counts for
+    the whole file, so it would hide a neighbour that proves little.
+    """
+    tree = ast.parse(source)
+    nodes = list(ast.walk(tree))
+    renamed = {n.asname for n in nodes if isinstance(n, ast.alias) and n.asname}
+    renamed |= {
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+    candidates: list[tuple[str, MutationApplied]] = []
+    for index in range(len(_test_function_defs(tree))):
+        fresh = ast.parse(source)
+        call = _expected_error(_test_function_defs(fresh)[index], renamed)
+        if call is None:
+            return []
+        before = ast.unparse(call)
+        other = ast.parse("type('_NobodyRaisesThis', (Exception,), {})", mode="eval")
+        if call.args:
+            call.args[0] = other.body
+        else:
+            next(
+                k for k in call.keywords if k.arg == "expected_exception"
+            ).value = other.body
+        mutated = _safe_unparse(fresh)
+        if mutated is None:
+            return []
+        applied = MutationApplied(
+            operator="Raises->other",
+            lineno=call.lineno,
+            before=before,
+            after=ast.unparse(call),
+        )
+        candidates.append((mutated, applied))
+    return candidates
+
+
 def mutate_source(source: str) -> tuple[str | None, MutationApplied | None]:
     """Apply ONE mutation to the first applicable assertion.
 
@@ -292,7 +364,7 @@ def mutate_source_candidates(source: str) -> list[tuple[str, MutationApplied]]:
         if mutated is None:
             continue
         candidates.append((mutated, mutator.mutation))
-    return candidates
+    return candidates or _raises_candidates(source)
 
 
 # ─── Public entrypoint ──────────────────────────────────────────────────

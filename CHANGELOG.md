@@ -8,6 +8,11 @@
   commit always gives the same packages. `nix develop` has Python 3.15 and Node 26 like the image; the second, outdated
   `shell.nix` is gone. `scripts/lock-python.sh` renews the list (Factory#4091).
 
+### Fixed
+
+- A test whose only check is an expected error (`pytest.raises`) is checked for its strength, too. It used to be accepted
+  only with a note. A broad error, or one the test raises itself, still is. (#2091)
+
 ## 0.15.10 - 2027-01-02
 
 ### Fixed
