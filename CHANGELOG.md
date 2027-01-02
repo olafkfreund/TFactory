@@ -2,14 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Python test that TFactory adds no longer fails the `ruff check` of a project that uses ruff. What ruff cannot fix by itself
+  used to stay. The file now says at its end that TFactory wrote it and that the project's lint rules do not apply. (#2104)
+
 ## 0.16.1 - 2027-01-02
 
 ### Fixed
 
 - A wrong test that TFactory rewrote well is no longer rejected when the first version contradicted another criterion than
   the one it tests. The reviewers may name either one; all must name the same. (#2100)
-- A Python test that TFactory adds no longer fails the `ruff check` of a project that uses ruff. What ruff cannot fix by itself
-  used to stay. The file now says at its end that TFactory wrote it and that the project's lint rules do not apply. (#2104)
 
 ## 0.16.0 - 2027-01-02
 
