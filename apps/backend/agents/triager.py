@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from agents import source_identity
+from agents import committed_env, source_identity
 
 # Single source of truth for the completion-envelope schema version (#360),
 # derived from the vendored JSON schema's ``$id`` so the Python literal and the
@@ -1606,6 +1606,7 @@ def _render_and_write_report(
         regenerated=regenerated,
         source_suites=source_suites,
         test_changes=test_changes,
+        environment=committed_env.report_block(spec_dir),
     )
     findings_dir = spec_dir / "findings"
     findings_dir.mkdir(parents=True, exist_ok=True)
@@ -2463,6 +2464,7 @@ def _write_empty_report(
         collisions=[],
         dedup_input_count=0,
         regenerated=regenerated,
+        environment=committed_env.report_block(spec_dir),
     )
     findings_dir = spec_dir / "findings"
     findings_dir.mkdir(parents=True, exist_ok=True)

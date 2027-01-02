@@ -530,6 +530,21 @@ def read_record(spec_dir: Path) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+def report_block(spec_dir: Path) -> dict[str, Any] | None:
+    """What the reports say about the app's environment; None without the switch."""
+    record = read_record(spec_dir) if is_committed(spec_dir) else None
+    if record is None:
+        return None
+    image = str(record.get("image") or "")
+    return {
+        "commit": record.get("commit"),
+        "files": record.get("files") or {},
+        "image": image,
+        "image_digest": image.partition("@")[2] or "no digest",
+        "not_locked": record.get("not_locked") or [],
+    }
+
+
 def _check(spec_dir: Path, project_dir: Path) -> None:
     path = spec_dir / "context" / _RECORD
     earlier = read_record(spec_dir)
