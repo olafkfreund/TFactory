@@ -362,10 +362,47 @@ def test_split_replacement_requires_current_accepts_on_the_same_criterion(replac
 
     matched = _vote(verdict="accept", acceptance_criterion=AC)
     docs = [matched, _vote(**replacement), _vote()]
-    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], AC) is None
+    assert split_replacement_quote("test-a", docs, [AC, OTHER_AC], {AC}) is None
     assert (
         split_replacement_quote(
-            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], AC
+            "test-a", [matched, matched, _vote()], [AC, OTHER_AC], {AC}
         )
         == AC
     )
+
+
+def test_split_replacement_may_prove_the_criterion_its_test_was_planned_for():
+    """#2100: the test for one criterion often contradicts another one."""
+    from agents.regeneration import split_replacement_quote
+
+    contradicted = _vote(verdict="accept", acceptance_criterion=AC)
+    planned = _vote(verdict="accept", acceptance_criterion=OTHER_AC)
+    acs, both = [AC, OTHER_AC], {AC, OTHER_AC}
+    assert split_replacement_quote("test-a", [planned] * 3, acs, both) == OTHER_AC
+    assert split_replacement_quote("test-a", [planned] * 3, acs, {AC, None}) is None
+    mixed = [planned, planned, contradicted]
+    assert split_replacement_quote("test-a", mixed, acs, both) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("AC#2: the model's own words", OTHER_AC),
+        ("AC 2 - other words", OTHER_AC),
+        ("AC#9: unknown", None),
+        (OTHER_AC, None),
+        ("Replan 1", None),
+    ],
+)
+def test_planned_criterion_comes_from_the_approved_list(name, expected):
+    from agents.regeneration import planned_criterion
+
+    subtask = {"id": "test-a"}
+    plan = {
+        "phases": [
+            {"name": "AC#1: x", "subtasks": [dict(subtask)]},
+            {"name": name, "subtasks": [subtask]},
+        ]
+    }
+    approved = [("AC#1", AC), ("AC#2", OTHER_AC)]
+    assert planned_criterion(plan, subtask, approved) == expected

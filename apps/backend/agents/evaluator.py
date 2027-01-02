@@ -5174,6 +5174,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
     plan = _read_plan(spec_dir) or {}
+    approved = approved_criteria(spec_dir)
     head = _git_head(project_dir)
     checkout = _checkout_snapshot(project_dir) if head is not None else None
     cap = regeneration.MAX_REGENERATIONS_PER_RUN
@@ -5208,6 +5209,10 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
             entry["reason"] = "original subtask missing" if subtask is None else why
             continue
+        if candidate.split_evidence:
+            entry["planned_criterion"] = regeneration.planned_criterion(
+                plan, subtask, approved
+            )
         _write_status_patch(
             spec_dir,
             status="evaluating",
@@ -5282,11 +5287,15 @@ def _merge_replacement_rows(  # noqa: PLR0913 - compare verdicts to independent 
                 continue
         if entry.get("split_evidence"):
             quote = regeneration.split_replacement_quote(
-                gen.test_id, docs2, approved_ac, entry["criterion"]
+                gen.test_id,
+                docs2,
+                approved_ac,
+                {entry["criterion"], entry.get("planned_criterion")},
             )
             if row.get("verdict") != "accept" or cap_at_flag or quote is None:
                 entry["reason"] = (
-                    "replacement lacked a fresh accept on the same approved criterion"
+                    "replacement lacked fresh accepts on one criterion: the "
+                    "contradicted one or the one the test was planned for"
                 )
                 continue
             entry["replacement_quote"] = quote

@@ -70,4 +70,9 @@ None yet.
 
 ## Evidence
 
+- 1: `python -m pytest tests/ -n 16 --ignore=tests/docker` → all passed
+- 1 red: `python -m pytest tests/test_source_suite.py -k top_zero` with the old code → the new case failed, 'original' instead of 'original-regen1'
+- O1: `split_replacement_quote` on the three stored votes of the Go run → old rule None, new rule AC12
+- O2: `python -m pytest tests/test_regeneration_select.py` → other, missing and mixed criteria refused
+
 ## Review triage

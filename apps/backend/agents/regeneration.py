@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -154,14 +155,35 @@ def _split_contradiction(  # noqa: PLR0911 - reject each malformed or ambiguous 
     )
 
 
+def planned_criterion(
+    plan: Mapping[str, Any], subtask: object, approved: Sequence[tuple[str, str]]
+) -> str | None:
+    """The approved text of the criterion the plan gave a test, found by number only:
+    the plan's own wording is the model's (#2100)."""
+    for phase in plan.get("phases") or []:
+        if isinstance(phase, dict) and any(
+            st is subtask for st in phase.get("subtasks") or []
+        ):
+            number = _AC_PREFIX.match(str(phase.get("name") or ""))
+            ac_id = "AC#" + re.sub(r"\D", "", number[1]) if number else None
+            text = dict(approved).get(ac_id)
+            texts = [(t, t) for _, t in approved]
+            if text in conflicted_ac_ids(detect_criterion_conflicts(texts)):
+                return None
+            return text
+    return None
+
+
 def split_replacement_quote(
     test_id: str,
     vote_docs: Sequence[Mapping[str, Any] | None],
     ac_texts: Sequence[str],
-    criterion: str,
+    allowed: Collection[str | None],
 ) -> str | None:
-    """Return a quote when a majority of fresh accepts identify the approved AC."""
+    """Return a quote when a majority of fresh accepts identify one and the same
+    allowed AC: the one the original contradicted or the one it was planned for."""
     quotes: list[str] = []
+    named: set[str] = set()
     for doc in vote_docs:
         rows = doc.get("verdicts") if isinstance(doc, Mapping) else None
         if not isinstance(rows, list):
@@ -174,13 +196,13 @@ def split_replacement_quote(
         row = matches[0]
         if row.get("verdict") == "accept":
             quote = row.get("acceptance_criterion")
-            if (
-                not isinstance(quote, str)
-                or matching_criterion(quote, ac_texts) != criterion
-            ):
+            criterion = matching_criterion(quote, ac_texts)
+            if criterion is None or criterion not in allowed:
                 return None
+            named.add(criterion)
             quotes.append(quote)
-    return quotes[0] if len(quotes) > len(vote_docs) // 2 else None
+    agreed = len(named) == 1 and len(quotes) > len(vote_docs) // 2
+    return quotes[0] if agreed else None
 
 
 def _vote_fault(doc: Mapping[str, Any] | None, test_id: str, shown: str) -> str | None:
