@@ -71,6 +71,7 @@ Revert the commit. A record without `levels` is no proof for the old code either
 
 ## Deviations
 - `tests/test_handback_rerun.py` was missing from the file list; it has the test for the rerun.
+- After the review: the result is also dropped when a correction moves the task to another commit (`advance_to_fix`).
 
 ## Evidence
 
@@ -81,3 +82,9 @@ Revert the commit. A record without `levels` is no proof for the old code either
 - O1: tests/test_deploy_lane.py, tests/test_handback_rerun.py
 - O2: tests/test_deploy_policy.py, tests/test_triage_report.py
 - O3: tests/test_triage_report.py
+
+## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] a refused correction reports the result of the commit before => fixed (apps/backend/agents/handback/rerun.py)
+- codex-diff r1 F2 a folder in the place of the file stops the evaluation => rejected: nothing makes a folder there, and a result that cannot be removed must not count

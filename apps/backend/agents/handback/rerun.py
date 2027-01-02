@@ -233,6 +233,8 @@ def advance_to_fix(  # noqa: PLR0913 - optional git_env keyword
     )
     if warning is not None:
         return warning
+    # Another commit now: a correction that is refused next still sends its event.
+    reset_deploy_verification(spec_dir)
 
     from agents.handback.change_guard import resolve_base_sha  # noqa: PLC0415
 
