@@ -7,37 +7,45 @@ Without it nothing in this module does anything.
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
 import subprocess
-import tarfile
-import tempfile
 import tomllib
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
 from agents.handback.loop import NOT_RUN
+from agents.source_suite import commit_tree, exact_git, write_commit
 from agents.task_contract import read_task_contract
 from agents.workspace_status import read_status, write_status_patch
+from core.child_env import git_env
 from core.file_utils import write_json_atomic
-from tools.runners.kube_sandbox import lane_not_collected
+from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.nix_provisioner import DEFAULT_NIXPKGS, ProvisionError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator, Mapping
 
 _log = logging.getLogger(__name__)
+P = ParamSpec("P")
+R = TypeVar("R")
 
 PHASE = "committed_env"
 # TFactory's own places inside the Job, outside the app's files.
 APP_ENV = "/tmp/tf_app_env"  # noqa: S108 - a path inside the Job
+# What a lane may be told; every other variable comes from a credential.
+_PLAIN_ENV = frozenset(
+    {"PYTHONHASHSEED", "PYTHONPATH", "TFACTORY_TARGET_URL", "APP_URL"}
+)
 _RECORD = "committed_env.json"
 _FLAKE_FILES = ("flake.nix", "flake.lock")
 _SKIPPED_FOLDERS = frozenset({"node_modules", "vendor", "target", "dist", "build"})
@@ -90,6 +98,7 @@ _PYTHON_HELPERS = (
     "pytest pytest-cov requests httpx"
 )
 _ENTERED = "__TF_ENV_ENTERED__"
+_READY = "__TF_ENV_READY__"
 _TOOLS_FAILED = "__TF_ENV_TOOLS_FAILED__"
 _EXIT = "__TF_ENV_EXIT="
 
@@ -131,13 +140,24 @@ def language_of(name: object) -> str | None:
     return lang if lang in _LANGUAGES else None
 
 
+# Folder of a snapshot -> (git checkout, commit) it was made from. In this process only:
+# the one that makes a snapshot also runs its lanes and removes it.
+_SNAPSHOTS: dict[Path, tuple[Path, str]] = {}
+
+
+def origin(folder: Path) -> tuple[Path, str | None]:
+    """(the git checkout to ask, the commit) for a snapshot, else (folder, None)."""
+    return _SNAPSHOTS.get(Path(folder).resolve(), (Path(folder), None))
+
+
 def _git(repo: Path, *args: str) -> bytes:
     try:
         return subprocess.run(  # noqa: S603 - fixed git argv, paths after the revision
-            ["git", "-c", "safe.directory=*", "-C", str(repo), *args],  # noqa: S607
+            [*exact_git(repo), *args],
             check=True,
             capture_output=True,
             timeout=60,
+            env=git_env(),
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise CommittedEnvError(f"git failed on the commit under test: {exc}") from exc
@@ -145,11 +165,16 @@ def _git(repo: Path, *args: str) -> bytes:
 
 def _tree(repo: Path, commit: str) -> dict[str, str]:
     """path -> git mode of every file in the commit."""
-    rows = _git(repo, "ls-tree", "-r", "-z", commit).decode("utf-8", "replace")
-    return {
-        path: info.split()[0]
-        for info, _, path in (row.partition("\t") for row in rows.split("\0") if row)
-    }
+    try:
+        return {path: mode for path, (mode, _) in commit_tree(repo, commit).items()}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise CommittedEnvError(f"git failed on the commit under test: {exc}") from exc
+
+
+def tracks(folder: Path, name: str) -> bool | None:
+    """Whether the commit of a snapshot has ``name``; None when it is no snapshot."""
+    repo, commit = origin(folder)
+    return None if commit is None else name in _tree(repo, commit)
 
 
 def _topmost(tree: dict[str, str], name: str) -> str | None:
@@ -207,8 +232,9 @@ def verify_files(
         raise CommittedEnvError(
             f"provisioning.committed needs method nix, not {method}"
         )
-    repo, checkout = Path(owner_dir or project_dir), Path(project_dir)
-    commit = _git(repo, "rev-parse", "HEAD").decode().strip()
+    checkout = Path(project_dir)
+    repo, commit = origin(owner_dir or project_dir)
+    commit = commit or _git(repo, "rev-parse", "HEAD").decode().strip()
     tree = _tree(repo, commit)
     lang = _LANGUAGES[language]
     manifest = _topmost(tree, lang.manifest) or lang.manifest
@@ -219,6 +245,14 @@ def verify_files(
         go_sum = (folder / "go.sum").as_posix()
         if go_sum in tree or os.path.lexists(checkout / go_sum):
             names.append(go_sum)
+    other = (folder / "npm-shrinkwrap.json").as_posix()
+    if language == "javascript" and (
+        other in tree or os.path.lexists(checkout / other)
+    ):
+        raise CommittedEnvError(
+            f"both {other} and {names[-1]} can lock the packages, and npm reads only "
+            f"the first; keep {names[-1]}"
+        )
     files = {
         name: _digest(repo, checkout, tree, commit, name)
         for name in dict.fromkeys([*names, manifest])
@@ -259,6 +293,37 @@ def refuse_other_runner(spec_dir: Path | None, runner: str) -> None:
         )
 
 
+def _is_workspace(lock: Path, folder: str, env: CommittedEnv) -> bool:
+    """Whether npm linked ``folder`` as a workspace: a dependency has a path too."""
+    try:
+        packages = json.loads(lock.read_text("utf-8"))["packages"]
+        declared = packages[""].get("workspaces") or []
+        if isinstance(declared, dict):
+            declared = declared.get("packages") or []
+        linked = {p.get("resolved") for p in packages.values() if p.get("link") is True}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    inner = os.path.relpath(folder, env.folder)
+    named = False
+    for pattern in map(str, declared):
+        # shortcut: `*`, `**` and `!`; a pattern with braces or [] is refused.
+        glob = PurePosixPath(pattern.removeprefix("!")).as_posix()
+        text = re.escape(glob).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+        if re.fullmatch(text.replace(r"\*", "[^/]*"), inner):
+            named = not pattern.startswith("!")
+    return named and inner in linked
+
+
+def refuse_credentials(spec_dir: Path, extra_env: Mapping[str, str] | None) -> None:
+    """A lane that installs the app's packages gets no credentials of a target."""
+    names = sorted(set(extra_env or ()) - _PLAIN_ENV)
+    if names and is_committed(spec_dir):
+        raise CommittedEnvError(
+            f"{NOT_RUN}this lane needs credentials ({', '.join(names)}), and a lane "
+            "that installs packages from the app's locks runs without credentials"
+        )
+
+
 def require_folder(
     env: CommittedEnv | None, project_dir: Path, language: str, folder: str
 ) -> None:
@@ -266,46 +331,123 @@ def require_folder(
     if env is None or env.language != language or folder == env.folder:
         return
     lock = PurePosixPath(env.folder) / _LANGUAGES[language].lock
-    if language == "javascript":
-        try:
-            packages = json.loads((Path(project_dir) / lock).read_text("utf-8"))
-            named = {
-                (PurePosixPath(env.folder) / path).as_posix()
-                for path in packages.get("packages") or {}
-            }
-        except (OSError, ValueError, AttributeError):
-            named = set()
-        if folder in named:  # a workspace
-            return
+    if language == "javascript" and _is_workspace(
+        Path(project_dir) / lock, folder, env
+    ):
+        return
     raise CommittedEnvError(
         f"{NOT_RUN}the {language} module in {folder} is outside {env.folder}, "
         f"the folder of {lock}"
     )
 
 
+def _beside(folder: Path) -> Path:
+    """A sibling, so a Job can mount it. The sweep for old copies knows the name."""
+    return Path(folder).resolve().parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+
+
+def write_snapshot(project_dir: Path, commit: str, folder: Path) -> None:
+    """Write the exact files of ``commit`` to ``folder`` and remember their origin."""
+    repo, _commit = origin(project_dir)
+    try:
+        write_commit(repo, commit, folder)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise CommittedEnvError(f"the commit cannot be written: {exc}") from exc
+    _SNAPSHOTS[folder.resolve()] = (repo, commit)
+
+
+def drop_snapshot(folder: Path) -> None:
+    _SNAPSHOTS.pop(folder.resolve(), None)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 @contextmanager
 def verified_checkout(
     spec_dir: Path, project_dir: Path, commit: str | None = None
 ) -> Iterator[Path]:
-    """A temporary worktree of the commit that was checked, for the lanes.
+    """A snapshot of the commit that was checked, for the lanes.
 
     ``project_dir`` itself when the app has no committed environment.
     """
     if not is_committed(spec_dir):
         yield project_dir
         return
-    commit = commit or (read_record(spec_dir) or {}).get("commit") or "HEAD"
-    # The name that the sweep for old copies removes when this process is killed.
-    folder = Path(project_dir).resolve().parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    name = commit or (read_record(spec_dir) or {}).get("commit") or "HEAD"
+    sha = _git(project_dir, "rev-parse", "--verify", f"{name}^{{commit}}")
+    folder = _beside(project_dir)
     try:
-        _git(project_dir, "worktree", "add", "--detach", str(folder), commit)
+        write_snapshot(project_dir, sha.decode().strip(), folder)
         yield folder
     finally:
+        drop_snapshot(folder)
+
+
+def in_own_copy(lane: Callable[P, R]) -> Callable[P, R]:
+    """Every run of ``lane`` gets a copy of ``project_dir``, staged tests included.
+
+    So no run sees what an earlier one did to the files. Nothing changes without a
+    committed environment, or when the caller brought a copy (``owner_dir``).
+    """
+    signature = inspect.signature(lane)
+
+    @functools.wraps(lane)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        call = signature.bind(*args, **kwargs)
+        given = call.arguments
+        if not is_committed(given["spec_dir"]) or given.get("owner_dir"):
+            return lane(*args, **kwargs)
+        source = Path(given["project_dir"]).resolve()
+        folder = _beside(source)
+
+        def moved(path: Path) -> Path:
+            inside = Path(path).resolve()
+            if not inside.is_relative_to(source):
+                return path
+            return folder / inside.relative_to(source)
+
         try:
-            _git(project_dir, "worktree", "remove", "--force", str(folder))
-        except CommittedEnvError as exc:
-            _log.warning("the temporary worktree was not removed: %s", exc)
-        shutil.rmtree(folder, ignore_errors=True)
+            try:
+                shutil.copytree(
+                    source,
+                    folder,
+                    symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"),
+                )
+            except (OSError, shutil.Error) as exc:
+                raise CommittedEnvError(
+                    f"{NOT_RUN}no copy for the lane: {exc}"
+                ) from exc
+            repo, commit = origin(source)
+            commit = commit or _git(repo, "rev-parse", "HEAD").decode().strip()
+            _SNAPSHOTS[folder] = (repo, commit)
+            given["project_dir"] = folder
+            for name in ("hint", "test_file"):
+                if given.get(name) is not None and Path(given[name]).is_absolute():
+                    given[name] = moved(given[name])
+            if given.get("generated"):
+                given["generated"] = [moved(path) for path in given["generated"]]
+            result = lane(*call.args, **call.kwargs)
+            return cast("R", _keep_reports(result, folder, source))
+        finally:
+            drop_snapshot(folder)
+
+    return run
+
+
+def _keep_reports(result: Any, folder: Path, source: Path) -> Any:
+    """Move the report files of a result out of the copy, which goes away."""
+    kept: dict[str, Path | None] = {}
+    for name in ("junit_xml_path", "coverage_xml_path"):
+        path = getattr(result, name, None)
+        if path is None or not path.is_relative_to(folder):
+            continue
+        # The app's code ran there: a link could lead anywhere on this computer.
+        kept[name] = None
+        if path.is_file() and path.resolve() == path:
+            kept[name] = target = source / path.relative_to(folder)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+    return replace(result, **kept) if kept else result
 
 
 def locked_install(env: CommittedEnv, project_dir: Path, mount: str) -> str:
@@ -382,6 +524,7 @@ def enter_lane(
         + step(install.rstrip())
         + (step(helpers, f"echo {_TOOLS_FAILED}; ") if helpers else "")
         + (f'export PATH={_shquote(path)}:"$PATH"\n' if path else "")
+        + f"echo {_READY}\n"
     )
 
 
@@ -419,16 +562,23 @@ def job_command(env: CommittedEnv | None, command: str, *tools: str) -> str:
 
 
 def require_installed(env: CommittedEnv | None, output: str | None, ran: bool) -> None:
-    """Raise "not run: ..." when the tests did not start because of the environment."""
+    """Raise "not run: ..." unless the job said that the install finished.
+
+    Only then does a missing test result say something about the app.
+    """
     output = output or ""
-    if env is None or ran or lane_not_collected(output):
+    if env is None or ran or lane_never_ran(output):
         return
     _before, entered, said = output.partition(_ENTERED)
+    if _READY in output:
+        return
     if not entered:
         raise CommittedEnvError(f"{NOT_RUN}{_shell_failure(output)}")
     if _EXIT in said:
         why = install_failure(env, said.rpartition(_EXIT)[0])
         raise CommittedEnvError(f"{NOT_RUN}{why}")
+    tail = " ".join(said.split())[-400:]
+    raise CommittedEnvError(f"{NOT_RUN}the locked install did not finish: {tail}")
 
 
 def install_failure(env: CommittedEnv, output: str) -> str:
@@ -468,15 +618,13 @@ def _try_install(env: CommittedEnv, project_dir: Path) -> None:
         raise CommittedEnvError(
             "flake.nix needs a Nix runner and TFACTORY_NIX_RUNNER_IMAGE is not set"
         )
+    if hasattr(sandbox, "with_manifest_kw"):
+        # Locked packages are public: the check runs without credentials.
+        sandbox = sandbox.with_manifest_kw(nix_github_secret=None)
     mount = nix_env._NIX_MOUNT
-    # A sibling, as for every lane: the sweep for old copies knows the name.
-    scratch = Path(project_dir).parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    scratch = _beside(project_dir)
     try:
-        with tempfile.TemporaryFile() as archive:
-            archive.write(_git(project_dir, "archive", env.commit))
-            archive.seek(0)
-            with tarfile.open(fileobj=archive) as tree:
-                tree.extractall(scratch, filter="data")
+        write_snapshot(project_dir, env.commit, scratch)
         (scratch / nix_env._JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n"
             + nix_env.TEST_USER_PREAMBLE
@@ -490,10 +638,10 @@ def _try_install(env: CommittedEnv, project_dir: Path) -> None:
         )
         with nix_env._nix_dispatch_gate():
             res = sandbox.run([command], workdir=str(scratch), timeout=900)
-    except (OSError, tarfile.TarError) as exc:
-        raise CommittedEnvError(f"the commit cannot be unpacked: {exc}") from exc
+    except OSError as exc:
+        raise CommittedEnvError(f"the check could not start: {exc}") from exc
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        drop_snapshot(scratch)
     output = res.stdout or ""
     _before, entered, said = output.partition(_ENTERED)
     if not entered or lane_not_collected(output):

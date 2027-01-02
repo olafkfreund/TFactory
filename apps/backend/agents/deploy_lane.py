@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]
-from agents.committed_env import verified_checkout
+from agents.committed_env import is_committed, verified_checkout
 from tools.runners.deploy_runner import KUSTOMIZATIONS, StepResult
 from tools.runners.lane_dispatch import dispatch_deploy_lane
 
@@ -203,6 +203,16 @@ def _project_run_fn(project_dir: Path) -> Callable[[tuple[str, ...]], StepResult
     return run
 
 
+def _not_on_the_host(argv: tuple[str, ...]) -> StepResult:
+    return StepResult(
+        name=argv[0],
+        level="VAL-0",
+        status="not_run",
+        reason="no Nix job ran it, and the host is not used for an app that is "
+        "tested with its own flake.nix",
+    )
+
+
 def maybe_run_deploy_lane(
     spec_dir: Path,
     project_dir: Path,
@@ -266,6 +276,8 @@ def maybe_run_deploy_lane(
                     verification: dict[str, object] = nix_result.verification
                     _persist_deploy_verification(Path(spec_dir), verification)
                     return verification
+                if is_committed(Path(spec_dir)):
+                    run_fn, tool_available = _not_on_the_host, lambda _tool: True
 
             result = dispatch_deploy_lane(
                 files=files,

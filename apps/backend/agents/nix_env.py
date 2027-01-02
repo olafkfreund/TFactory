@@ -1112,6 +1112,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
     if sandbox is None:
         _log.info("run_pytest_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
+    committed = committed_env.is_committed(spec_dir)
+    committed_env.refuse_credentials(spec_dir, extra_env)
     sandbox, services = _with_sidecars(sandbox, services)
 
     # #623: isolate every run in a per-run scratch COPY of the checkout, instead of
@@ -1137,12 +1139,15 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         source_path = None
         if source_revision is not None:
             source_path = test_file.relative_to(src).as_posix()
-            stage_pinned_checkout(src, scratch, source_path, source_revision)
+            stage_pinned_checkout(
+                src, scratch, source_path, source_revision, exact=committed
+            )
         else:
             # Copy the SUT into the scratch (skip .git + any prior lane artifacts).
             shutil.copytree(
                 src,
                 scratch,
+                symlinks=committed,
                 ignore=shutil.ignore_patterns(
                     ".git",
                     _PYTEST_STAGE,
@@ -1180,6 +1185,8 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             _stage_mutants(mutant_files, tests_dir) if source_path is None else []
         )
         stage = pd / _PYTEST_STAGE
+        if committed:  # the commit may hold a report of its own
+            shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True, exist_ok=True)
         # The Job runs as a non-root uid against the co-mounted scratch; make the
         # staging dir writable so pytest can drop junit/coverage there.
@@ -1651,6 +1658,7 @@ def _go_uncompilable(
     return {path.resolve() for path in found}
 
 
+@committed_env.in_own_copy
 def run_gotest_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
@@ -1680,6 +1688,7 @@ def run_gotest_lane_via_nix(
     if sandbox is None:
         _log.info("run_gotest_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
+    committed_env.refuse_credentials(spec_dir, extra_env)
     plan = materialize_flake(spec_dir, project_dir, env=env)
     if plan is None:
         return None
@@ -2462,6 +2471,7 @@ def _locked_jest(
     return config, setup, one
 
 
+@committed_env.in_own_copy
 def run_jest_lane_via_nix(
     test_file: Path,
     project_dir: Path,
@@ -3215,6 +3225,7 @@ def _require_evidence(
         raise
 
 
+@committed_env.in_own_copy
 def run_browser_evidence(
     spec_dir: Path,
     project_dir: Path,
@@ -3238,7 +3249,9 @@ def run_browser_evidence(
     not_run.unlink(missing_ok=True)
     # A rerun writes to a fresh folder: a job that dies early must not hand back
     # the first run's files, which its user may have left undeletable.
-    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if rerun else _SHOTS
+    # So does an app with a committed environment: it may have a report of its own.
+    fresh = rerun or committed_env.is_committed(spec_dir)
+    shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}" if fresh else _SHOTS
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = nix_runner_from_env()
     if sandbox is None:
@@ -3564,6 +3577,8 @@ def _git_tracks(checkout: Path, name: str) -> bool | None:
 
     Any non-zero exit (untracked, ignored, not a git repo) is "not tracked".
     """
+    if (known := committed_env.tracks(checkout, name)) is not None:
+        return known
     try:
         result = subprocess.run(  # noqa: S603 - fixed git argv
             [  # noqa: S607 - git from PATH

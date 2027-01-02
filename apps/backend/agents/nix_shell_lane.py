@@ -205,6 +205,7 @@ def shell_environment(spec_dir: Path, project_dir: Path) -> dict[str, Any]:
     }
 
 
+@committed_env.in_own_copy
 def run_bats_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
@@ -227,6 +228,7 @@ def run_bats_lane_via_nix(
             "run_bats_lane_via_nix: TFACTORY_NIX_RUNNER_IMAGE unset; skipping"
         )
         return None
+    committed_env.refuse_credentials(spec_dir, extra_env)
     plan = nix_env.materialize_flake(
         spec_dir, project_dir, env=shell_environment(spec_dir, project_dir)
     )

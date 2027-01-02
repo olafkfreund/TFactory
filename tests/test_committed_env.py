@@ -572,12 +572,15 @@ async def test_the_lanes_test_the_commit_and_triage_keeps_the_worktree(
     assert not list(tmp_path.glob("_nixrun-*"))
 
 
-async def test_a_checkout_that_cannot_be_made_stops(tmp_path, job, monkeypatch):
+async def test_a_snapshot_that_cannot_be_made_stops(tmp_path, job):
     spec, app = make_app(tmp_path, "python")
     _plan(spec, "python", "pytest", "tests/test_x.py")
-    (app / ".git" / "worktrees").write_text("not a folder")
+    (app / "outside").symlink_to("/etc/hostname")
+    _commit(app)
     assert await run_evaluator(spec, app) is False
+    assert "outside" in _status(spec)["planner_error"]
     assert _status(spec)["phase"] == "committed_env"
+    assert not list(tmp_path.glob("_nixrun-*"))
 
 
 def test_without_the_switch_the_lanes_get_the_same_folder(tmp_path):
@@ -595,14 +598,13 @@ def test_the_deploy_lane_does_not_write_in_the_worktree(tmp_path, job, monkeypat
     doc = json.loads(contract.read_text()) | {"deployment": {"risk_class": "high"}}
     contract.write_text(json.dumps(doc))
     assert committed_env.halt_if_not_reproducible(spec, app) is False
-    verified = _git(app, "rev-parse", "HEAD")
     (app / "main.tf").write_text("# committed after the check\n")
     _commit(app)
     seen: list[Path] = []
 
     def lane(project: Path, **_kwargs: object):
         seen.append(project)
-        assert _git(project, "rev-parse", "HEAD") == verified
+        assert not (project / "main.tf").exists() and not (project / ".git").exists()
         return SimpleNamespace(verification={"achieved": "VAL-1"})
 
     monkeypatch.setattr(nix_env, "run_deploy_lane_via_nix", lane)
@@ -715,13 +717,58 @@ def test_a_module_outside_the_folder_of_the_lock_is_refused(tmp_path, job, langu
     assert not (app / nix_env._JOB_SCRIPT).exists()
 
 
-def test_a_workspace_named_in_the_lock_is_allowed(tmp_path, job):
+WORKSPACES = [
+    (["web"], True),
+    (["./web/"], True),
+    (["pkg/*", "w*"], True),
+    ({"packages": ["**"]}, True),
+    (["*/web"], False),
+    (["*", "!web"], False),
+    ([], False),
+    (None, False),
+]
+
+
+@pytest.mark.parametrize(("patterns", "allowed"), WORKSPACES)
+def test_only_a_real_workspace_is_allowed(tmp_path, job, patterns, allowed):
+    """A path in the lock is not enough: the `file:` dependency lib has one as well."""
     spec, app = make_app(tmp_path, "javascript")
+    lock = json.loads((app / "package-lock.json").read_text())
+    lock["packages"][""]["workspaces"] = patterns
+    lock["packages"]["web"] = {"version": "1.0.0"}
+    lock["packages"]["node_modules/web"] = {"resolved": "web", "link": True}
+    (app / "package-lock.json").write_text(json.dumps(lock))
+    _commit(app)
     env = committed_env.verify_files(spec, app)
-    committed_env.require_folder(env, app, "javascript", "lib")
     committed_env.require_folder(env, app, "javascript", ".")
     # Another language is not locked, so it is not this rule's business.
     committed_env.require_folder(env, app, "go", "elsewhere")
+    for folder, good in (
+        ("web", allowed),
+        ("lib", patterns in ({"packages": ["**"]}, ["*", "!web"])),
+    ):
+        if good:
+            committed_env.require_folder(env, app, "javascript", folder)
+        else:
+            with pytest.raises(ProvisionError, match="^not run: .*outside"):
+                committed_env.require_folder(env, app, "javascript", folder)
+    # Under `workspaces`, but npm did not link it.
+    lock["packages"].pop("node_modules/web")
+    (app / "package-lock.json").write_text(json.dumps(lock))
+    with pytest.raises(ProvisionError, match="^not run: .*outside"):
+        committed_env.require_folder(env, app, "javascript", "web")
+
+
+def test_two_npm_locks_are_refused(tmp_path, job):
+    """npm reads the other one when both are there."""
+    spec, app = make_app(tmp_path, "javascript")
+    shutil.copy(app / "package-lock.json", app / "npm-shrinkwrap.json")
+    message = _stopped(spec, app)  # also when it is not in git
+    assert "npm-shrinkwrap.json" in message and "package-lock.json" in message
+    _commit(app)
+    message = _stopped(spec, app)
+    assert "npm-shrinkwrap.json" in message and "package-lock.json" in message
+    assert job.jobs == []
 
 
 def test_a_lane_that_cannot_use_the_flake_is_not_a_failed_test(tmp_path, job):
@@ -736,7 +783,7 @@ def test_a_lane_that_cannot_use_the_flake_is_not_a_failed_test(tmp_path, job):
 LANES = {
     "pytest": ("python", "tests/test_x.py", "__PYTEST_EXIT=0\n"),
     "browser": ("javascript", "tests/x.spec.ts", "__PYTEST_EXIT=0\n"),
-    "evidence": ("javascript", "tests/x.spec.ts", "__TF_ENV_ENTERED__\n"),
+    "evidence": ("javascript", "tests/x.spec.ts", "__TF_ENV_READY__\n"),
     "jest": ("javascript", "tests/x.test.ts", "__PYTEST_EXIT=0\n"),
     "vitest": ("javascript", "tests/x.test.ts", "__PYTEST_EXIT=0\n"),
     "go": ("go", "x_test.go", "__GOTEST_EXIT=0\n"),
@@ -904,9 +951,331 @@ def test_a_failed_install_is_not_a_failed_test(tmp_path, job, lane, broken):
         assert kept.startswith("not run: ")
 
 
-def test_lost_results_stay_what_they_are_today(tmp_path, job):
+@pytest.mark.parametrize("lane", LANES)
+def test_only_a_finished_install_makes_a_lost_result_a_failure(tmp_path, job, lane):
+    """The job can die in the middle of the install: that says nothing of the app."""
+    spec, app = make_app(tmp_path, LANES[lane][0])
+    (spec / "findings").mkdir()
+    started = "__TF_JOB_STARTED__\n__TF_ENV_ENTERED__\n"
+    for lost in ("killed\n", "killed\n__TF_LANE_NOT_COLLECTED__"):
+        job.lane = lambda *_a, lost=lost: started + lost
+        with pytest.raises(committed_env.CommittedEnvError, match="^not run: "):
+            run_lane(lane, spec, app, job)
+        job.lane = lambda *_a, lost=lost: started + "__TF_ENV_READY__\n" + lost
+        if lane == "vitest":  # says itself that vitest ran no test
+            with pytest.raises(RuntimeError, match="vitest ran no test"):
+                run_lane(lane, spec, app, job)
+        else:
+            run_lane(lane, spec, app, job)
+
+
+def test_a_job_that_never_ran_is_reported_as_today(tmp_path, job):
     spec, app = make_app(tmp_path, "python")
     job.lane = lambda *_a: (
         "[kube-sandbox] lane pack failed: x\n__TF_LANE_NOT_COLLECTED__"
     )
     run_lane("pytest", spec, app, job)
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_ready_is_said_after_everything_is_installed(tmp_path, job, lane):
+    spec, app = make_app(tmp_path, LANES[lane][0])
+    _command, script = run_lane(lane, spec, app, job)
+    ready = script.index("echo __TF_ENV_READY__")
+    assert script.index(INSTALL[LANES[lane][0]]) < ready
+    assert script.rfind("/tmp/tf_install.log") < ready
+
+
+# ── The snapshot: the blobs of the commit, and nothing git does to them ──
+
+
+def _spoil(app: Path) -> None:
+    """Everything that makes a checkout or an archive differ from the commit."""
+    _write(
+        app,
+        {
+            ".gitattributes": "app_mod.py export-ignore\nversion.txt export-subst\n"
+            "raw.txt filter=shout\neol.txt text eol=crlf\n",
+            "version.txt": "$Format:%H$\n",
+            "raw.txt": "raw\n",
+            "eol.txt": "a\nb\n",
+            "run.sh": "#!/bin/sh\n",
+            "sub/deep/ö.txt": "x\n",
+        },
+    )
+    (app / "run.sh").chmod(0o755)
+    (app / "sub" / "link").symlink_to("../raw.txt")
+    _commit(app)
+    _git(app, "config", "filter.shout.smudge", "tr a-z A-Z")
+    hook = app / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\ntouch hooked.txt\n")
+    hook.chmod(0o755)
+    other = subprocess.run(
+        ["git", "-C", str(app), "hash-object", "-w", "--stdin"],
+        input="ANSWER = 0  # replaced\n",
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    _git(app, "replace", _git(app, "rev-parse", "HEAD:app_mod.py"), other)
+
+
+def _is_exact(folder: Path) -> None:
+    assert (folder / "app_mod.py").read_text() == "ANSWER = 42\n"
+    assert (folder / "version.txt").read_text() == "$Format:%H$\n"
+    assert (folder / "raw.txt").read_text() == "raw\n"
+    assert (folder / "eol.txt").read_bytes() == b"a\nb\n"
+    assert (folder / "sub/deep/ö.txt").read_text() == "x\n"
+    assert os.access(folder / "run.sh", os.X_OK)
+    assert not os.access(folder / "raw.txt", os.X_OK)
+    assert (folder / "sub/link").readlink() == Path("../raw.txt")
+    assert not (folder / "hooked.txt").exists() and not (folder / ".git").exists()
+
+
+def test_a_snapshot_is_exactly_the_commit(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    _spoil(app)
+    with committed_env.verified_checkout(spec, app) as folder:
+        _is_exact(folder)
+        assert not (app / ".git" / "worktrees").exists()
+        assert _git(app, "worktree", "list").count("\n") == 0
+        committed_env.lane_env(spec, folder)  # its files are still checked
+        (folder / "uv.lock").write_text("x")
+        with pytest.raises(ProvisionError, match="^not run: uv.lock differs"):
+            committed_env.lane_env(spec, folder)
+    assert not folder.exists()
+
+
+def test_the_check_installs_exactly_the_commit(tmp_path, job, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    _spoil(app)
+    run = job._run
+
+    def checked(commands: list[str], work: Path):
+        _is_exact(work)
+        return run(commands, work)
+
+    monkeypatch.setattr(job, "_run", checked)
+    assert committed_env.halt_if_not_reproducible(spec, app) is False, _status(spec)
+
+
+def test_a_required_suite_runs_on_exactly_the_commit(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    old = {"tests/test_old.py": "def test_x(): pass\n"}
+    _write(app, old | {".tf_pytest/junit.xml": "<testsuites/>"})
+    _spoil(app)
+    seen: list[Path] = []
+
+    def lane(work: Path, _script: str) -> str:
+        _is_exact(work)
+        seen.append(work)
+        return "1 passed\n__PYTEST_EXIT=0\n"
+
+    job.lane = lane
+    result = nix_env.run_pytest_lane_via_nix(
+        spec,
+        app,
+        app / "tests/test_old.py",
+        source_revision=_git(app, "rev-parse", "HEAD"),
+    )
+    assert seen
+    assert result.junit_xml_path is None  # the app's own report is not the lane's
+
+
+def test_a_large_file_is_not_held_in_memory(tmp_path, job):
+    import tracemalloc
+
+    spec, app = make_app(tmp_path, "python")
+    (app / "big.bin").write_bytes(os.urandom(1 << 20) * 32)
+    _commit(app)
+    tracemalloc.start()
+    try:
+        with committed_env.verified_checkout(spec, app) as folder:
+            assert (folder / "big.bin").stat().st_size == 32 << 20
+        assert tracemalloc.get_traced_memory()[1] < 8 << 20
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("name", ["../x", ".git/config", "a/.GIT/config", "/x"])
+def test_a_path_that_leaves_the_folder_is_refused(tmp_path, monkeypatch, name):
+    from agents import source_suite
+
+    monkeypatch.setattr(
+        source_suite, "commit_tree", lambda *_a: {name: ("100644", "0" * 40)}
+    )
+    with pytest.raises(ValueError, match="unsafe path"):
+        source_suite.write_commit(tmp_path, "HEAD", tmp_path / "out")
+
+
+# ── One lane never sees what another one did ─────────────────────────────
+
+
+@pytest.mark.parametrize("lane", [name for name in LANES if name != "vitest"])
+def test_every_run_of_a_lane_gets_its_own_copy(tmp_path, job, lane):
+    language, _name, printed = LANES[lane]
+    spec, app = make_app(tmp_path, language)
+    (spec / "findings").mkdir()
+    works: list[Path] = []
+
+    def spoil(work: Path, _script: str) -> str:
+        assert not (work / "spoiled").exists()
+        assert (work / "flake.nix").read_text().startswith("# the app's own")
+        (work / "spoiled").write_text("x")
+        (work / "flake.nix").write_text("changed")
+        works.append(work)
+        return printed
+
+    job.lane = spoil
+    with committed_env.verified_checkout(spec, app) as folder:
+        before = {p for p in folder.rglob("*") if ".tf_" not in str(p)}
+        run_lane(lane, spec, folder, job)
+        run_lane(lane, spec, folder, job)
+        assert before == {p for p in folder.rglob("*") if ".tf_" not in str(p)}
+    assert len(set(works)) == 2
+    assert not list(tmp_path.glob("_nixrun-*"))
+
+
+def test_the_reports_of_go_outlive_the_copy(tmp_path, job):
+    spec, app = make_app(tmp_path, "go")
+
+    def lane(work: Path, _script: str) -> str:
+        (work / ".tf_gotest" / "junit.xml").write_text("<testsuites/>")
+        (work / ".tf_gotest" / "coverage.xml").symlink_to("/etc/hostname")
+        return "__GOTEST_EXIT=0\n"
+
+    job.lane = lane
+    with committed_env.verified_checkout(spec, app) as folder:
+        result = nix_env.run_gotest_lane_via_nix(spec, folder)
+        assert result.junit_xml_path.read_text() == "<testsuites/>"
+        assert result.coverage_xml_path is None  # a link could lead anywhere
+
+
+def test_a_generated_test_that_does_not_build_is_still_set_aside(tmp_path, job):
+    """Git knows nothing of a snapshot, so the commit says which files are ours."""
+    spec, app = make_app(tmp_path, "go")
+    _write(app, {"own_test.go": "package app\n"})
+    _commit(app)
+
+    def lane(work: Path, _script: str) -> str:
+        bad = [n for n in ("gen_test.go", "own_test.go") if (work / n).exists()]
+        if "gen_test.go" not in bad:
+            return "DONE 1 tests\n__GOTEST_EXIT=0\n"
+        lines = "".join(f"./{n}:1:1: undefined: x\n" for n in bad)
+        return f"{lines}FAIL app [build failed]\n__GOTEST_EXIT=1\n"
+
+    job.lane = lane
+    with committed_env.verified_checkout(spec, app) as folder:
+        ours = [folder / "gen_test.go", folder / "own_test.go"]
+        ours[0].write_text("package app\n")
+        result = nix_env.run_gotest_lane_via_nix(spec, folder, generated=ours)
+        assert nix_env._git_tracks(folder, "own_test.go") is True
+    assert f"{nix_env._SET_ASIDE}gen_test.go" in result.stdout
+    assert f"{nix_env._SET_ASIDE}own_test.go" not in result.stdout
+
+
+def test_a_change_of_a_snapshot_is_still_noticed(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    with committed_env.verified_checkout(spec, app) as folder:
+        assert evaluator._git_head(folder) == _git(app, "rev-parse", "HEAD")
+        before = evaluator._checkout_snapshot(folder)
+        assert before is not None and before == evaluator._checkout_snapshot(folder)
+        new = folder / "new.txt"
+        new.write_text("x")
+        assert before != evaluator._checkout_snapshot(folder)
+        assert before == evaluator._checkout_snapshot(folder, {new})
+        (folder / "app_mod.py").write_text("x")
+        assert before != evaluator._checkout_snapshot(folder, {new})
+
+
+def test_the_red_proof_compares_two_snapshots(tmp_path, job):
+    from agents import red_proof
+
+    spec, app = make_app(tmp_path, "python")
+    _spoil(app)
+    base = _git(app, "rev-parse", "HEAD")
+    _git(app, "branch", "base")
+    _write(app, {"later.txt": "x"})
+    _commit(app)
+    (spec / "status.json").write_text(json.dumps({"base_ref": "base"}))
+    with committed_env.verified_checkout(spec, app) as folder:
+        assert red_proof.resolve_base(spec, folder) == ("base", base, None)
+        tmp, checkout = red_proof._checkout_base(folder, base)
+        _is_exact(checkout)
+        assert not (checkout / "later.txt").exists()
+        assert committed_env.lane_env(spec, checkout).commit == base
+        assert not (app / ".git" / "worktrees").exists()
+        red_proof._cleanup_base_checkout(folder, tmp, checkout, None)
+        assert not tmp.exists()
+
+
+# ── Credentials, and results that are not this run's ─────────────────────
+
+
+def test_the_check_runs_without_credentials(tmp_path, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    monkeypatch.setenv("TFACTORY_NIX_RUNNER_IMAGE", IMAGE)
+    monkeypatch.setenv("TFACTORY_NIX_GITHUB_SECRET", "named")
+    seen: list[dict] = []
+
+    def run(self, commands, *, workdir=None, timeout=0):
+        seen.append(dict(self.manifest_kw))
+        out = "__TF_ENV_ENTERED__\n__TF_ENV_EXIT=0\n"
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+    monkeypatch.setattr("tools.runners.kube_sandbox.KubeJobSandbox.run", run)
+    assert committed_env.halt_if_not_reproducible(spec, app) is False
+    assert len(seen) == 1 and not seen[0].get("nix_github_secret")
+
+
+@pytest.mark.parametrize("lane", ["pytest", "go", "bats"])
+def test_a_lane_with_credentials_is_not_run(tmp_path, job, lane):
+    from agents.nix_shell_lane import run_bats_lane_via_nix
+
+    spec, app = make_app(tmp_path, LANES[lane][0])
+    _write(spec, {"tests/test_x.py": ""})
+    env = {"TFACTORY_TARGET_URL": "http://x", "TEST_PASSWORD": "hidden-value"}
+    runs = {
+        "pytest": lambda: nix_env.run_pytest_lane_via_nix(
+            spec, app, spec / "tests/test_x.py", extra_env=env
+        ),
+        "go": lambda: nix_env.run_gotest_lane_via_nix(spec, app, extra_env=env),
+        "bats": lambda: run_bats_lane_via_nix(spec, app, extra_env=env),
+    }
+    with pytest.raises(ProvisionError, match="^not run: .*TEST_PASSWORD") as exc:
+        runs[lane]()
+    assert "hidden-value" not in str(exc.value)
+    assert job.jobs == []
+
+
+def test_the_report_of_the_app_is_never_the_lanes(tmp_path, job):
+    spec, app = make_app(tmp_path, "javascript")
+    forged = '<testsuites><testsuite name="x.spec.ts" tests="1"/></testsuites>'
+    _write(app, {"shots/junit.xml": forged})
+    _commit(app)
+    (spec / "findings").mkdir()
+    _write(spec, {"tests/x.spec.ts": ""})
+    job.lane = lambda *_a: "__TF_ENV_ENTERED__\n__TF_ENV_READY__\ncrashed\n"
+    assert nix_env.run_browser_evidence(spec, app)["results"] == {}
+    job.lane = lambda *_a: "__TF_ENV_ENTERED__\nkilled\n"
+    with pytest.raises(ProvisionError, match="^not run: "):
+        nix_env.run_browser_evidence(spec, app)
+
+
+def test_the_deploy_lane_never_runs_on_the_host(tmp_path, job, monkeypatch):
+    from agents import deploy_lane
+
+    spec, app = make_app(tmp_path, "python")
+    _write(app, {"main.tf": "# x\n"})
+    _commit(app)
+    contract = spec / "context" / "task_contract.json"
+    doc = json.loads(contract.read_text()) | {"deployment": {"risk_class": "high"}}
+    contract.write_text(json.dumps(doc))
+    monkeypatch.setattr(nix_env, "run_deploy_lane_via_nix", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        deploy_lane, "_project_run_fn", lambda *_a: pytest.fail("the host")
+    )
+    assert deploy_lane.maybe_run_deploy_lane(spec, app) is not None
+    kept = (spec / "findings" / "deploy_verification.json").read_text()
+    assert "flake.nix" in kept and "passed" not in kept

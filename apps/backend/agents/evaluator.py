@@ -3833,7 +3833,13 @@ def _run_cargo_suite(
     # A sibling, so the Job can co-mount it from the workspaces volume.
     scratch = Path(tempfile.mkdtemp(prefix="_nixrun-", dir=Path(project_dir).parent))
     try:
-        stage_pinned_checkout(project_dir, scratch, CARGO_SUITE, sha)
+        stage_pinned_checkout(
+            project_dir,
+            scratch,
+            CARGO_SUITE,
+            sha,
+            exact=committed_env.is_committed(spec_dir),
+        )
         return run_cargo_lane_via_nix(spec_dir, scratch, owner_dir=project_dir)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -3866,6 +3872,8 @@ def _build_source_suite_bundle(
     project_dir: Path,
     st: dict[str, Any],
 ) -> EvaluatorSignals:
+    # It checks the revision in git, and always runs in a copy of its own.
+    project_dir, _commit = committed_env.origin(project_dir)
     ref = st["source_suite"]
     rel = ref["path"]
     file = project_dir / rel
@@ -4826,6 +4834,9 @@ def _enrich_evaluator_verdicts(
 
 
 def _git_head(project_dir: Path) -> str | None:
+    _repo, commit = committed_env.origin(project_dir)
+    if commit is not None:
+        return commit
     try:
         result = subprocess.run(  # noqa: S603 - fixed argv for a local read
             ["git", "-C", str(project_dir), "rev-parse", "HEAD"],  # noqa: S607
@@ -4862,6 +4873,22 @@ def _checkout_snapshot(
 ) -> _CheckoutSnapshot | None:
     try:
         root = project_dir.resolve()
+        # TFactory's own state (spec workspace, status.json, findings) is not product.
+        state_dir = root / ".tfactory"
+        # Nor are the reports the lanes write there, unless the product tracks them.
+        reports = {
+            root / _GOTEST_STAGE / name
+            for name in ("junit.xml", "cover.out", "coverage.xml")
+        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
+        if committed_env.origin(root)[1] is not None:  # no git there: every file
+            return [
+                (path, b"", _checkout_path_hash(path))
+                for path in sorted(root.rglob("*"))
+                if (path.is_symlink() or not path.is_dir())
+                and path not in excluded
+                and path not in reports
+                and not path.is_relative_to(state_dir)
+            ]
         result = subprocess.run(  # noqa: S603 - fixed argv for a local read
             [  # noqa: S607 - use Git from PATH, as in _git_head
                 "git",
@@ -4879,13 +4906,6 @@ def _checkout_snapshot(
             timeout=30,
         )
         snapshot: _CheckoutSnapshot = []
-        # TFactory's own state (spec workspace, status.json, findings) is not product.
-        state_dir = root / ".tfactory"
-        # Nor are the reports the lanes write there, unless the product tracks them.
-        reports = {
-            root / _GOTEST_STAGE / name
-            for name in ("junit.xml", "cover.out", "coverage.xml")
-        } | {root / stage / "junit.xml" for stage in (_MAVEN_STAGE, _GRADLE_STAGE)}
         for entry in result.stdout.split(b"\0")[:-1]:
             path = root / os.fsdecode(entry[3:])
             if entry[:2] == b"??" and path in reports:

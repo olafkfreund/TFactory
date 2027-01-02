@@ -208,6 +208,7 @@ def rust_environment(spec_dir: Path) -> dict[str, Any]:
     }
 
 
+@committed_env.in_own_copy
 def run_cargo_lane_via_nix(
     spec_dir: Path,
     project_dir: Path,
