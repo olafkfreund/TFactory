@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -13,6 +14,7 @@ from agents.ac_fidelity import _AC_PREFIX
 from agents.criterion_conflict import conflicted_ac_ids, detect_criterion_conflicts
 from agents.rewrite_checks import lost_checks
 from agents.stability_runner import fenced, shown_failure_output
+from spec_sources import _AC_LEAD, _outside_fences
 
 MAX_REGENERATIONS_PER_RUN = 3
 MIN_DISCARD_VOTES = 3
@@ -23,6 +25,12 @@ REASON_SPEC_CONTRADICTION = "spec_contradiction"
 REASON_TEST_FAULT = "test_fault"
 # What a judge may blame on the test itself (#2054).
 FAULT_CAUSES = frozenset({"locator", "setup", "timing", "test_data"})
+
+# "AC#12: text", "- **AC#12:** text", "- AC12: text"
+_AC_LABEL = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?\s*AC\s*#?\s*(\d+)\s*[:.\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
+)
 
 
 def normalize_quote(text: object) -> str:
@@ -154,14 +162,40 @@ def _split_contradiction(  # noqa: PLR0911 - reject each malformed or ambiguous 
     )
 
 
+def planned_criterion(
+    subtask: Mapping[str, Any], spec: str, ac_texts: Sequence[str]
+) -> str | None:
+    """The approved criterion the plan gave a test, or None when that is not certain.
+
+    Only the number comes from the plan, whose wording is the model's. The intake's
+    own label says what it stands for: a position in ``ac_texts`` may be off (#2100).
+    """
+    planned = _AC_LABEL.match(str(subtask.get("rationale") or ""))
+    if planned is None:
+        return None
+    labelled = {
+        normalize_quote(line[2])
+        for line in map(_AC_LABEL.match, _outside_fences(spec.splitlines()))
+        if line is not None and int(line[1]) == int(planned[1])
+    }
+    # A criterion from a Verification section still carries its label.
+    texts = {t for t in ac_texts if normalize_quote(_AC_LEAD.sub("", t)) in labelled}
+    conflicts = detect_criterion_conflicts([(text, text) for text in ac_texts])
+    if len(texts) != 1 or texts & conflicted_ac_ids(conflicts):
+        return None
+    return texts.pop()
+
+
 def split_replacement_quote(
     test_id: str,
     vote_docs: Sequence[Mapping[str, Any] | None],
     ac_texts: Sequence[str],
-    criterion: str,
+    allowed: Collection[str | None],
 ) -> str | None:
-    """Return a quote when a majority of fresh accepts identify the approved AC."""
+    """Return a quote when a majority of fresh accepts identify one and the same
+    allowed AC: the one the original contradicted or the one it was planned for."""
     quotes: list[str] = []
+    named: set[str] = set()
     for doc in vote_docs:
         rows = doc.get("verdicts") if isinstance(doc, Mapping) else None
         if not isinstance(rows, list):
@@ -174,13 +208,17 @@ def split_replacement_quote(
         row = matches[0]
         if row.get("verdict") == "accept":
             quote = row.get("acceptance_criterion")
+            criterion = matching_criterion(quote, ac_texts)
             if (
                 not isinstance(quote, str)
-                or matching_criterion(quote, ac_texts) != criterion
+                or criterion is None
+                or criterion not in allowed
             ):
                 return None
+            named.add(criterion)
             quotes.append(quote)
-    return quotes[0] if len(quotes) > len(vote_docs) // 2 else None
+    agreed = len(named) == 1 and len(quotes) > len(vote_docs) // 2
+    return quotes[0] if agreed else None
 
 
 def _vote_fault(doc: Mapping[str, Any] | None, test_id: str, shown: str) -> str | None:
