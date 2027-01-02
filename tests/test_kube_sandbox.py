@@ -944,12 +944,12 @@ class _ApiError(Exception):
         self.status = status
 
 
-def _lane_with(monkeypatch, **errors):
+def _lane_with(monkeypatch, *, calls=None, **errors):
     """Run a lane whose named calls raise the given errors first; returns (result, calls)."""
     import sys
     import types
 
-    calls: dict[str, int] = {}
+    calls: dict[str, int] = {} if calls is None else calls
     monkeypatch.setattr(kube_sandbox, "_API_WAITS", (0, 0, 0))
 
     def method(name, value):
@@ -1023,5 +1023,20 @@ def test_a_refused_create_is_reported_at_once(monkeypatch, status):
 
 
 def test_an_outage_that_lasts_is_reported(monkeypatch):
+    calls: dict[str, int] = {}
     with pytest.raises(_ApiError, match="500"):
-        _lane_with(monkeypatch, create=[_ApiError(500)] * 9)
+        _lane_with(monkeypatch, calls=calls, create=[_ApiError(500)] * 9)
+    assert calls["create"] == 4  # one try, and one after each wait
+
+
+def test_a_bad_address_or_certificate_is_not_an_outage():
+    import ssl
+
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+
+    key = ConnectionKey("api", 443, True, True, None, None, None)
+    bad = aiohttp.ClientConnectorCertificateError(key, ssl.CertificateError("name"))
+    assert not kube_sandbox._api_outage(bad)
+    assert not kube_sandbox._api_outage(aiohttp.InvalidURL("x"))
+    assert kube_sandbox._api_outage(aiohttp.ServerDisconnectedError())

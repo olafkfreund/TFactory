@@ -55,6 +55,14 @@ Revert the commit.
 ## Evidence
 
 - 1 red: `pytest tests/test_kube_sandbox.py` → 13 failed, 45 passed, 1 skipped
-- 1: `pytest tests/test_kube_sandbox.py` → 58 passed, 1 skipped
+- 1: `pytest tests/test_kube_sandbox.py` → 59 passed, 1 skipped
 
 ## Review triage
+
+- codex r1: 6 findings
+- codex r1 F1 [blocker] retries are not bounded by the lane's time => rejected: a lasting outage ends the lane after half a minute, the risk this plan states; no caller has a shorter clock
+- codex r1 F2 a repeated create could run a lane twice when its Job is already collected => rejected: needs a time-to-live under 30 s, and a second run gives the same result
+- codex r1 F3 a 409 does not prove the Job is ours => rejected: needs a clash of 40 random bits at the moment of an outage
+- codex r1 F4 certificate and address errors are retried => fixed (apps/backend/tools/runners/kube_sandbox.py)
+- codex r1 F5 a 502 with a non-UTF-8 page is not retried => rejected: the API server answers in JSON; the lane then fails as before
+- codex r1 F6 the lasting-outage test does not count the tries => fixed (tests/test_kube_sandbox.py)

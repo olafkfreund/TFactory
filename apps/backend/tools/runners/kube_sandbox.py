@@ -119,12 +119,13 @@ _HTTP_SERVER_ERROR = 500
 
 def _api_outage(exc: Exception) -> bool:
     """True when the API server failed or was not reached, not when it refused."""
-    from aiohttp import ClientError  # noqa: PLC0415 - comes with the client below
+    import aiohttp  # noqa: PLC0415 - comes with the client below
 
     status: int | None = getattr(exc, "status", None)
     if status:
         return status == _HTTP_TOO_MANY or status >= _HTTP_SERVER_ERROR
-    return isinstance(exc, (OSError, ClientError))
+    lost = (OSError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)
+    return isinstance(exc, lost) and not isinstance(exc, aiohttp.ClientSSLError)
 
 
 async def _through_outage(call: Callable[[], Awaitable[Any]]) -> Any:
