@@ -310,6 +310,9 @@ def test_an_old_browser_report_in_the_checkout_is_not_graded(
         '<testsuites><testsuite name="a.spec.ts" tests="1" failures="0" errors="0"/>'
         "</testsuites>"
     )
+    earlier = project / "shots-0123abcd"  # its report would be uploaded with this run's
+    earlier.mkdir()
+    (earlier / "junit.xml").write_text("<testsuites/>")
     plan = nix_env.NixPlan(project, [], [], "none", generated=False)
     monkeypatch.setattr(nix_env, "materialize_flake", lambda *a, **k: plan)
     monkeypatch.setattr(nix_env, "_stage_browser_specs", lambda *a: 1)
@@ -325,3 +328,4 @@ def test_an_old_browser_report_in_the_checkout_is_not_graded(
     assert evidence is not None and evidence["results"] == {}
     assert evidence["ok"] is False
     assert not (spec / "findings" / "browser_evidence.json").exists()
+    assert not earlier.exists()

@@ -18,13 +18,21 @@ _FILES = (
     "browser_not_run.txt",
     "deploy_verification.json",
     "ci_lane.json",
+    "lane_runs.json",
     "runs",
     "_run_artifacts",
+    "mutants",
 )
+
+
+def _refuse_link(spec_dir: Path) -> None:
+    if (spec_dir / "findings").is_symlink():
+        raise OSError(f"{spec_dir.name}/findings is a symbolic link")
 
 
 def clear(spec_dir: Path) -> None:
     """Remove what an earlier evaluation made; raises ``OSError`` if it cannot."""
+    _refuse_link(spec_dir)
     for name in _FILES:
         path = spec_dir / "findings" / name
         if path.is_dir() and not path.is_symlink():
@@ -39,6 +47,7 @@ def drop_missing(src: Path, dst: Path) -> None:
     The verdicts too: the evaluator removes them itself, as a rerun keeps them
     until then (#1852).
     """
+    _refuse_link(dst)
     for name in (*_FILES, "verdicts.json"):
         top = dst / "findings" / name
         folder = top.is_dir() and not top.is_symlink()

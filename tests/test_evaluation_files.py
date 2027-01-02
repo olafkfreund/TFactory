@@ -16,6 +16,8 @@ OLD = (
     "browser_not_run.txt",
     "deploy_verification.json",
     "ci_lane.json",
+    "lane_runs.json",
+    "mutants/t1.py",
     "runs/t1/coverage.xml",
     "_run_artifacts/test_a/junit.xml",
 )
@@ -54,6 +56,22 @@ async def test_the_evaluator_starts_clean_however_it_ends(
 
     assert left(tmp_path, OLD) == []
     assert left(tmp_path, KEPT) == list(KEPT)
+
+
+def test_nothing_is_removed_through_linked_findings(tmp_path: Path) -> None:
+    from agents.evaluation_files import clear, drop_missing
+
+    task, other = tmp_path / "task", tmp_path / "other"
+    task.mkdir()
+    write_findings(other, OLD)
+    (task / "findings").symlink_to(other / "findings")
+
+    with pytest.raises(OSError, match="link"):
+        clear(task)
+    with pytest.raises(OSError, match="link"):
+        drop_missing(tmp_path / "empty", task)
+
+    assert left(other, OLD) == list(OLD)
 
 
 def test_a_linked_folder_is_removed_but_not_what_it_points_to(tmp_path: Path) -> None:

@@ -3308,6 +3308,9 @@ def _browser_evidence_job(
     # Always a fresh folder: a run without a report must not hand back an earlier
     # one's, which its user may have left undeletable, or the project's own.
     shots_dir = f"{_SHOTS}-{uuid.uuid4().hex[:8]}"
+    if not rerun:  # else every report in the checkout is uploaded with this run's
+        for old in Path(project_dir).glob(f"{_SHOTS}-{'[0-9a-f]' * 8}"):
+            shutil.rmtree(old, ignore_errors=True)
     # Same unified-seam consumption as run_pytest_lane_via_nix (#426).
     sandbox: ExecutionSandbox | None = lane_runner(spec_dir)
     if sandbox is None:

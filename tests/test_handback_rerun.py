@@ -79,6 +79,8 @@ def test_a_fix_commit_drops_the_old_deploy_result(tmp_path, monkeypatch):
     )
     proof = sd / "findings" / "deploy_verification.json"
     proof.write_text(json.dumps({"achieved_level": "VAL-2", "levels": [{}]}))
+    evidence = sd / "findings" / "browser_evidence.json"  # of the verdicts that stay
+    evidence.write_text("{}")
     monkeypatch.setattr(rerun, "_revision_refusal", lambda *_a, **_k: None)
     monkeypatch.setattr(rerun, "_project_root", lambda *_a: tmp_path)
     monkeypatch.setattr(
@@ -87,7 +89,8 @@ def test_a_fix_commit_drops_the_old_deploy_result(tmp_path, monkeypatch):
 
     assert rerun.advance_to_fix(sd, "proj", "a" * 40, "feature/x") is None
 
-    assert list(json.loads(proof.read_text())) == ["reason"]
+    assert not proof.exists()
+    assert evidence.exists()
 
 
 def test_rerun_resets_status_and_bumps_count(tmp_path, monkeypatch):

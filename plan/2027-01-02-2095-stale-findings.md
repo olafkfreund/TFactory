@@ -90,6 +90,8 @@ Revert the commit.
 ## Deviations
 - `tests/test_committed_env.py` was not in the file list. It compares each job with the one before Factory#4091; the new
   folder name is mapped back to the old one there, and the value it compares with is unchanged.
+- After the review the list also has `lane_runs.json` and `mutants/`, a linked `findings` folder is refused, and a browser run
+  removes the folders that earlier runs left in the checkout. A correction's new commit drops the deploy result only.
 
 ## Evidence
 
@@ -99,7 +101,17 @@ Revert the commit.
 - 1 whole suite without `tests/docker`: 10430 passed, 1 failed, 93 skipped, 7 xfailed, 1 xpassed. The failure is
   `test_docker_image_runs_echo`: a busybox container did not start within 180 s on the busy host. Alone it failed once
   in the same way and then passed.
+- 1, after the review and on the final #2094: whole suite green, the docker smoke test too
 - O1: tests/test_evaluation_files.py, tests/test_handback_rerun.py
 - O2: tests/test_verify_workspace.py
 - O3: tests/test_lane_not_packed.py
 - O4: tests/test_evaluation_files.py, tests/test_handback_rerun.py
+
+## Review triage
+
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] files were removed through a linked `findings` folder => fixed (apps/backend/agents/evaluation_files.py)
+- codex-diff r1 F2 a refused correction lost the evidence of the last verdicts => fixed (apps/backend/agents/handback/rerun.py)
+- codex-diff r1 F3 browser reports of earlier runs were uploaded too => fixed (apps/backend/agents/nix_env.py)
+- codex-diff r1 F4 old mutant files count as proof that a lane ran => fixed (apps/backend/agents/evaluation_files.py)
+- codex-diff r1 F5 old failure output stays after a good run => fixed (apps/backend/agents/evaluation_files.py)
