@@ -119,12 +119,15 @@ def cargo_verdict(exit_code: int, counts: CargoCounts) -> tuple[int, str]:
     return 1, "cargo ran zero tests"
 
 
-def cargo_job_script(root_dir: str, rel: str, extra_env: dict[str, str]) -> str:
+def cargo_job_script(
+    root_dir: str, rel: str, extra_env: dict[str, str], install: str = ""
+) -> str:
     """Build a Job script that copies the whole read-only project, then tests.
 
     The project root is copied, not just the crate, so a path dependency such as
     ``../../libs/common`` still resolves; the script then ``cd``s into ``rel``
     (the crate directory relative to the root, ``.`` for the root itself).
+    ``install`` fetches what the app's lock names; the tests then use only that.
     """
     exports = "".join(
         f"export {key}={_shquote(str(value))}\n" for key, value in extra_env.items()
@@ -139,7 +142,8 @@ def cargo_job_script(root_dir: str, rel: str, extra_env: dict[str, str]) -> str:
         + f"rm -rf {src} && mkdir -p {src} && cp -r {root_q} {src} && cd {cd_q}\n"
         + f"export CARGO_HOME={_shquote(_CARGO_HOME)}\n"
         + f"export CARGO_TARGET_DIR={_shquote(_CARGO_TARGET_DIR)}\n"
-        + "cargo test --workspace --no-fail-fast 2>&1\n"
+        + install
+        + f"cargo test {'--locked ' if install else ''}--workspace --no-fail-fast 2>&1\n"
         + "echo __CARGO_EXIT=$?\n"
     )
 
@@ -245,13 +249,18 @@ def run_cargo_lane_via_nix(
         )
         app = committed_env.lane_env(spec_dir, pd, owner_dir)
         committed_env.require_folder(app, pd, "rust", rel)
+        locked = committed_env.for_language(app, "rust")
         (pd / nix_env._JOB_SCRIPT).write_text(
-            cargo_job_script(mount, rel, {}), encoding="utf-8"
+            cargo_job_script(
+                mount, rel, {}, committed_env.enter_lane(locked, pd, _CARGO_SRC_DIR)
+            ),
+            encoding="utf-8",
         )
         # A repo flake without a lock must not leave one in the checkout.
-        job_cmd = (
+        job_cmd = committed_env.job_command(
+            app,
             f"nix develop path:{mount}#default --no-write-lock-file "
-            f"--command bash {mount}/{nix_env._JOB_SCRIPT}"
+            f"--command bash {mount}/{nix_env._JOB_SCRIPT}",
         )
         res, marks = nix_env.run_setting_aside(
             lambda: sandbox.run([job_cmd], workdir=str(pd), timeout=900),
@@ -259,6 +268,9 @@ def run_cargo_lane_via_nix(
             generated,
             lambda out: cargo_uncompilable(out, crate_dir),
             "__CARGO_EXIT=",
+        )
+        committed_env.require_installed(
+            locked, res.stdout, "__CARGO_EXIT=" in (res.stdout or "")
         )
     finally:
         with contextlib.suppress(OSError):

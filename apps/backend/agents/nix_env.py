@@ -879,6 +879,22 @@ def _build_browser_cmd(mount: str, name: str, reruns: int) -> str:
     return f"cd {mount}\n{loop}"
 
 
+def _own_playwright(
+    app: committed_env.CommittedEnv | None, project_dir: Path, mount: str
+) -> str:
+    """Let a spec outside the app's folder find the app's Playwright, not a second one."""
+    if (
+        app is None
+        or app.language != "javascript"
+        or app.folder == "."
+        or not committed_env.has_package(
+            app, project_dir, app.folder, "@playwright/test"
+        )
+    ):
+        return ""
+    return f"export NODE_PATH={_shquote(f'{mount}/{app.folder}/node_modules')}\n"
+
+
 def _stage_mutants(mutant_files: list[Path] | None, tests_dir: Path) -> list[str]:
     """Copy each mutation-candidate test into the Job's ``tests/`` dir; return the
     basenames that staged successfully (#776 Stage 1b). Best-effort per file so a
@@ -1182,7 +1198,12 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
         # rather than its real pass/fail. Prepended to any PYTHONPATH above (#615).
         # Only prepend the pip target when there is something to install, so a
         # repo with no requirements.txt gets a byte-identical export.
-        _reqs = requirements_files(scratch)
+        app = committed_env.lane_env(spec_dir, scratch, src)
+        _reqs = (
+            []
+            if committed_env.for_language(app, "python")
+            else requirements_files(scratch)
+        )
         _prefix = f"{_DEPS_TARGET}:" if _reqs else ""
         _pypath = _in_job_pythonpath(scratch, mount, _api_targets(spec_dir, pd))
         srcpath = (
@@ -1247,6 +1268,13 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             "#!/usr/bin/env bash\nset +e\n"
             # The browser lane stays root: Chromium's sandbox and caches.
             + ("" if lane == "browser" else TEST_USER_PREAMBLE)
+            + committed_env.enter_lane(
+                app,
+                scratch,
+                mount,
+                helpers="" if lane == "browser" else committed_env.python_helpers(app),
+            )
+            + _own_playwright(app, scratch, mount)
             + exports
             + srcpath
             + deps_prelude
@@ -1256,8 +1284,9 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
             + "\n",
             encoding="utf-8",
         )
-        job_cmd = (
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
+        job_cmd = committed_env.job_command(
+            app,
+            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
         )
         # A per-task Nix build can fail transiently (the nixpkgs fetch can flake).
         # Retry ONLY when pytest never emitted its exit marker (a build/setup
@@ -1285,6 +1314,7 @@ def run_pytest_lane_via_nix(  # noqa: PLR0912, PLR0913, PLR0915 - shared pytest 
                 res = sandbox.run([job_cmd], workdir=str(pd), timeout=timeout)
 
         stdout = res.stdout or ""
+        committed_env.require_installed(app, stdout, "__PYTEST_EXIT=" in stdout)
         app_unhealthy = bool(serve_prelude or services) and (
             _APP_NOT_HEALTHY_MARKER in stdout
         )
@@ -1691,13 +1721,17 @@ def run_gotest_lane_via_nix(
         (pd / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset +e\n"
             + TEST_USER_PREAMBLE
+            + committed_env.enter_lane(committed_env.for_language(app, "go"), pd, mount)
             + exports
             + gotest_cmd
             + "\n",
             encoding="utf-8",
         )
-        job_cmd = (
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
+        job_cmd = committed_env.job_command(
+            app,
+            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
+            "gotestsum",
+            "gocover-cobertura",
         )
 
         def attempt() -> Any:
@@ -1711,6 +1745,11 @@ def run_gotest_lane_via_nix(
             generated,
             lambda out: _go_uncompilable(out, module_dir, pd, mount),
             "__GOTEST_EXIT=",
+        )
+        committed_env.require_installed(
+            committed_env.for_language(app, "go"),
+            res.stdout,
+            "__GOTEST_EXIT=" in (res.stdout or ""),
         )
     finally:
         (pd / _JOB_SCRIPT).unlink(missing_ok=True)
@@ -2078,7 +2117,7 @@ def _write_new(directory: Path, name: str, text: str) -> Path:
             n += 1
 
 
-def _write_jest_config(project_dir: Path) -> Path:
+def _write_jest_config(project_dir: Path, transform: str = "ts-jest") -> Path:
     """Write OUR jest config beside the worktree and return its path.
 
     A generated `.test.ts` uses `import`, which bare jest rejects with
@@ -2118,7 +2157,7 @@ def _write_jest_config(project_dir: Path) -> Path:
     cfg = (
         "module.exports = {\n"
         "  testEnvironment: 'node',\n"
-        "  transform: { '^.+\\\\.tsx?$': ['ts-jest', { diagnostics: false }] },\n"
+        f"  transform: {{ '^.+\\\\.tsx?$': ['{transform}', {{ diagnostics: false }}] }},\n"
         "  moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json', 'node'],\n"
         f"{mapper}"
         "};\n"
@@ -2355,7 +2394,11 @@ def _split_type_errors(output: str, own: str) -> tuple[str, str]:
 
 
 def _vitest_commands(
-    pd: Path, vt_dir: str, rel: str, mount: str = _NIX_MOUNT
+    pd: Path,
+    vt_dir: str,
+    rel: str,
+    locked: committed_env.CommittedEnv | None,
+    mount: str = _NIX_MOUNT,
 ) -> tuple[Path | None, str, str]:
     """(our config file, the install, one run) for a vitest suite."""
     # TFactory#1600: the package declares vitest, so install ITS deps
@@ -2380,7 +2423,43 @@ def _vitest_commands(
         f"--reporter=default {config}{sub} 2>&1; "
         f"echo __PYTEST_EXIT=$?"
     )
+    if locked:
+        setup = committed_env.enter_lane(locked, pd, mount, package=vt_dir) + (
+            'command -v vitest >/dev/null || { echo "__JEST_SETUP_FAILED: '
+            'vitest is not in the lock"; exit 127; }'
+        )
+        # A workspace has its tools in the folder of the lock: both are on PATH.
+        one = one.replace("./node_modules/.bin/vitest", "vitest", 1)
     return vitest_config, setup, one
+
+
+# TFactory's jest for an app that has none, outside the app's node_modules.
+_JEST_HOME = "/tmp/tf_jest"  # noqa: S108 - a path inside the Job
+
+
+def _locked_jest(
+    app: committed_env.CommittedEnv, pd: Path, rel: str
+) -> tuple[Path, str, str]:
+    """(our config file, the install, one run): the app's jest, else one outside it."""
+    package = _package_dir(pd, rel)
+    own, own_ts = (
+        committed_env.has_package(app, pd, package, name)
+        for name in ("jest", "ts-jest")
+    )
+    helpers = (
+        f"mkdir -p {_JEST_HOME} && cd {_JEST_HOME} && "
+        f"npm install --no-audit --no-fund {_JEST_NPM_PKGS}"
+    )
+    setup = committed_env.enter_lane(
+        app, pd, _NIX_MOUNT, package=package, helpers="" if own and own_ts else helpers
+    )
+    outside = f"{_JEST_HOME}/node_modules"
+    config = _write_jest_config(pd, "ts-jest" if own_ts else f"{outside}/ts-jest")
+    one = (
+        f"cd {_NIX_MOUNT} && {'jest' if own else f'{outside}/.bin/jest'} --ci --forceExit "
+        f"--config {config.name} {_shquote(rel)} 2>&1; echo __PYTEST_EXIT=$?"
+    )
+    return config, setup, one
 
 
 def run_jest_lane_via_nix(
@@ -2484,8 +2563,11 @@ def run_jest_lane_via_nix(
             "exit 127; }"
         )
         vt_dir = _vitest_dir(framework, pd, rel, test_file)
+        locked = committed_env.for_language(app, "javascript")
         if vt_dir is not None:
-            vitest_config, setup, one = _vitest_commands(pd, vt_dir, rel)
+            vitest_config, setup, one = _vitest_commands(pd, vt_dir, rel, locked)
+        elif locked:
+            jest_config, setup, one = _locked_jest(locked, pd, rel)
         else:
             jest_config = _write_jest_config(pd)
             # The local install puts jest, ts-jest and their shared peers in the
@@ -2507,10 +2589,14 @@ def run_jest_lane_via_nix(
             "#!/usr/bin/env bash\nset +e\n" + TEST_USER_PREAMBLE + jest_cmd + "\n",
             encoding="utf-8",
         )
-        job_cmd = (
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
+        job_cmd = committed_env.job_command(
+            app,
+            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
         )
         res = sandbox.run([job_cmd], workdir=str(pd), timeout=300)
+        committed_env.require_installed(
+            locked, res.stdout, "__PYTEST_EXIT=" in (res.stdout or "")
+        )
         if said := js_load_error(res.stdout, rel, vt_dir or "."):
             raise DoesNotLoadError(rel, said)
         if vt_dir is not None:
@@ -3117,6 +3203,18 @@ def _api_targets(spec_dir: Path, project_dir: Path) -> list[str] | None:
 BROWSER_NOT_RUN = "browser_not_run.txt"
 
 
+def _require_evidence(
+    app: committed_env.CommittedEnv | None, output: str, ran: bool, not_run: Path
+) -> None:
+    """Raise, and tell the browser bundles why, when the specs did not start."""
+    try:
+        committed_env.require_installed(app, output, ran)
+    except ProvisionError as exc:
+        not_run.parent.mkdir(parents=True, exist_ok=True)
+        not_run.write_text(str(exc), encoding="utf-8")
+        raise
+
+
 def run_browser_evidence(
     spec_dir: Path,
     project_dir: Path,
@@ -3180,7 +3278,16 @@ def run_browser_evidence(
         # Scope the run to the staged config (NOT the contract's generic
         # "playwright test", which would also pick up stale repo specs). Export the
         # URL env the generated specs read.
+        app = committed_env.lane_env(spec_dir, project_dir)
         steps = [
+            *(
+                [
+                    committed_env.enter_lane(app, project_dir, mount)
+                    + _own_playwright(app, project_dir, mount)
+                ]
+                if app
+                else []
+            ),
             f"export BASE_URL=http://127.0.0.1:{port}",
             f"export APP_URL=http://127.0.0.1:{port}",
             *build_browser_job_command(
@@ -3193,10 +3300,13 @@ def run_browser_evidence(
         (Path(project_dir) / _JOB_SCRIPT).write_text(
             "#!/usr/bin/env bash\nset -e\n" + "\n".join(steps) + "\n", encoding="utf-8"
         )
-        job_cmd = (
-            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}"
+        job_cmd = committed_env.job_command(
+            app,
+            f"nix develop path:{mount}#default --command bash {mount}/{_JOB_SCRIPT}",
         )
         res = sandbox.run([job_cmd], workdir=str(project_dir), timeout=900)
+        ran = (Path(project_dir) / shots_dir / "junit.xml").is_file()
+        _require_evidence(app, res.stdout, ran, not_run)
     finally:
         for f in (_JOB_SCRIPT, _PW_CONFIG):
             (Path(project_dir) / f).unlink(missing_ok=True)

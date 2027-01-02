@@ -7,6 +7,7 @@ the Nix shell around it. All packages are local folders, so no test needs a netw
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -154,6 +155,11 @@ def _tool_env() -> dict[str, str]:
     }
 
 
+def is_check(script: str) -> bool:
+    """The check's own job, not one of a lane."""
+    return script.endswith(f"echo {getattr(committed_env, '_EXIT', '?')}$?\n")
+
+
 class LocalJob:
     """Runs a job's script here. Like the real sandbox it needs a loop of its own."""
 
@@ -170,7 +176,7 @@ class LocalJob:
             return self._run(commands, Path(workdir))
 
         script = (Path(workdir) / nix_env._JOB_SCRIPT).read_text()
-        if committed_env._ENTERED not in script:
+        if not is_check(script):
             # The evaluator calls its lanes on the loop; the real sandbox takes a
             # thread for those. The check itself gets no such help.
             with ThreadPoolExecutor(1) as pool:
@@ -184,7 +190,7 @@ class LocalJob:
         )
         script = work / nix_env._JOB_SCRIPT
         self.scripts.append(script.read_text())
-        if self.lane and committed_env._ENTERED not in self.scripts[-1]:
+        if self.lane and not is_check(self.scripts[-1]):
             return SimpleNamespace(
                 stdout=self.lane(work, self.scripts[-1]), stderr="", returncode=0
             )
@@ -723,3 +729,184 @@ def test_a_lane_that_cannot_use_the_flake_is_not_a_failed_test(tmp_path, job):
     (app / "uv.lock").write_text("x")
     with pytest.raises(ProvisionError, match="^not run: uv.lock differs"):
         nix_env.materialize_flake(spec, app)
+
+
+# ── What each lane installs ──────────────────────────────────────────────
+
+LANES = {
+    "pytest": ("python", "tests/test_x.py", "__PYTEST_EXIT=0\n"),
+    "browser": ("javascript", "tests/x.spec.ts", "__PYTEST_EXIT=0\n"),
+    "evidence": ("javascript", "tests/x.spec.ts", "__TF_ENV_ENTERED__\n"),
+    "jest": ("javascript", "tests/x.test.ts", "__PYTEST_EXIT=0\n"),
+    "vitest": ("javascript", "tests/x.test.ts", "__PYTEST_EXIT=0\n"),
+    "go": ("go", "x_test.go", "__GOTEST_EXIT=0\n"),
+    "rust": ("rust", "tests/x.rs", "__CARGO_EXIT=0\n"),
+    "bats": ("python", "tests/x.bats", "__TF_JOB_STARTED__\n__BATS_EXIT=0\n"),
+}
+
+
+def run_lane(lane: str, spec: Path, app: Path, job: LocalJob) -> tuple[str, str]:
+    """(command, script) of the lane's last job."""
+    from agents.nix_rust_lane import run_cargo_lane_via_nix
+    from agents.nix_shell_lane import run_bats_lane_via_nix
+
+    _language, name, printed = LANES[lane]
+    _write(spec, {name: ""})
+    test = spec / name
+    if job.lane is None:
+        job.lane = lambda *_a: printed
+    runs = {
+        "pytest": lambda: nix_env.run_pytest_lane_via_nix(spec, app, test),
+        "browser": lambda: nix_env.run_pytest_lane_via_nix(
+            spec, app, test, lane="browser"
+        ),
+        "evidence": lambda: nix_env.run_browser_evidence(spec, app),
+        "jest": lambda: nix_env.run_jest_lane_via_nix(
+            test, app, spec, framework="jest"
+        ),
+        "vitest": lambda: nix_env.run_jest_lane_via_nix(
+            test, app, spec, framework="vitest"
+        ),
+        "go": lambda: nix_env.run_gotest_lane_via_nix(spec, app),
+        "rust": lambda: run_cargo_lane_via_nix(spec, app),
+        "bats": lambda: run_bats_lane_via_nix(spec, app),
+    }
+    runs[lane]()
+    return job.jobs[-1], job.scripts[-1]
+
+
+# SHA-256 of command and script before Factory#4091. A lane that is changed on
+# purpose gets a new value here.
+BEFORE = {
+    "pytest": "a94b06c4a2964e2f",
+    "browser": "be5d6025d89fcc41",
+    "evidence": "f3a45fe43318323d",
+    "jest": "47e1c75533db50aa",
+    "vitest": "b722a639591f7d5a",
+    "go": "05bb7bc0d33d7018",
+    "rust": "f042c0d7377d0ef8",
+    "bats": "b57df45afa9a9121",
+}
+
+
+def _fingerprint(lane: str, tmp_path: Path, job: LocalJob) -> str:
+    spec, app = tmp_path / "spec", tmp_path / "app"
+    _contract(spec, LANES[lane][0])
+    files = APPS[LANES[lane][0]] | {"requirements.txt": "x==1\n"}
+    _write(app, files)
+    command, script = run_lane(lane, spec, app, job)
+    return hashlib.sha256(f"{command}\n{script}".encode()).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_without_the_switch_the_job_is_the_same_as_before(tmp_path, job, lane):
+    assert _fingerprint(lane, tmp_path, job) == BEFORE[lane]
+
+
+INSTALL = {
+    "python": "uv sync --locked --all-extras --group test",
+    "javascript": "npm ci",
+    "go": "go mod verify",
+    "rust": "cargo fetch --locked",
+}
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_every_lane_installs_from_the_lock(tmp_path, job, lane):
+    language = LANES[lane][0]
+    spec, app = make_app(tmp_path, language)
+    shutil.rmtree(app / "node_modules", ignore_errors=True)
+    before = {p: p.read_bytes() for p in app.rglob("*") if p.is_file()}
+    command, script = run_lane(lane, spec, app, job)
+    assert "nix develop path:/work#default --no-update-lock-file" in command
+    assert script.count(INSTALL[language]) == 1
+    assert "pip install -q --target" not in script
+    after = {p: p.read_bytes() for p in app.rglob("*") if p.is_file()}
+    after = {p: text for p, text in after.items() if p.parent.name[:4] != ".tf_"}
+    assert before == after
+
+
+def test_the_tools_of_tfactory_stay_outside_the_app(tmp_path, job):
+    spec, app = make_app(tmp_path, "go")
+    command, script = run_lane("go", spec, app, job)
+    assert command.startswith("nix shell github:NixOS/nixpkgs/")
+    assert "#gotestsum" in command and "#gocover-cobertura" in command
+    assert "export GOFLAGS=-mod=readonly" in script
+
+
+def test_bats_gets_its_tools_from_outside(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    command, _script = run_lane("bats", spec, app, job)
+    assert "#bats" in command and "#shellcheck" in command
+
+
+def test_cargo_tests_with_the_lock(tmp_path, job):
+    spec, app = make_app(tmp_path, "rust")
+    _command, script = run_lane("rust", spec, app, job)
+    assert "cargo test --locked --workspace" in script
+
+
+def test_python_helpers_never_move_the_apps_versions(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    _command, script = run_lane("pytest", spec, app, job)
+    assert "uv pip freeze" in script
+    assert "-c /tmp/tf_app.txt --exclude-newer 20" in script
+    # Installed before the project's own folders can shadow a build tool.
+    assert script.index("uv sync") < script.index("export PYTHONPATH")
+
+
+def test_a_second_language_installs_as_today(tmp_path, job):
+    """A Python plan: npm packages in the same repository are not locked."""
+    spec, app = make_app(tmp_path, "python")
+    _write(app, {"package.json": "{}"})
+    _commit(app)
+    _command, script = run_lane("jest", spec, app, job)
+    assert "npm install --no-save" in script
+    assert "npm ci" not in script and "uv sync" not in script
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_jest_is_the_apps_own_or_outside_it(tmp_path, job, own):
+    spec, app = make_app(tmp_path, "javascript")
+    lock = json.loads((app / "package-lock.json").read_text())
+    if own:
+        lock["packages"] |= {f"node_modules/{p}": {} for p in ("jest", "ts-jest")}
+    (app / "package-lock.json").write_text(json.dumps(lock))
+    _commit(app)
+    configs: list[str] = []
+
+    def lane(work: Path, _script: str) -> str:
+        configs.extend(p.read_text() for p in work.glob("_tf_jest*"))
+        return "__PYTEST_EXIT=0\n"
+
+    job.lane = lane
+    _command, script = run_lane("jest", spec, app, job)
+    assert ("cd /tmp/tf_jest" in script) is not own
+    assert ("/tmp/tf_jest/node_modules/ts-jest" in configs[0]) is not own
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("broken", ["install", "shell"])
+def test_a_failed_install_is_not_a_failed_test(tmp_path, job, lane, broken):
+    language = LANES[lane][0]
+    spec, app = make_app(tmp_path, language)
+    (spec / "findings").mkdir()
+    job.lane = lambda *_a: (
+        "__TF_JOB_STARTED__\n__TF_ENV_ENTERED__\nno space left\n__TF_ENV_EXIT=1\n"
+        if broken == "install"
+        else "error: attribute 'x' missing\n"
+    )
+    said = "no space left" if broken == "install" else "attribute 'x' missing"
+    with pytest.raises(committed_env.CommittedEnvError, match=f"^not run: .*{said}"):
+        run_lane(lane, spec, app, job)
+    if lane == "evidence":
+        kept = (spec / "findings" / nix_env.BROWSER_NOT_RUN).read_text()
+        assert kept.startswith("not run: ")
+
+
+def test_lost_results_stay_what_they_are_today(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    job.lane = lambda *_a: (
+        "[kube-sandbox] lane pack failed: x\n__TF_LANE_NOT_COLLECTED__"
+    )
+    run_lane("pytest", spec, app, job)

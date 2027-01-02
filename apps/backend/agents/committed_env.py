@@ -28,7 +28,7 @@ from agents.task_contract import read_task_contract
 from agents.workspace_status import read_status, write_status_patch
 from core.file_utils import write_json_atomic
 from tools.runners.kube_sandbox import lane_not_collected
-from tools.runners.nix_provisioner import ProvisionError
+from tools.runners.nix_provisioner import DEFAULT_NIXPKGS, ProvisionError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -81,7 +81,16 @@ _UNREACHABLE_RE = re.compile(
     r"|ECONNREFUSED|ECONNRESET|ETIMEDOUT|spurious network error",
     re.I,
 )
+# TFactory's pytest and its friends, beside the app's packages and never instead of
+# them: what the app locked is a constraint. The date fixes the rest.
+_APP_LIST = "/tmp/tf_app.txt"  # noqa: S108 - a path inside the Job
+_PYTHON_HELPERS = (
+    f"uv pip freeze -q --python {APP_ENV} --exclude-editable >{_APP_LIST} && "
+    f"uv pip install --python {APP_ENV} -c {_APP_LIST} --exclude-newer 2026-12-01 "
+    "pytest pytest-cov requests httpx"
+)
 _ENTERED = "__TF_ENV_ENTERED__"
+_TOOLS_FAILED = "__TF_ENV_TOOLS_FAILED__"
 _EXIT = "__TF_ENV_EXIT="
 
 
@@ -322,12 +331,114 @@ def locked_install(env: CommittedEnv, project_dir: Path, mount: str) -> str:
     ) + f"cd {_shquote(folder)} && {install}\n"
 
 
+def enter_lane(
+    env: CommittedEnv | None,
+    project_dir: Path,
+    mount: str,
+    *,
+    helpers: str = "",
+    package: str = "",
+) -> str:
+    """Shell lines before a lane's tests: the app's packages, then TFactory's own.
+
+    When one of them fails the script ends here, see :func:`require_installed`.
+    ``package`` is the folder of a workspace whose tools come first.
+    """
+    from agents.nix_env import _shquote  # noqa: PLC0415 - nix_env imports this module
+
+    if env is None:
+        return ""
+
+    def step(lines: str, mark: str = "") -> str:
+        return (
+            f"(\n{lines}\n) >/tmp/tf_install.log 2>&1 || "
+            f'{{ rc=$?; {mark}cat /tmp/tf_install.log; echo "{_EXIT}$rc"; exit 0; }}\n'
+        )
+
+    folder = _shquote(PurePosixPath(mount, env.folder).as_posix())
+    install = (
+        # A generated test may need a module that go.mod lacks. That is its fault, not
+        # the lock's: the check before the lanes did the tidy on the commit alone.
+        f"cd {folder} && go mod download && go mod verify\n"
+        if env.language == "go"
+        else locked_install(env, project_dir, mount)
+    )
+    path = {
+        "python": f"{APP_ENV}/bin",
+        "javascript": ":".join(
+            f"{PurePosixPath(mount, place)}/node_modules/.bin"
+            for place in dict.fromkeys([package or env.folder, env.folder])
+        ),
+    }.get(env.language)
+    return (
+        f"echo {_ENTERED}\n"
+        # Root's files would stay behind when the folder is removed.
+        f"[ \"$(id -u)\" != 0 ] || trap 'chmod -R a+rwX {mount}' EXIT\n"
+        + {
+            "go": "export GOFLAGS=-mod=readonly\n",
+            # Also for `uv run` in the app's own start command.
+            "python": f"export UV_PROJECT_ENVIRONMENT={APP_ENV}\n",
+        }.get(env.language, "")
+        + step(install.rstrip())
+        + (step(helpers, f"echo {_TOOLS_FAILED}; ") if helpers else "")
+        + (f'export PATH={_shquote(path)}:"$PATH"\n' if path else "")
+    )
+
+
+def python_helpers(env: CommittedEnv | None) -> str:
+    """The install of TFactory's test tools into a Python app's environment."""
+    return _PYTHON_HELPERS if env is not None and env.language == "python" else ""
+
+
+def for_language(env: CommittedEnv | None, *languages: str) -> CommittedEnv | None:
+    """``env`` when its lock is for one of ``languages``; others install as today."""
+    return env if env is not None and env.language in languages else None
+
+
+def has_package(env: CommittedEnv, project_dir: Path, folder: str, name: str) -> bool:
+    """Whether npm installs ``name`` where a test in ``folder`` finds it."""
+    lock = Path(project_dir) / env.folder / "package-lock.json"
+    try:
+        packages = json.loads(lock.read_text("utf-8")).get("packages") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    inner = os.path.relpath(folder, env.folder)
+    return f"node_modules/{name}" in packages or (
+        f"{inner}/node_modules/{name}" in packages
+    )
+
+
+def job_command(env: CommittedEnv | None, command: str, *tools: str) -> str:
+    """The lane's ``nix develop``: no lock is written, TFactory's tools are outside."""
+    if env is None:
+        return command
+    command = command.replace("#default ", "#default --no-update-lock-file ", 1)
+    if not tools:
+        return command
+    return f"nix shell {' '.join(f'{DEFAULT_NIXPKGS}#{t}' for t in tools)} --command {command}"
+
+
+def require_installed(env: CommittedEnv | None, output: str | None, ran: bool) -> None:
+    """Raise "not run: ..." when the tests did not start because of the environment."""
+    output = output or ""
+    if env is None or ran or lane_not_collected(output):
+        return
+    _before, entered, said = output.partition(_ENTERED)
+    if not entered:
+        raise CommittedEnvError(f"{NOT_RUN}{_shell_failure(output)}")
+    if _EXIT in said:
+        why = install_failure(env, said.rpartition(_EXIT)[0])
+        raise CommittedEnvError(f"{NOT_RUN}{why}")
+
+
 def install_failure(env: CommittedEnv, output: str) -> str:
     """Why the locked install failed, with the file that it is about."""
     lock = (PurePosixPath(env.folder) / _LANGUAGES[env.language].lock).as_posix()
     if env.language == "go" and "diff current/go.mod" not in output:
         lock = (PurePosixPath(env.folder) / "go.sum").as_posix()
     tail = " ".join(output.split())[-400:]
+    if _TOOLS_FAILED in output:
+        return f"TFactory's own test tools could not be installed: {tail}"
     if said := _OUTDATED_RE.search(output):
         why = " ".join(output[said.start() :].split())[:400]
         return f"{lock} is out of date, the locked install refuses it: {why}"
