@@ -147,6 +147,7 @@ from core.child_env import child_env
 from core.file_utils import atomic_write
 from tools.runners.kube_sandbox import lane_never_ran, lane_not_collected
 from tools.runners.lang_registry import UNSUPPORTED_LANGUAGES
+from tools.runners.nix_provisioner import ProvisionError
 from tools.runners.sandbox_credentials import jobs_lane_evaluation
 
 _eval_log = _logging.getLogger(__name__)
@@ -385,6 +386,8 @@ def _maybe_nix_verify(  # noqa: PLR0913 - explicit api-lane self-serve knobs
             lane=lane,
             source_revision=source_revision,
         )
+    except ProvisionError:
+        raise  # not a config gap: the host or docker runner has another Python (#2077)
     except Exception as exc:  # noqa: BLE001 - never fail the lane on a config gap
         _eval_log.warning(
             "[evaluator] nixjob verify errored (%s); falling back to host/docker",
@@ -687,19 +690,24 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                     )
                 except Exception:  # noqa: BLE001 - detection is best-effort
                     serve_command = None
-            nix_res = (
-                None
-                if source_path is not None
-                else _maybe_nix_verify(
-                    spec_dir,
-                    project_dir_arg,
-                    test_file,
-                    extra_env,
-                    serve_command=serve_command,
-                    serve_port=_API_SELF_SERVE_PORT,
-                    lane=str((subtask or {}).get("lane") or "unit"),
+            try:
+                nix_res = (
+                    None
+                    if source_path is not None
+                    else _maybe_nix_verify(
+                        spec_dir,
+                        project_dir_arg,
+                        test_file,
+                        extra_env,
+                        serve_command=serve_command,
+                        serve_port=_API_SELF_SERVE_PORT,
+                        lane=str((subtask or {}).get("lane") or "unit"),
+                    )
                 )
-            )
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
             if nix_res is not None:
                 sandbox_creds.wipe()
                 test_creds.wipe()
@@ -1861,7 +1869,10 @@ def _build_signal_bundle(
     # stability and mutation paths go through.
     runner_fn = _capturing_coverage(spec_dir, subtask, runner_fn)
     if _nix_verify_mode(spec_dir, project_dir):
-        stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        try:
+            stability, mutation = _nix_batched_signals(spec_dir, project_dir, subtask)
+        except ProvisionError:
+            stability = None  # each primitive below reports it for its own lane
         if stability is not None:
             if mutation is None:
                 mutation = _mutation_for_subtask(
@@ -1929,11 +1940,16 @@ def _maybe_run_build(spec_dir: Path, project_dir: Path) -> None:
 # (#2072). ``_RUN_FOUND`` holds what was there first: a later rewrite is not ours.
 _RUN_CREATED: ContextVar[set[Path]] = ContextVar("tfactory_run_created")
 _RUN_FOUND: ContextVar[set[Path]] = ContextVar("tfactory_run_found")
+# The spec-dir file each was copied from. Every later write (rename, format, repair)
+# goes to both, so a copy that differs was changed by someone else (#2076).
+_RUN_SOURCE: ContextVar[dict[Path, Path]] = ContextVar("tfactory_run_source")
 
 
-def _record_if_new(path: Path) -> None:
+def _record_if_new(path: Path, source: Path | None = None) -> None:
     """Call before writing or removing ``path``: the first sight of it decides."""
     created = _RUN_CREATED.get(None)
+    if created is not None and source is not None:
+        _RUN_SOURCE.get()[path] = source
     if created is None or path in created or path in _RUN_FOUND.get():
         return
     there = path.exists() or path.is_symlink()
@@ -1944,6 +1960,26 @@ def _track_created() -> None:
     """Start this run's record."""
     _RUN_CREATED.set(set())
     _RUN_FOUND.set(set())
+    _RUN_SOURCE.set({})
+
+
+def _remove_created() -> None:
+    """Remove the files this run made in the checkout (#2076). No await: the
+    in-pod Triager is already scheduled and must start after this."""
+    sources = _RUN_SOURCE.get()
+    for path in _RUN_CREATED.get():
+        try:
+            # A link, on the path or above it, is not what was written there.
+            source = sources.get(path)
+            if (
+                source
+                and path.resolve() == path
+                and path.is_file()
+                and path.read_bytes() == source.read_bytes()
+            ):
+                path.unlink()
+        except (OSError, RuntimeError) as exc:
+            _eval_log.warning("staged file not removed: %s: %s", path, exc)
 
 
 def _stage_browser_test(
@@ -1961,7 +1997,7 @@ def _stage_browser_test(
     dst = Path(project_dir) / rel
     if src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        _record_if_new(Path(project_dir).resolve() / rel)
+        _record_if_new(Path(project_dir).resolve() / rel, src)
         _sh.copy2(src, dst)
         if staged_tests is not None:
             staged_tests.add(Path(project_dir).resolve() / rel)
@@ -2107,7 +2143,11 @@ def _browser_evidence_stability(
     if not_run.is_file():
         lost = StabilityRun(returncode=1, stdout_tail=not_run.read_text("utf-8"))
         return StabilityResult(
-            verdict=StabilityVerdict.ERROR, runs=(lost,), seed=0, rerun_count=1
+            verdict=StabilityVerdict.ERROR,
+            runs=(lost,),
+            seed=0,
+            rerun_count=1,
+            error_message=lost.stdout_tail[:500],
         )
     ev_path = findings / "browser_evidence.json"
     if not ev_path.is_file():
@@ -2525,7 +2565,7 @@ def _stage_go_test(
         key = Path(rel).as_posix()
         if not is_go:
             placed[key] = key
-            _record_if_new(dst)
+            _record_if_new(dst, src)
             _sh.copy2(src, dst)
             if staged_tests is not None:
                 staged_tests.add(root / rel)
@@ -2550,7 +2590,7 @@ def _stage_go_test(
             n += 1  # never overwrite a differing file: pick an unused name
             target = dst.with_name(f"{stem}_tfgen{n}_test.go")
         if not target.is_symlink() and target.resolve().is_relative_to(root):
-            _record_if_new(target)
+            _record_if_new(target, src)
             target.write_text(gen)
             if staged_tests is not None:
                 staged_tests.add((root / rel).with_name(target.name))
@@ -4632,6 +4672,7 @@ def _stamp_measured_signals(
             add_system_reason(v, error)
         else:
             _hold_back_bad_test(v, bundle)
+            _name_runner_error(v, bundle)
         if note := getattr(bundle, "lane_note", ""):
             add_system_reason(v, note)
         if done := getattr(bundle, "repairs", 0):
@@ -4656,6 +4697,13 @@ def _hold_back_bad_test(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
     elif said := getattr(bundle.stability, "compiler_output", ""):
         row["not_committed"] = f"type error: {said.splitlines()[0][:300]}"
         add_system_reason(row, row["not_committed"])
+
+
+def _name_runner_error(row: dict[str, Any], bundle: EvaluatorSignals) -> None:
+    """A runner that refused to run records no run output, so the row says why."""
+    said = getattr(bundle.stability, "error_message", None)
+    if said and bundle.stability.verdict == StabilityVerdict.ERROR:
+        add_system_reason(row, scrub_log_text(str(said))[:500])
 
 
 def _passed_then_failed(stability: Any) -> bool:
@@ -6020,6 +6068,9 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
             evaluator_error=str(exc)[:500],
         )
         return False
+
+    finally:
+        _remove_created()
 
 
 # ─── Auto-fire scheduler ─────────────────────────────────────────────────

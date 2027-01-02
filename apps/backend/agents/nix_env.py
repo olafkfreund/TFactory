@@ -55,6 +55,7 @@ from tools.runners.kube_sandbox import (
 from tools.runners.nix_provisioner import (
     DEFAULT_NIXPKGS,
     Manifest,
+    ProvisionError,
     generate_flake,
     generate_lock,
     nix_develop_argv,
@@ -3128,9 +3129,16 @@ def run_browser_evidence(
     if sandbox is None:
         _log.info("run_browser_evidence: TFACTORY_NIX_RUNNER_IMAGE unset; skipping")
         return None
-    plan = materialize_flake(
-        spec_dir, project_dir, env=env, fallback_env=_BROWSER_FALLBACK_ENV
-    )
+    try:
+        plan = materialize_flake(
+            spec_dir, project_dir, env=env, fallback_env=_BROWSER_FALLBACK_ENV
+        )
+    except ProvisionError as exc:
+        # The browser bundles read this first: no earlier evidence, no other
+        # runner (#2077).
+        findings.mkdir(parents=True, exist_ok=True)
+        not_run.write_text(str(exc), encoding="utf-8")
+        raise
     if plan is None:
         return None
 
