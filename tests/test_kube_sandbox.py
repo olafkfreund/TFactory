@@ -936,3 +936,115 @@ def test_nix_runner_from_env_reads_the_github_secret(monkeypatch):
     monkeypatch.setenv("TFACTORY_NIX_GITHUB_SECRET_KEY", "pat")
     sb = nix_runner_from_env()
     assert sb is not None and sb.manifest_kw["nix_github_secret"] == ("gh-nix", "pat")
+
+
+class _ApiError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"({status}) database is locked")
+        self.status = status
+
+
+def _lane_with(monkeypatch, *, calls=None, **errors):
+    """Run a lane whose named calls raise the given errors first; returns (result, calls)."""
+    import sys
+    import types
+
+    calls = {} if calls is None else calls
+    slept = calls["slept"] = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(kube_sandbox.asyncio, "sleep", sleep)
+
+    def method(name, value):
+        queue = list(errors.get(name, ()))
+
+        async def call(self, *a, **k):
+            calls[name] = calls.get(name, 0) + 1
+            if queue:
+                raise queue.pop(0)
+            return value
+
+        return call
+
+    ns = types.SimpleNamespace
+    pod = ns(
+        metadata=ns(name="p"),
+        spec=ns(node_name="n"),
+        status=ns(phase="Succeeded", conditions=[], container_statuses=[]),
+    )
+    batch = type(
+        "_Batch",
+        (),
+        {
+            "create_namespaced_job": method("create", None),
+            "read_namespaced_job": method("read", ns(status=ns(succeeded=1))),
+            "delete_namespaced_job": method("delete", None),
+        },
+    )
+    core = type(
+        "_Core",
+        (),
+        {
+            "list_namespaced_pod": method("list", ns(items=[pod])),
+            "read_namespaced_pod_log": method("log", "3 passed"),
+        },
+    )
+    api = type("_Api", (), {"close": method("close", None)})
+    mod = types.ModuleType("kubernetes_asyncio")
+    mod.client = ns(
+        ApiClient=api, BatchV1Api=lambda _a: batch(), CoreV1Api=lambda _a: core()
+    )
+    mod.config = ns(load_incluster_config=lambda: None)
+    monkeypatch.setitem(sys.modules, "kubernetes_asyncio", mod)
+    return KubeJobSandbox("img").run(["pytest -q"], timeout=6), calls
+
+
+@pytest.mark.parametrize("call", ["create", "read", "list", "log"])
+@pytest.mark.parametrize(
+    "error", [_ApiError(500), _ApiError(429), ConnectionResetError("gone")], ids=str
+)
+def test_a_short_api_outage_does_not_change_the_result(monkeypatch, call, error):
+    """#2086: one failed cluster call must not decide about a test."""
+    result, calls = _lane_with(monkeypatch, **{call: [error, error]})
+
+    assert result.ok, result
+    assert "3 passed" in result.output
+    assert calls[call] == 3
+    assert calls["slept"] == [1, 2]
+
+
+def test_a_repeated_create_that_finds_its_own_job_has_succeeded(monkeypatch):
+    result, calls = _lane_with(monkeypatch, create=[_ApiError(500), _ApiError(409)])
+
+    assert result.ok
+    assert calls["create"] == 2
+
+
+@pytest.mark.parametrize("status", [403, 409])
+def test_a_refused_create_is_reported_at_once(monkeypatch, status):
+    with pytest.raises(_ApiError, match=str(status)):
+        _lane_with(monkeypatch, create=[_ApiError(status)])
+
+
+def test_an_outage_that_lasts_is_reported(monkeypatch):
+    calls: dict = {}
+    with pytest.raises(_ApiError, match="500"):
+        _lane_with(monkeypatch, calls=calls, create=[_ApiError(500)] * 9)
+    assert calls["create"] == 6
+    assert calls["slept"] == [1, 2, 4, 8, 15]
+
+
+def test_a_bad_address_or_certificate_is_not_an_outage():
+    import ssl
+
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+
+    key = ConnectionKey("api", 443, True, True, None, None, None)
+    bad = aiohttp.ClientConnectorCertificateError(key, ssl.CertificateError("name"))
+    assert not kube_sandbox._api_outage(bad)
+    assert not kube_sandbox._api_outage(aiohttp.InvalidURL("x"))
+    assert not kube_sandbox._api_outage(PermissionError("token file"))
+    assert kube_sandbox._api_outage(aiohttp.ServerDisconnectedError())
