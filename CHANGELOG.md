@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.10 - 2027-01-02
+
 ### Fixed
 
 - A test lane survives a short outage of the cluster's API server: failed calls are tried again for about half a
