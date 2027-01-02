@@ -5157,6 +5157,15 @@ def _jvm_fault_refusal(
     )
 
 
+def _planned_criterion(spec_dir: Path, subtask: dict[str, Any]) -> str | None:
+    intake = spec_dir / "context" / "aifactory_spec.md"
+    return regeneration.planned_criterion(
+        subtask,
+        intake.read_text() if intake.is_file() else "",
+        [text for _, text in approved_criteria(spec_dir)],
+    )
+
+
 async def _collect_replacements(  # noqa: PLR0913 - track paths before generation awaits
     spec_dir: Path,
     project_dir: Path,
@@ -5174,9 +5183,6 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
     from agents import gen_functional  # noqa: PLC0415 - lazy SDK import
 
     plan = _read_plan(spec_dir) or {}
-    intake = spec_dir / "context" / "aifactory_spec.md"
-    spec = intake.read_text() if intake.is_file() else ""
-    approved = [text for _, text in approved_criteria(spec_dir)]
     head = _git_head(project_dir)
     checkout = _checkout_snapshot(project_dir) if head is not None else None
     cap = regeneration.MAX_REGENERATIONS_PER_RUN
@@ -5211,9 +5217,7 @@ async def _collect_replacements(  # noqa: PLR0913 - track paths before generatio
         if subtask is None or (why := _jvm_fault_refusal(candidate, subtask)):
             entry["reason"] = "original subtask missing" if subtask is None else why
             continue
-        entry["planned_criterion"] = regeneration.planned_criterion(
-            subtask, spec, approved
-        )
+        entry["planned_criterion"] = _planned_criterion(spec_dir, subtask)
         _write_status_patch(
             spec_dir,
             status="evaluating",
