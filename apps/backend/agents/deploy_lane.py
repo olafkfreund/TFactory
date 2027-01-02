@@ -23,6 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]
+from agents.committed_env import is_committed, verified_checkout
 from tools.runners.deploy_runner import KUSTOMIZATIONS, StepResult
 from tools.runners.lane_dispatch import dispatch_deploy_lane
 
@@ -202,6 +203,16 @@ def _project_run_fn(project_dir: Path) -> Callable[[tuple[str, ...]], StepResult
     return run
 
 
+def _not_on_the_host(argv: tuple[str, ...]) -> StepResult:
+    return StepResult(
+        name=argv[0],
+        level="VAL-0",
+        status="not_run",
+        reason="no Nix job ran it, and the host is not used for an app that is "
+        "tested with its own flake.nix",
+    )
+
+
 def maybe_run_deploy_lane(
     spec_dir: Path,
     project_dir: Path,
@@ -243,38 +254,43 @@ def maybe_run_deploy_lane(
             else None
         )
 
-        files = _discover_deploy_files(Path(project_dir))
+        with verified_checkout(spec_dir, project_dir) as folder:
+            checkout = Path(folder)
+            files = _discover_deploy_files(checkout)
 
-        # Prefer the per-task Nix-Job substrate: the live verify pod ships no
-        # deploy toolchain, so only the Nix path can produce a *real* proof there
-        # (#597). Tests inject ``run_fn`` to drive the deterministic local path;
-        # live runs (run_fn is None) try the Nix Job first and fall back to the
-        # local runner when the sandbox isn't configured (dev/CI).
-        if run_fn is None:
-            from agents.nix_env import run_deploy_lane_via_nix  # noqa: PLC0415 - lazy
+            # Prefer the per-task Nix-Job substrate: the live verify pod ships no
+            # deploy toolchain, so only the Nix path can produce a *real* proof there
+            # (#597). Tests inject ``run_fn`` to drive the deterministic local path;
+            # live runs (run_fn is None) try the Nix Job first and fall back to the
+            # local runner when the sandbox isn't configured (dev/CI).
+            if run_fn is None:
+                from agents import nix_env  # noqa: PLC0415 - lazy
 
-            nix_result = run_deploy_lane_via_nix(
-                Path(project_dir),
+                nix_result = nix_env.run_deploy_lane_via_nix(
+                    checkout,
+                    files=files,
+                    required_scans=required_scans,
+                    target_level=requirement.target_level,
+                    sandbox=nix_env.lane_runner(Path(spec_dir)),
+                )
+                if nix_result is not None:
+                    verification: dict[str, object] = nix_result.verification
+                    _persist_deploy_verification(Path(spec_dir), verification)
+                    return verification
+                if is_committed(Path(spec_dir)):
+                    run_fn, tool_available = _not_on_the_host, lambda _tool: True
+
+            result = dispatch_deploy_lane(
                 files=files,
                 required_scans=required_scans,
                 target_level=requirement.target_level,
+                spec_dir=Path(spec_dir),
+                run_fn=run_fn or _project_run_fn(checkout),
+                tool_available=tool_available,
             )
-            if nix_result is not None:
-                verification: dict[str, object] = nix_result.verification
-                _persist_deploy_verification(Path(spec_dir), verification)
-                return verification
-
-        result = dispatch_deploy_lane(
-            files=files,
-            required_scans=required_scans,
-            target_level=requirement.target_level,
-            spec_dir=Path(spec_dir),
-            run_fn=run_fn or _project_run_fn(Path(project_dir)),
-            tool_available=tool_available,
-        )
-        if result.deploy_result is None:
-            return None
-        verification = result.deploy_result.verification
-        return verification
+            if result.deploy_result is None:
+                return None
+            verification = result.deploy_result.verification
+            return verification
     except Exception:  # noqa: BLE001 - deploy gating must never break the verify pipeline
         return None

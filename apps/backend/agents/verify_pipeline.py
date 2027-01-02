@@ -42,6 +42,7 @@ import os
 import sys
 from pathlib import Path
 
+from agents.committed_env import stopped_reason
 from agents.run_guard import ceiling_exceeded
 from agents.utils import repair_linked_worktree
 from tools.runners.job_tracing import init_agent_tracing
@@ -88,6 +89,10 @@ async def run_verify_pipeline(
 
     eval_ok = await run_evaluator(spec_dir, project_dir, mode=mode)  # type: ignore[arg-type]
 
+    # Factory#4091: nothing was tested, so there is nothing to deploy or to triage.
+    if stopped_reason(spec_dir):
+        return False, "failed"
+
     # RFC-0013 deploy gate (#597): when the contract marks the change high-risk or
     # production, run the DRY-RUN deploy lane and persist the proof BEFORE triage,
     # so the triager's deploy-gate (_deploy_gate_annotation) reads a real
@@ -117,6 +122,11 @@ async def run_verify_pipeline(
 
     ok = eval_ok and triage_ok and ceiling_exceeded(spec_dir) is None
     return ok, final_status
+
+
+def _terminal_error(spec_dir: Path, final_status: str) -> str | None:
+    """The reason of a run that its committed environment ended (Factory#4091)."""
+    return stopped_reason(spec_dir) if final_status == "failed" else None
 
 
 async def _record_terminal(
@@ -152,6 +162,8 @@ async def _record_terminal(
     error = None
     if final_status in _FAILED_STATUSES:
         error = f"verify failed in-Job (status={final_status})"
+    elif spec_dir is not None:
+        error = _terminal_error(spec_dir, final_status)
     if error_override:
         has_verdict = False
         error = error_override

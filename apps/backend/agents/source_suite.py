@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tarfile
 import tempfile
-from pathlib import Path, PureWindowsPath
-from typing import Any
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import IO, Any
 
 from agents import source_identity
 from agents.ac_fidelity import _split_ac
 from agents.task_contract import read_task_contract
+from core.child_env import git_env
 from spec_sources import (
     _BULLET,
     _HEADING,
@@ -148,14 +150,108 @@ def validate_source_file(project_dir: Path, rel: str, sha: str) -> bytes:
     return _git(project_dir, "cat-file", "blob", f"{sha}:{rel}")
 
 
+def commit_tree(repo: Path, commit: str) -> dict[str, tuple[str, str]]:
+    """path -> (git mode, object id) of every entry of the commit."""
+    rows = subprocess.run(  # noqa: S603 - fixed git argv, the commit is the last one
+        [*exact_git(repo), "ls-tree", "-r", "-z", "--end-of-options", commit],
+        check=True,
+        capture_output=True,
+        timeout=60,
+        env=git_env(),
+    ).stdout
+    tree = {}
+    for row in rows.split(b"\0")[:-1]:
+        info, _, path = row.partition(b"\t")
+        mode, _kind, oid = info.decode().split()
+        tree[os.fsdecode(path)] = (mode, oid)
+    return tree
+
+
+def exact_git(repo: Path) -> list[str]:
+    return ["git", "--no-replace-objects", "-c", "safe.directory=*", "-C", str(repo)]
+
+
+def _copy_blob(reader: IO[bytes], writer: IO[bytes] | None, size: int) -> bytes:
+    """Move ``size`` bytes in pieces; return them only when there is no writer."""
+    kept = b""
+    while size:
+        piece = reader.read(min(size, 1 << 20))
+        if not piece:
+            raise ValueError("git stopped in the middle of a file")
+        size -= len(piece)
+        if writer is None:
+            kept += piece
+        else:
+            writer.write(piece)
+    return kept
+
+
+def write_commit(repo: Path, commit: str, folder: Path) -> None:
+    """Write the files of ``commit`` to ``folder``, byte for byte.
+
+    Not ``git worktree`` or ``git archive``: hooks, filters and attributes change
+    what those write. Git keeps no trace of the folder.
+    """
+    tree = commit_tree(repo, commit)
+    for path in tree:
+        parts = PurePosixPath(path).parts
+        if path.startswith("/") or any(p == ".." or p.lower() == ".git" for p in parts):
+            raise ValueError(f"unsafe path in the commit: {path!r}")
+    folder.mkdir(parents=True, exist_ok=True)
+    links: dict[Path, bytes] = {}
+    with subprocess.Popen(  # noqa: S603 - fixed git argv, object ids on stdin
+        [*exact_git(repo), "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        # Never fetch what a partial clone lacks: that is an error here.
+        env=git_env(extra={"GIT_NO_LAZY_FETCH": "1"}),
+    ) as git:
+        assert git.stdin is not None and git.stdout is not None  # noqa: S101 - mypy
+        for path, (mode, oid) in tree.items():
+            target = folder / path
+            if mode == "160000":  # a submodule: only its folder, as git does
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            git.stdin.write(f"{oid}\n".encode())
+            git.stdin.flush()
+            header = git.stdout.readline().split()
+            if header[1:2] != [b"blob"]:
+                raise ValueError(f"git cannot read {path!r} of the commit")
+            if mode == "120000":
+                links[target] = _copy_blob(git.stdout, None, int(header[2]))
+            else:
+                with target.open("xb") as out:
+                    _copy_blob(git.stdout, out, int(header[2]))
+                target.chmod(0o755 if mode == "100755" else 0o644)
+            git.stdout.read(1)  # the newline after each object
+        git.stdin.close()
+    # Last, so that no file is ever written through a link.
+    for target, text in links.items():
+        target.symlink_to(os.fsdecode(text))
+    root = folder.resolve()
+    for target in links:
+        if not target.resolve().is_relative_to(root):
+            name = target.relative_to(folder).as_posix()
+            raise ValueError(f"the symbolic link {name} leads out of the repository")
+
+
 def stage_pinned_checkout(
     project_dir: Path,
     scratch: Path,
     rel: str,
     sha: str,
+    *,
+    exact: bool = False,
 ) -> None:
-    """Put the tracked source and fixtures in scratch at their original paths."""
+    """Put the tracked source and fixtures in scratch at their original paths.
+
+    ``exact``: the bytes of the commit, without git's attributes (Factory#4091).
+    """
     blob = validate_source_file(project_dir, rel, sha)
+    if exact:
+        write_commit(project_dir, sha, scratch)
+        return
     with tempfile.TemporaryFile() as archive:
         subprocess.run(  # noqa: S603 - sha verified against HEAD
             ["git", "--no-replace-objects", "-C", str(project_dir), "archive", sha],  # noqa: S607

@@ -26,6 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agents import committed_env
 from agents.confidence import add_system_reason
 from agents.stability_runner import (
     DEFAULT_SEED,
@@ -51,7 +52,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     # Stripped env so an ambient GIT_DIR cannot point "-C" at another repository.
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
     return subprocess.run(  # noqa: S603 - fixed git argv
-        ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH
+        ["git", "-C", str(committed_env.origin(cwd)[0]), *args],  # noqa: S607
         capture_output=True,
         text=True,
         timeout=120,
@@ -74,11 +75,12 @@ def resolve_base(
     """``(base_ref, base_sha, reason)``; ``reason`` is set when no base run is possible."""
     from agents.dependency_review import _detect_base_ref  # noqa: PLC0415 - lazy
 
+    repo, commit = committed_env.origin(project_dir)
     try:
         candidates: tuple[Callable[[], str | None], ...] = (
             lambda: _json_field(spec_dir / "status.json", "base_ref"),
             lambda: _json_field(spec_dir / "context" / "source.json", "base_ref"),
-            lambda: _detect_base_ref(project_dir),  # only reached when the others fail
+            lambda: _detect_base_ref(repo),  # only reached when the others fail
         )
         ref = None
         for get in candidates:
@@ -99,11 +101,13 @@ def resolve_base(
                 break
         if ref is None:
             return None, None, "base_ref_missing"
-        merge_base = _git(project_dir, "merge-base", "--end-of-options", ref, "HEAD")
+        merge_base = _git(
+            project_dir, "merge-base", "--end-of-options", ref, commit or "HEAD"
+        )
         sha = merge_base.stdout.strip()
         if merge_base.returncode != 0 or not sha:
             return ref, None, "base_ref_missing"
-        head = _git(project_dir, "rev-parse", "HEAD").stdout.strip()
+        head = commit or _git(project_dir, "rev-parse", "HEAD").stdout.strip()
         if sha == head:
             return ref, sha, "base_equals_candidate"
         return ref, sha, None
@@ -291,6 +295,13 @@ def _stamp(  # noqa: PLR0913 - the fields of one record
 def _checkout_base(project_dir: Path, base_sha: str) -> tuple[Path, Path | None]:
     """Create a detached worktree at ``base_sha``; returns ``(tmp_dir, base_dir | None)``."""
     tmp = Path(tempfile.mkdtemp(prefix="tf-redproof-"))
+    if committed_env.origin(project_dir)[1] is not None:
+        try:
+            committed_env.write_snapshot(project_dir, base_sha, tmp / "base")
+        except committed_env.CommittedEnvError as exc:
+            _log.warning("red proof: base checkout failed: %s", exc)
+            return tmp, None
+        return tmp, tmp / "base"
     try:
         added = _git(
             project_dir,
@@ -322,7 +333,10 @@ def _cleanup_base_checkout(
             except Exception:  # noqa: BLE001 - the checkout must still go
                 _log.warning("red proof: cleanup failed", exc_info=True)
         try:
-            _git(project_dir, "worktree", "remove", "--force", str(base_dir))
+            if committed_env.origin(base_dir)[1] is not None:
+                committed_env.drop_snapshot(base_dir)
+            else:
+                _git(project_dir, "worktree", "remove", "--force", str(base_dir))
         except (OSError, subprocess.SubprocessError):
             _log.warning("red proof: worktree remove failed", exc_info=True)
     if tmp is not None:

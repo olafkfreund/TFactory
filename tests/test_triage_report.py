@@ -732,3 +732,86 @@ def test_test_changes_section_only_when_present_and_sanitised():
     )
     assert max(len(line) for line in section.splitlines()) < 260
     assert json.loads(render_json(report))["test_changes"] == changes
+
+
+# ── The app's own environment (Factory#4091) ────────────────────────────
+
+
+def _with_record(tmp_path: Path, image: str, *, committed: bool = True) -> Path:
+    context = tmp_path / "context"
+    context.mkdir()
+    provisioning = {"method": "nix", "committed": committed}
+    (context / "task_contract.json").write_text(
+        json.dumps(
+            {"contract_version": "2", "environment": {"provisioning": provisioning}}
+        )
+    )
+    record = {
+        "commit": "a" * 40,
+        "language": "python",
+        "folder": "api",
+        "files": {
+            "flake.nix": "1" * 64,
+            "flake.lock": "2" * 64,
+            "api/uv.lock": "3" * 64,
+        },
+        "not_locked": ["web/package.json"],
+        "image": image,
+    }
+    (context / "committed_env.json").write_text(json.dumps(record))
+    return tmp_path
+
+
+def _written(spec_dir: Path, *, empty: bool) -> tuple[dict, str]:
+    from types import SimpleNamespace
+
+    from agents import triager
+
+    if empty:
+        triager._write_empty_report(spec_dir, "initial")
+    else:
+        found = SimpleNamespace(collisions=[])
+        triager._render_and_write_report(
+            spec_dir, "initial", [_cand(test_id="a")], [], [], [], found, [1], None
+        )
+    findings = spec_dir / "findings"
+    return (
+        json.loads((findings / "triage_report.json").read_text()),
+        (findings / "triage_report.md").read_text(),
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_the_report_names_the_commit_the_locks_and_the_image(tmp_path, empty) -> None:
+    digest = "sha256:" + "d" * 64
+    spec = _with_record(tmp_path, f"ghcr.io/x/runner:1.2@{digest}")
+    doc, text = _written(spec, empty=empty)
+    assert doc["environment"] == {
+        "commit": "a" * 40,
+        "files": {
+            "flake.nix": "1" * 64,
+            "flake.lock": "2" * 64,
+            "api/uv.lock": "3" * 64,
+        },
+        "image": f"ghcr.io/x/runner:1.2@{digest}",
+        "image_digest": digest,
+        "not_locked": ["web/package.json"],
+    }
+    assert "## Environment" in text
+    for said in ("a" * 40, "3" * 64, "api/uv.lock", digest, "web/package.json"):
+        assert said in text
+
+
+@pytest.mark.parametrize("image", ["ghcr.io/x/runner:1.2", ""])
+def test_an_image_without_a_digest_says_so(tmp_path, image) -> None:
+    doc, text = _written(_with_record(tmp_path, image), empty=True)
+    assert doc["environment"]["image_digest"] == "no digest"
+    assert "no digest" in text
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_without_the_switch_the_report_has_no_environment(tmp_path, empty) -> None:
+    """Not even when a record of an earlier contract is still there."""
+    doc, text = _written(_with_record(tmp_path, "x", committed=False), empty=empty)
+    assert "environment" not in doc
+    assert "## Environment" not in text

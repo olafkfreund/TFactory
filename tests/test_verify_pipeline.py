@@ -224,3 +224,48 @@ async def test_record_terminal_carries_in_memory_ci_run(monkeypatch, tmp_path):
         monkeypatch, job_id="j2", final_status="completed", spec_dir=tmp_path
     )
     assert store.calls[-1]["result"]["ci_run"] == {"status": "failed"}
+
+
+async def _pipeline_after(monkeypatch, tmp_path, *, committed: bool):
+    """The stages that ran after an evaluator that stopped with ``failed``."""
+    from agents import committed_env
+
+    calls: list[str] = []
+    (tmp_path / "context").mkdir()
+    env = {"provisioning": {"method": "nix", "committed": committed}}
+    (tmp_path / "context" / "task_contract.json").write_text(
+        json.dumps({"contract_version": "2", "environment": env})
+    )
+    stop = {
+        "status": "failed",
+        "phase": committed_env.PHASE,
+        "planner_error": "uv.lock is missing",
+    }
+
+    async def fake_eval(spec_dir, project_dir, mode="initial"):
+        (spec_dir / "status.json").write_text(json.dumps(stop))
+        return False
+
+    async def fake_triage(spec_dir, project_dir, mode="initial"):
+        calls.append("triage")
+        return True
+
+    monkeypatch.setattr("agents.evaluator.run_evaluator", fake_eval)
+    monkeypatch.setattr("agents.triager.run_triager", fake_triage)
+    monkeypatch.setattr(
+        "agents.deploy_lane.maybe_run_deploy_lane", lambda *_: calls.append("deploy")
+    )
+    return await vp.run_verify_pipeline(tmp_path, tmp_path), calls
+
+
+async def test_a_failed_environment_ends_the_pipeline(monkeypatch, tmp_path):
+    result, calls = await _pipeline_after(monkeypatch, tmp_path, committed=True)
+    assert result == (False, "failed")
+    assert calls == []
+    assert vp._terminal_error(tmp_path, "failed") == "uv.lock is missing"
+
+
+async def test_another_miss_is_still_triaged(monkeypatch, tmp_path):
+    _result, calls = await _pipeline_after(monkeypatch, tmp_path, committed=False)
+    assert calls == ["deploy", "triage"]
+    assert vp._terminal_error(tmp_path, "failed") is None
