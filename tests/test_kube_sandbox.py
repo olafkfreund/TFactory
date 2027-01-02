@@ -949,8 +949,13 @@ def _lane_with(monkeypatch, *, calls=None, **errors):
     import sys
     import types
 
-    calls: dict[str, int] = {} if calls is None else calls
-    monkeypatch.setattr(kube_sandbox, "_API_WAITS", (0, 0, 0))
+    calls = {} if calls is None else calls
+    slept = calls["slept"] = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(kube_sandbox.asyncio, "sleep", sleep)
 
     def method(name, value):
         queue = list(errors.get(name, ()))
@@ -1007,6 +1012,7 @@ def test_a_short_api_outage_does_not_change_the_result(monkeypatch, call, error)
     assert result.ok, result
     assert "3 passed" in result.output
     assert calls[call] == 3
+    assert calls["slept"] == [1, 2]
 
 
 def test_a_repeated_create_that_finds_its_own_job_has_succeeded(monkeypatch):
@@ -1023,10 +1029,11 @@ def test_a_refused_create_is_reported_at_once(monkeypatch, status):
 
 
 def test_an_outage_that_lasts_is_reported(monkeypatch):
-    calls: dict[str, int] = {}
+    calls: dict = {}
     with pytest.raises(_ApiError, match="500"):
         _lane_with(monkeypatch, calls=calls, create=[_ApiError(500)] * 9)
-    assert calls["create"] == 4  # one try, and one after each wait
+    assert calls["create"] == 6
+    assert calls["slept"] == [1, 2, 4, 8, 15]
 
 
 def test_a_bad_address_or_certificate_is_not_an_outage():
@@ -1039,4 +1046,5 @@ def test_a_bad_address_or_certificate_is_not_an_outage():
     bad = aiohttp.ClientConnectorCertificateError(key, ssl.CertificateError("name"))
     assert not kube_sandbox._api_outage(bad)
     assert not kube_sandbox._api_outage(aiohttp.InvalidURL("x"))
+    assert not kube_sandbox._api_outage(PermissionError("token file"))
     assert kube_sandbox._api_outage(aiohttp.ServerDisconnectedError())

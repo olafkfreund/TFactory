@@ -66,3 +66,4 @@ Revert the commit.
 - codex r1 F4 certificate and address errors are retried => fixed (apps/backend/tools/runners/kube_sandbox.py)
 - codex r1 F5 a 502 with a non-UTF-8 page is not retried => rejected: the API server answers in JSON; the lane then fails as before
 - codex r1 F6 the lasting-outage test does not count the tries => fixed (tests/test_kube_sandbox.py)
+- After the review of AIFactory#2677 (the same code): local file errors are not retried, and the tests check the real waits.
