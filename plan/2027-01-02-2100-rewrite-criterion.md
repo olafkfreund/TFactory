@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 2100
 tiers:
   1: "standard — one more accepted answer in the gate for rewritten tests, with regression tests"
