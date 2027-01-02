@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.1 - 2027-01-02
+
 ### Fixed
 
 - A wrong test that TFactory rewrote well is no longer rejected when the first version contradicted another criterion than
