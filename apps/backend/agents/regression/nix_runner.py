@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from agents.committed_env import verified_checkout
 from agents.coverage_delta import parse_coverage
 from agents.nix_env import run_pytest_lane_via_nix
 from tools.runners.docker_runner import DockerRunResult
@@ -109,9 +110,10 @@ class NixJobRunner:
                 f"(test_id={entry.test_id}); deferred to a later #484 slice"
             )
         test_path = Path(self.project_dir) / entry.test_file
-        result = run_pytest_lane_via_nix(
-            self.spec_dir, self.project_dir, test_path, extra_env=self.extra_env
-        )
+        with verified_checkout(self.spec_dir, self.project_dir, "HEAD") as checkout:
+            result = run_pytest_lane_via_nix(
+                self.spec_dir, checkout, test_path, extra_env=self.extra_env
+            )
         if result is None:
             raise NixSubstrateUnavailableError(
                 "Nix-Job substrate unavailable for "

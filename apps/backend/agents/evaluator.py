@@ -334,6 +334,8 @@ def _nix_verify_mode(
     unavailable at run time, the caller falls back to host/docker — a config gap
     must never hard-fail the lane.
     """
+    if committed_env.is_committed(spec_dir):
+        return True
     backend = os.environ.get("TFACTORY_VERIFY_BACKEND", "").strip().lower()
     if backend in ("docker", "host"):
         return False
@@ -712,6 +714,12 @@ def _resolve_runner_fn(  # noqa: PLR0913, PLR0915 - shared pytest sandbox option
                 sandbox_creds.wipe()
                 test_creds.wipe()
                 return nix_res
+            try:
+                committed_env.refuse_other_runner(spec_dir, "the host or Docker")
+            except ProvisionError:
+                sandbox_creds.wipe()
+                test_creds.wipe()
+                raise
             # No container runtime (k3d pod) → run pytest on the host instead, so
             # the generated tests actually execute and produce verdicts. (Same
             # result shape; secrets still wiped.)
@@ -2051,6 +2059,7 @@ def _resolve_browser_runner_fn(
     from tools.runners.docker_runner import DockerRunner, DockerRunResult
 
     def _run(test_file: Path, project_dir_arg: Path, seed: int) -> DockerRunResult:
+        committed_env.refuse_other_runner(spec_dir, "Docker")
         # relative path of the spec inside the project checkout
         try:
             rel = str(
@@ -2344,6 +2353,7 @@ def _resolve_jest_runner_fn(
             )
             if nix_res is not None:
                 return nix_res
+        committed_env.refuse_other_runner(spec_dir, "Docker")
         scratch = Path(_tmp.mkdtemp(prefix="tf-jest-"))
         try:
             # Copy the SUT (.ts modules + jest/ts config) into scratch root, then
@@ -3898,6 +3908,7 @@ def _build_source_suite_bundle(
             evidence["diagnostic"] = scrub_log_text(output).strip()[-600:]
     except Exception as exc:  # noqa: BLE001 - an unavailable required suite blocks
         passed = False
+        never_ran = never_ran or str(exc).startswith(NOT_RUN)
         reason = f"required {suite} suite unavailable: {scrub_log_text(str(exc))[:400]}"
     verdict = {
         "test_id": st["id"],
@@ -5587,6 +5598,7 @@ async def _run_evaluator_session(
     project_dir: Path,
     bundles: list[EvaluatorSignals],
     verbose: bool,
+    triage_dir: Path | None = None,
 ) -> bool:
     """Invoke the judge LLM best-of-N (#649) and write the voted verdicts.json.
 
@@ -5692,7 +5704,7 @@ async def _run_evaluator_session(
     )
     # Forward-chain to the Triager (Task 8, #9). Gated by ``TFACTORY_AUTO_TRIAGE``
     # env; tests pin it off to keep this layer deterministic.
-    _advance_to_triager(spec_dir, project_dir)
+    _advance_to_triager(spec_dir, triage_dir or project_dir)
     return True
 
 
@@ -5808,6 +5820,12 @@ def _maybe_run_equivalence_lane(spec_dir: Path, project_dir: Path) -> None:
         _record_equivalence_not_measured(spec_dir, reason, verdict="not_run")
         return
 
+    if committed_env.is_committed(spec_dir):
+        reason = "the equivalence lane runs in an image, not in the app's flake.nix"
+        _eval_log.info("equivalence lane: %s", reason)
+        _record_equivalence_not_measured(spec_dir, reason, verdict="not_run")
+        return
+
     try:
         from agents.equivalence_lane import run_from_spec
 
@@ -5854,7 +5872,7 @@ def _finish_without_completed(spec_dir: Path, plan: dict[str, Any], mode: str) -
 
 
 @jobs_lane_evaluation
-async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestration of all evaluator lanes
+async def run_evaluator(
     spec_dir: Path,
     project_dir: Path,
     mode: Literal["initial", "rerun"] = "initial",
@@ -5913,6 +5931,22 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
 
     await maybe_run_ci_native_lane(spec_dir)
 
+    try:
+        with committed_env.verified_checkout(spec_dir, project_dir) as checkout:
+            return await _evaluate(spec_dir, checkout, mode, verbose, project_dir)
+    except committed_env.CommittedEnvError as exc:
+        committed_env.stop(spec_dir, str(exc))
+        return False
+
+
+async def _evaluate(  # noqa: PLR0915 - linear orchestration of all evaluator lanes
+    spec_dir: Path,
+    project_dir: Path,
+    mode: str,
+    verbose: bool,
+    task_dir: Path,
+) -> bool:
+    """Run the lanes in ``project_dir``; the triage works on ``task_dir``."""
     _track_created()
     try:
         _write_status_patch(
@@ -6053,10 +6087,12 @@ async def run_evaluator(  # noqa: PLR0911, PLR0912, PLR0915 - linear orchestrati
                 verdicts_count=len(source_rows),
                 tests_evaluated=len(source_rows),
             )
-            _advance_to_triager(spec_dir, project_dir)
+            _advance_to_triager(spec_dir, task_dir)
             ok = True
         else:
-            ok = await _run_evaluator_session(spec_dir, project_dir, bundles, verbose)
+            ok = await _run_evaluator_session(
+                spec_dir, project_dir, bundles, verbose, task_dir
+            )
         # 6. RFC-0010 differential/equivalence lane (opt-in). Runs the legacy
         #    oracle vs the new impl over the golden corpus and merges its VAL-2
         #    verdicts. Guarded by env + the contract carrying an equivalence

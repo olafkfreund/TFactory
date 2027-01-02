@@ -1662,6 +1662,8 @@ def run_gotest_lane_via_nix(
             if module_dir == pd.resolve()
             else str(module_dir.relative_to(pd.resolve()))
         )
+        app = committed_env.lane_env(spec_dir, pd)
+        committed_env.require_folder(app, pd, "go", rel)
         run_dir = mount if rel == "." else f"{mount}/{rel}"
 
         stage = pd / _GOTEST_STAGE
@@ -2206,6 +2208,11 @@ def _vitest_dir(
             if fw == "jest" or jest_code:
                 return None
             return _nearest_vitest_package(project_dir, rel, unless_jest=jest_first)
+    return _package_dir(project_dir, rel)
+
+
+def _package_dir(project_dir: Path, rel: str) -> str:
+    """Repo-relative folder of the nearest package.json above ``rel``, else the root."""
     root = Path(project_dir).resolve()
     d = (root / rel).parent
     while d != root and not (d / "package.json").is_file():
@@ -2347,6 +2354,35 @@ def _split_type_errors(output: str, own: str) -> tuple[str, str]:
     return runs, "\n".join(errors)
 
 
+def _vitest_commands(
+    pd: Path, vt_dir: str, rel: str, mount: str = _NIX_MOUNT
+) -> tuple[Path | None, str, str]:
+    """(our config file, the install, one run) for a vitest suite."""
+    # TFactory#1600: the package declares vitest, so install ITS deps
+    # (lockfile-exact when there is one) and run vitest from its dir.
+    # shortcut: npm only; pnpm/yarn lockfiles fall back to `npm install`.
+    pkg = _shquote(f"{mount}/{vt_dir}" if vt_dir != "." else mount)
+    in_pkg = Path(rel).relative_to(vt_dir).as_posix()
+    sub = _shquote(in_pkg)
+    vitest_config = _write_vitest_config(pd / vt_dir, in_pkg)
+    config = f"--config {vitest_config.name} " if vitest_config else ""
+    setup = (
+        f"cd {pkg} && "
+        "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund --silent; "
+        "else npm install --no-audit --no-fund --silent; fi "
+        '|| { echo "__JEST_SETUP_FAILED: npm install of the package failed"; '
+        "exit 127; }; "
+        '[ -x ./node_modules/.bin/vitest ] || { echo "__JEST_SETUP_FAILED: '
+        'vitest missing after install"; exit 127; }'
+    )
+    one = (
+        f"cd {pkg} && ./node_modules/.bin/vitest run --no-color "
+        f"--reporter=default {config}{sub} 2>&1; "
+        f"echo __PYTEST_EXIT=$?"
+    )
+    return vitest_config, setup, one
+
+
 def run_jest_lane_via_nix(
     test_file: Path,
     project_dir: Path,
@@ -2408,6 +2444,8 @@ def run_jest_lane_via_nix(
             staged = pd / rel
             staged.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(test_file, staged)
+        app = committed_env.lane_env(spec_dir, pd)
+        committed_env.require_folder(app, pd, "javascript", _package_dir(pd, rel))
 
         # set +e + the marker recover the real jest exit: the wrapper exits 0 so the
         # Job "succeeds" and the lane reads the test result, not the pod phase.
@@ -2447,28 +2485,7 @@ def run_jest_lane_via_nix(
         )
         vt_dir = _vitest_dir(framework, pd, rel, test_file)
         if vt_dir is not None:
-            # TFactory#1600: the package declares vitest, so install ITS deps
-            # (lockfile-exact when there is one) and run vitest from its dir.
-            # shortcut: npm only; pnpm/yarn lockfiles fall back to `npm install`.
-            pkg = _shquote(f"{mount}/{vt_dir}" if vt_dir != "." else mount)
-            in_pkg = Path(rel).relative_to(vt_dir).as_posix()
-            sub = _shquote(in_pkg)
-            vitest_config = _write_vitest_config(pd / vt_dir, in_pkg)
-            config = f"--config {vitest_config.name} " if vitest_config else ""
-            setup = (
-                f"cd {pkg} && "
-                "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund --silent; "
-                "else npm install --no-audit --no-fund --silent; fi "
-                '|| { echo "__JEST_SETUP_FAILED: npm install of the package failed"; '
-                "exit 127; }; "
-                '[ -x ./node_modules/.bin/vitest ] || { echo "__JEST_SETUP_FAILED: '
-                'vitest missing after install"; exit 127; }'
-            )
-            one = (
-                f"cd {pkg} && ./node_modules/.bin/vitest run --no-color "
-                f"--reporter=default {config}{sub} 2>&1; "
-                f"echo __PYTEST_EXIT=$?"
-            )
+            vitest_config, setup, one = _vitest_commands(pd, vt_dir, rel)
         else:
             jest_config = _write_jest_config(pd)
             # The local install puts jest, ts-jest and their shared peers in the
@@ -3497,19 +3514,14 @@ def _drop_generated_flake(plan: NixPlan) -> None:
             (plan.flake_dir / name).unlink(missing_ok=True)
 
 
-def _committed_plan(
-    spec_dir: Path,
-    project_dir: Path,
-    env: dict[str, Any] | None,
-    owner_dir: Path | None,
-) -> NixPlan:
+def _committed_plan(project_dir: Path, env: dict[str, Any] | None) -> NixPlan:
     """The app's own flake, unchanged, whatever manifest the lane brings (Factory#4091)."""
     wanted = str((env or {}).get("language") or "").lower()
     if wanted != "shell" and committed_env.language_of(wanted) is None:
         raise committed_env.CommittedEnvError(
-            f"the packages of {wanted} cannot be locked, so this lane cannot use flake.nix"
+            f"{NOT_RUN}the packages of {wanted} cannot be locked, "
+            "so this lane cannot use flake.nix"
         )
-    committed_env.verify_files(spec_dir, project_dir, owner_dir)
     return NixPlan(
         flake_dir=project_dir,
         verify_commands=[],
@@ -3542,8 +3554,8 @@ def materialize_flake(  # noqa: PLR0913 - keyword-only lane knobs, one per calle
     overriding what the repo or the contract asked for.
     """
     env = env if env is not None else environment_from_contract(spec_dir)
-    if committed_env.is_committed(spec_dir):
-        return _committed_plan(spec_dir, Path(project_dir), env, owner_dir)
+    if committed_env.lane_env(spec_dir, project_dir, owner_dir):
+        return _committed_plan(Path(project_dir), env)
     if not is_nix_environment(env):
         # TFactory#1152: a repo that COMMITS its own flake.nix already declares a
         # nix environment — RFC-0005 says the flake IS the deliverable. Returning

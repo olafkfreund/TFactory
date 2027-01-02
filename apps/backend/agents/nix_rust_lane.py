@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from agents import nix_env
+from agents import committed_env, nix_env
 from agents.nix_env import _shquote
 from tools.runners.docker_runner import DockerRunResult
 
@@ -243,6 +243,8 @@ def run_cargo_lane_via_nix(
             if crate_dir == pd.resolve()
             else str(crate_dir.relative_to(pd.resolve()))
         )
+        app = committed_env.lane_env(spec_dir, pd, owner_dir)
+        committed_env.require_folder(app, pd, "rust", rel)
         (pd / nix_env._JOB_SCRIPT).write_text(
             cargo_job_script(mount, rel, {}), encoding="utf-8"
         )

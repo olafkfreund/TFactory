@@ -18,15 +18,20 @@ import tarfile
 import tempfile
 import tomllib
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from agents.handback.loop import NOT_RUN
 from agents.task_contract import read_task_contract
 from agents.workspace_status import read_status, write_status_patch
 from core.file_utils import write_json_atomic
 from tools.runners.kube_sandbox import lane_not_collected
 from tools.runners.nix_provisioner import ProvisionError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _log = logging.getLogger(__name__)
 
@@ -126,9 +131,7 @@ def _git(repo: Path, *args: str) -> bytes:
             timeout=60,
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
-        raise CommittedEnvError(
-            f"git cannot read the commit under test: {exc}"
-        ) from exc
+        raise CommittedEnvError(f"git failed on the commit under test: {exc}") from exc
 
 
 def _tree(repo: Path, commit: str) -> dict[str, str]:
@@ -221,6 +224,79 @@ def verify_files(
         files={name: files[name] for name in names},
         not_locked=sorted(path for path in others if path),
     )
+
+
+def lane_env(
+    spec_dir: Path, project_dir: Path, owner_dir: Path | None = None
+) -> CommittedEnv | None:
+    """:func:`verify_files` for a lane, None without a committed environment.
+
+    The message says "not run": a refusal is not a failed test.
+    """
+    if not is_committed(spec_dir):
+        return None
+    try:
+        return verify_files(spec_dir, project_dir, owner_dir)
+    except CommittedEnvError as exc:
+        raise CommittedEnvError(f"{NOT_RUN}{exc}") from exc
+
+
+def refuse_other_runner(spec_dir: Path | None, runner: str) -> None:
+    """Called where a lane falls back to a runner that is not the app's shell."""
+    if spec_dir is not None and is_committed(spec_dir):
+        raise CommittedEnvError(
+            f"{NOT_RUN}{runner} does not use the app's flake.nix, "
+            "and the Nix job gave no result"
+        )
+
+
+def require_folder(
+    env: CommittedEnv | None, project_dir: Path, language: str, folder: str
+) -> None:
+    """Refuse a module of the contract's language that the checked lock is not for."""
+    if env is None or env.language != language or folder == env.folder:
+        return
+    lock = PurePosixPath(env.folder) / _LANGUAGES[language].lock
+    if language == "javascript":
+        try:
+            packages = json.loads((Path(project_dir) / lock).read_text("utf-8"))
+            named = {
+                (PurePosixPath(env.folder) / path).as_posix()
+                for path in packages.get("packages") or {}
+            }
+        except (OSError, ValueError, AttributeError):
+            named = set()
+        if folder in named:  # a workspace
+            return
+    raise CommittedEnvError(
+        f"{NOT_RUN}the {language} module in {folder} is outside {env.folder}, "
+        f"the folder of {lock}"
+    )
+
+
+@contextmanager
+def verified_checkout(
+    spec_dir: Path, project_dir: Path, commit: str | None = None
+) -> Iterator[Path]:
+    """A temporary worktree of the commit that was checked, for the lanes.
+
+    ``project_dir`` itself when the app has no committed environment.
+    """
+    if not is_committed(spec_dir):
+        yield project_dir
+        return
+    commit = commit or (read_record(spec_dir) or {}).get("commit") or "HEAD"
+    # The name that the sweep for old copies removes when this process is killed.
+    folder = Path(project_dir).resolve().parent / f"_nixrun-{uuid.uuid4().hex[:12]}"
+    try:
+        _git(project_dir, "worktree", "add", "--detach", str(folder), commit)
+        yield folder
+    finally:
+        try:
+            _git(project_dir, "worktree", "remove", "--force", str(folder))
+        except CommittedEnvError as exc:
+            _log.warning("the temporary worktree was not removed: %s", exc)
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def locked_install(env: CommittedEnv, project_dir: Path, mount: str) -> str:
@@ -356,6 +432,14 @@ def _check(spec_dir: Path, project_dir: Path) -> None:
     write_json_atomic(path, record)
 
 
+def stop(spec_dir: Path, message: str) -> None:
+    """End the task: no later stage may test, deploy or triage it."""
+    _log.error("committed environment: %s", message)
+    write_status_patch(
+        spec_dir, PHASE, status="failed", phase=PHASE, planner_error=message[:800]
+    )
+
+
 def halt_if_not_reproducible(spec_dir: Path, project_dir: Path) -> bool:
     """Stop the task when its committed environment is incomplete or out of date.
 
@@ -366,16 +450,11 @@ def halt_if_not_reproducible(spec_dir: Path, project_dir: Path) -> bool:
     try:
         _check(Path(spec_dir), Path(project_dir))
     except ProvisionError as exc:
-        message = str(exc)
-    else:
-        if read_status(spec_dir).get("phase") == PHASE:
-            write_status_patch(spec_dir, PHASE, planner_error=None)
-        return False
-    _log.error("committed environment: %s", message)
-    write_status_patch(
-        spec_dir, PHASE, status="failed", phase=PHASE, planner_error=message[:800]
-    )
-    return True
+        stop(spec_dir, str(exc))
+        return True
+    if read_status(spec_dir).get("phase") == PHASE:
+        write_status_patch(spec_dir, PHASE, planner_error=None)
+    return False
 
 
 def stopped_reason(spec_dir: Path) -> str | None:

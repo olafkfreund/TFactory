@@ -11,11 +11,13 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from agents import committed_env, nix_env
+from agents import committed_env, evaluator, nix_env
 from agents.evaluator import run_evaluator
 from agents.gen_functional import run_gen_functional
 from agents.planner import run_planner
@@ -160,11 +162,19 @@ class LocalJob:
         self.jobs: list[str] = []
         self.trees: list[set[str]] = []
         self.scripts: list[str] = []
+        # What a lane's job prints; the check itself always runs for real.
+        self.lane: Callable[[Path, str], str] | None = None
 
     def run(self, commands, *, workdir=None, timeout=0):
         async def job() -> SimpleNamespace:
             return self._run(commands, Path(workdir))
 
+        script = (Path(workdir) / nix_env._JOB_SCRIPT).read_text()
+        if committed_env._ENTERED not in script:
+            # The evaluator calls its lanes on the loop; the real sandbox takes a
+            # thread for those. The check itself gets no such help.
+            with ThreadPoolExecutor(1) as pool:
+                return pool.submit(asyncio.run, job()).result()
         return asyncio.run(job())
 
     def _run(self, commands: list[str], work: Path) -> SimpleNamespace:
@@ -174,6 +184,10 @@ class LocalJob:
         )
         script = work / nix_env._JOB_SCRIPT
         self.scripts.append(script.read_text())
+        if self.lane and committed_env._ENTERED not in self.scripts[-1]:
+            return SimpleNamespace(
+                stdout=self.lane(work, self.scripts[-1]), stderr="", returncode=0
+            )
         if self.output is not None:
             return SimpleNamespace(stdout=self.output, stderr="", returncode=0)
         text = script.read_text().replace("/work", str(work))
@@ -470,3 +484,242 @@ def test_a_copy_without_git_is_compared_with_its_owner(tmp_path, job):
     (copy / "uv.lock").write_text("x")
     with pytest.raises(ProvisionError, match="uv.lock differs"):
         nix_env.materialize_flake(spec, copy, owner_dir=app)
+
+
+# ── What is tested: the commit, and nothing beside it ────────────────────
+
+PASSED = "".join(f"__PYTEST_RUN={i}\n1 passed\n__PYTEST_EXIT=0\n" for i in (1, 2, 3))
+
+
+def _plan(spec: Path, language: str, framework: str, test: str) -> None:
+    subtask = {
+        "id": "st0",
+        "description": "d",
+        "status": "completed",
+        "lane": "unit",
+        "language": language,
+        "framework": framework,
+        "target": "x",
+        "rationale": "AC#1",
+        "files_to_create": [test],
+    }
+    _write(
+        spec,
+        {
+            test: "def test_x():\n    assert 1 == 1\n",
+            "findings/.keep": "",
+            "test_plan.json": json.dumps(
+                {"phases": [{"id": 1, "subtasks": [subtask]}]}
+            ),
+        },
+    )
+
+
+def _judge(monkeypatch, triaged: list[Path]) -> None:
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    async def client(*_args, **_kwargs):
+        return Client()
+
+    async def session(_client, _prompt, spec, _verbose):
+        row = {"test_id": "st0", "test_file": "t", "verdict": "accept"}
+        row |= {"reasons": ["ok"], "signals_summary": {}, "semantic_relevance": "high"}
+        doc = {"evaluator_version": "1", "mode": "initial", "verdicts": [row]}
+        (spec / "findings" / "verdicts.json").write_text(json.dumps(doc))
+        return "complete", "ok", {}
+
+    monkeypatch.setattr(evaluator, "_resolve_evaluator_client", client)
+    monkeypatch.setattr(evaluator, "_invoke_session", session)
+    monkeypatch.setattr(
+        "agents.triager.schedule_triager",
+        lambda _spec, project, mode="initial": triaged.append(project),
+    )
+
+
+async def test_the_lanes_test_the_commit_and_triage_keeps_the_worktree(
+    tmp_path, job, monkeypatch
+):
+    spec, app = make_app(tmp_path, "python")
+    _plan(spec, "python", "pytest", "tests/test_x.py")
+    (app / "app_mod.py").write_text("ANSWER = 0  # never committed\n")
+    (app / "scratch.txt").write_text("untracked\n")
+    seen: list[str] = []
+
+    def lane(work: Path, _script: str) -> str:
+        assert not (work / "scratch.txt").exists()
+        seen.append((work / "app_mod.py").read_text())
+        return PASSED
+
+    job.lane = lane
+    triaged: list[Path] = []
+    _judge(monkeypatch, triaged)
+    assert await run_evaluator(spec, app) is True, _status(spec)
+    assert seen and set(seen) == {"ANSWER = 42\n"}
+    assert triaged == [app]
+    assert (app / "app_mod.py").read_text().startswith("ANSWER = 0")
+    assert _git(app, "worktree", "list").count("\n") == 0
+    assert not list(tmp_path.glob("_nixrun-*"))
+
+
+async def test_a_checkout_that_cannot_be_made_stops(tmp_path, job, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    _plan(spec, "python", "pytest", "tests/test_x.py")
+    (app / ".git" / "worktrees").write_text("not a folder")
+    assert await run_evaluator(spec, app) is False
+    assert _status(spec)["phase"] == "committed_env"
+
+
+def test_without_the_switch_the_lanes_get_the_same_folder(tmp_path):
+    spec, app = tmp_path / "spec", tmp_path / "app"
+    _contract(spec, "python")
+    with committed_env.verified_checkout(spec, app) as folder:
+        assert folder is app
+
+
+def test_the_deploy_lane_does_not_write_in_the_worktree(tmp_path, job, monkeypatch):
+    from agents.deploy_lane import maybe_run_deploy_lane
+
+    spec, app = make_app(tmp_path, "python")
+    contract = spec / "context" / "task_contract.json"
+    doc = json.loads(contract.read_text()) | {"deployment": {"risk_class": "high"}}
+    contract.write_text(json.dumps(doc))
+    assert committed_env.halt_if_not_reproducible(spec, app) is False
+    verified = _git(app, "rev-parse", "HEAD")
+    (app / "main.tf").write_text("# committed after the check\n")
+    _commit(app)
+    seen: list[Path] = []
+
+    def lane(project: Path, **_kwargs: object):
+        seen.append(project)
+        assert _git(project, "rev-parse", "HEAD") == verified
+        return SimpleNamespace(verification={"achieved": "VAL-1"})
+
+    monkeypatch.setattr(nix_env, "run_deploy_lane_via_nix", lane)
+    assert maybe_run_deploy_lane(spec, app) == {"achieved": "VAL-1"}
+    assert seen and seen != [app]
+    assert not seen[0].exists()
+
+
+def test_the_regression_lane_tests_a_commit(tmp_path, job):
+    from agents.regression.corpus import CorpusEntry
+    from agents.regression.nix_runner import NixJobRunner
+
+    spec, app = make_app(tmp_path, "python")
+    _write(app, {"tests/test_old.py": "def test_x(): pass\n"})
+    _commit(app)
+    (app / "scratch.txt").write_text("untracked\n")
+    trees: list[bool] = []
+
+    def lane(work: Path, _script: str) -> str:
+        trees.append((work / "scratch.txt").exists())
+        return "1 passed\n__PYTEST_EXIT=0\n"
+
+    job.lane = lane
+    entry = CorpusEntry("t", "tests/test_old.py", "pytest", "unit", "python")
+    assert NixJobRunner(spec, app).run(entry).status.value == "passed"
+    assert trees == [False]
+
+
+# ── No other runner, no other folder ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("lane", ["pytest", "browser", "jest"])
+def test_docker_and_the_host_never_take_over(tmp_path, job, monkeypatch, lane):
+    """The refusal starts with "not run", so it is not graded as a failed test."""
+    spec, app = make_app(tmp_path, "python")
+    test = spec / "tests" / "test_x.py"
+    _write(spec, {"tests/test_x.py": "def test_x(): pass\n"})
+    monkeypatch.setattr(
+        "tools.runners.docker_runner.DockerRunner.run",
+        lambda *_a, **_k: pytest.fail("docker ran"),
+    )
+    monkeypatch.setattr(
+        evaluator, "_run_pytest_on_host", lambda *_a: pytest.fail("host")
+    )
+    monkeypatch.setattr(evaluator, "run_pytest_lane_via_nix", lambda *_a, **_k: None)
+    monkeypatch.setattr(evaluator, "run_jest_lane_via_nix", lambda *_a, **_k: None)
+    runner = {
+        "pytest": lambda: evaluator._resolve_runner_fn(spec, app),
+        "browser": lambda: evaluator._resolve_browser_runner_fn(
+            "http://x", spec_dir=spec
+        ),
+        "jest": lambda: evaluator._resolve_jest_runner_fn(spec_dir=spec),
+    }[lane]()
+    with pytest.raises(committed_env.CommittedEnvError, match="^not run: .*flake.nix"):
+        runner(test, app, 0)
+
+
+def test_the_app_is_not_started_on_the_host(tmp_path, job, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    monkeypatch.setenv("TFACTORY_VERIFY_BACKEND", "host")
+    monkeypatch.setattr(
+        evaluator, "detect_serve_command", lambda *_a, **_k: pytest.fail("host")
+    )
+    subtask = {"id": "a", "lane": "api"}
+    assert (
+        evaluator._maybe_self_serve_api_bundle(spec, app, subtask, None, None) is None
+    )
+
+
+def test_the_equivalence_lane_is_reported_as_not_run(tmp_path, job, monkeypatch):
+    spec, app = make_app(tmp_path, "python")
+    contract = spec / "context" / "task_contract.json"
+    doc = json.loads(contract.read_text())
+    doc["tfactory"] = {"equivalence": {"entry": "x"}}
+    contract.write_text(json.dumps(doc))
+    monkeypatch.setenv("TFACTORY_EQUIVALENCE_LANE", "1")
+    monkeypatch.setattr(
+        "agents.equivalence_lane.run_from_spec", lambda *_a: pytest.fail("it ran")
+    )
+    said: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        evaluator,
+        "_record_equivalence_not_measured",
+        lambda _spec, reason, verdict: said.append((verdict, reason)),
+    )
+    evaluator._maybe_run_equivalence_lane(spec, app)
+    assert said[0][0] == "not_run" and "flake.nix" in said[0][1]
+
+
+@pytest.mark.parametrize("language", ["go", "rust", "javascript"])
+def test_a_module_outside_the_folder_of_the_lock_is_refused(tmp_path, job, language):
+    from agents.nix_rust_lane import run_cargo_lane_via_nix
+
+    spec, app = make_app(tmp_path, language)
+    manifest = committed_env._LANGUAGES[language].manifest
+    other = {"go": "module b\n", "rust": '[package]\nname="b"\n', "javascript": "{}"}
+    _write(app, {f"tool/{manifest}": other[language], "tool/a.test.js": ""})
+    _commit(app)
+    job.lane = lambda *_a: pytest.fail("the lane ran")
+    with pytest.raises(
+        committed_env.CommittedEnvError, match="^not run: .*tool"
+    ) as exc:
+        if language == "go":
+            nix_env.run_gotest_lane_via_nix(spec, app, hint=Path("tool/a_test.go"))
+        elif language == "rust":
+            run_cargo_lane_via_nix(spec, app, hint=Path("tool/tests/a.rs"))
+        else:
+            nix_env.run_jest_lane_via_nix(app / "tool/a.test.js", app, spec)
+    assert LOCKS[language] in str(exc.value)
+    assert not (app / nix_env._JOB_SCRIPT).exists()
+
+
+def test_a_workspace_named_in_the_lock_is_allowed(tmp_path, job):
+    spec, app = make_app(tmp_path, "javascript")
+    env = committed_env.verify_files(spec, app)
+    committed_env.require_folder(env, app, "javascript", "lib")
+    committed_env.require_folder(env, app, "javascript", ".")
+    # Another language is not locked, so it is not this rule's business.
+    committed_env.require_folder(env, app, "go", "elsewhere")
+
+
+def test_a_lane_that_cannot_use_the_flake_is_not_a_failed_test(tmp_path, job):
+    spec, app = make_app(tmp_path, "python")
+    (app / "uv.lock").write_text("x")
+    with pytest.raises(ProvisionError, match="^not run: uv.lock differs"):
+        nix_env.materialize_flake(spec, app)
